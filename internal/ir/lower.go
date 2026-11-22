@@ -70,6 +70,7 @@ func (l *Lowerer) registerBuiltinDUs() {
 	l.DUConstructors[s.InternString("QApp")] = true
 	l.DUConstructors[s.InternString("QLambda")] = true
 	l.DUConstructors[s.InternString("QLet")] = true
+	l.DUConstructors[s.InternString("Failure")] = true
 }
 
 func (l *Lowerer) freshTemp(prefix string) token.StringID {
@@ -98,6 +99,10 @@ func (l *Lowerer) lowerNode(id ast.NodeID, tailPos bool) InstrID {
 		return l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstFloat, Data: n.Data})
 	case ast.KindString:
 		return l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstString, Data: n.Data})
+	case ast.KindInterpolatedString:
+		return l.lowerInterpolatedString(n)
+	case ast.KindInterpHole:
+		return l.lowerNode(ast.NodeID(n.Left), false)
 
 	case ast.KindIdent:
 		name := token.StringID(n.Data)
@@ -453,22 +458,34 @@ func (l *Lowerer) lowerNode(id ast.NodeID, tailPos bool) InstrID {
 			Arg1:  uint32(cleanupID),
 		})
 
+	case ast.KindExceptionDecl:
+		exnName := token.StringID(n.Data)
+		l.DUConstructors[exnName] = n.Left != 0
+		return l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstUnit})
+
 	case ast.KindTryWith:
 		bodyID := l.lowerNode(ast.NodeID(n.Left), false)
+		exnSym := l.freshTemp("exn")
+		exnVar := l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(exnSym)})
+		reraiseID := l.Prog.Emit(IRInstr{
+			Kind:  IRPrim,
+			SubOp: PrimRaise,
+			Arg0:  uint32(exnVar),
+		})
 		armsBlock := l.AST.Get(ast.NodeID(n.Right))
 		arms := l.AST.ExtraSlice(armsBlock.Left, armsBlock.Right)
 		var handlerID InstrID
 		if len(arms) > 0 {
-			firstArm := l.AST.Get(ast.NodeID(arms[0]))
-			handlerID = l.lowerNode(ast.NodeID(firstArm.Right), false)
+			handlerID = l.buildDecisionTreeWithFallback(arms, exnVar, exnVar, tailPos, reraiseID)
 		} else {
-			handlerID = l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstUnit})
+			handlerID = reraiseID
 		}
 		return l.Prog.Emit(IRInstr{
 			Kind:  IRPrim,
 			SubOp: PrimTryWith,
 			Arg0:  uint32(bodyID),
 			Arg1:  uint32(handlerID),
+			Data:  uint64(exnSym),
 		})
 
 	case ast.KindRaise:
@@ -1064,6 +1081,55 @@ func (l *Lowerer) lowerMembersToRecord(memberBlockID ast.NodeID) InstrID {
 
 // lowerLet flattens nested `let` bindings on the RHS (`let x = (let a = 1 in a + 1)`)
 // into linear IRLet instructions so the IR remains flat.
+func (l *Lowerer) lowerInterpolatedString(n ast.Node) InstrID {
+	parts := l.AST.ExtraSlice(n.Left, n.Right)
+	if len(parts) == 0 {
+		emptyID := l.AST.Strings.InternString("")
+		return l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstString, Data: uint64(emptyID)})
+	}
+
+	// Fast path: if all parts are literal string chunks, fold at compile time into a single ConstString.
+	allLiteral := true
+	for _, pID := range parts {
+		if l.AST.Get(ast.NodeID(pID)).Kind != ast.KindString {
+			allLiteral = false
+			break
+		}
+	}
+	if allLiteral {
+		if len(parts) == 1 {
+			pn := l.AST.Get(ast.NodeID(parts[0]))
+			return l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstString, Data: pn.Data})
+		}
+		var sb strings.Builder
+		for _, pID := range parts {
+			pn := l.AST.Get(ast.NodeID(pID))
+			sb.WriteString(l.AST.Strings.String(token.StringID(pn.Data)))
+		}
+		sid := l.AST.Strings.InternString(sb.String())
+		return l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstString, Data: uint64(sid)})
+	}
+
+	pairs := make([]InstrID, 0, len(parts)*2)
+	for _, pID := range parts {
+		pn := *l.AST.Get(ast.NodeID(pID))
+		if pn.Kind == ast.KindString {
+			litID := l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstString, Data: pn.Data})
+			pairs = append(pairs, litID, InstrID(token.NoString))
+		} else if pn.Kind == ast.KindInterpHole {
+			exprID := l.lowerNode(ast.NodeID(pn.Left), false)
+			pairs = append(pairs, exprID, InstrID(pn.Data))
+		}
+	}
+	start, count := l.Prog.AddExtra(pairs)
+	return l.Prog.Emit(IRInstr{
+		Kind:  IRPrim,
+		SubOp: PrimSprintf,
+		Arg0:  start,
+		Arg1:  count,
+	})
+}
+
 func (l *Lowerer) lowerLet(n ast.Node, tailPos bool) InstrID {
 	var flags uint8
 	if n.Kind == ast.KindLetRec || (n.Flags&ast.FlagRec != 0) {

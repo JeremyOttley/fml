@@ -166,3 +166,152 @@ x
 		t.Fatalf("expected runtime match failure error for `let Some x = None`")
 	}
 }
+
+func TestVMTypedExceptionsAndTryWithMatching(t *testing.T) {
+	src := `
+exception EmptyStack
+exception NotFound of string
+exception HttpError of int * string
+exception ValidationFailed of string list
+
+let dispatch code =
+    if code == 0 then raise EmptyStack
+    elif code == 1 then raise (NotFound "missing-user")
+    elif code == 2 then raise (HttpError (404, "not found"))
+    elif code == 3 then raise (HttpError (503, "down"))
+    elif code == 4 then raise (ValidationFailed ["bad"; "input"])
+    else "ok"
+
+let handle code =
+    try
+        dispatch code
+    with
+    | EmptyStack -> "empty"
+    | NotFound msg -> "nf:" ^ msg
+    | HttpError (status, body) when status == 404 -> "404:" ^ body
+    | HttpError (_, body) -> "http:" ^ body
+    | ValidationFailed (first :: _) -> "val:" ^ first
+    | _ -> "other"
+
+// Nested try...with where inner re-raises unhandled HttpError to outer handler
+let nested =
+    try
+        try
+            raise (HttpError (500, "boom"))
+        with
+        | NotFound _ -> "wrong"
+    with
+    | HttpError (500, msg) -> "outer:" ^ msg
+    | _ -> "fallback"
+
+// Legacy string raise caught by Failure
+let legacy =
+    try
+        raise "legacy-err"
+    with
+    | Failure msg -> "fail:" ^ msg
+    | _ -> "other"
+
+handle 0 ^ "|" ^ handle 1 ^ "|" ^ handle 2 ^ "|" ^ handle 3 ^ "|" ^ handle 4 ^ "|" ^ handle 9 ^ "|" ^ nested ^ "|" ^ legacy
+`
+	v := evalSource(t, src)
+	want := "empty|nf:missing-user|404:not found|http:down|val:bad|ok|outer:boom|fail:legacy-err"
+	if sv, ok := v.(StringVal); !ok || sv.V != want {
+		t.Fatalf("expected %q, got %v", want, v)
+	}
+
+	// Unhandled exception must propagate as error
+	unhandledSrc := `
+exception CustomErr of int
+try
+    raise (CustomErr 42)
+with
+| Failure _ -> 0
+`
+	p, root, err := parser.ParseSource([]byte(unhandledSrc), nil)
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	chk := types.NewChecker(p.Arena, nil)
+	if _, err := chk.Infer(root); err != nil {
+		t.Fatalf("type error: %v", err)
+	}
+	prog := ir.Lower(p.Arena, chk.Types, root)
+	vm := NewVM(prog)
+	if _, err := vm.Run(); err == nil {
+		t.Fatalf("expected unhandled CustomErr exception to propagate")
+	}
+}
+
+func TestVMStringInterpolationAndFormatSpecifiers(t *testing.T) {
+	src := `
+type Order = { Id: int; Customer: string; Total: float; Paid: bool }
+let order = { Id = 42; Customer = "Alice"; Total = 19.5; Paid = true }
+
+let summary = $"Order #{order.Id} for {order.Customer}: ${order.Total:0.00} ({if order.Paid then "PAID" else "PENDING"})"
+let jsonSnippet = $"{{\"status\": 200, \"user\": \"{order.Customer}\"}}"
+let padded = $"ID={order.Id:0000} HEX={255:X} PCT={0.755:P1} 100%"
+let nested = $"outer[{$"inner({order.Id + 8})"}]"
+let noHoles = $"plain {{braces}} text"
+
+summary ^ " || " ^ jsonSnippet ^ " || " ^ padded ^ " || " ^ nested ^ " || " ^ noHoles
+`
+	v := evalSource(t, src)
+	want := `Order #42 for Alice: $19.50 (PAID) || {"status": 200, "user": "Alice"} || ID=0042 HEX=FF PCT=75.5% 100% || outer[inner(50)] || plain {braces} text`
+	if sv, ok := v.(StringVal); !ok || sv.V != want {
+		t.Fatalf("expected:\n  %q\ngot:\n  %v", want, v)
+	}
+}
+
+func BenchmarkStringInterpolationVsConcat(b *testing.B) {
+	interpSrc := `
+let name = "Alice"
+let id = 42
+let ip = "10.0.0.1"
+let ts = "2026-11-22T09:00:00Z"
+$"User {name} with ID {id} logged in from {ip} at {ts}"
+`
+	concatSrc := `
+let name = "Alice"
+let id = 42
+let ip = "10.0.0.1"
+let ts = "2026-11-22T09:00:00Z"
+"User " ^ name ^ " with ID " ^ string id ^ " logged in from " ^ ip ^ " at " ^ ts
+`
+	compile := func(src string) *ir.Program {
+		p, root, err := parser.ParseSource([]byte(src), nil)
+		if err != nil {
+			b.Fatalf("parse error: %v", err)
+		}
+		chk := types.NewChecker(p.Arena, nil)
+		if _, err := chk.Infer(root); err != nil {
+			b.Fatalf("type error: %v", err)
+		}
+		return ir.Lower(p.Arena, chk.Types, root)
+	}
+
+	interpProg := compile(interpSrc)
+	concatProg := compile(concatSrc)
+
+	b.Run("Interpolated", func(b *testing.B) {
+		vm := NewVM(interpProg)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := vm.Run(); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("ManualConcat", func(b *testing.B) {
+		vm := NewVM(concatProg)
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := vm.Run(); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

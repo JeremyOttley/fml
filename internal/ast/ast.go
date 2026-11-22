@@ -120,8 +120,11 @@ const (
 	KindTypeIdent // int, float, string, bool, unit, 'a
 	KindTypeArrow // T1 -> T2
 	KindTypeTuple // T1 * T2
-	KindTypeApp   // float<kg>, list<int>, option<int>
-	KindTypeAlias // type Alias<'a> = TargetType
+	KindTypeApp            // float<kg>, list<int>, option<int>
+	KindTypeAlias          // type Alias<'a> = TargetType
+	KindExceptionDecl      // exception NotFound of string
+	KindInterpolatedString // $"Hello, {name}!" (Extra = alternating KindString / KindInterpHole)
+	KindInterpHole         // {expr[:fmtSpec]} inside KindInterpolatedString (Left = expr, Data = fmtSpec StringID)
 )
 
 // Binding and node flag constants stored in Node.Flags.

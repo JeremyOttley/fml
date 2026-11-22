@@ -60,7 +60,14 @@ func (l *Lowerer) compileMatch(n ast.Node, tailPos bool) InstrID {
 }
 
 func (l *Lowerer) buildDecisionTree(arms []uint32, scrutVar, dispatchVal InstrID, tailPos bool) InstrID {
+	return l.buildDecisionTreeWithFallback(arms, scrutVar, dispatchVal, tailPos, NoInstr)
+}
+
+func (l *Lowerer) buildDecisionTreeWithFallback(arms []uint32, scrutVar, dispatchVal InstrID, tailPos bool, defaultFallback InstrID) InstrID {
 	if len(arms) == 0 {
+		if defaultFallback != NoInstr {
+			return defaultFallback
+		}
 		return l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstUnit})
 	}
 
@@ -80,7 +87,8 @@ func (l *Lowerer) buildDecisionTree(arms []uint32, scrutVar, dispatchVal InstrID
 		}
 		pat := *l.AST.Get(ast.NodeID(arm.Left))
 		if pat.Kind == ast.KindPatWildcard || pat.Kind == ast.KindPatVar ||
-			pat.Kind == ast.KindPatTuple || pat.Kind == ast.KindPatRecord {
+			pat.Kind == ast.KindPatTuple || pat.Kind == ast.KindPatRecord ||
+			pat.Kind == ast.KindPatTypeTest {
 			break
 		}
 
@@ -103,7 +111,9 @@ func (l *Lowerer) buildDecisionTree(arms []uint32, scrutVar, dispatchVal InstrID
 
 	var fallback InstrID
 	if idx < len(arms) {
-		fallback = l.compileRemainingArm(arms, idx, scrutVar, dispatchVal, tailPos)
+		fallback = l.compileRemainingArmWithFallback(arms, idx, scrutVar, dispatchVal, tailPos, defaultFallback)
+	} else if defaultFallback != NoInstr {
+		fallback = defaultFallback
 	} else {
 		fallback = l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstUnit})
 	}
@@ -137,14 +147,17 @@ func (l *Lowerer) buildDecisionTree(arms []uint32, scrutVar, dispatchVal InstrID
 	})
 }
 
-func (l *Lowerer) compileRemainingArm(arms []uint32, idx int, scrutVar, dispatchVal InstrID, tailPos bool) InstrID {
+func (l *Lowerer) compileRemainingArmWithFallback(arms []uint32, idx int, scrutVar, dispatchVal InstrID, tailPos bool, defaultFallback InstrID) InstrID {
 	arm := *l.AST.Get(ast.NodeID(arms[idx]))
 	patID := ast.NodeID(arm.Left)
 	pat := *l.AST.Get(patID)
 
 	nextFallback := func() InstrID {
 		if idx+1 < len(arms) {
-			return l.buildDecisionTree(arms[idx+1:], scrutVar, dispatchVal, tailPos)
+			return l.buildDecisionTreeWithFallback(arms[idx+1:], scrutVar, dispatchVal, tailPos, defaultFallback)
+		}
+		if defaultFallback != NoInstr {
+			return defaultFallback
 		}
 		return l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstUnit})
 	}

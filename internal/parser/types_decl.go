@@ -5,6 +5,26 @@ import (
 	"fml/internal/token"
 )
 
+// parseExceptionDecl parses `exception Ident` or `exception Ident of TypeExpr`.
+func (p *Parser) parseExceptionDecl() ast.NodeID {
+	tokIdx := uint32(p.pos)
+	p.expect(token.TokenException)
+	nameTok := p.expect(token.TokenIdent)
+	nameID := p.internTok(nameTok)
+
+	var payload ast.NodeID
+	if p.match(token.TokenOf) {
+		payload = p.parseTypeExpr()
+	}
+
+	return p.Arena.Add(ast.Node{
+		Kind:     ast.KindExceptionDecl,
+		TokenIdx: tokIdx,
+		Left:     uint32(payload),
+		Data:     uint64(nameID),
+	})
+}
+
 // parseTypeDecl parses F# `type` declarations:
 // - `[<Measure>] type kg`
 // - Records: `type Person = { Name: string; Age: int }`

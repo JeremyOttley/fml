@@ -1,0 +1,55 @@
+// FML Phase II (F02) Typed Exceptions & Pattern Matching in try...with Test Suite
+
+exception EmptyStack
+exception NotFound of string
+exception HttpError of int * string
+exception ValidationFailed of string list
+
+let fetchAccount id =
+    if id == 0 then raise (NotFound "Account 0 does not exist")
+    elif id < 0 then raise (ValidationFailed ["ID must be positive"; "non-zero required"])
+    elif id == 404 then raise (HttpError (404, "Missing remote account"))
+    elif id == 500 then raise (HttpError (500, "Internal failure"))
+    elif id == 999 then raise EmptyStack
+    else "Account:" ^ string id
+
+let safeFetch id =
+    try
+        fetchAccount id
+    with
+    | NotFound msg -> "NotFound: " ^ msg
+    | HttpError (status, body) when status == 404 -> "404: " ^ body
+    | HttpError (status, _) -> "HTTP " ^ string status
+    | ValidationFailed errs -> "Invalid: " ^ String.join ", " errs
+    | EmptyStack -> "EmptyStack"
+    | _ -> "Unexpected"
+
+// Nested try...with verifying unhandled exception re-raise
+let nestedCatch id =
+    try
+        try
+            fetchAccount id
+        with
+        | NotFound msg -> "InnerNotFound: " ^ msg
+    with
+    | HttpError (status, body) -> "OuterHttp:" ^ string status ^ ":" ^ body
+    | _ -> "OuterFallback"
+
+// Native Go I/O error interception via Failure
+let readMissingFile () =
+    try
+        File.readText "/nonexistent/fml/path/that/does/not/exist.txt"
+    with
+    | Failure msg ->
+        if String.length msg > 0 then "io-caught" else "empty-msg"
+    | _ -> "other"
+
+Test.assertEq "normal try body succeeds" "Account:42" (safeFetch 42)
+Test.assertEq "single-payload typed exception" "NotFound: Account 0 does not exist" (safeFetch 0)
+Test.assertEq "guarded tuple exception arm (404)" "404: Missing remote account" (safeFetch 404)
+Test.assertEq "fallback tuple exception arm (500)" "HTTP 500" (safeFetch 500)
+Test.assertEq "list-payload typed exception" "Invalid: ID must be positive, non-zero required" (safeFetch (-1))
+Test.assertEq "nullary typed exception" "EmptyStack" (safeFetch 999)
+Test.assertEq "nested try...with catches inner match" "InnerNotFound: Account 0 does not exist" (nestedCatch 0)
+Test.assertEq "nested try...with re-raises unhandled to outer" "OuterHttp:500:Internal failure" (nestedCatch 500)
+Test.assertEq "native Go I/O error caught as Failure" "io-caught" (readMissingFile ())

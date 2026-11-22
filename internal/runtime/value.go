@@ -8,6 +8,7 @@ package runtime
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"fml/internal/ir"
@@ -339,4 +340,179 @@ func Deref(v Value) Value {
 			return v
 		}
 	}
+}
+
+// RaisedException wraps a raised FML exception Value (ADTVal or StringVal) so
+// `try...with` handlers can pattern-match on its constructor tag and payload.
+type RaisedException struct {
+	Val Value
+}
+
+func (e *RaisedException) Error() string {
+	if e == nil || e.Val == nil {
+		return "exception"
+	}
+	return fmt.Sprintf("exception: %s", e.Val.String())
+}
+
+// NewRaisedException constructs a RaisedException error from a runtime Value.
+func NewRaisedException(v Value) error {
+	return &RaisedException{Val: Deref(v)}
+}
+
+// ExtractExceptionValue unwraps a RaisedException or converts a recoverable Go
+// error (such as an I/O or runtime failure) into a `Failure(msg)` ADTVal for
+// `try...with` pattern matching.
+func ExtractExceptionValue(strings *token.StringTable, err error) Value {
+	if re, ok := err.(*RaisedException); ok && re != nil && re.Val != nil {
+		if sv, isStr := re.Val.(StringVal); isStr {
+			var tag token.StringID
+			if strings != nil {
+				tag = strings.InternString("Failure")
+			}
+			return ADTVal{
+				Tag:     tag,
+				TagName: "Failure",
+				Payload: sv,
+			}
+		}
+		return re.Val
+	}
+	msg := ""
+	if err != nil {
+		msg = err.Error()
+	}
+	var tag token.StringID
+	if strings != nil {
+		tag = strings.InternString("Failure")
+	}
+	return ADTVal{
+		Tag:     tag,
+		TagName: "Failure",
+		Payload: StringVal{V: msg},
+	}
+}
+
+// FormatInterpolatedValue formats an FML runtime Value using an optional
+// interpolation format specifier (e.g., `0.00`, `F2`, `.2f`, `0000`, `D4`, `x`, `X`, `P2`, or Go `%...`).
+func FormatInterpolatedValue(v Value, spec string) string {
+	v = Deref(v)
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		return v.String()
+	}
+
+	asFloat := func() (float64, bool) {
+		switch nv := v.(type) {
+		case FloatVal:
+			return nv.V, true
+		case IntVal:
+			return float64(nv.V), true
+		default:
+			return 0, false
+		}
+	}
+	asInt := func() (int64, bool) {
+		switch nv := v.(type) {
+		case IntVal:
+			return nv.V, true
+		case FloatVal:
+			return int64(nv.V), true
+		default:
+			return 0, false
+		}
+	}
+
+	// Raw Go printf verb
+	if spec[0] == '%' {
+		switch nv := v.(type) {
+		case IntVal:
+			return fmt.Sprintf(spec, nv.V)
+		case FloatVal:
+			return fmt.Sprintf(spec, nv.V)
+		case BoolVal:
+			return fmt.Sprintf(spec, nv.V)
+		case StringVal:
+			return fmt.Sprintf(spec, nv.V)
+		default:
+			return fmt.Sprintf(spec, v.String())
+		}
+	}
+
+	// Fixed decimal format: `0.0`, `0.00`, `0.000`, ...
+	if strings.HasPrefix(spec, "0.") && len(spec) >= 3 {
+		prec := len(spec) - 2
+		if f, ok := asFloat(); ok {
+			return fmt.Sprintf("%.*f", prec, f)
+		}
+	}
+
+	// Zero-padded integer format: `00`, `0000`, ...
+	if spec[0] == '0' {
+		allZeros := true
+		for i := 0; i < len(spec); i++ {
+			if spec[i] != '0' {
+				allZeros = false
+				break
+			}
+		}
+		if allZeros {
+			if iv, ok := asInt(); ok {
+				return fmt.Sprintf("%0*d", len(spec), iv)
+			}
+		}
+	}
+
+	// Precision float format: `.2f`, `.3F`
+	if len(spec) >= 3 && spec[0] == '.' && (spec[len(spec)-1] == 'f' || spec[len(spec)-1] == 'F') {
+		if prec, err := strconv.Atoi(spec[1 : len(spec)-1]); err == nil {
+			if f, ok := asFloat(); ok {
+				return fmt.Sprintf("%.*f", prec, f)
+			}
+		}
+	}
+
+	// Standard .NET / F# single-letter specifiers
+	lead := spec[0]
+	prec := 2
+	hasPrec := false
+	if len(spec) > 1 {
+		if p, err := strconv.Atoi(spec[1:]); err == nil {
+			prec = p
+			hasPrec = true
+		}
+	}
+	switch lead {
+	case 'f', 'F', 'n', 'N':
+		if f, ok := asFloat(); ok {
+			return fmt.Sprintf("%.*f", prec, f)
+		}
+	case 'p', 'P':
+		if f, ok := asFloat(); ok {
+			return fmt.Sprintf("%.*f%%", prec, f*100.0)
+		}
+	case 'd', 'D':
+		if iv, ok := asInt(); ok {
+			if hasPrec {
+				return fmt.Sprintf("%0*d", prec, iv)
+			}
+			return fmt.Sprintf("%d", iv)
+		}
+	case 'x':
+		if iv, ok := asInt(); ok {
+			if hasPrec {
+				return fmt.Sprintf("%0*x", prec, iv)
+			}
+			return fmt.Sprintf("%x", iv)
+		}
+	case 'X':
+		if iv, ok := asInt(); ok {
+			if hasPrec {
+				return fmt.Sprintf("%0*X", prec, iv)
+			}
+			return fmt.Sprintf("%X", iv)
+		}
+	}
+
+	return v.String()
 }

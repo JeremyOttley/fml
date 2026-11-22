@@ -2,6 +2,9 @@ package parser
 
 import (
 	"testing"
+
+	"fml/internal/ast"
+	"fml/internal/token"
 )
 
 func assertASTArenaEquivalent(t *testing.T, shorthandSrc, explicitSrc string) {
@@ -55,5 +58,45 @@ func TestBareUnderscoreInExpressionErrors(t *testing.T) {
 	_, _, err := ParseSource([]byte("let x = _"), nil)
 	if err == nil {
 		t.Fatalf("expected parse error for bare '_' in expression position")
+	}
+}
+
+func TestParseInterpolatedStrings(t *testing.T) {
+	src := `
+let a = $"Hello, {name}! Total: ${price:0.00}"
+let b = $"{{\"status\": 200, \"data\": \"{result}\"}}"
+let c = $"Status: {if isPaid then "PAID" else "PENDING"}"
+let d = $"No holes {{literal}}"
+let e = $"Nested {$"inner {x}"}"
+`
+	p, root, err := ParseSource([]byte(src), nil)
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	prog := p.Arena.Get(root)
+	items := p.Arena.ExtraSlice(prog.Left, prog.Right)
+	if len(items) != 5 {
+		t.Fatalf("expected 5 let statements, got %d", len(items))
+	}
+	for i, item := range items {
+		letNode := p.Arena.Get(ast.NodeID(item))
+		rhs := p.Arena.Get(ast.NodeID(letNode.Left))
+		if rhs.Kind != ast.KindInterpolatedString {
+			t.Fatalf("item %d: expected KindInterpolatedString, got %v", i, rhs.Kind)
+		}
+	}
+
+	// Verify first interpolated string has format spec "0.00" on second hole
+	rhs0 := p.Arena.Get(ast.NodeID(p.Arena.Get(ast.NodeID(items[0])).Left))
+	parts0 := p.Arena.ExtraSlice(rhs0.Left, rhs0.Right)
+	if len(parts0) != 4 {
+		t.Fatalf("expected 4 parts in first interpolated string, got %d", len(parts0))
+	}
+	hole2 := p.Arena.Get(ast.NodeID(parts0[3]))
+	if hole2.Kind != ast.KindInterpHole {
+		t.Fatalf("expected KindInterpHole, got %v", hole2.Kind)
+	}
+	if got := p.Arena.Strings.String(token.StringID(hole2.Data)); got != "0.00" {
+		t.Fatalf("expected format spec %q, got %q", "0.00", got)
 	}
 }

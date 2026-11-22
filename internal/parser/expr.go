@@ -271,6 +271,8 @@ func (p *Parser) parsePrimary() ast.NodeID {
 			TokenIdx: tokIdx,
 			Data:     uint64(sid),
 		})
+	case token.TokenInterpLiteral, token.TokenInterpStart:
+		return p.parseInterpolatedString()
 	case token.TokenTrue:
 		p.advance()
 		return p.Arena.Add(ast.Node{
@@ -433,6 +435,7 @@ func (p *Parser) parseLambda() ast.NodeID {
 func (p *Parser) canStartApplicationArg(k token.TokenKind) bool {
 	switch k {
 	case token.TokenIdent, token.TokenInt, token.TokenFloat, token.TokenString,
+		token.TokenInterpStart, token.TokenInterpLiteral,
 		token.TokenTrue, token.TokenFalse, token.TokenUnit, token.TokenNone,
 		token.TokenLParen, token.TokenLBrack, token.TokenLArray, token.TokenLBrace,
 		token.TokenLQuote:
@@ -508,5 +511,129 @@ func unescapeStringBytes(raw []byte) []byte {
 		}
 	}
 	return out
+}
+
+func unescapeInterpBytes(raw []byte) []byte {
+	needsWork := false
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '\\' || ((raw[i] == '{' || raw[i] == '}') && i+1 < len(raw) && raw[i+1] == raw[i]) {
+			needsWork = true
+			break
+		}
+	}
+	if !needsWork {
+		return raw
+	}
+	out := make([]byte, 0, len(raw))
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '\\' && i+1 < len(raw) {
+			i++
+			switch raw[i] {
+			case 'n':
+				out = append(out, '\n')
+			case 't':
+				out = append(out, '\t')
+			case 'r':
+				out = append(out, '\r')
+			case '"':
+				out = append(out, '"')
+			case '\\':
+				out = append(out, '\\')
+			default:
+				out = append(out, raw[i])
+			}
+		} else if (raw[i] == '{' || raw[i] == '}') && i+1 < len(raw) && raw[i+1] == raw[i] {
+			out = append(out, raw[i])
+			i++
+		} else {
+			out = append(out, raw[i])
+		}
+	}
+	return out
+}
+
+func (p *Parser) parseInterpolatedString() ast.NodeID {
+	tokIdx := uint32(p.pos)
+	first := p.advance()
+	var parts []ast.NodeID
+
+	appendChunk := func(tk token.Token, idx uint32) {
+		raw := unescapeInterpBytes(tk.Slice(p.src))
+		if len(raw) == 0 {
+			return
+		}
+		sid := p.Arena.Strings.Intern(raw)
+		parts = append(parts, p.Arena.Add(ast.Node{
+			Kind:     ast.KindString,
+			TokenIdx: idx,
+			Data:     uint64(sid),
+		}))
+	}
+
+	if first.Kind == token.TokenInterpLiteral {
+		raw := unescapeInterpBytes(first.Slice(p.src))
+		sid := p.Arena.Strings.Intern(raw)
+		parts = append(parts, p.Arena.Add(ast.Node{
+			Kind:     ast.KindString,
+			TokenIdx: tokIdx,
+			Data:     uint64(sid),
+		}))
+		start, count := p.Arena.AddExtra(parts)
+		return p.Arena.Add(ast.Node{
+			Kind:     ast.KindInterpolatedString,
+			TokenIdx: tokIdx,
+			Left:     start,
+			Right:    count,
+		})
+	}
+
+	appendChunk(first, tokIdx)
+
+	for !p.isEOF() {
+		holeTokIdx := uint32(p.pos)
+		savedParam := p.placeholderParam
+		savedBare := p.barePlaceholder
+		p.placeholderParam = ast.NoNode
+		p.barePlaceholder = ast.NoNode
+		expr := p.parseExpr(0)
+		p.placeholderParam = savedParam
+		p.barePlaceholder = savedBare
+
+		var fmtSID token.StringID
+		if p.peek().Kind == token.TokenInterpFmt {
+			fmtTok := p.advance()
+			fmtSID = p.Arena.Strings.Intern(fmtTok.Slice(p.src))
+		}
+
+		parts = append(parts, p.Arena.Add(ast.Node{
+			Kind:     ast.KindInterpHole,
+			TokenIdx: holeTokIdx,
+			Left:     uint32(expr),
+			Data:     uint64(fmtSID),
+		}))
+
+		if p.peek().Kind == token.TokenInterpMid {
+			midIdx := uint32(p.pos)
+			midTok := p.advance()
+			appendChunk(midTok, midIdx)
+			continue
+		}
+		if p.peek().Kind == token.TokenInterpEnd {
+			endIdx := uint32(p.pos)
+			endTok := p.advance()
+			appendChunk(endTok, endIdx)
+			break
+		}
+		p.errorf(p.peek(), "unterminated interpolated string")
+		break
+	}
+
+	start, count := p.Arena.AddExtra(parts)
+	return p.Arena.Add(ast.Node{
+		Kind:     ast.KindInterpolatedString,
+		TokenIdx: tokIdx,
+		Left:     start,
+		Right:    count,
+	})
 }
 

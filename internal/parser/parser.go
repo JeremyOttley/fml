@@ -130,6 +130,8 @@ func (p *Parser) parseTopLevelItem() ast.NodeID {
 		return p.parseOpen()
 	case token.TokenType:
 		return p.parseTypeDecl(false)
+	case token.TokenException:
+		return p.parseExceptionDecl()
 	case token.TokenLet, token.TokenUse:
 		return p.parseLetOrUse()
 	default:
@@ -169,6 +171,8 @@ func (p *Parser) parseStatementOrExpr() ast.NodeID {
 		return p.parseAttributePrefixed()
 	case token.TokenType:
 		return p.parseTypeDecl(false)
+	case token.TokenException:
+		return p.parseExceptionDecl()
 	case token.TokenModule:
 		return p.parseModuleOrFunctor()
 	case token.TokenOpen:

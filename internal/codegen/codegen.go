@@ -418,7 +418,14 @@ func collectFunctionBodyInstrs(prog *ir.Program, id ir.InstrID, visited map[ir.I
 			}
 			return
 		}
-		if ins.SubOp == ir.PrimForIn || ins.SubOp == ir.PrimForTo {
+		if ins.SubOp == ir.PrimSprintf {
+			for i := uint32(0); i < ins.Arg1; i += 2 {
+				ch := ir.InstrID(prog.Extra[ins.Arg0+i])
+				collectFunctionBodyInstrs(prog, ch, visited, definedSyms, hasInnerFn)
+			}
+			return
+		}
+		if ins.SubOp == ir.PrimForIn || ins.SubOp == ir.PrimForTo || ins.SubOp == ir.PrimTryWith {
 			if sym := token.StringID(ins.Data); sym != token.NoString {
 				definedSyms[sym] = true
 			}
@@ -1411,6 +1418,8 @@ func analyzeAOTScalars(prog *ir.Program) *aotScalarInfo {
 					}
 				case ir.PrimForTo:
 					changed = setDef(id, scalarInt) || changed
+				case ir.PrimSprintf:
+					changed = setInstr(id, scalarString) || changed
 				case ir.PrimMod:
 					changed = setInstr(id, scalarInt) || changed
 					changed = setInstr(arg0, scalarInt) || changed
@@ -1591,6 +1600,14 @@ func markCasePayloadLoads(prog *ir.Program, id, scrutID, scrutDef ir.InstrID, ca
 	case ir.IRPrim:
 		if ins.SubOp == ir.PrimSeqBlock {
 			for i := uint32(0); i < ins.Arg1; i++ {
+				if int(ins.Arg0+i) < len(prog.Extra) {
+					markCasePayloadLoads(prog, ir.InstrID(prog.Extra[ins.Arg0+i]), scrutID, scrutDef, caseTag, info, visited)
+				}
+			}
+			return
+		}
+		if ins.SubOp == ir.PrimSprintf {
+			for i := uint32(0); i < ins.Arg1; i += 2 {
 				if int(ins.Arg0+i) < len(prog.Extra) {
 					markCasePayloadLoads(prog, ir.InstrID(prog.Extra[ins.Arg0+i]), scrutID, scrutDef, caseTag, info, visited)
 				}
@@ -3017,9 +3034,161 @@ func nativeScalarExpr(prog *ir.Program, id ir.InstrID, wantKind scalarKind, scal
 					return fmt.Sprintf("(%s + %s)", lhs, rhs), true
 				}
 			}
+			if ins.SubOp == ir.PrimSprintf {
+				if expr, ok := nativeSprintfExpr(prog, ins, scalars, candidates, localVars, cVars); ok {
+					return expr, true
+				}
+			}
 		}
 	}
 	return "", false
+}
+
+// aotGoSprintfVerb maps an FML interpolation format specifier + known scalar kind
+// to a direct Go fmt.Sprintf verb and argument expression.
+func aotGoSprintfVerb(spec string, kind scalarKind, expr string) (verb string, arg string, ok bool) {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		switch kind {
+		case scalarString:
+			return "%s", expr, true
+		case scalarInt:
+			return "%d", expr, true
+		case scalarFloat:
+			return "%g", expr, true
+		case scalarBool:
+			return "%t", expr, true
+		}
+		return "", "", false
+	}
+	// Fixed decimal format: `0.0`, `0.00`, ...
+	if strings.HasPrefix(spec, "0.") && len(spec) >= 3 {
+		allZeros := true
+		for i := 2; i < len(spec); i++ {
+			if spec[i] != '0' {
+				allZeros = false
+				break
+			}
+		}
+		if allZeros && (kind == scalarFloat || kind == scalarInt) {
+			prec := len(spec) - 2
+			if kind == scalarInt {
+				return fmt.Sprintf("%%.%df", prec), fmt.Sprintf("float64(%s)", expr), true
+			}
+			return fmt.Sprintf("%%.%df", prec), expr, true
+		}
+	}
+	// Zero-padded integer format: `0000`
+	if spec[0] == '0' && kind == scalarInt {
+		allZeros := true
+		for i := 0; i < len(spec); i++ {
+			if spec[i] != '0' {
+				allZeros = false
+				break
+			}
+		}
+		if allZeros {
+			return fmt.Sprintf("%%0%dd", len(spec)), expr, true
+		}
+	}
+	// Precision float `.2f`
+	if len(spec) >= 3 && spec[0] == '.' && (spec[len(spec)-1] == 'f' || spec[len(spec)-1] == 'F') && (kind == scalarFloat || kind == scalarInt) {
+		if prec, err := strconv.Atoi(spec[1 : len(spec)-1]); err == nil {
+			if kind == scalarInt {
+				return fmt.Sprintf("%%.%df", prec), fmt.Sprintf("float64(%s)", expr), true
+			}
+			return fmt.Sprintf("%%.%df", prec), expr, true
+		}
+	}
+	// Standard single-letter specifiers
+	lead := spec[0]
+	prec := 2
+	hasPrec := false
+	if len(spec) > 1 {
+		p, err := strconv.Atoi(spec[1:])
+		if err != nil {
+			return "", "", false
+		}
+		prec = p
+		hasPrec = true
+	}
+	switch lead {
+	case 'f', 'F', 'n', 'N':
+		if kind == scalarFloat || kind == scalarInt {
+			if kind == scalarInt {
+				return fmt.Sprintf("%%.%df", prec), fmt.Sprintf("float64(%s)", expr), true
+			}
+			return fmt.Sprintf("%%.%df", prec), expr, true
+		}
+	case 'p', 'P':
+		if kind == scalarFloat || kind == scalarInt {
+			if kind == scalarInt {
+				return fmt.Sprintf("%%.%df%%%%", prec), fmt.Sprintf("(float64(%s) * 100.0)", expr), true
+			}
+			return fmt.Sprintf("%%.%df%%%%", prec), fmt.Sprintf("(%s * 100.0)", expr), true
+		}
+	case 'd', 'D':
+		if kind == scalarInt {
+			if hasPrec {
+				return fmt.Sprintf("%%0%dd", prec), expr, true
+			}
+			return "%d", expr, true
+		}
+	case 'x':
+		if kind == scalarInt {
+			if hasPrec {
+				return fmt.Sprintf("%%0%dx", prec), expr, true
+			}
+			return "%x", expr, true
+		}
+	case 'X':
+		if kind == scalarInt {
+			if hasPrec {
+				return fmt.Sprintf("%%0%dX", prec), expr, true
+			}
+			return "%X", expr, true
+		}
+	}
+	return "", "", false
+}
+
+func nativeSprintfExpr(prog *ir.Program, ins ir.IRInstr, scalars *aotScalarInfo, candidates map[ir.InstrID]*aotNativeFn, localVars map[ir.InstrID]string, cVars map[ir.InstrID][]string) (string, bool) {
+	var fmtBuf strings.Builder
+	var args []string
+	for i := uint32(0); i+1 < ins.Arg1; i += 2 {
+		valID := ir.InstrID(prog.Extra[ins.Arg0+i])
+		specID := token.StringID(prog.Extra[ins.Arg0+i+1])
+		spec := ""
+		if specID != token.NoString {
+			spec = prog.Strings.String(specID)
+		}
+		if spec == "" && int(valID) < len(prog.Instrs) {
+			vIns := prog.Instrs[valID]
+			if vIns.Kind == ir.IRConst && vIns.SubOp == ir.ConstString {
+				lit := prog.Strings.String(token.StringID(vIns.Data))
+				fmtBuf.WriteString(strings.ReplaceAll(lit, "%", "%%"))
+				continue
+			}
+		}
+		var matched bool
+		for _, k := range []scalarKind{scalarString, scalarInt, scalarFloat, scalarBool} {
+			if expr, ok := nativeScalarExpr(prog, valID, k, scalars, candidates, localVars, cVars); ok {
+				if verb, arg, okV := aotGoSprintfVerb(spec, k, expr); okV {
+					fmtBuf.WriteString(verb)
+					args = append(args, arg)
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			return "", false
+		}
+	}
+	if len(args) == 0 {
+		return strconv.Quote(strings.ReplaceAll(fmtBuf.String(), "%%", "%")), true
+	}
+	return fmt.Sprintf("fmt.Sprintf(%q, %s)", fmtBuf.String(), strings.Join(args, ", ")), true
 }
 
 func isIgnorableSwitchBranch(prog *ir.Program, id ir.InstrID) bool {
@@ -3114,7 +3283,14 @@ func resolveLexicalDefs(prog *ir.Program, id ir.InstrID, scope map[token.StringI
 			}
 			return
 		}
-		if ins.SubOp == ir.PrimForIn || ins.SubOp == ir.PrimForTo {
+		if ins.SubOp == ir.PrimSprintf {
+			for i := uint32(0); i < ins.Arg1; i += 2 {
+				ch := ir.InstrID(prog.Extra[ins.Arg0+i])
+				resolveLexicalDefs(prog, ch, scope, info, visited)
+			}
+			return
+		}
+		if ins.SubOp == ir.PrimForIn || ins.SubOp == ir.PrimForTo || ins.SubOp == ir.PrimTryWith {
 			resolveLexicalDefs(prog, ir.InstrID(ins.Arg0), scope, info, visited)
 			loopScope := cloneLexScope(scope)
 			if sym := token.StringID(ins.Data); sym != token.NoString {
@@ -3644,6 +3820,12 @@ func emitCompiledPrim(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 	case ir.PrimTryWith:
 		fmt.Fprintf(buf, "\t\t\tres, err := evalAOT(vm, %d, env)\n", ins.Arg0)
 		buf.WriteString("\t\t\tif err != nil {\n")
+		if exnSym := token.StringID(ins.Data); exnSym != token.NoString {
+			buf.WriteString("\t\t\t\thEnv := make(map[token.StringID]runtime.Value, len(env)+1)\n")
+			buf.WriteString("\t\t\t\tfor k, v := range env {\n\t\t\t\t\thEnv[k] = v\n\t\t\t\t}\n")
+			fmt.Fprintf(buf, "\t\t\t\thEnv[token.StringID(%d)] = runtime.ExtractExceptionValue(vm.Prog.Strings, err)\n", exnSym)
+			buf.WriteString("\t\t\t\tenv = hEnv\n")
+		}
 		fmt.Fprintf(buf, "\t\t\t\tid = %d\n\t\t\t\tcontinue tcoLoop\n", ins.Arg1)
 		buf.WriteString("\t\t\t}\n")
 		buf.WriteString("\t\t\treturn res, nil\n")
@@ -3652,11 +3834,70 @@ func emitCompiledPrim(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 	case ir.PrimRaise:
 		fmt.Fprintf(buf, "\t\t\tv, err := evalAOT(vm, %d, env)\n", ins.Arg0)
 		buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
-		buf.WriteString("\t\t\treturn nil, fmt.Errorf(\"exception: %s\", runtime.Deref(v).String())\n")
+		buf.WriteString("\t\t\treturn nil, runtime.NewRaisedException(v)\n")
 		return
 
 	case ir.PrimSeqGen:
 		fmt.Fprintf(buf, "\t\t\tid = %d\n\t\t\tcontinue tcoLoop\n", ins.Arg0)
+		return
+
+	case ir.PrimSprintf:
+		if sExpr, ok := unboxedStringExpr(prog, id, scalars); ok {
+			buf.WriteString("\t\t\t// Specialized direct fmt.Sprintf AOT emission\n")
+			fmt.Fprintf(buf, "\t\t\treturn runtime.StringVal{V: %s}, nil\n", sExpr)
+			return
+		}
+		buf.WriteString("\t\t\t// Specialized fmt.Sprintf AOT emission\n")
+		var fmtBuf strings.Builder
+		var args []string
+		argIdx := 0
+		for i := uint32(0); i+1 < ins.Arg1; i += 2 {
+			valID := ir.InstrID(prog.Extra[ins.Arg0+i])
+			specID := token.StringID(prog.Extra[ins.Arg0+i+1])
+			spec := ""
+			if specID != token.NoString {
+				spec = prog.Strings.String(specID)
+			}
+			if spec == "" && int(valID) < len(prog.Instrs) {
+				vIns := prog.Instrs[valID]
+				if vIns.Kind == ir.IRConst && vIns.SubOp == ir.ConstString {
+					lit := prog.Strings.String(token.StringID(vIns.Data))
+					fmtBuf.WriteString(strings.ReplaceAll(lit, "%", "%%"))
+					continue
+				}
+			}
+			unboxed := false
+			if scalars != nil {
+				for _, k := range []scalarKind{scalarString, scalarInt, scalarFloat, scalarBool} {
+					if expr, ok := nativeScalarExpr(prog, valID, k, scalars, scalars.nativeFns, nil, nil); ok {
+						if verb, arg, okV := aotGoSprintfVerb(spec, k, expr); okV {
+							fmtBuf.WriteString(verb)
+							args = append(args, arg)
+							unboxed = true
+							break
+						}
+					}
+				}
+			}
+			if unboxed {
+				continue
+			}
+			tmpVar := fmt.Sprintf("sp_%d", argIdx)
+			argIdx++
+			fmt.Fprintf(buf, "\t\t\t%s, err := evalAOT(vm, %d, env)\n", tmpVar, valID)
+			buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
+			fmtBuf.WriteString("%s")
+			if spec == "" {
+				args = append(args, fmt.Sprintf("runtime.Deref(%s).String()", tmpVar))
+			} else {
+				args = append(args, fmt.Sprintf("runtime.FormatInterpolatedValue(%s, %q)", tmpVar, spec))
+			}
+		}
+		if len(args) == 0 {
+			fmt.Fprintf(buf, "\t\t\treturn runtime.StringVal{V: %q}, nil\n", strings.ReplaceAll(fmtBuf.String(), "%%", "%"))
+		} else {
+			fmt.Fprintf(buf, "\t\t\treturn runtime.StringVal{V: fmt.Sprintf(%q, %s)}, nil\n", fmtBuf.String(), strings.Join(args, ", "))
+		}
 		return
 
 	case ir.PrimNeg:

@@ -90,12 +90,28 @@ func collectFreeIR(prog *Program, id InstrID, bound map[token.StringID]bool, fre
 			}
 			return
 		}
+		if ins.SubOp == PrimSprintf {
+			for i := uint32(0); i < ins.Arg1; i += 2 {
+				ch := InstrID(prog.Extra[ins.Arg0+i])
+				collectFreeIR(prog, ch, bound, freeMap, freeList)
+			}
+			return
+		}
 		if ins.SubOp == PrimForIn || ins.SubOp == PrimForTo {
 			collectFreeIR(prog, InstrID(ins.Arg0), bound, freeMap, freeList)
 			if sym := token.StringID(ins.Data); sym != token.NoString {
 				bound[sym] = true
 			}
 			collectFreeIR(prog, InstrID(ins.Arg1), bound, freeMap, freeList)
+			return
+		}
+		if ins.SubOp == PrimTryWith {
+			collectFreeIR(prog, InstrID(ins.Arg0), bound, freeMap, freeList)
+			subBound := cloneBoundMap(bound)
+			if sym := token.StringID(ins.Data); sym != token.NoString {
+				subBound[sym] = true
+			}
+			collectFreeIR(prog, InstrID(ins.Arg1), subBound, freeMap, freeList)
 			return
 		}
 		collectFreeIR(prog, InstrID(ins.Arg0), bound, freeMap, freeList)

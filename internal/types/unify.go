@@ -50,7 +50,7 @@ func (ta *TypeArena) Unify(a, b TypeID) error {
 		}
 
 		switch na.Kind {
-		case TyUnit, TyBool, TyInt, TyFloat, TyString:
+		case TyUnit, TyBool, TyInt, TyFloat, TyString, TyExn:
 			// Identical primitive kinds unify trivially
 		case TyArrow, TyResult:
 			ta.workPairs = append(ta.workPairs,
@@ -211,6 +211,8 @@ func (ta *TypeArena) Format(id TypeID) string {
 		return "float"
 	case TyString:
 		return "string"
+	case TyExn:
+		return "exn"
 	case TyArrow:
 		return fmt.Sprintf("(%s -> %s)", ta.Format(TypeID(n.Left)), ta.Format(TypeID(n.Right)))
 	case TyList:

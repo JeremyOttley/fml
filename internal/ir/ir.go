@@ -83,6 +83,7 @@ const (
 	PrimTryFinally // Try Arg0, always run cleanup Arg1
 	PrimRaise      // Raise error Arg0
 	PrimSeqGen     // Wrap body Arg0 as lazy sequence generator
+	PrimSprintf    // Format Extra[Arg0 : Arg0+Arg1] pairs (exprID, fmtSpecStringID) into string
 )
 
 // Sub-opcodes for IRAlloc.

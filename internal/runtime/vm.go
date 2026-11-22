@@ -5,6 +5,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"strings"
 
 	"fml/internal/ir"
 	"fml/internal/token"
@@ -52,6 +53,9 @@ func (vm *VM) DefineBuiltin(name string, arity int, fn func(vm *VM, args []Value
 func (vm *VM) registerCoreBuiltins() {
 	vm.DefineBuiltin("id", 1, func(_ *VM, args []Value) (Value, error) {
 		return Deref(args[0]), nil
+	})
+	vm.DefineBuiltin("string", 1, func(_ *VM, args []Value) (Value, error) {
+		return StringVal{V: Deref(args[0]).String()}, nil
 	})
 	vm.DefineBuiltin("ignore", 1, func(_ *VM, _ []Value) (Value, error) {
 		return Unit, nil
@@ -401,7 +405,15 @@ func (vm *VM) evalPrim(ins ir.IRInstr, env map[token.StringID]Value) (Value, err
 	case ir.PrimTryWith:
 		res, err := vm.Eval(ir.InstrID(ins.Arg0), env)
 		if err != nil {
-			return vm.Eval(ir.InstrID(ins.Arg1), env)
+			handlerEnv := env
+			if exnSym := token.StringID(ins.Data); exnSym != token.NoString {
+				handlerEnv = make(map[token.StringID]Value, len(env)+1)
+				for k, v := range env {
+					handlerEnv[k] = v
+				}
+				handlerEnv[exnSym] = ExtractExceptionValue(vm.Prog.Strings, err)
+			}
+			return vm.Eval(ir.InstrID(ins.Arg1), handlerEnv)
 		}
 		return res, nil
 
@@ -410,10 +422,27 @@ func (vm *VM) evalPrim(ins ir.IRInstr, env map[token.StringID]Value) (Value, err
 		if err != nil {
 			return nil, err
 		}
-		return nil, fmt.Errorf("exception: %s", Deref(v).String())
+		return nil, NewRaisedException(v)
 
 	case ir.PrimSeqGen:
 		return vm.Eval(ir.InstrID(ins.Arg0), env)
+
+	case ir.PrimSprintf:
+		var sb strings.Builder
+		for i := uint32(0); i+1 < ins.Arg1; i += 2 {
+			valID := ir.InstrID(vm.Prog.Extra[ins.Arg0+i])
+			specID := token.StringID(vm.Prog.Extra[ins.Arg0+i+1])
+			v, err := vm.Eval(valID, env)
+			if err != nil {
+				return nil, err
+			}
+			if specID == token.NoString {
+				sb.WriteString(Deref(v).String())
+			} else {
+				sb.WriteString(FormatInterpolatedValue(v, vm.Prog.Strings.String(specID)))
+			}
+		}
+		return StringVal{V: sb.String()}, nil
 
 	case ir.PrimNeg:
 		v, err := vm.Eval(ir.InstrID(ins.Arg0), env)

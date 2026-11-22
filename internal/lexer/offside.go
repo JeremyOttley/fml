@@ -90,12 +90,12 @@ func (l *Lexer) flushOffsideAtEOF() {
 
 func (l *Lexer) updateBracketDepth(k token.TokenKind) {
 	switch k {
-	case token.TokenLParen, token.TokenLBrack, token.TokenLArray, token.TokenLBrace, token.TokenLAttr, token.TokenLQuote, token.TokenLActive:
+	case token.TokenLParen, token.TokenLBrack, token.TokenLArray, token.TokenLBrace, token.TokenLAttr, token.TokenLQuote, token.TokenLActive, token.TokenInterpStart:
 		if l.delimDepth < len(l.delimStack) {
 			l.delimStack[l.delimDepth] = l.indentDepth
 			l.delimDepth++
 		}
-	case token.TokenRParen, token.TokenRBrack, token.TokenRArray, token.TokenRBrace, token.TokenRAttr, token.TokenRQuote, token.TokenRActive:
+	case token.TokenRParen, token.TokenRBrack, token.TokenRArray, token.TokenRBrace, token.TokenRAttr, token.TokenRQuote, token.TokenRActive, token.TokenInterpEnd:
 		if l.delimDepth > 0 {
 			l.delimDepth--
 			targetDepth := l.delimStack[l.delimDepth]

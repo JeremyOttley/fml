@@ -80,3 +80,53 @@ let compute x y =
 		_ = l.ScanAll()
 	}
 }
+
+func TestLexerInterpolatedStrings(t *testing.T) {
+	src := []byte(`let s = $"Hello, {name}! Total: ${price:0.00} ({if ok then "A" else "B"}) {{escaped}}"`)
+	buf := make([]token.Token, 0, 64)
+	l := New(src, buf)
+	toks := l.ScanRaw()
+
+	expected := []token.TokenKind{
+		token.TokenLet,
+		token.TokenIdent,
+		token.TokenAssign,
+		token.TokenInterpStart,
+		token.TokenIdent,
+		token.TokenInterpMid,
+		token.TokenIdent,
+		token.TokenInterpFmt,
+		token.TokenInterpMid,
+		token.TokenIf,
+		token.TokenIdent,
+		token.TokenThen,
+		token.TokenString,
+		token.TokenElse,
+		token.TokenString,
+		token.TokenInterpEnd,
+		token.TokenEOF,
+	}
+	if len(toks) != len(expected) {
+		t.Fatalf("expected %d tokens, got %d: %v", len(expected), len(toks), toks)
+	}
+	for i, want := range expected {
+		if toks[i].Kind != want {
+			t.Fatalf("token[%d]: expected %v, got %v (%q)", i, want, toks[i].Kind, toks[i].Slice(src))
+		}
+	}
+	if got := string(toks[7].Slice(src)); got != "0.00" {
+		t.Fatalf("expected format spec %q, got %q", "0.00", got)
+	}
+	if got := string(toks[15].Slice(src)); got != ") {{escaped}}" {
+		t.Fatalf("expected ending chunk %q, got %q", ") {{escaped}}", got)
+	}
+
+	// Verify 0 allocs/op on pre-sized buffer
+	allocs := testing.AllocsPerRun(100, func() {
+		l.Reset(src, false)
+		_ = l.ScanRaw()
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs/op scanning interpolated string, got %v", allocs)
+	}
+}

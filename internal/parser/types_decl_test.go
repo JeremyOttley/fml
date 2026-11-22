@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"fml/internal/ast"
+	"fml/internal/token"
 )
 
 func TestParseDataTypes(t *testing.T) {
@@ -85,5 +86,56 @@ type Status = Active
 	}
 	if got := p.Arena.Get(ast.NodeID(items[5])).Kind; got != ast.KindDUType {
 		t.Fatalf("item 5 (single-case nullary DU): expected KindDUType, got %v", got)
+	}
+}
+
+func TestParseExceptionDeclarations(t *testing.T) {
+	src := []byte(`
+exception EmptyStack
+exception NotFound of string
+exception HttpError of int * string
+exception ValidationFailed of string list
+`)
+	p, root, err := ParseSource(src, nil)
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	prog := p.Arena.Get(root)
+	items := p.Arena.ExtraSlice(prog.Left, prog.Right)
+	if len(items) != 4 {
+		t.Fatalf("expected 4 exception declarations, got %d", len(items))
+	}
+
+	want := []struct {
+		name       string
+		hasPayload bool
+		payKind    ast.NodeKind
+	}{
+		{"EmptyStack", false, 0},
+		{"NotFound", true, ast.KindTypeIdent},
+		{"HttpError", true, ast.KindTypeTuple},
+		{"ValidationFailed", true, ast.KindTypeApp},
+	}
+
+	for i, w := range want {
+		n := p.Arena.Get(ast.NodeID(items[i]))
+		if n.Kind != ast.KindExceptionDecl {
+			t.Fatalf("item %d: expected KindExceptionDecl, got %v", i, n.Kind)
+		}
+		gotName := p.Arena.Strings.String(token.StringID(n.Data))
+		if gotName != w.name {
+			t.Fatalf("item %d: expected name %q, got %q", i, w.name, gotName)
+		}
+		if w.hasPayload {
+			if n.Left == 0 {
+				t.Fatalf("item %d (%s): expected payload type node", i, w.name)
+			}
+			pk := p.Arena.Get(ast.NodeID(n.Left)).Kind
+			if pk != w.payKind {
+				t.Fatalf("item %d (%s): expected payload kind %v, got %v", i, w.name, w.payKind, pk)
+			}
+		} else if n.Left != 0 {
+			t.Fatalf("item %d (%s): expected nil payload for nullary exception", i, w.name)
+		}
 	}
 }

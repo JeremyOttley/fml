@@ -140,6 +140,13 @@ const (
 	TokenRQuote     // @>
 	TokenLActive    // (|
 	TokenRActive    // |)
+
+	// Interpolated String Tokens ($"...")
+	TokenInterpStart   // $"literal{
+	TokenInterpMid     // }literal{
+	TokenInterpEnd     // }literal"
+	TokenInterpLiteral // $"literal" (no interpolation holes)
+	TokenInterpFmt     // :formatSpec inside {expr:formatSpec}
 )
 
 // Token represents a lexical token backed by byte offsets into the source slice.
@@ -284,8 +291,13 @@ var kindNames = [...]string{
 	TokenRAttr:        ">]",
 	TokenLQuote:       "<@",
 	TokenRQuote:       "@>",
-	TokenLActive:      "(|",
-	TokenRActive:      "|)",
+	TokenLActive:       "(|",
+	TokenRActive:       "|)",
+	TokenInterpStart:   "InterpStart",
+	TokenInterpMid:     "InterpMid",
+	TokenInterpEnd:     "InterpEnd",
+	TokenInterpLiteral: "InterpLiteral",
+	TokenInterpFmt:     "InterpFmt",
 }
 
 // String returns the human-readable name of the TokenKind.

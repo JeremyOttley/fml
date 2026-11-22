@@ -721,5 +721,87 @@ printfn (computeSlicePipeline 5 10)
 	}
 }
 
+func TestAOTTypedExceptionsAndTryWith(t *testing.T) {
+	tmpDir := t.TempDir()
+	srcPath := filepath.Join(tmpDir, "exn_aot.fml")
+	binPath := filepath.Join(tmpDir, "exn_aot_bin")
+
+	src := `
+exception NotFound of string
+exception HttpError of int * string
+
+let safeCall code =
+    try
+        try
+            if code == 1 then raise (NotFound "acct-1")
+            elif code == 2 then raise (HttpError (404, "gone"))
+            elif code == 3 then raise (HttpError (500, "err"))
+            else "ok"
+        with
+        | NotFound msg -> "nf:" ^ msg
+    with
+    | HttpError (status, body) when status == 404 -> "404:" ^ body
+    | HttpError (status, _) -> "http:" ^ string status
+    | _ -> "other"
+
+printfn (safeCall 1 ^ "|" ^ safeCall 2 ^ "|" ^ safeCall 3 ^ "|" ^ safeCall 0)
+`
+	if err := os.WriteFile(srcPath, []byte(src), 0o644); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+	if err := BuildBinary(srcPath, binPath); err != nil {
+		t.Fatalf("BuildBinary failed: %v", err)
+	}
+	out, err := exec.Command(binPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("running compiled binary failed: %v\noutput: %s", err, string(out))
+	}
+	if got := strings.TrimSpace(string(out)); got != "nf:acct-1|404:gone|http:500|ok" {
+		t.Fatalf("expected 'nf:acct-1|404:gone|http:500|ok', got %q", got)
+	}
+}
+
+func TestAOTStringInterpolationSprintfSpecialization(t *testing.T) {
+	tmpDir := t.TempDir()
+	srcPath := filepath.Join(tmpDir, "interp_aot.fml")
+	binPath := filepath.Join(tmpDir, "interp_aot_bin")
+
+	src := `
+let formatReceipt (id: int) (customer: string) (amount: float) (paid: bool) =
+    $"Order #{id} for {customer}: ${amount:0.00} ({if paid then "PAID" else "PENDING"}) 100%"
+
+let jsonMsg = $"{{\"ok\": true, \"id\": {7:0000}}}"
+printfn ($"{formatReceipt 42 "Alice" 19.5 true} | {jsonMsg}")
+`
+	if err := os.WriteFile(srcPath, []byte(src), 0o644); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+
+	prog, err := CompileFile(srcPath)
+	if err != nil {
+		t.Fatalf("CompileFile failed: %v", err)
+	}
+	goSrcBytes, err := EmitGoSource(prog)
+	if err != nil {
+		t.Fatalf("EmitGoSource failed: %v", err)
+	}
+	goSrc := string(goSrcBytes)
+	if !strings.Contains(goSrc, "fmt.Sprintf(") {
+		t.Fatalf("expected specialized fmt.Sprintf in synthesized AOT Go source, got:\n%s", goSrc)
+	}
+
+	if err := BuildBinary(srcPath, binPath); err != nil {
+		t.Fatalf("BuildBinary failed: %v", err)
+	}
+	out, err := exec.Command(binPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("running compiled binary failed: %v\noutput: %s", err, string(out))
+	}
+	want := `Order #42 for Alice: $19.50 (PAID) 100% | {"ok": true, "id": 0007}`
+	if got := strings.TrimSpace(string(out)); got != want {
+		t.Fatalf("expected %q, got %q", want, got)
+	}
+}
+
 
 

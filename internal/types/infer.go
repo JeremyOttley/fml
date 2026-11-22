@@ -116,6 +116,8 @@ func (c *Checker) registerBuiltins() {
 	c.NamedTypes[s.InternString("int")] = TypeInt
 	c.NamedTypes[s.InternString("float")] = TypeFloat
 	c.NamedTypes[s.InternString("string")] = TypeString
+	c.NamedTypes[s.InternString("exn")] = TypeExn
+	c.Constructors[s.InternString("Failure")] = ConstructorInfo{ADTType: TypeExn, Payload: TypeString}
 
 	// Built-in polymorphic print / printfn / ignore / fst / snd / box / id
 	a := c.Types.FreshVar()
@@ -127,6 +129,9 @@ func (c *Checker) registerBuiltins() {
 
 	idTy := c.Types.Add(TypeNode{Kind: TyArrow, Left: uint32(a), Right: uint32(a)})
 	c.define(s.InternString("id"), TypeScheme{Vars: []TypeID{a}, Body: idTy}, false)
+
+	strTy := c.Types.Add(TypeNode{Kind: TyArrow, Left: uint32(a), Right: uint32(TypeString)})
+	c.define(s.InternString("string"), TypeScheme{Vars: []TypeID{a}, Body: strTy}, false)
 
 	start, count := c.Types.AddExtra([]TypeID{a, b})
 	pairTy := c.Types.Add(TypeNode{Kind: TyTuple, Left: start, Right: count})
@@ -658,6 +663,13 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 	case ast.KindFloat:
 		return c.recordNodeType(id, TypeFloat), nil
 	case ast.KindString:
+		return c.recordNodeType(id, TypeString), nil
+	case ast.KindInterpolatedString:
+		return c.inferInterpolatedString(id, n)
+	case ast.KindInterpHole:
+		if _, err := c.inferNode(ast.NodeID(n.Left)); err != nil {
+			return NoType, err
+		}
 		return c.recordNodeType(id, TypeString), nil
 	case ast.KindBool:
 		return c.recordNodeType(id, TypeBool), nil
@@ -1214,6 +1226,28 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 		}
 		return c.recordNodeType(id, TypeUnit), nil
 
+	case ast.KindExceptionDecl:
+		exnName := token.StringID(n.Data)
+		var payloadTy TypeID
+		if n.Left != 0 {
+			payloadTy = c.resolveTypeAST(ast.NodeID(n.Left))
+		}
+		c.Constructors[exnName] = ConstructorInfo{ADTType: TypeExn, Payload: payloadTy}
+		return c.recordNodeType(id, TypeUnit), nil
+
+	case ast.KindRaise:
+		argTy, err := c.inferNode(ast.NodeID(n.Left))
+		if err != nil {
+			return NoType, err
+		}
+		// Allow raising typed `exn` values as well as legacy `raise "msg"` strings.
+		if c.Types.Find(argTy) != TypeString {
+			if err := c.Types.Unify(argTy, TypeExn); err != nil {
+				return NoType, err
+			}
+		}
+		return c.recordNodeType(id, c.Types.FreshVar()), nil
+
 	case ast.KindTryWith:
 		bodyTy, err := c.inferNode(ast.NodeID(n.Left))
 		if err != nil {
@@ -1223,7 +1257,25 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 		arms := c.AST.ExtraSlice(armsBlock.Left, armsBlock.Right)
 		for _, armID := range arms {
 			arm := c.AST.Get(ast.NodeID(armID))
+			c.pushScope()
+			if err := c.bindPattern(ast.NodeID(arm.Left), TypeExn); err != nil {
+				c.popScope()
+				return NoType, err
+			}
+			if arm.Data != 0 {
+				guardNode := c.AST.Get(ast.NodeID(arm.Data))
+				gTy, err := c.inferNode(ast.NodeID(guardNode.Left))
+				if err != nil {
+					c.popScope()
+					return NoType, err
+				}
+				if err := c.Types.Unify(gTy, TypeBool); err != nil {
+					c.popScope()
+					return NoType, err
+				}
+			}
 			armTy, err := c.inferNode(ast.NodeID(arm.Right))
+			c.popScope()
 			if err != nil {
 				return NoType, err
 			}
@@ -1231,7 +1283,7 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 				return NoType, err
 			}
 		}
-		return c.recordNodeType(id, bodyTy), nil
+		return c.recordNodeType(id, c.Types.Find(bodyTy)), nil
 
 	case ast.KindTryFinally:
 		bodyTy, err := c.inferNode(ast.NodeID(n.Left))
@@ -1350,6 +1402,122 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 	default:
 		return c.recordNodeType(id, TypeUnit), nil
 	}
+}
+
+func (c *Checker) inferInterpolatedString(id ast.NodeID, n ast.Node) (TypeID, error) {
+	parts := c.AST.ExtraSlice(n.Left, n.Right)
+	for _, pID := range parts {
+		pn := *c.AST.Get(ast.NodeID(pID))
+		if pn.Kind == ast.KindString {
+			c.recordNodeType(ast.NodeID(pID), TypeString)
+			continue
+		}
+		if pn.Kind == ast.KindInterpHole {
+			exprTy, err := c.inferNode(ast.NodeID(pn.Left))
+			if err != nil {
+				return NoType, err
+			}
+			if pn.Data != 0 {
+				spec := c.AST.Strings.String(token.StringID(pn.Data))
+				if err := c.checkInterpFormatSpec(spec, exprTy); err != nil {
+					return NoType, err
+				}
+			}
+			c.recordNodeType(ast.NodeID(pID), TypeString)
+		}
+	}
+	return c.recordNodeType(id, TypeString), nil
+}
+
+func (c *Checker) checkInterpFormatSpec(spec string, exprTy TypeID) error {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		return nil
+	}
+	root := c.Types.Find(exprTy)
+	kind := c.Types.Nodes[root].Kind
+	if kind == TyMeasure {
+		inner := c.Types.Find(TypeID(c.Types.Nodes[root].Left))
+		kind = c.Types.Nodes[inner].Kind
+	}
+
+	// Raw Go printf verb (e.g. %.2f, %04d, %s, %x)
+	if spec[0] == '%' {
+		if len(spec) < 2 {
+			return fmt.Errorf("invalid format specifier %q", spec)
+		}
+		return nil
+	}
+
+	// Fixed decimal format like `0.0`, `0.00`, `0.000`
+	if strings.HasPrefix(spec, "0.") && len(spec) >= 3 {
+		allZeros := true
+		for i := 2; i < len(spec); i++ {
+			if spec[i] != '0' {
+				allZeros = false
+				break
+			}
+		}
+		if allZeros {
+			if kind != TyVar && kind != TyFloat && kind != TyInt {
+				return fmt.Errorf("numeric format specifier %q cannot be applied to %s", spec, c.Types.Format(root))
+			}
+			return nil
+		}
+	}
+
+	// Zero-padded integer format like `0000`
+	if spec[0] == '0' {
+		allZeros := true
+		for i := 0; i < len(spec); i++ {
+			if spec[i] != '0' {
+				allZeros = false
+				break
+			}
+		}
+		if allZeros {
+			if kind != TyVar && kind != TyInt {
+				return fmt.Errorf("integer format specifier %q cannot be applied to %s", spec, c.Types.Format(root))
+			}
+			return nil
+		}
+	}
+
+	// Precision float format like `.2f`
+	if len(spec) >= 3 && spec[0] == '.' && (spec[len(spec)-1] == 'f' || spec[len(spec)-1] == 'F') {
+		if _, err := strconv.Atoi(spec[1 : len(spec)-1]); err == nil {
+			if kind != TyVar && kind != TyFloat && kind != TyInt {
+				return fmt.Errorf("numeric format specifier %q cannot be applied to %s", spec, c.Types.Format(root))
+			}
+			return nil
+		}
+	}
+
+	// Standard .NET / F# single-letter specifiers: F/f, N/n, P/p, D/d, X/x with optional precision digits
+	lead := spec[0]
+	rest := spec[1:]
+	validDigits := true
+	if rest != "" {
+		if _, err := strconv.Atoi(rest); err != nil {
+			validDigits = false
+		}
+	}
+	if validDigits {
+		switch lead {
+		case 'f', 'F', 'n', 'N', 'p', 'P':
+			if kind != TyVar && kind != TyFloat && kind != TyInt {
+				return fmt.Errorf("numeric format specifier %q cannot be applied to %s", spec, c.Types.Format(root))
+			}
+			return nil
+		case 'd', 'D', 'x', 'X':
+			if kind != TyVar && kind != TyInt {
+				return fmt.Errorf("integer format specifier %q cannot be applied to %s", spec, c.Types.Format(root))
+			}
+			return nil
+		}
+	}
+
+	return fmt.Errorf("invalid interpolation format specifier %q", spec)
 }
 
 func (c *Checker) inferTypeProvider(id ast.NodeID, n ast.Node) (TypeID, error) {

@@ -27,6 +27,8 @@ type Lexer struct {
 	indentDepth   int
 	delimStack    [64]int
 	delimDepth    int
+	interpStack   [16]int
+	interpDepth   int
 	atLineStart   bool
 	enableOffside bool
 	lastKind      token.TokenKind
@@ -60,6 +62,7 @@ func (l *Lexer) Reset(src []byte, enableOffside bool) {
 	l.Tokens = l.Tokens[:0]
 	l.indentDepth = 0
 	l.delimDepth = 0
+	l.interpDepth = 0
 	l.atLineStart = false
 	l.enableOffside = enableOffside
 	l.lastKind = token.TokenEOF
@@ -92,6 +95,41 @@ func (l *Lexer) scanLoop() []token.Token {
 		startLine := l.line
 		startCol := l.col
 		ch := l.src[l.pos]
+
+		// Interpolated string closing brace or format specifier at depth 0
+		if l.interpDepth > 0 && l.interpStack[l.interpDepth-1] == 0 {
+			if ch == '}' {
+				l.pos++
+				l.col++
+				l.scanInterpChunk(startLine, startCol, false)
+				continue
+			}
+			if ch == ':' && (l.pos+1 >= n || (l.src[l.pos+1] != ':' && l.src[l.pos+1] != '?')) {
+				l.pos++
+				l.col++
+				fmtStart := l.pos
+				for l.pos < n && l.src[l.pos] != '}' && l.src[l.pos] != '\n' {
+					l.pos++
+					l.col++
+				}
+				l.emitToken(makeTok(token.TokenInterpFmt, startLine, startCol, fmtStart, l.pos))
+				if l.pos < n && l.src[l.pos] == '}' {
+					endLine, endCol := l.line, l.col
+					l.pos++
+					l.col++
+					l.scanInterpChunk(endLine, endCol, false)
+				}
+				continue
+			}
+		}
+
+		// Interpolated string literal ($"...")
+		if ch == '$' && l.pos+1 < n && l.src[l.pos+1] == '"' {
+			l.pos += 2
+			l.col += 2
+			l.scanInterpChunk(startLine, startCol, true)
+			continue
+		}
 
 		// Identifiers and keywords
 		if isAlpha(ch) || ch == '_' {
@@ -134,6 +172,16 @@ func (l *Lexer) scanLoop() []token.Token {
 }
 
 func (l *Lexer) emitToken(tok token.Token) {
+	if l.interpDepth > 0 {
+		switch tok.Kind {
+		case token.TokenLParen, token.TokenLBrack, token.TokenLArray, token.TokenLBrace, token.TokenLAttr, token.TokenLQuote, token.TokenLActive:
+			l.interpStack[l.interpDepth-1]++
+		case token.TokenRParen, token.TokenRBrack, token.TokenRArray, token.TokenRBrace, token.TokenRAttr, token.TokenRQuote, token.TokenRActive:
+			if l.interpStack[l.interpDepth-1] > 0 {
+				l.interpStack[l.interpDepth-1]--
+			}
+		}
+	}
 	if l.enableOffside {
 		l.updateBracketDepth(tok.Kind)
 	}
@@ -299,6 +347,78 @@ func (l *Lexer) scanString(startPos int, startLine, startCol uint16) token.Token
 		l.pos++
 	}
 	return makeTok(token.TokenString, startLine, startCol, startPos, l.pos)
+}
+
+func (l *Lexer) scanInterpChunk(startLine, startCol uint16, isStart bool) {
+	n := len(l.src)
+	chunkStart := l.pos
+	for l.pos < n {
+		ch := l.src[l.pos]
+		if ch == '\\' && l.pos+1 < n {
+			l.pos += 2
+			l.col += 2
+			continue
+		}
+		if ch == '{' {
+			if l.pos+1 < n && l.src[l.pos+1] == '{' {
+				l.pos += 2
+				l.col += 2
+				continue
+			}
+			chunkEnd := l.pos
+			l.pos++
+			l.col++
+			if isStart {
+				if l.interpDepth < len(l.interpStack) {
+					l.interpStack[l.interpDepth] = 0
+					l.interpDepth++
+				}
+				l.emitToken(makeTok(token.TokenInterpStart, startLine, startCol, chunkStart, chunkEnd))
+			} else {
+				if l.interpDepth > 0 {
+					l.interpStack[l.interpDepth-1] = 0
+				}
+				l.emitToken(makeTok(token.TokenInterpMid, startLine, startCol, chunkStart, chunkEnd))
+			}
+			return
+		}
+		if ch == '}' {
+			if l.pos+1 < n && l.src[l.pos+1] == '}' {
+				l.pos += 2
+				l.col += 2
+				continue
+			}
+			l.pos++
+			l.col++
+			continue
+		}
+		if ch == '"' {
+			chunkEnd := l.pos
+			l.pos++
+			l.col++
+			if isStart {
+				l.emitToken(makeTok(token.TokenInterpLiteral, startLine, startCol, chunkStart, chunkEnd))
+			} else {
+				if l.interpDepth > 0 {
+					l.interpDepth--
+				}
+				l.emitToken(makeTok(token.TokenInterpEnd, startLine, startCol, chunkStart, chunkEnd))
+			}
+			return
+		}
+		if ch == '\n' {
+			l.line++
+			l.col = 1
+		} else {
+			l.col++
+		}
+		l.pos++
+	}
+	// Unterminated interpolated string
+	if !isStart && l.interpDepth > 0 {
+		l.interpDepth--
+	}
+	l.emitToken(makeTok(token.TokenIllegal, startLine, startCol, chunkStart, l.pos))
 }
 
 func (l *Lexer) scanOperatorOrDelim(startPos int, startLine, startCol uint16) token.Token {

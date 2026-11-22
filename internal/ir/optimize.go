@@ -155,7 +155,7 @@ func collectUnsafeSymbols(prog *Program) map[token.StringID]bool {
 				fnParamCounts[param]++
 			}
 		case IRPrim:
-			if ins.SubOp == PrimForIn || ins.SubOp == PrimForTo {
+			if ins.SubOp == PrimForIn || ins.SubOp == PrimForTo || ins.SubOp == PrimTryWith {
 				sym := token.StringID(ins.Data)
 				if sym != token.NoString {
 					unsafe[sym] = true
@@ -468,7 +468,9 @@ func tryInlineBodyExpr(prog *Program, bodyID InstrID, bodyIns IRInstr, paramToAr
 			}
 		}
 	case IRPrim:
-		if bodyIns.SubOp == PrimSeqBlock || bodyIns.SubOp == PrimWhile || bodyIns.SubOp == PrimForIn || bodyIns.SubOp == PrimForTo || int(bodyIns.Arg0) >= len(prog.Instrs) {
+		if bodyIns.SubOp == PrimSeqBlock || bodyIns.SubOp == PrimWhile || bodyIns.SubOp == PrimForIn || bodyIns.SubOp == PrimForTo ||
+			bodyIns.SubOp == PrimTryWith || bodyIns.SubOp == PrimTryFinally || bodyIns.SubOp == PrimRaise || bodyIns.SubOp == PrimSeqGen ||
+			bodyIns.SubOp == PrimSprintf || int(bodyIns.Arg0) >= len(prog.Instrs) {
 			return IRInstr{}, false
 		}
 		origLhs := prog.Instrs[bodyIns.Arg0]
@@ -764,7 +766,7 @@ func evalInlineConstExpr(prog *Program, id InstrID, paramToArg map[token.StringI
 		}
 		return IRInstr{}, false
 	case IRPrim:
-		if ins.SubOp == PrimSeqBlock || int(ins.Arg0) >= len(prog.Instrs) {
+		if ins.SubOp == PrimSeqBlock || ins.SubOp == PrimSprintf || int(ins.Arg0) >= len(prog.Instrs) {
 			return IRInstr{}, false
 		}
 		lhs, ok := evalInlineConstExpr(prog, InstrID(ins.Arg0), paramToArg, depth+1)
@@ -978,6 +980,15 @@ func countSameScopeVarUses(prog *Program, id InstrID, target token.StringID) int
 			}
 			return c
 		}
+		if ins.SubOp == PrimSprintf {
+			c := 0
+			for i := uint32(0); i < ins.Arg1; i += 2 {
+				if int(ins.Arg0+i) < len(prog.Extra) {
+					c += countSameScopeVarUses(prog, InstrID(prog.Extra[ins.Arg0+i]), target)
+				}
+			}
+			return c
+		}
 		c := countSameScopeVarUses(prog, InstrID(ins.Arg0), target)
 		if InstrID(ins.Arg1) != NoInstr {
 			c += countSameScopeVarUses(prog, InstrID(ins.Arg1), target)
@@ -1050,6 +1061,14 @@ func replaceSameScopeVar(prog *Program, id InstrID, target token.StringID, repla
 		}
 		if ins.SubOp == PrimSeqBlock {
 			for i := uint32(0); i < ins.Arg1; i++ {
+				if int(ins.Arg0+i) < len(prog.Extra) {
+					replaceSameScopeVar(prog, InstrID(prog.Extra[ins.Arg0+i]), target, replacement)
+				}
+			}
+			return
+		}
+		if ins.SubOp == PrimSprintf {
+			for i := uint32(0); i < ins.Arg1; i += 2 {
 				if int(ins.Arg0+i) < len(prog.Extra) {
 					replaceSameScopeVar(prog, InstrID(prog.Extra[ins.Arg0+i]), target, replacement)
 				}
@@ -1209,6 +1228,15 @@ func isPureExprDepth(prog *Program, ins IRInstr, unsafeSyms map[token.StringID]b
 				}
 			}
 			return true
+		case PrimSprintf:
+			for i := uint32(0); i < ins.Arg1; i += 2 {
+				idx := ins.Arg0 + i
+				if int(idx) >= len(prog.Extra) || int(prog.Extra[idx]) >= len(prog.Instrs) ||
+					!isPureExprDepth(prog, prog.Instrs[prog.Extra[idx]], unsafeSyms, depth+1) {
+					return false
+				}
+			}
+			return true
 		case PrimNeg, PrimNot:
 			return int(ins.Arg0) < len(prog.Instrs) && isPureExprDepth(prog, prog.Instrs[ins.Arg0], unsafeSyms, depth+1)
 		case PrimAdd, PrimSub, PrimMul, PrimEq, PrimNeq, PrimLt, PrimLe, PrimGt, PrimGe, PrimAnd, PrimOr:
@@ -1334,6 +1362,15 @@ func markReachableUses(prog *Program, id InstrID, uses map[token.StringID]int, v
 	case IRPrim:
 		if ins.SubOp == PrimSeqBlock {
 			for i := uint32(0); i < ins.Arg1; i++ {
+				idx := ins.Arg0 + i
+				if int(idx) < len(prog.Extra) {
+					markReachableUses(prog, InstrID(prog.Extra[idx]), uses, visited)
+				}
+			}
+			return
+		}
+		if ins.SubOp == PrimSprintf {
+			for i := uint32(0); i < ins.Arg1; i += 2 {
 				idx := ins.Arg0 + i
 				if int(idx) < len(prog.Extra) {
 					markReachableUses(prog, InstrID(prog.Extra[idx]), uses, visited)
@@ -1535,6 +1572,17 @@ func eliminateCommonSubexprs(prog *Program, id InstrID, scopedCSE map[cseKey]tok
 		return changed
 
 	case IRPrim:
+		if ins.SubOp == PrimSprintf {
+			for i := uint32(0); i < ins.Arg1; i += 2 {
+				idx := ins.Arg0 + i
+				if int(idx) < len(prog.Extra) {
+					if eliminateCommonSubexprs(prog, InstrID(prog.Extra[idx]), scopedCSE, unsafeSyms) {
+						changed = true
+					}
+				}
+			}
+			return changed
+		}
 		if ins.SubOp == PrimSeqBlock {
 			blockCSE := cloneCSEMap(scopedCSE)
 			for i := uint32(0); i < ins.Arg1; i++ {

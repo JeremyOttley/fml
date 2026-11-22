@@ -178,3 +178,110 @@ head + first + second + third + score
 		t.Fatalf("expected 3 refutability warnings, got %d (%v)", len(chk2.Warnings), chk2.Warnings)
 	}
 }
+
+func TestTypedExceptionsInference(t *testing.T) {
+	src := []byte(`
+exception EmptyStack
+exception NotFound of string
+exception HttpError of int * string
+exception ValidationFailed of string list
+
+let fetchAccount id =
+    if id == 0 then raise (NotFound "Account 0")
+    elif id < 0 then raise (ValidationFailed ["ID must be positive"])
+    elif id == 999 then raise EmptyStack
+    else "ok"
+
+let safeFetch id =
+    try
+        fetchAccount id
+    with
+    | NotFound msg -> msg
+    | HttpError (status, body) when status == 404 -> body
+    | HttpError (status, _) -> string status
+    | ValidationFailed errs -> String.join ", " errs
+    | EmptyStack -> "empty"
+    | Failure msg -> msg
+    | _ -> "unexpected"
+
+safeFetch 1
+`)
+	p, root, err := parser.ParseSource(src, nil)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	chk := NewChecker(p.Arena, nil)
+	ty, err := chk.Infer(root)
+	if err != nil {
+		t.Fatalf("typed exception inference failed: %v", err)
+	}
+	if chk.Types.Find(ty) != TypeString {
+		t.Fatalf("expected TypeString, got %s", chk.Types.Format(ty))
+	}
+
+	// Type mismatch in exception handler arm body must fail
+	badBodySrc := []byte(`
+exception NotFound of string
+try
+    "ok"
+with
+| NotFound _ -> 42
+`)
+	pBad, rBad, err := parser.ParseSource(badBodySrc, nil)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	if _, err := NewChecker(pBad.Arena, nil).Infer(rBad); err == nil {
+		t.Fatalf("expected type mismatch error when try body is string and with arm returns int")
+	}
+
+	// Non-exception DU constructor in try...with arm must fail
+	badPatSrc := []byte(`
+type Color = Red | Blue
+try
+    1
+with
+| Red -> 2
+`)
+	pPat, rPat, err := parser.ParseSource(badPatSrc, nil)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	if _, err := NewChecker(pPat.Arena, nil).Infer(rPat); err == nil {
+		t.Fatalf("expected type error when matching non-exn constructor in try...with")
+	}
+}
+
+func TestInterpolatedStringInference(t *testing.T) {
+	src := []byte(`
+type Order = { Id: int; Customer: string; TotalAmount: float; IsPaid: bool }
+let renderOrder (order: Order) =
+    $"Order #{order.Id} for {order.Customer}: ${order.TotalAmount:0.00} ({if order.IsPaid then "PAID" else "PENDING"})"
+renderOrder { Id = 7; Customer = "Alice"; TotalAmount = 42.5; IsPaid = true }
+`)
+	p, root, err := parser.ParseSource(src, nil)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	chk := NewChecker(p.Arena, nil)
+	ty, err := chk.Infer(root)
+	if err != nil {
+		t.Fatalf("interpolated string inference failed: %v", err)
+	}
+	if chk.Types.Find(ty) != TypeString {
+		t.Fatalf("expected TypeString, got %s", chk.Types.Format(ty))
+	}
+
+	// Applying numeric format specifier to a string must fail type checking
+	badFmt := []byte(`
+let name = "Alice"
+$"Bad: {name:0.00}"
+`)
+	pBad, rBad, err := parser.ParseSource(badFmt, nil)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	if _, err := NewChecker(pBad.Arena, nil).Infer(rBad); err == nil {
+		t.Fatalf("expected format specifier type error for string with :0.00")
+	}
+}

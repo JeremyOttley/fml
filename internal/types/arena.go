@@ -22,6 +22,7 @@ const (
 	TypeInt
 	TypeFloat
 	TypeString
+	TypeExn
 )
 
 // TypeKind identifies the constructor of a TypeNode.
@@ -35,6 +36,7 @@ const (
 	TyInt              // int
 	TyFloat            // float
 	TyString           // string
+	TyExn              // exn (open extensible exception sum type)
 	TyArrow            // Left -> Right
 	TyTuple            // Extra[Left : Left+Right]
 	TyList             // Left = element TypeID
@@ -103,7 +105,7 @@ func NewTypeArena(nodeCap int, strings *token.StringTable) *TypeArena {
 		strings = token.NewStringTable(4096, 512)
 	}
 	ta := &TypeArena{
-		Nodes:     make([]TypeNode, 6, nodeCap),
+		Nodes:     make([]TypeNode, 7, nodeCap),
 		Extra:     make([]TypeID, 0, nodeCap),
 		Measures:  make([]MeasureExpr, 1, 64), // Index 0 is dimensionless (1)
 		Strings:   strings,
@@ -116,6 +118,7 @@ func NewTypeArena(nodeCap int, strings *token.StringTable) *TypeArena {
 	ta.Nodes[TypeInt] = TypeNode{Kind: TyInt, Parent: TypeInt}
 	ta.Nodes[TypeFloat] = TypeNode{Kind: TyFloat, Parent: TypeFloat}
 	ta.Nodes[TypeString] = TypeNode{Kind: TyString, Parent: TypeString}
+	ta.Nodes[TypeExn] = TypeNode{Kind: TyExn, Parent: TypeExn}
 	return ta
 }
 
