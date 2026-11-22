@@ -3885,8 +3885,16 @@ func emitCompiledLoad(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 		buf.WriteString("\t\t\treturn runtime.IntVal{V: 0}, nil\n")
 
 	case ir.LoadADTPayload:
-		buf.WriteString("\t\t\tif adt, ok := target.(runtime.ADTVal); ok && adt.Payload != nil {\n")
-		buf.WriteString("\t\t\t\treturn adt.Payload, nil\n\t\t\t}\n")
+		buf.WriteString("\t\t\tif adt, ok := target.(runtime.ADTVal); ok {\n")
+		if ins.Data != 0 {
+			expectedName := prog.Strings.String(token.StringID(ins.Data))
+			fmt.Fprintf(buf, "\t\t\t\tif adt.Tag != token.StringID(%d) {\n\t\t\t\t\treturn nil, fmt.Errorf(\"match failure: expected constructor %%s, got %%s\", %q, adt.TagName)\n\t\t\t\t}\n", ins.Data, expectedName)
+		}
+		buf.WriteString("\t\t\t\tif adt.Payload != nil {\n\t\t\t\t\treturn adt.Payload, nil\n\t\t\t\t}\n")
+		if ins.Arg1 != 0 {
+			fmt.Fprintf(buf, "\t\t\t\treturn evalAOT(vm, %d, env)\n", ins.Arg1)
+		}
+		buf.WriteString("\t\t\t}\n")
 		buf.WriteString("\t\t\treturn runtime.Unit, nil\n")
 
 	case ir.LoadListIsEmpty:

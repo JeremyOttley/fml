@@ -63,3 +63,67 @@ let backPiped = inc <| 42
 		t.Fatalf("expected inner KindLambda on curried add, got %v", lam2.Kind)
 	}
 }
+
+func TestGeneralizedPatternDestructuring(t *testing.T) {
+	cases := []struct {
+		name        string
+		src         string
+		wantPatKind ast.NodeKind
+		isFnParam   bool
+	}{
+		{"1_let_record", "let { Name = name; Age = age } = user", ast.KindPatRecord, false},
+		{"2_let_nested_record", "let { Name = name; Address = { City = city } } = user", ast.KindPatRecord, false},
+		{"3_let_list_elements", "let [first; second; third] = [1; 2; 3]", ast.KindPatList, false},
+		{"4_let_list_cons", "let head :: tail = [10; 20; 30]", ast.KindPatCons, false},
+		{"5_let_chained_cons", "let a :: b :: rest = xs", ast.KindPatCons, false},
+		{"6_let_option_some", "let Some score = lookupScore \"alice\"", ast.KindPatDU, false},
+		{"7_let_result_ok", "let Ok payload = compute ()", ast.KindPatDU, false},
+		{"8_let_du_constructor", "let Circle radius = myShape", ast.KindPatDU, false},
+		{"9_let_tuple_nested", "let ({ X = x }, [a; b]) = pair", ast.KindPatTuple, false},
+		{"10_fn_record_params", "let getDistance { X = x1; Y = y1 } { X = x2; Y = y2 } = x1 + x2", ast.KindPatRecord, true},
+		{"11_fn_list_param", "let sumTwo [a; b] = a + b", ast.KindPatList, true},
+		{"12_lambda_record_param", "let proj = fun { X = x; Y = y } -> x + y", ast.KindPatRecord, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, root, err := ParseSource([]byte(tc.src), nil)
+			if err != nil {
+				t.Fatalf("parse error on %q: %v", tc.src, err)
+			}
+			prog := p.Arena.Get(root)
+			items := p.Arena.ExtraSlice(prog.Left, prog.Right)
+			if len(items) != 1 {
+				t.Fatalf("expected 1 top-level item, got %d", len(items))
+			}
+			letNode := p.Arena.Get(ast.NodeID(items[0]))
+			if letNode.Kind != ast.KindLet {
+				t.Fatalf("expected KindLet, got %v", letNode.Kind)
+			}
+			if !tc.isFnParam {
+				if letNode.Op != 1 {
+					t.Fatalf("expected destructuring Op=1 on KindLet, got %d", letNode.Op)
+				}
+				extra := p.Arena.ExtraSlice(letNode.Left, 3)
+				pat := p.Arena.Get(ast.NodeID(extra[0]))
+				if pat.Kind != tc.wantPatKind {
+					t.Fatalf("expected pattern kind %v, got %v", tc.wantPatKind, pat.Kind)
+				}
+			} else {
+				lam := p.Arena.Get(ast.NodeID(letNode.Left))
+				if lam.Kind != ast.KindLambda {
+					t.Fatalf("expected KindLambda, got %v", lam.Kind)
+				}
+				innerLet := p.Arena.Get(ast.NodeID(lam.Right))
+				if innerLet.Kind != ast.KindLet || innerLet.Op != 1 {
+					t.Fatalf("expected inner destructuring KindLet (Op=1), got %v (Op=%d)", innerLet.Kind, innerLet.Op)
+				}
+				extra := p.Arena.ExtraSlice(innerLet.Left, 3)
+				pat := p.Arena.Get(ast.NodeID(extra[0]))
+				if pat.Kind != tc.wantPatKind {
+					t.Fatalf("expected param pattern kind %v, got %v", tc.wantPatKind, pat.Kind)
+				}
+			}
+		})
+	}
+}

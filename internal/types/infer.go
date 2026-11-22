@@ -39,29 +39,39 @@ type RecordInfo struct {
 	FieldTypes []TypeID
 }
 
+// TypeAliasInfo stores the generic parameters and target AST node of a transparent type alias.
+type TypeAliasInfo struct {
+	Name       token.StringID
+	TypeParams []token.StringID
+	TargetAST  ast.NodeID
+}
+
 // Checker holds the typing environment, AST-to-TypeID table, and Functor/Exhaustiveness state.
 //
 // Jaime says: Keep the type checker state flat. NodeTypes is a direct slice
 // indexed by ast.NodeID. Looking up the type of any AST node is a single slice
 // index `NodeTypes[nodeID]`.
 type Checker struct {
-	AST             *ast.Arena
-	Types           *TypeArena
-	NodeTypes       []TypeID
-	Scopes          []map[token.StringID]Binding
-	Constructors    map[token.StringID]ConstructorInfo
-	Records         map[token.StringID]RecordInfo
-	FieldToRec      map[token.StringID]token.StringID
-	NamedTypes      map[token.StringID]TypeID
+	AST               *ast.Arena
+	Types             *TypeArena
+	NodeTypes         []TypeID
+	Scopes            []map[token.StringID]Binding
+	Constructors      map[token.StringID]ConstructorInfo
+	Records           map[token.StringID]RecordInfo
+	FieldToRec        map[token.StringID]token.StringID
+	NamedTypes        map[token.StringID]TypeID
+	TypeAliases       map[token.StringID]TypeAliasInfo
+	CurrentModule     token.StringID
 	ActivePats        map[token.StringID][]token.StringID
 	ActivePatInputs   map[token.StringID]TypeScheme
 	ActivePatPayloads map[token.StringID]TypeScheme
 	Functors          *FunctorResolver
-	BaseDir         string
-	ActiveBuilder   token.StringID
-	ProviderSchemas map[token.StringID]string
-	Source          []byte
-	Tokens          []token.Token
+	BaseDir           string
+	ActiveBuilder     token.StringID
+	ProviderSchemas   map[token.StringID]string
+	Warnings          []string
+	Source            []byte
+	Tokens            []token.Token
 }
 
 // NewChecker initializes a Hindley-Milner type checker for astArena.
@@ -70,14 +80,15 @@ func NewChecker(astArena *ast.Arena, typeArena *TypeArena) *Checker {
 		typeArena = NewTypeArena(len(astArena.Nodes)*2+64, astArena.Strings)
 	}
 	c := &Checker{
-		AST:             astArena,
-		Types:           typeArena,
-		NodeTypes:       make([]TypeID, len(astArena.Nodes)+16),
-		Scopes:          []map[token.StringID]Binding{make(map[token.StringID]Binding)},
-		Constructors:    make(map[token.StringID]ConstructorInfo),
-		Records:         make(map[token.StringID]RecordInfo),
-		FieldToRec:      make(map[token.StringID]token.StringID),
-		NamedTypes:      make(map[token.StringID]TypeID),
+		AST:               astArena,
+		Types:             typeArena,
+		NodeTypes:         make([]TypeID, len(astArena.Nodes)+16),
+		Scopes:            []map[token.StringID]Binding{make(map[token.StringID]Binding)},
+		Constructors:      make(map[token.StringID]ConstructorInfo),
+		Records:           make(map[token.StringID]RecordInfo),
+		FieldToRec:        make(map[token.StringID]token.StringID),
+		NamedTypes:        make(map[token.StringID]TypeID),
+		TypeAliases:       make(map[token.StringID]TypeAliasInfo),
 		ActivePats:        make(map[token.StringID][]token.StringID),
 		ActivePatInputs:   make(map[token.StringID]TypeScheme),
 		ActivePatPayloads: make(map[token.StringID]TypeScheme),
@@ -592,7 +603,7 @@ func (c *Checker) isSyntacticValue(nodeID ast.NodeID) bool {
 	case ast.KindLambda, ast.KindIdent, ast.KindInt, ast.KindFloat,
 		ast.KindString, ast.KindBool, ast.KindUnit:
 		return true
-	case ast.KindOption, ast.KindResult, ast.KindFieldAccess:
+	case ast.KindOption, ast.KindResult, ast.KindFieldAccess, ast.KindTypeAnnot:
 		return c.isSyntacticValue(ast.NodeID(n.Left))
 	case ast.KindTuple, ast.KindList:
 		children := c.AST.ExtraSlice(n.Left, n.Right)
@@ -1315,6 +1326,21 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 		}
 		return c.recordNodeType(id, annotTy), nil
 
+	case ast.KindTypeAlias:
+		aliasName := token.StringID(n.Data)
+		var params []token.StringID
+		if n.Right != 0 {
+			pBlock := c.AST.Get(ast.NodeID(n.Right))
+			for _, pID := range c.AST.ExtraSlice(pBlock.Left, pBlock.Right) {
+				pn := c.AST.Get(ast.NodeID(pID))
+				params = append(params, token.StringID(pn.Data))
+			}
+		}
+		if err := c.RegisterAlias(aliasName, params, ast.NodeID(n.Left)); err != nil {
+			return NoType, err
+		}
+		return c.recordNodeType(id, TypeUnit), nil
+
 	case ast.KindAttr:
 		if n.Left != 0 {
 			return c.inferNode(ast.NodeID(n.Left))
@@ -1611,7 +1637,7 @@ func (c *Checker) inferLet(id ast.NodeID, n ast.Node) (TypeID, error) {
 		c.define(name, TypeScheme{Body: recVar}, false)
 	}
 
-	// Handle tuple pattern destructuring `let (a, b) = rhs`
+	// Handle pattern destructuring `let pat = rhs`
 	if n.Op == 1 {
 		extra := c.AST.ExtraSlice(n.Left, 3)
 		patID := ast.NodeID(extra[0])
@@ -1624,8 +1650,13 @@ func (c *Checker) inferLet(id ast.NodeID, n ast.Node) (TypeID, error) {
 		if err := c.bindPattern(patID, rhsTy); err != nil {
 			return NoType, err
 		}
+		c.CheckLetPatternExhaustive(patID, rhsTy)
 		if inID != ast.NoNode {
-			return c.inferNode(inID)
+			inTy, err := c.inferNode(inID)
+			if err != nil {
+				return NoType, err
+			}
+			return c.recordNodeType(id, inTy), nil
 		}
 		return c.recordNodeType(id, rhsTy), nil
 	}
@@ -1909,8 +1940,29 @@ func (c *Checker) bindPattern(patID ast.NodeID, targetTy TypeID) error {
 			}
 			return c.Types.Unify(targetTy, c.Types.Add(TypeNode{Kind: TyOption, Left: uint32(elemTy)}))
 		}
+		if tagStr == "Ok" {
+			okTy := c.Types.FreshVar()
+			errTy := c.Types.FreshVar()
+			if p.Left != 0 {
+				if err := c.bindPattern(ast.NodeID(p.Left), okTy); err != nil {
+					return err
+				}
+			}
+			return c.Types.Unify(targetTy, c.Types.Add(TypeNode{Kind: TyResult, Left: uint32(okTy), Right: uint32(errTy)}))
+		}
+		if tagStr == "Error" {
+			okTy := c.Types.FreshVar()
+			errTy := c.Types.FreshVar()
+			if p.Left != 0 {
+				if err := c.bindPattern(ast.NodeID(p.Left), errTy); err != nil {
+					return err
+				}
+			}
+			return c.Types.Unify(targetTy, c.Types.Add(TypeNode{Kind: TyResult, Left: uint32(okTy), Right: uint32(errTy)}))
+		}
 		if _, isActive := c.ActivePats[tagName]; isActive {
-			if inScheme, hasIn := c.ActivePatInputs[tagName]; hasIn {
+			inScheme, hasIn := c.ActivePatInputs[tagName]
+			if hasIn {
 				if err := c.Types.Unify(targetTy, c.Instantiate(inScheme)); err != nil {
 					return err
 				}
@@ -1919,6 +1971,15 @@ func (c *Checker) bindPattern(patID ast.NodeID, targetTy TypeID) error {
 				payTy := c.Types.FreshVar()
 				if payScheme, hasPay := c.ActivePatPayloads[tagName]; hasPay {
 					payTy = c.Instantiate(payScheme)
+				} else if ctor, ok := c.Constructors[tagName]; ok {
+					ctorRoot := c.Types.Find(ctor.ADTType)
+					if c.Types.Nodes[ctorRoot].Kind == TyArrow {
+						payTy = TypeID(c.Types.Nodes[ctorRoot].Left)
+					} else if hasIn {
+						payTy = c.Instantiate(inScheme)
+					}
+				} else if hasIn {
+					payTy = c.Instantiate(inScheme)
 				}
 				return c.bindPattern(ast.NodeID(p.Left), payTy)
 			}
@@ -1938,7 +1999,85 @@ func (c *Checker) bindPattern(patID ast.NodeID, targetTy TypeID) error {
 	}
 }
 
+// RegisterAlias registers a transparent type alias and verifies that no cyclic
+// alias chain exists in c.TypeAliases.
+func (c *Checker) RegisterAlias(aliasName token.StringID, params []token.StringID, targetAST ast.NodeID) error {
+	info := TypeAliasInfo{
+		Name:       aliasName,
+		TypeParams: params,
+		TargetAST:  targetAST,
+	}
+	c.TypeAliases[aliasName] = info
+	if c.CurrentModule != token.NoString {
+		qualName := c.AST.Strings.InternString(c.AST.Strings.String(c.CurrentModule) + "." + c.AST.Strings.String(aliasName))
+		c.TypeAliases[qualName] = TypeAliasInfo{
+			Name:       qualName,
+			TypeParams: params,
+			TargetAST:  targetAST,
+		}
+	}
+	return c.checkAliasCycle(aliasName)
+}
+
+func (c *Checker) checkAliasCycle(startName token.StringID) error {
+	stack := []token.StringID{startName}
+	visited := make(map[token.StringID]bool, 4)
+	for len(stack) > 0 {
+		curr := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		info, ok := c.TypeAliases[curr]
+		if !ok {
+			continue
+		}
+		var refs []token.StringID
+		c.collectReferencedTypes(info.TargetAST, info.TypeParams, &refs)
+		for _, ref := range refs {
+			if ref == startName {
+				return fmt.Errorf("cyclic type alias detected: %s", c.AST.Strings.String(startName))
+			}
+			if !visited[ref] {
+				visited[ref] = true
+				if _, isAlias := c.TypeAliases[ref]; isAlias {
+					stack = append(stack, ref)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (c *Checker) collectReferencedTypes(nodeID ast.NodeID, ignoreParams []token.StringID, out *[]token.StringID) {
+	if nodeID == ast.NoNode {
+		return
+	}
+	n := *c.AST.Get(nodeID)
+	switch n.Kind {
+	case ast.KindTypeIdent:
+		name := token.StringID(n.Data)
+		for _, p := range ignoreParams {
+			if p == name {
+				return
+			}
+		}
+		*out = append(*out, name)
+	case ast.KindTypeArrow:
+		c.collectReferencedTypes(ast.NodeID(n.Left), ignoreParams, out)
+		c.collectReferencedTypes(ast.NodeID(n.Right), ignoreParams, out)
+	case ast.KindTypeTuple, ast.KindBlock:
+		for _, ch := range c.AST.ExtraSlice(n.Left, n.Right) {
+			c.collectReferencedTypes(ast.NodeID(ch), ignoreParams, out)
+		}
+	case ast.KindTypeApp:
+		c.collectReferencedTypes(ast.NodeID(n.Left), ignoreParams, out)
+		c.collectReferencedTypes(ast.NodeID(n.Right), ignoreParams, out)
+	}
+}
+
 func (c *Checker) resolveTypeAST(nodeID ast.NodeID) TypeID {
+	return c.resolveTypeASTWithSubst(nodeID, nil, nil)
+}
+
+func (c *Checker) resolveTypeASTWithSubst(nodeID ast.NodeID, subst map[token.StringID]TypeID, visiting map[token.StringID]bool) TypeID {
 	if nodeID == ast.NoNode {
 		return TypeUnit
 	}
@@ -1946,30 +2085,106 @@ func (c *Checker) resolveTypeAST(nodeID ast.NodeID) TypeID {
 	switch n.Kind {
 	case ast.KindTypeIdent:
 		name := token.StringID(n.Data)
+		if subst != nil {
+			if ty, ok := subst[name]; ok {
+				return ty
+			}
+		}
+		if alias, ok := c.TypeAliases[name]; ok && !visiting[name] {
+			if visiting == nil {
+				visiting = make(map[token.StringID]bool, 4)
+			}
+			visiting[name] = true
+			defer delete(visiting, name)
+			aliasSubst := make(map[token.StringID]TypeID, len(alias.TypeParams))
+			for _, p := range alias.TypeParams {
+				aliasSubst[p] = c.Types.FreshVar()
+			}
+			return c.resolveTypeASTWithSubst(alias.TargetAST, aliasSubst, visiting)
+		}
 		if ty, ok := c.NamedTypes[name]; ok {
 			return ty
 		}
 		s := c.AST.Strings.String(name)
 		if len(s) > 0 && s[0] == '\'' {
 			tv := c.Types.FreshVar()
-			c.NamedTypes[name] = tv
+			if subst != nil {
+				subst[name] = tv
+			} else {
+				c.NamedTypes[name] = tv
+			}
 			return tv
 		}
 		return c.Types.Add(TypeNode{Kind: TyADT, Name: name})
 	case ast.KindTypeArrow:
-		l := c.resolveTypeAST(ast.NodeID(n.Left))
-		r := c.resolveTypeAST(ast.NodeID(n.Right))
+		l := c.resolveTypeASTWithSubst(ast.NodeID(n.Left), subst, visiting)
+		r := c.resolveTypeASTWithSubst(ast.NodeID(n.Right), subst, visiting)
 		return c.Types.Add(TypeNode{Kind: TyArrow, Left: uint32(l), Right: uint32(r)})
 	case ast.KindTypeTuple:
 		children := c.AST.ExtraSlice(n.Left, n.Right)
 		elems := make([]TypeID, len(children))
 		for i, ch := range children {
-			elems[i] = c.resolveTypeAST(ast.NodeID(ch))
+			elems[i] = c.resolveTypeASTWithSubst(ast.NodeID(ch), subst, visiting)
 		}
 		start, count := c.Types.AddExtra(elems)
 		return c.Types.Add(TypeNode{Kind: TyTuple, Left: start, Right: count})
 	case ast.KindTypeApp:
-		baseTy := c.resolveTypeAST(ast.NodeID(n.Left))
+		baseNode := c.AST.Get(ast.NodeID(n.Left))
+		baseSym := token.StringID(baseNode.Data)
+		baseName := c.AST.Strings.String(baseSym)
+		argNode := c.AST.Get(ast.NodeID(n.Right))
+
+		var argNodes []ast.NodeID
+		if argNode.Kind == ast.KindBlock {
+			for _, ch := range c.AST.ExtraSlice(argNode.Left, argNode.Right) {
+				argNodes = append(argNodes, ast.NodeID(ch))
+			}
+		} else {
+			argNodes = []ast.NodeID{ast.NodeID(n.Right)}
+		}
+
+		if alias, ok := c.TypeAliases[baseSym]; ok && !visiting[baseSym] {
+			if visiting == nil {
+				visiting = make(map[token.StringID]bool, 4)
+			}
+			visiting[baseSym] = true
+			defer delete(visiting, baseSym)
+			aliasSubst := make(map[token.StringID]TypeID, len(alias.TypeParams))
+			for i, p := range alias.TypeParams {
+				if i < len(argNodes) {
+					aliasSubst[p] = c.resolveTypeASTWithSubst(argNodes[i], subst, visiting)
+				} else {
+					aliasSubst[p] = c.Types.FreshVar()
+				}
+			}
+			return c.resolveTypeASTWithSubst(alias.TargetAST, aliasSubst, visiting)
+		}
+
+		switch baseName {
+		case "list", "List":
+			elemTy := c.resolveTypeASTWithSubst(argNodes[0], subst, visiting)
+			return c.Types.Add(TypeNode{Kind: TyList, Left: uint32(elemTy)})
+		case "option", "Option":
+			elemTy := c.resolveTypeASTWithSubst(argNodes[0], subst, visiting)
+			return c.Types.Add(TypeNode{Kind: TyOption, Left: uint32(elemTy)})
+		case "array", "Array":
+			elemTy := c.resolveTypeASTWithSubst(argNodes[0], subst, visiting)
+			return c.Types.Add(TypeNode{Kind: TyArray, Left: uint32(elemTy)})
+		case "seq", "Seq":
+			elemTy := c.resolveTypeASTWithSubst(argNodes[0], subst, visiting)
+			return c.Types.Add(TypeNode{Kind: TySeq, Left: uint32(elemTy)})
+		case "result", "Result":
+			okTy := c.resolveTypeASTWithSubst(argNodes[0], subst, visiting)
+			errTy := TypeString
+			if len(argNodes) > 1 {
+				errTy = c.resolveTypeASTWithSubst(argNodes[1], subst, visiting)
+			}
+			return c.Types.Add(TypeNode{Kind: TyResult, Left: uint32(okTy), Right: uint32(errTy)})
+		case "async", "Async", "task", "Task":
+			return c.resolveTypeASTWithSubst(argNodes[0], subst, visiting)
+		}
+
+		baseTy := c.resolveTypeASTWithSubst(ast.NodeID(n.Left), subst, visiting)
 		mID := c.Types.BuildMeasureFromAST(c.AST, ast.NodeID(n.Right))
 		return c.Types.MakeMeasureType(baseTy, mID)
 	default:

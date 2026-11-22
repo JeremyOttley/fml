@@ -1139,7 +1139,7 @@ func tryFoldLoad(prog *Program, ins IRInstr, allocEnv map[token.StringID]IRInstr
 			return IRInstr{Kind: IRConst, SubOp: ConstInt, Data: srcIns.Data}, true
 		}
 	case LoadADTPayload:
-		if srcIns.SubOp == AllocADT && InstrID(srcIns.Arg0) != NoInstr && int(srcIns.Arg0) < len(prog.Instrs) {
+		if srcIns.SubOp == AllocADT && (ins.Data == 0 || srcIns.Data == ins.Data) && InstrID(srcIns.Arg0) != NoInstr && int(srcIns.Arg0) < len(prog.Instrs) {
 			return prog.Instrs[srcIns.Arg0], true
 		}
 	case LoadListIsEmpty:

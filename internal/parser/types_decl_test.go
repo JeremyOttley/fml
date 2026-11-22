@@ -59,3 +59,31 @@ let w = 5.0<kg>
 		t.Fatalf("expected KindMeasure for 5.0<kg>")
 	}
 }
+
+func TestParseTypeAliasesAndDisambiguation(t *testing.T) {
+	src := []byte(`
+type UserID = string
+type Point = float * float
+type Transform = Point -> Point
+type Predicate<'a> = 'a -> bool
+type AsyncResult<'a> = Async<Result<'a, string>>
+type Status = Active
+`)
+	p, root, err := ParseSource(src, nil)
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	prog := p.Arena.Get(root)
+	items := p.Arena.ExtraSlice(prog.Left, prog.Right)
+	if len(items) != 6 {
+		t.Fatalf("expected 6 items, got %d", len(items))
+	}
+	for i := 0; i < 5; i++ {
+		if got := p.Arena.Get(ast.NodeID(items[i])).Kind; got != ast.KindTypeAlias {
+			t.Fatalf("item %d: expected KindTypeAlias, got %v", i, got)
+		}
+	}
+	if got := p.Arena.Get(ast.NodeID(items[5])).Kind; got != ast.KindDUType {
+		t.Fatalf("item 5 (single-case nullary DU): expected KindDUType, got %v", got)
+	}
+}

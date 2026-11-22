@@ -26,10 +26,36 @@ func (p *Parser) parseTypeDecl(isMeasure bool) ast.NodeID {
 	}
 	nameID := p.Arena.Strings.InternString(fullName)
 
-	// Optional generic type parameters: `'a` or `<'a>`
-	if p.match(token.TokenLt) {
+	// Optional generic type parameters: `'a` or `<'a>` or `<'a, 'b>`
+	var typeParams []ast.NodeID
+	if p.peek().Kind == token.TokenApostrophe {
+		p.advance()
+		tvTok := p.expect(token.TokenIdent)
+		sid := p.Arena.Strings.InternString("'" + string(tvTok.Slice(p.src)))
+		typeParams = append(typeParams, p.Arena.Add(ast.Node{
+			Kind: ast.KindTypeIdent,
+			Data: uint64(sid),
+		}))
+	} else if p.match(token.TokenLt) {
 		for !p.isEOF() && p.peek().Kind != token.TokenGt {
-			p.advance()
+			if p.match(token.TokenApostrophe) {
+				tvTok := p.expect(token.TokenIdent)
+				sid := p.Arena.Strings.InternString("'" + string(tvTok.Slice(p.src)))
+				typeParams = append(typeParams, p.Arena.Add(ast.Node{
+					Kind: ast.KindTypeIdent,
+					Data: uint64(sid),
+				}))
+			} else if p.peek().Kind == token.TokenIdent {
+				tvTok := p.advance()
+				sid := p.internTok(tvTok)
+				typeParams = append(typeParams, p.Arena.Add(ast.Node{
+					Kind: ast.KindTypeIdent,
+					Data: uint64(sid),
+				}))
+			} else {
+				p.advance()
+			}
+			p.match(token.TokenComma)
 		}
 		p.match(token.TokenGt)
 	}
@@ -76,8 +102,9 @@ func (p *Parser) parseTypeDecl(isMeasure bool) ast.NodeID {
 		})
 	}
 
-	p.match(token.TokenIndent)
-	defer p.match(token.TokenDedent)
+	if p.match(token.TokenIndent) {
+		defer p.match(token.TokenDedent)
+	}
 
 	// Record type: `type Person = { Name: string; Age: int }`
 	if p.peek().Kind == token.TokenLBrace {
@@ -128,7 +155,7 @@ func (p *Parser) parseTypeDecl(isMeasure bool) ast.NodeID {
 	}
 
 	// Type Provider: `type DB = SqlDataProvider<...>`
-	if p.peek().Kind == token.TokenIdent && p.peekAt(1).Kind == token.TokenLt {
+	if p.looksLikeTypeProvider() {
 		provTok := p.advance()
 		provID := p.internTok(provTok)
 		provNode := p.Arena.Add(ast.Node{
@@ -155,6 +182,27 @@ func (p *Parser) parseTypeDecl(isMeasure bool) ast.NodeID {
 			TokenIdx: tokIdx,
 			Left:     uint32(provNode),
 			Right:    uint32(argNode),
+			Data:     uint64(nameID),
+		})
+	}
+
+	// Transparent Type Alias: `type Alias<'a> = TargetType`
+	if p.looksLikeTypeAlias(len(typeParams) > 0) {
+		targetType := p.parseTypeExpr()
+		var paramBlock ast.NodeID
+		if len(typeParams) > 0 {
+			start, count := p.Arena.AddExtra(typeParams)
+			paramBlock = p.Arena.Add(ast.Node{
+				Kind:  ast.KindBlock,
+				Left:  start,
+				Right: count,
+			})
+		}
+		return p.Arena.Add(ast.Node{
+			Kind:     ast.KindTypeAlias,
+			TokenIdx: tokIdx,
+			Left:     uint32(targetType),
+			Right:    uint32(paramBlock),
 			Data:     uint64(nameID),
 		})
 	}
@@ -188,6 +236,74 @@ func (p *Parser) parseTypeDecl(isMeasure bool) ast.NodeID {
 	})
 }
 
+func (p *Parser) looksLikeTypeProvider() bool {
+	if p.peek().Kind != token.TokenIdent || p.peekAt(1).Kind != token.TokenLt {
+		return false
+	}
+	t2 := p.peekAt(2).Kind
+	if t2 == token.TokenString || t2 == token.TokenRange || t2 == token.TokenDot {
+		return true
+	}
+	raw := p.peek().Slice(p.src)
+	return len(raw) >= 8 && string(raw[len(raw)-8:]) == "Provider"
+}
+
+func (p *Parser) looksLikeTypeAlias(hasTypeParams bool) bool {
+	if p.peek().Kind == token.TokenPipe {
+		return false
+	}
+	if p.peek().Kind == token.TokenIdent && (p.peekAt(1).Kind == token.TokenOf || p.peekAt(1).Kind == token.TokenPipe) {
+		return false
+	}
+	if hasTypeParams || p.peek().Kind == token.TokenApostrophe || p.peek().Kind == token.TokenLParen {
+		return true
+	}
+	if p.peek().Kind == token.TokenIdent {
+		t1 := p.peekAt(1)
+		if t1.Kind == token.TokenStar || t1.Kind == token.TokenArrow || t1.Kind == token.TokenLt || t1.Kind == token.TokenDot {
+			return true
+		}
+		if t1.Kind == token.TokenIdent && t1.Line == p.peek().Line {
+			return true
+		}
+		raw := p.peek().Slice(p.src)
+		if len(raw) > 0 && raw[0] >= 'a' && raw[0] <= 'z' {
+			return true
+		}
+		return p.isDeclaredOrBuiltinType(raw)
+	}
+	return false
+}
+
+func (p *Parser) isDeclaredOrBuiltinType(raw []byte) bool {
+	switch string(raw) {
+	case "Option", "Result", "List", "Array", "Seq", "Async", "Task", "Expr":
+		return true
+	}
+	for i := 0; i+1 < len(p.tokens); i++ {
+		if p.tokens[i].Kind == token.TokenType && p.tokens[i+1].Kind == token.TokenIdent {
+			cand := p.tokens[i+1].Slice(p.src)
+			if len(cand) == len(raw) && string(cand) == string(raw) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (p *Parser) expectTypeGt() {
+	tk := p.peek()
+	if tk.Kind == token.TokenGt {
+		p.advance()
+		return
+	}
+	if tk.Kind == token.TokenComposeRight {
+		p.tokens[p.pos].Kind = token.TokenGt
+		return
+	}
+	p.expect(token.TokenGt)
+}
+
 func (p *Parser) parseTypeExpr() ast.NodeID {
 	lhs := p.parseAtomicType()
 	// Tuple type: `T1 * T2`
@@ -216,34 +332,90 @@ func (p *Parser) parseTypeExpr() ast.NodeID {
 }
 
 func (p *Parser) parseAtomicType() ast.NodeID {
+	startLine := p.peek().Line
+	var base ast.NodeID
 	if p.match(token.TokenApostrophe) {
 		tvTok := p.expect(token.TokenIdent)
 		sid := p.Arena.Strings.InternString("'" + string(tvTok.Slice(p.src)))
-		return p.Arena.Add(ast.Node{
+		base = p.Arena.Add(ast.Node{
 			Kind: ast.KindTypeIdent,
 			Data: uint64(sid),
 		})
-	}
-	if p.match(token.TokenLParen) {
-		inner := p.parseTypeExpr()
+	} else if p.match(token.TokenLParen) {
+		base = p.parseTypeExpr()
 		p.expect(token.TokenRParen)
-		return inner
+	} else {
+		tk := p.expect(token.TokenIdent)
+		rawName := tk.Slice(p.src)
+		var sid token.StringID
+		if p.peek().Kind == token.TokenDot {
+			full := string(rawName)
+			for p.match(token.TokenDot) {
+				part := p.expect(token.TokenIdent)
+				full += "." + string(part.Slice(p.src))
+			}
+			sid = p.Arena.Strings.InternString(full)
+		} else {
+			sid = p.internTok(tk)
+		}
+		base = p.Arena.Add(ast.Node{
+			Kind: ast.KindTypeIdent,
+			Data: uint64(sid),
+		})
+		// Check for generic or unit-of-measure application: `float<kg>` or `Result<'a, string>`
+		if p.peek().Kind == token.TokenLt {
+			if (string(rawName) == "float" || string(rawName) == "int") && p.looksLikeMeasureSuffix() {
+				p.advance()
+				unitOrArg := p.parseMeasureUnitExpr()
+				p.expectTypeGt()
+				base = p.Arena.Add(ast.Node{
+					Kind:  ast.KindTypeApp,
+					Left:  uint32(base),
+					Right: uint32(unitOrArg),
+					Data:  uint64(sid),
+				})
+			} else {
+				p.advance()
+				firstArg := p.parseTypeExpr()
+				argNode := firstArg
+				if p.match(token.TokenComma) {
+					args := []ast.NodeID{firstArg}
+					for !p.isEOF() && p.peek().Kind != token.TokenGt && p.peek().Kind != token.TokenComposeRight {
+						args = append(args, p.parseTypeExpr())
+						if !p.match(token.TokenComma) {
+							break
+						}
+					}
+					start, count := p.Arena.AddExtra(args)
+					argNode = p.Arena.Add(ast.Node{
+						Kind:  ast.KindBlock,
+						Left:  start,
+						Right: count,
+					})
+				}
+				p.expectTypeGt()
+				base = p.Arena.Add(ast.Node{
+					Kind:  ast.KindTypeApp,
+					Left:  uint32(base),
+					Right: uint32(argNode),
+					Data:  uint64(sid),
+				})
+			}
+		}
 	}
-	tk := p.expect(token.TokenIdent)
-	sid := p.internTok(tk)
-	base := p.Arena.Add(ast.Node{
-		Kind: ast.KindTypeIdent,
-		Data: uint64(sid),
-	})
-	// Check for generic or unit-of-measure application: `float<kg>`
-	if p.match(token.TokenLt) {
-		unitOrArg := p.parseMeasureUnitExpr()
-		p.expect(token.TokenGt)
-		return p.Arena.Add(ast.Node{
+	// Postfix type constructors on the same line: e.g. `int list`, `'a option`, `A list`
+	for p.peek().Kind == token.TokenIdent && p.peek().Line == startLine {
+		ctorTok := p.advance()
+		ctorSID := p.internTok(ctorTok)
+		ctorNode := p.Arena.Add(ast.Node{
+			Kind: ast.KindTypeIdent,
+			Data: uint64(ctorSID),
+		})
+		base = p.Arena.Add(ast.Node{
 			Kind:  ast.KindTypeApp,
-			Left:  uint32(base),
-			Right: uint32(unitOrArg),
-			Data:  uint64(sid),
+			Left:  uint32(ctorNode),
+			Right: uint32(base),
+			Data:  uint64(ctorSID),
 		})
 	}
 	return base
@@ -335,6 +507,14 @@ func (p *Parser) parseParenOrTuple() ast.NodeID {
 			TokenIdx: tokIdx,
 		})
 	}
+	savedParam := p.placeholderParam
+	savedBare := p.barePlaceholder
+	p.placeholderParam = ast.NoNode
+	p.barePlaceholder = ast.NoNode
+	defer func() {
+		p.placeholderParam = savedParam
+		p.barePlaceholder = savedBare
+	}()
 	first := p.parseExpr(0)
 	if p.match(token.TokenColon) {
 		tyNode := p.parseTypeExpr()

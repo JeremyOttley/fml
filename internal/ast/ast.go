@@ -121,6 +121,7 @@ const (
 	KindTypeArrow // T1 -> T2
 	KindTypeTuple // T1 * T2
 	KindTypeApp   // float<kg>, list<int>, option<int>
+	KindTypeAlias // type Alias<'a> = TargetType
 )
 
 // Binding and node flag constants stored in Node.Flags.

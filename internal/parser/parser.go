@@ -23,13 +23,15 @@ import (
 // Jaime says: Keep parser state flat: source bytes, token slice, current
 // cursor, and a pointer to the AST arena.
 type Parser struct {
-	src           []byte
-	tokens        []token.Token
-	pos           int
-	Arena         *ast.Arena
-	BaseDir       string
-	LoadedModules map[string]bool
-	Errors        []string
+	src              []byte
+	tokens           []token.Token
+	pos              int
+	Arena            *ast.Arena
+	BaseDir          string
+	LoadedModules    map[string]bool
+	Errors           []string
+	placeholderParam ast.NodeID
+	barePlaceholder  ast.NodeID
 }
 
 // New creates a Parser over src and tokens writing into arena.
@@ -204,10 +206,10 @@ func (p *Parser) parseLetOrUse() ast.NodeID {
 		return p.parseActivePattern(tokIdx)
 	}
 
-	// Check for tuple destructuring: let (a, b) = ...
+	// Check for pattern destructuring: let (a, b) = ..., let { X = x } = ..., let h :: t = ..., let Some v = ...
 	var patNode ast.NodeID
 	var nameID token.StringID
-	if p.peek().Kind == token.TokenLParen {
+	if p.looksLikeLetDestructuring() {
 		patNode = p.parsePattern()
 	} else {
 		nameTok := p.expect(token.TokenIdent)
@@ -225,12 +227,21 @@ func (p *Parser) parseLetOrUse() ast.NodeID {
 	}
 
 	// Optional return type annotation: `: Type`
+	var retType ast.NodeID
 	if p.match(token.TokenColon) {
-		_ = p.parseTypeExpr()
+		retType = p.parseTypeExpr()
 	}
 
 	p.expect(token.TokenAssign)
 	rhs := p.parseBlockBody()
+	if retType != ast.NoNode {
+		rhs = p.Arena.Add(ast.Node{
+			Kind:     ast.KindTypeAnnot,
+			TokenIdx: tokIdx,
+			Left:     uint32(rhs),
+			Right:    uint32(retType),
+		})
+	}
 	rhs = p.wrapLambdaParams(tokIdx, params, rhs)
 
 	var inBody ast.NodeID
@@ -305,11 +316,43 @@ func (p *Parser) parseRecAndBinding() ast.NodeID {
 	})
 }
 
+func (p *Parser) looksLikeLetDestructuring() bool {
+	tk := p.peek()
+	switch tk.Kind {
+	case token.TokenLParen, token.TokenLBrace, token.TokenLBrack,
+		token.TokenSome, token.TokenNone, token.TokenOk, token.TokenError:
+		return true
+	case token.TokenIdent:
+		if p.peekAt(1).Kind == token.TokenCons {
+			return true
+		}
+		raw := tk.Slice(p.src)
+		if len(raw) > 0 && raw[0] >= 'A' && raw[0] <= 'Z' {
+			next := p.peekAt(1).Kind
+			if next != token.TokenAssign && next != token.TokenColon {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func isDestructuredParamKind(k ast.NodeKind) bool {
+	switch k {
+	case ast.KindPatTuple, ast.KindPatRecord, ast.KindPatList, ast.KindPatCons, ast.KindPatDU, ast.KindPatConst, ast.KindPatWildcard:
+		return true
+	default:
+		return false
+	}
+}
+
 func (p *Parser) wrapLambdaParams(tokIdx uint32, params []ast.NodeID, body ast.NodeID) ast.NodeID {
 	for i := len(params) - 1; i >= 0; i-- {
 		paramNode := params[i]
 		pn := *p.Arena.Get(paramNode)
-		if pn.Kind == ast.KindPatTuple {
+		if isDestructuredParamKind(pn.Kind) {
 			synthSID := p.Arena.Strings.InternString(fmt.Sprintf("__tup_arg_%d_%d", tokIdx, i))
 			identNode := p.Arena.Add(ast.Node{
 				Kind:     ast.KindIdent,
@@ -364,6 +407,8 @@ func (p *Parser) parseParamPattern() ast.NodeID {
 			TokenIdx: uint32(p.pos - 1),
 			Data:     uint64(sid),
 		})
+	case token.TokenLBrace, token.TokenLBrack:
+		return p.parseAtomicPattern()
 	case token.TokenLParen:
 		if p.peekAt(1).Kind == token.TokenRParen {
 			p.advance()

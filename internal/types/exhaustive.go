@@ -160,3 +160,82 @@ func pSubIsTotal(arena *ast.Arena, subPatID ast.NodeID) bool {
 		return false
 	}
 }
+
+// CheckLetPatternExhaustive checks whether a pattern in a `let` binding is irrefutable
+// (total) for rhsTy. If refutable (e.g. `let h :: t = xs` or `let Some x = opt`),
+// it records a compile-time warning in c.Warnings and returns false.
+func (c *Checker) CheckLetPatternExhaustive(patID ast.NodeID, rhsTy TypeID) bool {
+	if c.isLetPatternTotal(patID, rhsTy) {
+		return true
+	}
+	c.Warnings = append(c.Warnings, "warning: refutable pattern in let binding may fail at runtime")
+	return false
+}
+
+func (c *Checker) isLetPatternTotal(patID ast.NodeID, targetTy TypeID) bool {
+	if patID == ast.NoNode {
+		return true
+	}
+	n := c.AST.Get(patID)
+	switch n.Kind {
+	case ast.KindPatWildcard, ast.KindPatVar:
+		return true
+	case ast.KindPatConst:
+		return n.Left == 0
+	case ast.KindPatTuple:
+		rootTy := c.Types.Find(targetTy)
+		subs := c.AST.ExtraSlice(n.Left, n.Right)
+		for i, ch := range subs {
+			var elemTy TypeID
+			if c.Types.Nodes[rootTy].Kind == TyTuple && uint32(i) < c.Types.Nodes[rootTy].Right {
+				elemTy = c.Types.Extra[c.Types.Nodes[rootTy].Left+uint32(i)]
+			}
+			if !c.isLetPatternTotal(ast.NodeID(ch), elemTy) {
+				return false
+			}
+		}
+		return true
+	case ast.KindPatRecord:
+		rootTy := c.Types.Find(targetTy)
+		for _, ch := range c.AST.ExtraSlice(n.Left, n.Right) {
+			fn := c.AST.Get(ast.NodeID(ch))
+			fName := token.StringID(fn.Data)
+			var fTy TypeID
+			if row, ok := c.Types.RowFields[rootTy]; ok {
+				fTy = row[fName]
+			}
+			if !c.isLetPatternTotal(ast.NodeID(fn.Left), fTy) {
+				return false
+			}
+		}
+		return true
+	case ast.KindPatDU:
+		tagID := token.StringID(n.Data)
+		tagName := c.AST.Strings.String(tagID)
+		if tagName == "Some" || tagName == "None" || tagName == "Ok" || tagName == "Error" {
+			return false
+		}
+		if group, isActive := c.ActivePats[tagID]; isActive {
+			if len(group) > 1 {
+				return false
+			}
+			return c.isLetPatternTotal(ast.NodeID(n.Left), NoType)
+		}
+		if ctor, ok := c.Constructors[tagID]; ok {
+			adtRoot := c.Types.Find(ctor.ADTType)
+			count := 0
+			for _, info := range c.Constructors {
+				if c.Types.Find(info.ADTType) == adtRoot {
+					count++
+				}
+			}
+			if count > 1 {
+				return false
+			}
+			return c.isLetPatternTotal(ast.NodeID(n.Left), ctor.Payload)
+		}
+		return false
+	default:
+		return false
+	}
+}

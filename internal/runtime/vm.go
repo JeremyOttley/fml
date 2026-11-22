@@ -731,8 +731,17 @@ func (vm *VM) evalLoad(ins ir.IRInstr, env map[token.StringID]Value) (Value, err
 		return IntVal{V: 0}, nil
 
 	case ir.LoadADTPayload:
-		if adt, ok := target.(ADTVal); ok && adt.Payload != nil {
-			return adt.Payload, nil
+		if adt, ok := target.(ADTVal); ok {
+			if ins.Data != 0 && adt.Tag != token.StringID(ins.Data) {
+				return nil, fmt.Errorf("match failure: expected constructor %s, got %s",
+					vm.Prog.Strings.String(token.StringID(ins.Data)), adt.TagName)
+			}
+			if adt.Payload != nil {
+				return adt.Payload, nil
+			}
+			if ins.Arg1 != 0 {
+				return vm.Eval(ir.InstrID(ins.Arg1), env)
+			}
 		}
 		return Unit, nil
 

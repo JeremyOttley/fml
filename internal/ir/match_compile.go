@@ -453,6 +453,19 @@ func (l *Lowerer) emitPatternBindings(patID ast.NodeID, valInstr InstrID) []Inst
 				Kind:  IRLoad,
 				SubOp: LoadADTPayload,
 				Arg0:  uint32(appRes),
+				Data:  uint64(l.AST.Strings.InternString("Some")),
+			})
+			return l.emitPatternBindings(ast.NodeID(pat.Left), payload)
+		}
+		if aFnSym, isActive := l.ActivePatFns[token.StringID(pat.Data)]; isActive {
+			fnVar := l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(aFnSym)})
+			appRes := l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(fnVar), Arg1: uint32(valInstr)})
+			payload := l.Prog.Emit(IRInstr{
+				Kind:  IRLoad,
+				SubOp: LoadADTPayload,
+				Arg0:  uint32(appRes),
+				Arg1:  uint32(valInstr),
+				Data:  pat.Data,
 			})
 			return l.emitPatternBindings(ast.NodeID(pat.Left), payload)
 		}
@@ -460,6 +473,7 @@ func (l *Lowerer) emitPatternBindings(patID ast.NodeID, valInstr InstrID) []Inst
 			Kind:  IRLoad,
 			SubOp: LoadADTPayload,
 			Arg0:  uint32(valInstr),
+			Data:  pat.Data,
 		})
 		return l.emitPatternBindings(ast.NodeID(pat.Left), payload)
 	case ast.KindPatTuple:

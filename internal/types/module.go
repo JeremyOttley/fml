@@ -89,10 +89,14 @@ func (c *Checker) inferModuleOrFunctor(id ast.NodeID, n ast.Node) (TypeID, error
 	}
 
 	c.pushScope()
+	prevMod := c.CurrentModule
+	c.CurrentModule = modName
 	if _, err := c.inferNode(ast.NodeID(n.Left)); err != nil {
+		c.CurrentModule = prevMod
 		c.popScope()
 		return NoType, err
 	}
+	c.CurrentModule = prevMod
 	exports := make(map[token.StringID]TypeScheme)
 	topScope := c.Scopes[len(c.Scopes)-1]
 	for k, v := range topScope {
@@ -151,10 +155,14 @@ func (fr *FunctorResolver) InstantiateFunctor(targetModName, functorName, argMod
 		fr.checker.define(qual, scheme, false)
 	}
 
+	prevMod := fr.checker.CurrentModule
+	fr.checker.CurrentModule = targetModName
 	if _, err := fr.checker.inferNode(fDef.BodyNode); err != nil {
+		fr.checker.CurrentModule = prevMod
 		fr.checker.popScope()
 		return err
 	}
+	fr.checker.CurrentModule = prevMod
 
 	exports := make(map[token.StringID]TypeScheme)
 	topScope := fr.checker.Scopes[len(fr.checker.Scopes)-1]

@@ -151,11 +151,11 @@ func (l *Lowerer) lowerNode(id ast.NodeID, tailPos bool) InstrID {
 		})
 
 	case ast.KindApply:
-		// Check if applying a DU constructor with payload: `Circle 5.0`
+		// Check if applying a DU or Active Pattern constructor with payload: `Circle 5.0` or `Even (n / 2)`
 		fnAst := l.AST.Get(ast.NodeID(n.Left))
 		if fnAst.Kind == ast.KindIdent {
 			cName := token.StringID(fnAst.Data)
-			if hasPayload, isDU := l.DUConstructors[cName]; isDU && hasPayload {
+			if hasPayload, isDU := l.DUConstructors[cName]; isDU && (hasPayload || l.ActivePatFns[cName] != 0) {
 				argID := l.lowerNode(ast.NodeID(n.Right), false)
 				return l.Prog.Emit(IRInstr{
 					Kind:  IRAlloc,
@@ -1168,6 +1168,10 @@ func (l *Lowerer) lowerBlockSlice(children []uint32, tailPos bool) InstrID {
 		chID := ast.NodeID(ch)
 		chNode := *l.AST.Get(chID)
 
+		if chNode.Kind == ast.KindTypeAlias && !isLast {
+			continue
+		}
+
 		// If a `use` binding appears in a block, wrap the remainder of the block
 		// in a PrimTryFinally disposal sequence so cleanup is guaranteed.
 		if (chNode.Kind == ast.KindUse || (chNode.Flags&ast.FlagUse != 0)) && !isLast {
@@ -1187,6 +1191,9 @@ func (l *Lowerer) lowerBlockSlice(children []uint32, tailPos bool) InstrID {
 		}
 
 		seq = append(seq, l.lowerNode(chID, isLast && tailPos))
+	}
+	if len(seq) == 1 {
+		return seq[0]
 	}
 	start, count := l.Prog.AddExtra(seq)
 	return l.Prog.Emit(IRInstr{

@@ -46,4 +46,28 @@ Test.assertEq "persistent Map lookup" 8080 (Map.find "port" m)
 Test.assertEq "persistent Set deduplication" 3 (Set.count s)
 Test.assertEq "EnvProvider cluster name" "us-east-prod" env.CLUSTER_NAME
 Test.forall "all CSV nodes healthy and positive requests" rows (fun r -> r.healthy && r.requests >= 100)
-Test.forall "reversing list twice preserves length" [1; 2; 3; 4; 5] (fun x -> x > 0)
+Test.forall "reversing list twice preserves length" [1; 2; 3; 4; 5] (_ > 0)
+
+// Phase I Feature Suite: F01 (Pattern Destructuring), F03 (Type Aliases), F07 (Lambda Shorthand)
+type Score = int
+type Predicate<'a> = 'a -> bool
+type Vec2 = { X: int; Y: int }
+
+let isPositive: Predicate<Score> = (_ > 0)
+let manhattan { X = x1; Y = y1 } { X = x2; Y = y2 } : Score =
+    Math.abs (x2 - x1) + Math.abs (y2 - y1)
+
+let { X = px; Y = py } = { X = 10; Y = 25 }
+let head :: tail = [10; 20; 30]
+let [first; second; third] = [1; 2; 3]
+let Some unwrappedScore = Some 99
+
+let xsProjected =
+    [{ X = 3; Y = 4 }; { X = 7; Y = 8 }] |> List.map _.X |> List.map (_ * 2)
+let [d1; d2] = xsProjected
+
+Test.assert "type alias & operator shorthand predicate" (isPositive 42)
+Test.assertEq "record destructuring in let & function params" 42 (px + py + manhattan { X = 1; Y = 2 } { X = 4; Y = 6 })
+Test.assertEq "list cons & element destructuring" 16 (head + first + second + third)
+Test.assertEq "option constructor destructuring" 99 unwrappedScore
+Test.assertEq "field access & operator lambda shorthand pipeline" 20 (d1 + d2)

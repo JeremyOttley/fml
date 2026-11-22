@@ -122,3 +122,47 @@ n1 + n2 + n3 + n4 + fRes + c.Get + obj.Val
 		t.Fatalf("expected 1100, got %v", v)
 	}
 }
+
+func TestVMPhaseIFeaturesAndRefutableMatchFailure(t *testing.T) {
+	// 1. Generalized destructuring (records, lists, options, active patterns), type aliases, and lambda shorthands
+	src := `
+type Score = int
+type Predicate<'a> = 'a -> bool
+
+let (|Even|Odd|) n = if n % 2 == 0 then Even (n / 2) else Odd n
+let Even half = 100
+let { Name = name; Address = { Zip = zip } } = { Name = "Alice"; Address = { Zip = 10001 } }
+let getDistSq { X = x1; Y = y1 } { X = x2; Y = y2 } : Score =
+    (x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1)
+
+let head :: tail = [10; 20; 30]
+let [first; second; third] = [1; 2; 3]
+let Some bonus = Some 7
+
+half + zip + getDistSq { X = 1; Y = 2 } { X = 4; Y = 6 } + head + first + second + third + bonus
+`
+	v := evalSource(t, src)
+	// 50 + 10001 + 25 + 10 + 1 + 2 + 3 + 7 = 10099
+	if iv, ok := v.(IntVal); !ok || iv.V != 10099 {
+		t.Fatalf("expected 10099, got %v", v)
+	}
+
+	// 2. Refutable let binding failure at runtime (let Some x = None) must return error
+	failSrc := `
+let Some x = None
+x
+`
+	p, root, err := parser.ParseSource([]byte(failSrc), nil)
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	chk := types.NewChecker(p.Arena, nil)
+	if _, err := chk.Infer(root); err != nil {
+		t.Fatalf("type error: %v", err)
+	}
+	prog := ir.Lower(p.Arena, chk.Types, root)
+	vm := NewVM(prog)
+	if _, err := vm.Run(); err == nil {
+		t.Fatalf("expected runtime match failure error for `let Some x = None`")
+	}
+}

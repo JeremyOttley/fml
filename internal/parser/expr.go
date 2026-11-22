@@ -69,7 +69,7 @@ func (p *Parser) parseExpr(minPrec int) ast.NodeID {
 
 		// Juxtaposition function application: `f x`
 		if precApply > minPrec && p.canStartApplicationArg(tk.Kind) {
-			arg := p.parsePrimary()
+			arg := p.parseAppArg()
 			lhs = p.Arena.Add(ast.Node{
 				Kind:     ast.KindApply,
 				TokenIdx: uint32(p.pos - 1),
@@ -82,6 +82,9 @@ func (p *Parser) parseExpr(minPrec int) ast.NodeID {
 		prec, rightAssoc := infixPrecedence(tk.Kind)
 		if prec == precNone || prec <= minPrec {
 			break
+		}
+		if prec < precOr && p.placeholderParam != ast.NoNode {
+			lhs = p.finishPlaceholderLambda(lhs)
 		}
 
 		opTok := p.advance()
@@ -150,6 +153,10 @@ func (p *Parser) parseExpr(minPrec int) ast.NodeID {
 				Right:    uint32(rhs),
 			})
 		}
+	}
+
+	if minPrec < precOr && p.placeholderParam != ast.NoNode {
+		lhs = p.finishPlaceholderLambda(lhs)
 	}
 
 	return lhs
@@ -325,11 +332,81 @@ func (p *Parser) parsePrimary() ast.NodeID {
 		return p.parseBraceRecordOrObjExpr()
 	case token.TokenLQuote:
 		return p.parseQuotation()
+	case token.TokenUnderscore:
+		return p.parseUnderscoreExpr()
 	default:
 		p.errorf(tk, "unexpected token in expression: %s (%q)", tk.Kind, tk.Slice(p.src))
 		p.advance()
 		return ast.NoNode
 	}
+}
+
+func (p *Parser) parseUnderscoreExpr() ast.NodeID {
+	tokIdx := uint32(p.pos)
+	p.advance()
+	sid := p.Arena.Strings.InternString("__arg0")
+	if p.placeholderParam == ast.NoNode {
+		p.placeholderParam = p.Arena.Add(ast.Node{
+			Kind:     ast.KindIdent,
+			TokenIdx: tokIdx,
+			Data:     uint64(sid),
+		})
+	}
+	node := p.Arena.Add(ast.Node{
+		Kind:     ast.KindIdent,
+		TokenIdx: tokIdx,
+		Data:     uint64(sid),
+	})
+	if p.peek().Kind != token.TokenDot {
+		p.barePlaceholder = node
+		return node
+	}
+	for p.peek().Kind == token.TokenDot {
+		p.advance()
+		fTok := p.expect(token.TokenIdent)
+		fID := p.internTok(fTok)
+		node = p.Arena.Add(ast.Node{
+			Kind:     ast.KindFieldAccess,
+			TokenIdx: uint32(p.pos - 1),
+			Left:     uint32(node),
+			Data:     uint64(fID),
+		})
+	}
+	return node
+}
+
+func (p *Parser) parseAppArg() ast.NodeID {
+	savedParam := p.placeholderParam
+	savedBare := p.barePlaceholder
+	p.placeholderParam = ast.NoNode
+	p.barePlaceholder = ast.NoNode
+	arg := p.parsePrimary()
+	if p.placeholderParam != ast.NoNode {
+		arg = p.finishPlaceholderLambda(arg)
+	}
+	p.placeholderParam = savedParam
+	p.barePlaceholder = savedBare
+	return arg
+}
+
+func (p *Parser) finishPlaceholderLambda(body ast.NodeID) ast.NodeID {
+	paramNode := p.placeholderParam
+	bareNode := p.barePlaceholder
+	p.placeholderParam = ast.NoNode
+	p.barePlaceholder = ast.NoNode
+	if body == bareNode && bareNode != ast.NoNode {
+		tk := p.tokens[p.Arena.Get(bareNode).TokenIdx]
+		p.errorf(tk, "unexpected wildcard '_' in expression")
+		return ast.NoNode
+	}
+	pn := *p.Arena.Get(paramNode)
+	return p.Arena.Add(ast.Node{
+		Kind:     ast.KindLambda,
+		TokenIdx: pn.TokenIdx,
+		Left:     uint32(paramNode),
+		Right:    uint32(body),
+		Data:     pn.Data,
+	})
 }
 
 func (p *Parser) parseLambda() ast.NodeID {
@@ -360,6 +437,8 @@ func (p *Parser) canStartApplicationArg(k token.TokenKind) bool {
 		token.TokenLParen, token.TokenLBrack, token.TokenLArray, token.TokenLBrace,
 		token.TokenLQuote:
 		return true
+	case token.TokenUnderscore:
+		return p.peekAt(1).Kind == token.TokenDot
 	default:
 		return false
 	}
