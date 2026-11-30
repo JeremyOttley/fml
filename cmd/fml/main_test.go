@@ -2,10 +2,12 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"fml/internal/repl"
 	"fml/internal/runtime"
@@ -493,6 +495,57 @@ func TestBenchSuiteAndREPLBenchMetaCommand(t *testing.T) {
 		if !strings.Contains(bRes, want) {
 			t.Fatalf("expected %q in :bench output, got %q", want, bRes)
 		}
+	}
+}
+
+func TestExecOptionsStepLimitTimeoutAndConcurrentMutableSafety(t *testing.T) {
+	// 1. CLI run flag parsing
+	path, opts, err := parseRunArgs([]string{"--max-steps", "1000", "--timeout=50ms", "prog.fml"})
+	if err != nil {
+		t.Fatalf("parseRunArgs failed: %v", err)
+	}
+	if path != "prog.fml" || opts.MaxSteps != 1000 || opts.Timeout != 50*time.Millisecond {
+		t.Fatalf("unexpected parseRunArgs result: path=%q opts=%+v", path, opts)
+	}
+
+	// 2. Step limit stops infinite loop via ExecuteSourceWithOptions
+	infSrc := []byte("let rec loop n = loop (n + 1)\nloop 0\n")
+	if _, err := ExecuteSourceWithOptions(infSrc, nil, ExecOptions{MaxSteps: 250}); !errors.Is(err, runtime.ErrStepLimitExceeded) {
+		t.Fatalf("expected ErrStepLimitExceeded, got %v", err)
+	}
+
+	// 3. Timeout cancels Async.Sleep immediately
+	sleepSrc := []byte("Async.RunSynchronously (Async.Sleep 5000)\n")
+	start := time.Now()
+	_, err = ExecuteSourceWithOptions(sleepSrc, nil, ExecOptions{Timeout: 30 * time.Millisecond})
+	if !errors.Is(err, runtime.ErrExecutionCancelled) {
+		t.Fatalf("expected ErrExecutionCancelled on Async.Sleep timeout, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("timeout took too long to cancel Async.Sleep: %v", elapsed)
+	}
+
+	// 4. Concurrent Async.Parallel reads/writes on shared RefCell & ArrayVal (race-detector verified)
+	concSrc := []byte(`
+let mutable shared = 0
+let arr = [| 0; 0; 0; 0 |]
+let worker idx = async {
+    let mutable k = 0
+    while k < 20 do
+        shared <- idx + k
+        Array.set arr idx (Array.get arr idx + 1)
+        k <- k + 1
+    return Array.get arr idx
+}
+let results = Async.RunSynchronously (Async.Parallel [worker 0; worker 1; worker 2; worker 3])
+List.sum results
+`)
+	val, err := ExecuteSource(concSrc, nil)
+	if err != nil {
+		t.Fatalf("concurrent Async.Parallel failed: %v", err)
+	}
+	if iv, ok := val.(runtime.IntVal); !ok || iv.V != 80 {
+		t.Fatalf("expected IntVal(80), got %v", val)
 	}
 }
 

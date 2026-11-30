@@ -56,6 +56,7 @@ const (
 	TokenMatch     // match
 	TokenWith      // with
 	TokenWhen      // when
+	TokenAs        // as
 	TokenFunction  // function
 	TokenIf        // if
 	TokenThen      // then
@@ -215,6 +216,7 @@ var kindNames = [...]string{
 	TokenMatch:        "match",
 	TokenWith:         "with",
 	TokenWhen:         "when",
+	TokenAs:           "as",
 	TokenFunction:     "function",
 	TokenIf:           "if",
 	TokenThen:         "then",

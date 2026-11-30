@@ -612,6 +612,7 @@ var (
 	kwMatch      = []byte("match")
 	kwWith       = []byte("with")
 	kwWhen       = []byte("when")
+	kwAs         = []byte("as")
 	kwFunction   = []byte("function")
 	kwIf         = []byte("if")
 	kwThen       = []byte("then")
@@ -665,6 +666,8 @@ func classifyKeyword(w []byte) token.TokenKind {
 			return token.TokenDo
 		case bytes.Equal(w, kwOk):
 			return token.TokenOk
+		case bytes.Equal(w, kwAs):
+			return token.TokenAs
 		}
 	case 3:
 		switch {

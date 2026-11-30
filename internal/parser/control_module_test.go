@@ -82,3 +82,42 @@ type Row = { Id: int }
 		}
 	}
 }
+
+func TestParseStructModuleInheritValAndOptionalParam(t *testing.T) {
+	src := []byte(`
+module MathStruct = struct
+    let double x = x * 2
+    let triple x = x * 3
+end
+
+type Child(x: int) =
+    inherit Base(x)
+    val mutable count : int
+    member _.Get (?offset: int) = x + offset
+`)
+	p, root, err := ParseSource(src, nil)
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	prog := p.Arena.Get(root)
+	items := p.Arena.ExtraSlice(prog.Left, prog.Right)
+	if len(items) != 2 {
+		t.Fatalf("expected 2 top-level declarations, got %d", len(items))
+	}
+	modNode := p.Arena.Get(ast.NodeID(items[0]))
+	if modNode.Kind != ast.KindModule {
+		t.Fatalf("expected KindModule, got %v", modNode.Kind)
+	}
+	bodyBlock := p.Arena.Get(ast.NodeID(modNode.Left))
+	if bodyBlock.Kind != ast.KindBlock || bodyBlock.Right != 2 {
+		t.Fatalf("expected KindBlock with 2 statements inside struct...end, got kind=%v count=%d", bodyBlock.Kind, bodyBlock.Right)
+	}
+	clsNode := p.Arena.Get(ast.NodeID(items[1]))
+	if clsNode.Kind != ast.KindClass {
+		t.Fatalf("expected KindClass, got %v", clsNode.Kind)
+	}
+	memBlock := p.Arena.Get(ast.NodeID(clsNode.Right))
+	if memBlock.Right != 3 {
+		t.Fatalf("expected 3 class members (inherit, val, member), got %d", memBlock.Right)
+	}
+}

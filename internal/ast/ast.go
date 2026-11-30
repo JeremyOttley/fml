@@ -80,6 +80,8 @@ const (
 	KindPatList       // [p1; p2]
 	KindPatRecord     // { Field = p }
 	KindPatDU         // Tag p
+	KindPatAs         // pat as alias (Left = inner pat, Data = alias StringID)
+	KindPatAnd        // pat1 & pat2 (Left = pat1, Right = pat2)
 	KindPatTypeTest   // :? ExnType as e
 	KindActivePattern // let (|Even|Odd|) n = ...
 

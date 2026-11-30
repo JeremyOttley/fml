@@ -35,13 +35,16 @@ func (c *Checker) CheckExhaustive(matchNodeID ast.NodeID, scrutTy TypeID) error 
 		arm := c.AST.Get(ast.NodeID(armID))
 		isGuarded := arm.Data != 0
 		pat := c.AST.Get(ast.NodeID(arm.Left))
+		for pat.Kind == ast.KindPatAs {
+			pat = c.AST.Get(ast.NodeID(pat.Left))
+		}
 
 		switch pat.Kind {
 		case ast.KindPatWildcard, ast.KindPatVar:
 			if !isGuarded {
 				hasCatchAll = true
 			}
-		case ast.KindPatTuple, ast.KindPatRecord:
+		case ast.KindPatTuple, ast.KindPatRecord, ast.KindPatAnd:
 			if !isGuarded && pSubIsTotal(c.AST, ast.NodeID(arm.Left)) {
 				hasCatchAll = true
 			}
@@ -141,6 +144,10 @@ func pSubIsTotal(arena *ast.Arena, subPatID ast.NodeID) bool {
 	switch n.Kind {
 	case ast.KindPatWildcard, ast.KindPatVar:
 		return true
+	case ast.KindPatAs:
+		return pSubIsTotal(arena, ast.NodeID(n.Left))
+	case ast.KindPatAnd:
+		return pSubIsTotal(arena, ast.NodeID(n.Left)) && pSubIsTotal(arena, ast.NodeID(n.Right))
 	case ast.KindPatTuple:
 		for _, ch := range arena.ExtraSlice(n.Left, n.Right) {
 			if !pSubIsTotal(arena, ast.NodeID(ch)) {
@@ -180,6 +187,10 @@ func (c *Checker) isLetPatternTotal(patID ast.NodeID, targetTy TypeID) bool {
 	switch n.Kind {
 	case ast.KindPatWildcard, ast.KindPatVar:
 		return true
+	case ast.KindPatAs:
+		return c.isLetPatternTotal(ast.NodeID(n.Left), targetTy)
+	case ast.KindPatAnd:
+		return c.isLetPatternTotal(ast.NodeID(n.Left), targetTy) && c.isLetPatternTotal(ast.NodeID(n.Right), targetTy)
 	case ast.KindPatConst:
 		return n.Left == 0
 	case ast.KindPatTuple:

@@ -589,7 +589,7 @@ func registerArrayModule(vm *runtime.VM) {
 			if !ok {
 				return nil, fmt.Errorf("Array.length: expected Array, got %v", args[0])
 			}
-			return runtime.IntVal{V: int64(len(av.Elems))}, nil
+			return runtime.IntVal{V: int64(av.Len())}, nil
 		},
 	}
 	arrGet := &runtime.BuiltinVal{
@@ -601,10 +601,11 @@ func registerArrayModule(vm *runtime.VM) {
 				return nil, fmt.Errorf("Array.get: expected Array, got %v", args[0])
 			}
 			idx := int(runtime.Deref(args[1]).(runtime.IntVal).V)
-			if idx < 0 || idx >= len(av.Elems) {
-				return nil, fmt.Errorf("Array.get: index %d out of bounds [0, %d)", idx, len(av.Elems))
+			elem, valid := av.Get(idx)
+			if !valid {
+				return nil, fmt.Errorf("Array.get: index %d out of bounds [0, %d)", idx, av.Len())
 			}
-			return runtime.Deref(av.Elems[idx]), nil
+			return runtime.Deref(elem), nil
 		},
 	}
 	arrSet := &runtime.BuiltinVal{
@@ -616,10 +617,9 @@ func registerArrayModule(vm *runtime.VM) {
 				return nil, fmt.Errorf("Array.set: expected Array, got %v", args[0])
 			}
 			idx := int(runtime.Deref(args[1]).(runtime.IntVal).V)
-			if idx < 0 || idx >= len(av.Elems) {
-				return nil, fmt.Errorf("Array.set: index %d out of bounds [0, %d)", idx, len(av.Elems))
+			if !av.Set(idx, runtime.Deref(args[2])) {
+				return nil, fmt.Errorf("Array.set: index %d out of bounds [0, %d)", idx, av.Len())
 			}
-			av.Elems[idx] = runtime.Deref(args[2])
 			return runtime.Unit, nil
 		},
 	}
@@ -632,8 +632,9 @@ func registerArrayModule(vm *runtime.VM) {
 			if !ok {
 				return nil, fmt.Errorf("Array.map: expected Array, got %v", args[1])
 			}
-			out := make([]runtime.Value, len(av.Elems))
-			for i, elem := range av.Elems {
+			elems := av.Snapshot()
+			out := make([]runtime.Value, len(elems))
+			for i, elem := range elems {
 				v, err := vm.Apply(fn, runtime.Deref(elem))
 				if err != nil {
 					return nil, err
@@ -653,7 +654,7 @@ func registerArrayModule(vm *runtime.VM) {
 				return nil, fmt.Errorf("Array.filter: expected Array, got %v", args[1])
 			}
 			var kept []runtime.Value
-			for _, elem := range av.Elems {
+			for _, elem := range av.Snapshot() {
 				v := runtime.Deref(elem)
 				res, err := vm.Apply(pred, v)
 				if err != nil {
@@ -676,7 +677,7 @@ func registerArrayModule(vm *runtime.VM) {
 			if !ok {
 				return nil, fmt.Errorf("Array.fold: expected Array, got %v", args[2])
 			}
-			for _, elem := range av.Elems {
+			for _, elem := range av.Snapshot() {
 				partial, err := vm.Apply(folder, state)
 				if err != nil {
 					return nil, err
@@ -708,7 +709,7 @@ func registerArrayModule(vm *runtime.VM) {
 			if !ok {
 				return nil, fmt.Errorf("Array.toList: expected Array, got %v", args[0])
 			}
-			return runtime.SliceToList(av.Elems), nil
+			return runtime.SliceToList(av.Snapshot()), nil
 		},
 	}
 	arrInit := &runtime.BuiltinVal{
@@ -740,7 +741,7 @@ func registerArrayModule(vm *runtime.VM) {
 			if !ok {
 				return nil, fmt.Errorf("Array.find: expected Array, got %v", args[1])
 			}
-			for _, elem := range av.Elems {
+			for _, elem := range av.Snapshot() {
 				v := runtime.Deref(elem)
 				res, err := vm.Apply(pred, v)
 				if err != nil {
@@ -762,7 +763,7 @@ func registerArrayModule(vm *runtime.VM) {
 			if !ok {
 				return nil, fmt.Errorf("Array.tryFind: expected Array, got %v", args[1])
 			}
-			for _, elem := range av.Elems {
+			for _, elem := range av.Snapshot() {
 				v := runtime.Deref(elem)
 				res, err := vm.Apply(pred, v)
 				if err != nil {
@@ -786,7 +787,7 @@ func registerArrayModule(vm *runtime.VM) {
 			if !ok {
 				return nil, fmt.Errorf("Array.exists: expected Array, got %v", args[1])
 			}
-			for _, elem := range av.Elems {
+			for _, elem := range av.Snapshot() {
 				res, err := vm.Apply(pred, runtime.Deref(elem))
 				if err != nil {
 					return nil, err
@@ -807,7 +808,7 @@ func registerArrayModule(vm *runtime.VM) {
 			if !ok {
 				return nil, fmt.Errorf("Array.forall: expected Array, got %v", args[1])
 			}
-			for _, elem := range av.Elems {
+			for _, elem := range av.Snapshot() {
 				res, err := vm.Apply(pred, runtime.Deref(elem))
 				if err != nil {
 					return nil, err
@@ -827,8 +828,9 @@ func registerArrayModule(vm *runtime.VM) {
 			if !ok {
 				return nil, fmt.Errorf("Array.sort: expected Array, got %v", args[0])
 			}
-			sorted := make([]runtime.Value, len(av.Elems))
-			for i, elem := range av.Elems {
+			elems := av.Snapshot()
+			sorted := make([]runtime.Value, len(elems))
+			for i, elem := range elems {
 				sorted[i] = runtime.Deref(elem)
 			}
 			sort.SliceStable(sorted, func(i, j int) bool {
@@ -846,24 +848,25 @@ func registerArrayModule(vm *runtime.VM) {
 			if !ok {
 				return nil, fmt.Errorf("Array.sortBy: expected Array, got %v", args[1])
 			}
-			keys := make([]runtime.Value, len(av.Elems))
-			for i, elem := range av.Elems {
+			elems := av.Snapshot()
+			keys := make([]runtime.Value, len(elems))
+			for i, elem := range elems {
 				k, err := vm.Apply(proj, runtime.Deref(elem))
 				if err != nil {
 					return nil, err
 				}
 				keys[i] = runtime.Deref(k)
 			}
-			indices := make([]int, len(av.Elems))
+			indices := make([]int, len(elems))
 			for i := range indices {
 				indices[i] = i
 			}
 			sort.SliceStable(indices, func(i, j int) bool {
 				return runtime.CompareValues(keys[indices[i]], keys[indices[j]]) < 0
 			})
-			sorted := make([]runtime.Value, len(av.Elems))
+			sorted := make([]runtime.Value, len(elems))
 			for i, idx := range indices {
-				sorted[i] = runtime.Deref(av.Elems[idx])
+				sorted[i] = runtime.Deref(elems[idx])
 			}
 			return &runtime.ArrayVal{Elems: sorted}, nil
 		},
@@ -876,10 +879,11 @@ func registerArrayModule(vm *runtime.VM) {
 			if !ok {
 				return nil, fmt.Errorf("Array.rev: expected Array, got %v", args[0])
 			}
-			n := len(av.Elems)
+			elems := av.Snapshot()
+			n := len(elems)
 			out := make([]runtime.Value, n)
 			for i := 0; i < n; i++ {
-				out[i] = runtime.Deref(av.Elems[n-1-i])
+				out[i] = runtime.Deref(elems[n-1-i])
 			}
 			return &runtime.ArrayVal{Elems: out}, nil
 		},
@@ -893,11 +897,13 @@ func registerArrayModule(vm *runtime.VM) {
 			if !ok1 || !ok2 {
 				return nil, fmt.Errorf("Array.append: expected two Arrays")
 			}
-			out := make([]runtime.Value, 0, len(av1.Elems)+len(av2.Elems))
-			for _, elem := range av1.Elems {
+			e1 := av1.Snapshot()
+			e2 := av2.Snapshot()
+			out := make([]runtime.Value, 0, len(e1)+len(e2))
+			for _, elem := range e1 {
 				out = append(out, runtime.Deref(elem))
 			}
-			for _, elem := range av2.Elems {
+			for _, elem := range e2 {
 				out = append(out, runtime.Deref(elem))
 			}
 			return &runtime.ArrayVal{Elems: out}, nil
@@ -911,14 +917,15 @@ func registerArrayModule(vm *runtime.VM) {
 			if !ok {
 				return nil, fmt.Errorf("Array.sub: expected Array, got %v", args[0])
 			}
+			elems := av.Snapshot()
 			start := int(runtime.Deref(args[1]).(runtime.IntVal).V)
 			count := int(runtime.Deref(args[2]).(runtime.IntVal).V)
-			if start < 0 || count < 0 || start+count > len(av.Elems) {
-				return nil, fmt.Errorf("Array.sub: range [%d, %d) out of bounds [0, %d)", start, start+count, len(av.Elems))
+			if start < 0 || count < 0 || start+count > len(elems) {
+				return nil, fmt.Errorf("Array.sub: range [%d, %d) out of bounds [0, %d)", start, start+count, len(elems))
 			}
 			out := make([]runtime.Value, count)
 			for i := 0; i < count; i++ {
-				out[i] = runtime.Deref(av.Elems[start+i])
+				out[i] = runtime.Deref(elems[start+i])
 			}
 			return &runtime.ArrayVal{Elems: out}, nil
 		},

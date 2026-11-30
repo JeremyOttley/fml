@@ -247,6 +247,7 @@ func EmitGoSource(prog *ir.Program) ([]byte, error) {
 	buf.WriteString("func evalAOT(vm *runtime.VM, id ir.InstrID, env map[token.StringID]runtime.Value) (runtime.Value, error) {\n")
 	buf.WriteString("tcoLoop:\n")
 	buf.WriteString("\tfor {\n")
+	buf.WriteString("\t\tif err := vm.CheckLimits(); err != nil {\n\t\t\treturn nil, err\n\t\t}\n")
 	buf.WriteString("\t\tswitch id {\n")
 	for i, ins := range prog.Instrs {
 		emitCompiledCase(&buf, prog, ir.InstrID(i), ins, selfTailCalls, scalars)
@@ -3738,18 +3739,17 @@ func emitCompiledCase(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 			buf.WriteString("\t\t\tarr, okA := runtime.Deref(arrVal).(*runtime.ArrayVal)\n")
 			buf.WriteString("\t\t\tiv, okI := runtime.Deref(idxVal).(runtime.IntVal)\n")
 			buf.WriteString("\t\t\tif !okA || !okI {\n\t\t\t\treturn nil, fmt.Errorf(\"array store requires array and int index\")\n\t\t\t}\n")
-			buf.WriteString("\t\t\tif iv.V < 0 || int(iv.V) >= len(arr.Elems) {\n\t\t\t\treturn nil, fmt.Errorf(\"array index %d out of bounds\", iv.V)\n\t\t\t}\n")
-			buf.WriteString("\t\t\tarr.Elems[iv.V] = val\n")
+			buf.WriteString("\t\t\tif !arr.Set(int(iv.V), val) {\n\t\t\t\treturn nil, fmt.Errorf(\"array index %d out of bounds\", iv.V)\n\t\t\t}\n")
 			buf.WriteString("\t\t\treturn runtime.Unit, nil\n")
 		} else {
 			sym := token.StringID(ins.Data)
 			fmt.Fprintf(buf, "\t\t\tif existing, ok := env[token.StringID(%d)]; ok {\n", sym)
 			buf.WriteString("\t\t\t\tif cell, isCell := existing.(*runtime.RefCell); isCell {\n")
-			buf.WriteString("\t\t\t\t\tcell.Val = val\n\t\t\t\t\treturn runtime.Unit, nil\n")
+			buf.WriteString("\t\t\t\t\tcell.Set(val)\n\t\t\t\t\treturn runtime.Unit, nil\n")
 			buf.WriteString("\t\t\t\t}\n\t\t\t}\n")
 			fmt.Fprintf(buf, "\t\t\tif existing, ok := vm.Globals[token.StringID(%d)]; ok {\n", sym)
 			buf.WriteString("\t\t\t\tif cell, isCell := existing.(*runtime.RefCell); isCell {\n")
-			buf.WriteString("\t\t\t\t\tcell.Val = val\n\t\t\t\t\treturn runtime.Unit, nil\n")
+			buf.WriteString("\t\t\t\t\tcell.Set(val)\n\t\t\t\t\treturn runtime.Unit, nil\n")
 			buf.WriteString("\t\t\t\t}\n\t\t\t}\n")
 			fmt.Fprintf(buf, "\t\t\tenv[token.StringID(%d)] = &runtime.RefCell{Val: val}\n", sym)
 			buf.WriteString("\t\t\treturn runtime.Unit, nil\n")
@@ -3820,6 +3820,7 @@ func emitCompiledPrim(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 	case ir.PrimTryWith:
 		fmt.Fprintf(buf, "\t\t\tres, err := evalAOT(vm, %d, env)\n", ins.Arg0)
 		buf.WriteString("\t\t\tif err != nil {\n")
+		buf.WriteString("\t\t\t\tif runtime.IsFatalRuntimeError(err) {\n\t\t\t\t\treturn nil, err\n\t\t\t\t}\n")
 		if exnSym := token.StringID(ins.Data); exnSym != token.NoString {
 			buf.WriteString("\t\t\t\thEnv := make(map[token.StringID]runtime.Value, len(env)+1)\n")
 			buf.WriteString("\t\t\t\tfor k, v := range env {\n\t\t\t\t\thEnv[k] = v\n\t\t\t\t}\n")

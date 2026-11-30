@@ -323,16 +323,16 @@ func (p *Parser) parseRecAndBinding() ast.NodeID {
 func (p *Parser) looksLikeLetDestructuring() bool {
 	tk := p.peek()
 	switch tk.Kind {
-	case token.TokenLParen, token.TokenLBrace, token.TokenLBrack,
+	case token.TokenLParen, token.TokenLBrace, token.TokenLBrack, token.TokenMinus,
 		token.TokenSome, token.TokenNone, token.TokenOk, token.TokenError:
 		return true
 	case token.TokenIdent:
-		if p.peekAt(1).Kind == token.TokenCons {
+		next := p.peekAt(1).Kind
+		if next == token.TokenCons || next == token.TokenAs || next == token.TokenAmp {
 			return true
 		}
 		raw := tk.Slice(p.src)
 		if len(raw) > 0 && raw[0] >= 'A' && raw[0] <= 'Z' {
-			next := p.peekAt(1).Kind
 			if next != token.TokenAssign && next != token.TokenColon {
 				return true
 			}
@@ -345,7 +345,8 @@ func (p *Parser) looksLikeLetDestructuring() bool {
 
 func isDestructuredParamKind(k ast.NodeKind) bool {
 	switch k {
-	case ast.KindPatTuple, ast.KindPatRecord, ast.KindPatList, ast.KindPatCons, ast.KindPatDU, ast.KindPatConst, ast.KindPatWildcard:
+	case ast.KindPatTuple, ast.KindPatRecord, ast.KindPatList, ast.KindPatCons, ast.KindPatDU,
+		ast.KindPatAs, ast.KindPatAnd, ast.KindPatConst, ast.KindPatWildcard:
 		return true
 	default:
 		return false
@@ -387,6 +388,16 @@ func (p *Parser) wrapLambdaParams(tokIdx uint32, params []ast.NodeID, body ast.N
 func (p *Parser) parseParamPattern() ast.NodeID {
 	tk := p.peek()
 	switch tk.Kind {
+	case token.TokenQMark:
+		p.advance()
+		idTok := p.expect(token.TokenIdent)
+		sid := p.internTok(idTok)
+		return p.Arena.Add(ast.Node{
+			Kind:     ast.KindIdent,
+			Op:       uint16(token.TokenQMark),
+			TokenIdx: uint32(p.pos - 1),
+			Data:     uint64(sid),
+		})
 	case token.TokenIdent:
 		p.advance()
 		sid := p.internTok(tk)
@@ -418,6 +429,31 @@ func (p *Parser) parseParamPattern() ast.NodeID {
 			p.advance()
 			p.advance()
 			return p.Arena.Add(ast.Node{Kind: ast.KindUnit})
+		}
+		if p.peekAt(1).Kind == token.TokenQMark && p.peekAt(2).Kind == token.TokenIdent {
+			p.advance()
+			p.advance()
+			idTok := p.advance()
+			sid := p.internTok(idTok)
+			identNode := p.Arena.Add(ast.Node{
+				Kind:     ast.KindIdent,
+				Op:       uint16(token.TokenQMark),
+				TokenIdx: uint32(p.pos - 1),
+				Data:     uint64(sid),
+			})
+			if p.match(token.TokenColon) {
+				tyNode := p.parseTypeExpr()
+				p.expect(token.TokenRParen)
+				return p.Arena.Add(ast.Node{
+					Kind:  ast.KindTypeAnnot,
+					Op:    uint16(token.TokenQMark),
+					Left:  uint32(identNode),
+					Right: uint32(tyNode),
+					Data:  uint64(sid),
+				})
+			}
+			p.expect(token.TokenRParen)
+			return identNode
 		}
 		if p.peekAt(1).Kind == token.TokenIdent && (p.peekAt(2).Kind == token.TokenColon || p.peekAt(2).Kind == token.TokenRParen) {
 			p.advance()

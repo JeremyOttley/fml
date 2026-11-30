@@ -1,15 +1,31 @@
 package runtime
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"os"
 	"strings"
+	"time"
 
 	"fml/internal/ir"
 	"fml/internal/token"
 )
+
+// Sentinel errors returned when execution exceeds configured runtime safety bounds.
+var (
+	ErrStepLimitExceeded  = errors.New("vm instruction step limit exceeded")
+	ErrExecutionCancelled = errors.New("vm execution cancelled")
+)
+
+// IsFatalRuntimeError reports whether err is a non-catchable VM execution
+// guard error (step limit exceeded or context cancellation/timeout) that must
+// propagate past user `try...with` handlers.
+func IsFatalRuntimeError(err error) bool {
+	return errors.Is(err, ErrStepLimitExceeded) || errors.Is(err, ErrExecutionCancelled)
+}
 
 // VM executes a lowered 10-opcode ir.Program with tail-call optimization.
 //
@@ -22,6 +38,45 @@ type VM struct {
 	CustomEval func(vm *VM, id ir.InstrID, env map[token.StringID]Value) (Value, error)
 	Steps      int64
 	Allocs     int64
+	MaxSteps   int64           // 0 means unlimited
+	Ctx        context.Context // nil means no timeout/cancellation
+}
+
+// SetStepLimit configures the maximum number of VM instruction steps permitted
+// before Eval aborts with ErrStepLimitExceeded (0 disables the limit).
+func (vm *VM) SetStepLimit(limit int64) {
+	vm.MaxSteps = limit
+}
+
+// SetContext attaches a cancellation/deadline context to the VM.
+func (vm *VM) SetContext(ctx context.Context) {
+	vm.Ctx = ctx
+}
+
+// SetTimeout configures a wall-clock execution timeout on the VM and returns
+// the associated context cancel function.
+func (vm *VM) SetTimeout(d time.Duration) context.CancelFunc {
+	base := vm.Ctx
+	if base == nil {
+		base = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(base, d)
+	vm.Ctx = ctx
+	return cancel
+}
+
+// CheckLimits increments the step counter and enforces MaxSteps and Ctx bounds.
+func (vm *VM) CheckLimits() error {
+	vm.Steps++
+	if vm.MaxSteps > 0 && vm.Steps > vm.MaxSteps {
+		return fmt.Errorf("%w (limit: %d)", ErrStepLimitExceeded, vm.MaxSteps)
+	}
+	if vm.Ctx != nil && (vm.Steps&1023 == 0 || vm.Steps == 1) {
+		if err := vm.Ctx.Err(); err != nil {
+			return fmt.Errorf("%w: %v", ErrExecutionCancelled, err)
+		}
+	}
+	return nil
 }
 
 // NewVM initializes a VM for prog with core built-in functions registered.
@@ -162,7 +217,9 @@ tcoLoop:
 		if id == ir.NoInstr || int(id) >= len(vm.Prog.Instrs) {
 			return Unit, nil
 		}
-		vm.Steps++
+		if err := vm.CheckLimits(); err != nil {
+			return nil, err
+		}
 		ins := vm.Prog.Instrs[id]
 		if ins.Kind == ir.IRAlloc || ins.Kind == ir.IRFn {
 			vm.Allocs++
@@ -405,6 +462,9 @@ func (vm *VM) evalPrim(ins ir.IRInstr, env map[token.StringID]Value) (Value, err
 	case ir.PrimTryWith:
 		res, err := vm.Eval(ir.InstrID(ins.Arg0), env)
 		if err != nil {
+			if IsFatalRuntimeError(err) {
+				return nil, err
+			}
 			handlerEnv := env
 			if exnSym := token.StringID(ins.Data); exnSym != token.NoString {
 				handlerEnv = make(map[token.StringID]Value, len(env)+1)
@@ -820,22 +880,21 @@ func (vm *VM) evalStore(ins ir.IRInstr, env map[token.StringID]Value) (Value, er
 		if !okA || !okI {
 			return nil, fmt.Errorf("array store requires array and int index")
 		}
-		if iv.V < 0 || int(iv.V) >= len(arr.Elems) {
-			return nil, fmt.Errorf("array index %d out of bounds (len %d)", iv.V, len(arr.Elems))
+		if !arr.Set(int(iv.V), val) {
+			return nil, fmt.Errorf("array index %d out of bounds (len %d)", iv.V, arr.Len())
 		}
-		arr.Elems[iv.V] = val
 		return Unit, nil
 	}
 	sym := token.StringID(ins.Data)
 	if existing, ok := env[sym]; ok {
 		if cell, isCell := existing.(*RefCell); isCell {
-			cell.Val = val
+			cell.Set(val)
 			return Unit, nil
 		}
 	}
 	if existing, ok := vm.Globals[sym]; ok {
 		if cell, isCell := existing.(*RefCell); isCell {
-			cell.Val = val
+			cell.Set(val)
 			return Unit, nil
 		}
 	}
@@ -877,7 +936,7 @@ func disposeValue(v Value) {
 		return
 	}
 	if cell, ok := v.(*RefCell); ok {
-		disposeValue(cell.Val)
+		disposeValue(cell.Get())
 	}
 }
 
@@ -909,7 +968,7 @@ func listToSlice(v Value) []Value {
 		}
 		return out
 	case *ArrayVal:
-		return c.Elems
+		return c.Snapshot()
 	default:
 		return nil
 	}

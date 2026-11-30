@@ -43,6 +43,8 @@ func newMailboxActor(parentVM *runtime.VM, bodyFn runtime.Value) *MailboxActor {
 		Globals:    make(map[token.StringID]runtime.Value, len(parentVM.Globals)),
 		Stdout:     parentVM.Stdout,
 		CustomEval: parentVM.CustomEval,
+		MaxSteps:   parentVM.MaxSteps,
+		Ctx:        parentVM.Ctx,
 	}
 	for k, v := range parentVM.Globals {
 		actorVM.Globals[k] = v

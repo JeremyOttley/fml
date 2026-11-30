@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,8 +28,20 @@ import (
 	"fml/internal/types"
 )
 
+// ExecOptions configures optional VM runtime safety limits.
+type ExecOptions struct {
+	MaxSteps int64
+	Timeout  time.Duration
+}
+
 // ExecuteSource compiles, type-checks, lowers, and evaluates an FML source buffer.
 func ExecuteSource(src []byte, stdout io.Writer) (runtime.Value, error) {
+	return ExecuteSourceWithOptions(src, stdout, ExecOptions{})
+}
+
+// ExecuteSourceWithOptions compiles and evaluates an FML source buffer with
+// optional step-limit and timeout guards.
+func ExecuteSourceWithOptions(src []byte, stdout io.Writer, opts ExecOptions) (runtime.Value, error) {
 	p, root, err := parser.ParseSource(src, nil)
 	if err != nil {
 		return nil, err
@@ -44,6 +57,13 @@ func ExecuteSource(src []byte, stdout io.Writer) (runtime.Value, error) {
 	if stdout != nil {
 		vm.Stdout = stdout
 	}
+	if opts.MaxSteps > 0 {
+		vm.SetStepLimit(opts.MaxSteps)
+	}
+	if opts.Timeout > 0 {
+		cancel := vm.SetTimeout(opts.Timeout)
+		defer cancel()
+	}
 	stdlib.RegisterAll(vm)
 	return vm.Run()
 }
@@ -51,6 +71,12 @@ func ExecuteSource(src []byte, stdout io.Writer) (runtime.Value, error) {
 // ExecuteFile compiles, type-checks (with multi-file open and relative schema resolution),
 // lowers, and evaluates a `.fml` file from disk.
 func ExecuteFile(path string, stdout io.Writer) (runtime.Value, error) {
+	return ExecuteFileWithOptions(path, stdout, ExecOptions{})
+}
+
+// ExecuteFileWithOptions compiles and evaluates a `.fml` file with optional
+// VM step-limit and timeout guards.
+func ExecuteFileWithOptions(path string, stdout io.Writer, opts ExecOptions) (runtime.Value, error) {
 	prog, err := codegen.CompileFile(path)
 	if err != nil {
 		return nil, err
@@ -58,6 +84,13 @@ func ExecuteFile(path string, stdout io.Writer) (runtime.Value, error) {
 	vm := runtime.NewVM(prog)
 	if stdout != nil {
 		vm.Stdout = stdout
+	}
+	if opts.MaxSteps > 0 {
+		vm.SetStepLimit(opts.MaxSteps)
+	}
+	if opts.Timeout > 0 {
+		cancel := vm.SetTimeout(opts.Timeout)
+		defer cancel()
 	}
 	stdlib.RegisterAll(vm)
 	return vm.Run()
@@ -171,18 +204,69 @@ func main() {
 
 	case "run":
 		if len(os.Args) < 3 {
-			fmt.Fprintln(os.Stderr, "usage: fml run <file.fml>")
+			fmt.Fprintln(os.Stderr, "usage: fml run [--max-steps N] [--timeout 5s] <file.fml>")
 			os.Exit(1)
 		}
-		runCLIFile(os.Args[2])
+		path, opts, err := parseRunArgs(os.Args[2:])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "fml run error: %v\n", err)
+			os.Exit(1)
+		}
+		runCLIFile(path, opts)
 
 	default:
-		runCLIFile(os.Args[1])
+		runCLIFile(os.Args[1], ExecOptions{})
 	}
 }
 
-func runCLIFile(path string) {
-	val, err := ExecuteFile(path, os.Stdout)
+func parseRunArgs(args []string) (string, ExecOptions, error) {
+	var opts ExecOptions
+	var filePath string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--max-steps" && i+1 < len(args):
+			n, err := strconv.ParseInt(args[i+1], 10, 64)
+			if err != nil || n < 0 {
+				return "", opts, fmt.Errorf("invalid --max-steps value %q", args[i+1])
+			}
+			opts.MaxSteps = n
+			i++
+		case strings.HasPrefix(arg, "--max-steps="):
+			raw := strings.TrimPrefix(arg, "--max-steps=")
+			n, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || n < 0 {
+				return "", opts, fmt.Errorf("invalid --max-steps value %q", raw)
+			}
+			opts.MaxSteps = n
+		case arg == "--timeout" && i+1 < len(args):
+			d, err := time.ParseDuration(args[i+1])
+			if err != nil || d < 0 {
+				return "", opts, fmt.Errorf("invalid --timeout value %q", args[i+1])
+			}
+			opts.Timeout = d
+			i++
+		case strings.HasPrefix(arg, "--timeout="):
+			raw := strings.TrimPrefix(arg, "--timeout=")
+			d, err := time.ParseDuration(raw)
+			if err != nil || d < 0 {
+				return "", opts, fmt.Errorf("invalid --timeout value %q", raw)
+			}
+			opts.Timeout = d
+		default:
+			if filePath == "" {
+				filePath = arg
+			}
+		}
+	}
+	if filePath == "" {
+		return "", opts, fmt.Errorf("missing source file path")
+	}
+	return filePath, opts, nil
+}
+
+func runCLIFile(path string, opts ExecOptions) {
+	val, err := ExecuteFileWithOptions(path, os.Stdout, opts)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "fml error: %v\n", err)
 		os.Exit(1)

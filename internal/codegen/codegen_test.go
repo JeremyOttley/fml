@@ -803,5 +803,48 @@ printfn ($"{formatReceipt 42 "Alice" 19.5 true} | {jsonMsg}")
 	}
 }
 
+func TestAOTNegativeAsAndPatternsAndStructModule(t *testing.T) {
+	tmpDir := t.TempDir()
+	srcPath := filepath.Join(tmpDir, "patterns_struct_aot.fml")
+	binPath := filepath.Join(tmpDir, "patterns_struct_aot_bin")
+
+	src := `
+module PatLib = struct
+    let negSign x =
+        match x with
+        | -1 -> "neg1"
+        | -99 -> "neg99"
+        | _ -> "other"
+
+    let bothPair p =
+        match p with
+        | (a, _) & (_, b) -> a * 10 + b
+
+    let aliasHead xs =
+        match xs with
+        | (h :: _) as whole -> h + List.length whole
+        | [] -> 0
+end
+
+let tag = PatLib.negSign (-1) ^ ":" ^ PatLib.negSign (-99)
+let total = PatLib.bothPair (4, 2) + PatLib.aliasHead [10; 20; 30]
+printfn ($"{tag}={total}")
+`
+	if err := os.WriteFile(srcPath, []byte(src), 0o644); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+	if err := BuildBinary(srcPath, binPath); err != nil {
+		t.Fatalf("BuildBinary failed: %v", err)
+	}
+	out, err := exec.Command(binPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("running compiled binary failed: %v\noutput: %s", err, string(out))
+	}
+	// bothPair (4, 2) = 42, aliasHead [10;20;30] = 10 + 3 = 13 -> 55
+	if got := strings.TrimSpace(string(out)); got != "neg1:neg99=55" {
+		t.Fatalf("expected 'neg1:neg99=55', got %q", got)
+	}
+}
+
 
 

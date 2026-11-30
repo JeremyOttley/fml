@@ -40,6 +40,8 @@ func cloneVMForAsync(parentVM *runtime.VM) *runtime.VM {
 		Globals:    make(map[token.StringID]runtime.Value, len(parentVM.Globals)),
 		Stdout:     parentVM.Stdout,
 		CustomEval: parentVM.CustomEval,
+		MaxSteps:   parentVM.MaxSteps,
+		Ctx:        parentVM.Ctx,
 	}
 	for k, v := range parentVM.Globals {
 		child.Globals[k] = v
@@ -156,9 +158,19 @@ func RegisterAsync(vm *runtime.VM) {
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			ms := runtime.Deref(args[0]).(runtime.IntVal).V
-			return wrapAsync(func(_ *runtime.VM) (runtime.Value, error) {
+			return wrapAsync(func(execVM *runtime.VM) (runtime.Value, error) {
 				if ms > 0 {
-					time.Sleep(time.Duration(ms) * time.Millisecond)
+					if execVM.Ctx != nil {
+						timer := time.NewTimer(time.Duration(ms) * time.Millisecond)
+						defer timer.Stop()
+						select {
+						case <-timer.C:
+						case <-execVM.Ctx.Done():
+							return nil, runtime.ErrExecutionCancelled
+						}
+					} else {
+						time.Sleep(time.Duration(ms) * time.Millisecond)
+					}
 				}
 				return runtime.Unit, nil
 			}), nil

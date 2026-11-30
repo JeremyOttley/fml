@@ -125,4 +125,51 @@ let bad =
 	if _, err := c6.Infer(r6); err == nil {
 		t.Fatalf("expected type error when matching string against int active pattern")
 	}
+
+	// 7. `as` pattern over exhaustive Option arms must pass exhaustiveness
+	asOpt := []byte(`
+let inspect o =
+    match o with
+    | Some v as whole -> v
+    | None as empty -> 0
+`)
+	p7, r7, err := parser.ParseSource(asOpt, nil)
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	c7 := NewChecker(p7.Arena, nil)
+	if _, err := c7.Infer(r7); err != nil {
+		t.Fatalf("expected exhaustive Option match with `as` patterns to pass, got: %v", err)
+	}
+
+	// 8. `&` AND pattern over total tuple patterns must pass exhaustiveness
+	andTuple := []byte(`
+let sumBoth p =
+    match p with
+    | (x, _) & (_, y) -> x + y
+`)
+	p8, r8, err := parser.ParseSource(andTuple, nil)
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	c8 := NewChecker(p8.Arena, nil)
+	if _, err := c8.Infer(r8); err != nil {
+		t.Fatalf("expected exhaustive `&` tuple pattern to pass, got: %v", err)
+	}
+
+	// 9. Negative number pattern without wildcard must still fail exhaustiveness
+	negNonEx := []byte(`
+let badNeg n =
+    match n with
+    | -1 -> 1
+    | 0 -> 0
+`)
+	p9, r9, err := parser.ParseSource(negNonEx, nil)
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	c9 := NewChecker(p9.Arena, nil)
+	if _, err := c9.Infer(r9); err == nil {
+		t.Fatalf("expected non-exhaustive error for negative int match without wildcard")
+	}
 }

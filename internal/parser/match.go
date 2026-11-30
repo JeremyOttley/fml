@@ -102,12 +102,44 @@ func (p *Parser) parseMatchArms() ast.NodeID {
 	})
 }
 
-// parsePattern parses structural patterns: wildcards, variables, constants,
-// DU/Option constructors, tuples, lists, cons `h :: t`, records, and `: ?` type tests.
+// parsePattern parses structural patterns: wildcards, variables, constants
+// (including negative numbers), DU/Option constructors, tuples, lists,
+// cons `h :: t`, records, `&` conjunctions, `as` aliases, and `: ?` type tests.
 func (p *Parser) parsePattern() ast.NodeID {
+	pat := p.parseAndPattern()
+	for p.match(token.TokenAs) {
+		tokIdx := uint32(p.pos - 1)
+		aliasTok := p.expect(token.TokenIdent)
+		aliasID := p.internTok(aliasTok)
+		pat = p.Arena.Add(ast.Node{
+			Kind:     ast.KindPatAs,
+			TokenIdx: tokIdx,
+			Left:     uint32(pat),
+			Data:     uint64(aliasID),
+		})
+	}
+	return pat
+}
+
+func (p *Parser) parseAndPattern() ast.NodeID {
+	lhs := p.parseConsPattern()
+	for p.match(token.TokenAmp) {
+		tokIdx := uint32(p.pos - 1)
+		rhs := p.parseConsPattern()
+		lhs = p.Arena.Add(ast.Node{
+			Kind:     ast.KindPatAnd,
+			TokenIdx: tokIdx,
+			Left:     uint32(lhs),
+			Right:    uint32(rhs),
+		})
+	}
+	return lhs
+}
+
+func (p *Parser) parseConsPattern() ast.NodeID {
 	lhs := p.parseAtomicPattern()
 	if p.match(token.TokenCons) {
-		rhs := p.parsePattern()
+		rhs := p.parseConsPattern()
 		return p.Arena.Add(ast.Node{
 			Kind:  ast.KindPatCons,
 			Left:  uint32(lhs),
@@ -128,6 +160,34 @@ func (p *Parser) parseAtomicPattern() ast.NodeID {
 			Kind:     ast.KindPatWildcard,
 			TokenIdx: tokIdx,
 		})
+	case token.TokenMinus:
+		p.advance()
+		numTok := p.peek()
+		if numTok.Kind == token.TokenInt {
+			p.advance()
+			v := -p.parseIntTok(numTok)
+			c := p.Arena.Add(ast.Node{Kind: ast.KindInt, TokenIdx: tokIdx, Data: uint64(v)})
+			return p.Arena.Add(ast.Node{
+				Kind:     ast.KindPatConst,
+				TokenIdx: tokIdx,
+				Left:     uint32(c),
+				Data:     uint64(v),
+			})
+		}
+		if numTok.Kind == token.TokenFloat {
+			p.advance()
+			v := -p.parseFloatTok(numTok)
+			bits := math.Float64bits(v)
+			c := p.Arena.Add(ast.Node{Kind: ast.KindFloat, TokenIdx: tokIdx, Data: bits})
+			return p.Arena.Add(ast.Node{
+				Kind:     ast.KindPatConst,
+				TokenIdx: tokIdx,
+				Left:     uint32(c),
+				Data:     bits,
+			})
+		}
+		p.errorf(numTok, "expected numeric literal after '-' in pattern, got %s", numTok.Kind)
+		return p.Arena.Add(ast.Node{Kind: ast.KindPatWildcard, TokenIdx: tokIdx})
 	case token.TokenInt:
 		p.advance()
 		v := p.parseIntTok(tk)
@@ -316,7 +376,7 @@ func (p *Parser) parseAtomicPattern() ast.NodeID {
 
 func (p *Parser) canStartSubPattern(k token.TokenKind) bool {
 	switch k {
-	case token.TokenIdent, token.TokenUnderscore, token.TokenInt, token.TokenFloat,
+	case token.TokenIdent, token.TokenUnderscore, token.TokenMinus, token.TokenInt, token.TokenFloat,
 		token.TokenString, token.TokenTrue, token.TokenFalse, token.TokenUnit,
 		token.TokenLParen, token.TokenLBrack, token.TokenLBrace, token.TokenSome, token.TokenNone:
 		return true

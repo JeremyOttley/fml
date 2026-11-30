@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	"fml/internal/ir"
 	"fml/internal/token"
@@ -96,12 +97,57 @@ func (l *ListVal) String() string {
 var EmptyList = &ListVal{Empty: true}
 
 // ArrayVal represents a fixed-size mutable-in-place contiguous array `[| ... |]`.
-type ArrayVal struct{ Elems []Value }
+// An embedded sync.RWMutex guards concurrent element reads and writes when
+// shared across actors or parallel async tasks.
+type ArrayVal struct {
+	mu    sync.RWMutex
+	Elems []Value
+}
 
 func (*ArrayVal) isValue() {}
+
+// Len returns the number of elements in the array.
+func (a *ArrayVal) Len() int {
+	a.mu.RLock()
+	n := len(a.Elems)
+	a.mu.RUnlock()
+	return n
+}
+
+// Get reads the element at idx under a read lock.
+func (a *ArrayVal) Get(idx int) (Value, bool) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if idx < 0 || idx >= len(a.Elems) {
+		return nil, false
+	}
+	return a.Elems[idx], true
+}
+
+// Set writes val to idx under a write lock, returning false if out of bounds.
+func (a *ArrayVal) Set(idx int, val Value) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if idx < 0 || idx >= len(a.Elems) {
+		return false
+	}
+	a.Elems[idx] = val
+	return true
+}
+
+// Snapshot returns a race-free shallow copy of the array's elements.
+func (a *ArrayVal) Snapshot() []Value {
+	a.mu.RLock()
+	out := make([]Value, len(a.Elems))
+	copy(out, a.Elems)
+	a.mu.RUnlock()
+	return out
+}
+
 func (a *ArrayVal) String() string {
-	parts := make([]string, len(a.Elems))
-	for i, e := range a.Elems {
+	elems := a.Snapshot()
+	parts := make([]string, len(elems))
+	for i, e := range elems {
 		parts[i] = e.String()
 	}
 	return "[|" + strings.Join(parts, "; ") + "|]"
@@ -141,13 +187,30 @@ func (a ADTVal) String() string {
 }
 
 // RefCell boxes a mutable variable (`let mutable`) so closures and loops mutate
-// the shared storage location directly.
+// the shared storage location directly with thread-safe synchronization.
 type RefCell struct {
+	mu  sync.RWMutex
 	Val Value
 }
 
-func (*RefCell) isValue()       {}
-func (r *RefCell) String() string { return r.Val.String() }
+func (*RefCell) isValue() {}
+
+// Get returns the current value stored in the RefCell under a read lock.
+func (r *RefCell) Get() Value {
+	r.mu.RLock()
+	v := r.Val
+	r.mu.RUnlock()
+	return v
+}
+
+// Set updates the value stored in the RefCell under a write lock.
+func (r *RefCell) Set(v Value) {
+	r.mu.Lock()
+	r.Val = v
+	r.mu.Unlock()
+}
+
+func (r *RefCell) String() string { return r.Get().String() }
 
 // ClosureVal represents a first-class function closure with its flat captured environment.
 type ClosureVal struct {
@@ -333,7 +396,7 @@ func Deref(v Value) Value {
 	for {
 		switch cell := v.(type) {
 		case *RefCell:
-			v = cell.Val
+			v = cell.Get()
 		case *DisposableVal:
 			v = cell.Inner
 		default:

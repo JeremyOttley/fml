@@ -80,3 +80,28 @@ let interpSummary = $"Lang={interpName} Price=${interpPrice:0.00} Status={if int
 let interpJson = $"{{\"lang\": \"{interpName}\", \"code\": {7:0000}}}"
 Test.assertEq "string interpolation with format specifiers and expr" "Lang=FML Price=$12.50 Status=PAID" interpSummary
 Test.assertEq "string interpolation with escaped braces" "{\"lang\": \"FML\", \"code\": 0007}" interpJson
+
+// Technical Debt Suite: Negative number patterns, `as` aliases, `&` AND patterns, `struct...end` modules
+module TechDebtLib = struct
+    let classifyNeg n =
+        match n with
+        | -1 -> "minus-one"
+        | -42 -> "minus-forty-two"
+        | _ -> "other"
+
+    let listWithAlias xs =
+        match xs with
+        | (h :: _) as whole -> h + List.length whole
+        | [] -> 0
+
+    let sumAndPair p =
+        match p with
+        | (a, _) & (_, b) -> a + b
+end
+
+let (pa, pb) as origPair = (12, 30)
+let (oa, ob) = origPair
+Test.assertEq "negative int pattern matching" "minus-one|minus-forty-two" (TechDebtLib.classifyNeg (-1) ^ "|" ^ TechDebtLib.classifyNeg (-42))
+Test.assertEq "as pattern aliasing whole list" 13 (TechDebtLib.listWithAlias [10; 20; 30])
+Test.assertEq "and pattern conjunction" 42 (TechDebtLib.sumAndPair (19, 23))
+Test.assertEq "let destructuring with as alias" 84 (pa + pb + oa + ob)

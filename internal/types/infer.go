@@ -2006,6 +2006,17 @@ func (c *Checker) bindPattern(patID ast.NodeID, targetTy TypeID) error {
 	case ast.KindPatVar:
 		c.define(token.StringID(p.Data), TypeScheme{Body: targetTy}, false)
 		return nil
+	case ast.KindPatAs:
+		if err := c.bindPattern(ast.NodeID(p.Left), targetTy); err != nil {
+			return err
+		}
+		c.define(token.StringID(p.Data), TypeScheme{Body: targetTy}, false)
+		return nil
+	case ast.KindPatAnd:
+		if err := c.bindPattern(ast.NodeID(p.Left), targetTy); err != nil {
+			return err
+		}
+		return c.bindPattern(ast.NodeID(p.Right), targetTy)
 	case ast.KindPatConst:
 		if p.Left != 0 {
 			litTy, err := c.inferNode(ast.NodeID(p.Left))

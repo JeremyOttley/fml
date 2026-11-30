@@ -435,8 +435,9 @@ func fmlValueToGoJSON(v runtime.Value) any {
 		}
 		return out
 	case *runtime.ArrayVal:
-		out := make([]any, len(tv.Elems))
-		for i, e := range tv.Elems {
+		elems := tv.Snapshot()
+		out := make([]any, len(elems))
+		for i, e := range elems {
 			out[i] = fmlValueToGoJSON(e)
 		}
 		return out

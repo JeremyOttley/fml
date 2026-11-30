@@ -1,6 +1,8 @@
 package ir
 
 import (
+	"math"
+
 	"fml/internal/ast"
 	"fml/internal/token"
 )
@@ -31,6 +33,9 @@ func (l *Lowerer) compileMatch(n ast.Node, tailPos bool) InstrID {
 	for _, armID := range arms {
 		arm := l.AST.Get(ast.NodeID(armID))
 		pat := l.AST.Get(ast.NodeID(arm.Left))
+		for pat.Kind == ast.KindPatAs {
+			pat = l.AST.Get(ast.NodeID(pat.Left))
+		}
 		if pat.Kind == ast.KindPatDU {
 			if fnSym, ok := l.ActivePatFns[token.StringID(pat.Data)]; ok {
 				activeFnSym = fnSym
@@ -86,9 +91,12 @@ func (l *Lowerer) buildDecisionTreeWithFallback(arms []uint32, scrutVar, dispatc
 			break
 		}
 		pat := *l.AST.Get(ast.NodeID(arm.Left))
+		for pat.Kind == ast.KindPatAs {
+			pat = *l.AST.Get(ast.NodeID(pat.Left))
+		}
 		if pat.Kind == ast.KindPatWildcard || pat.Kind == ast.KindPatVar ||
 			pat.Kind == ast.KindPatTuple || pat.Kind == ast.KindPatRecord ||
-			pat.Kind == ast.KindPatTypeTest {
+			pat.Kind == ast.KindPatAnd || pat.Kind == ast.KindPatTypeTest {
 			break
 		}
 
@@ -222,6 +230,9 @@ func (l *Lowerer) compileArmBody(arm ast.Node, scrutVar InstrID, tailPos bool) I
 }
 
 func (l *Lowerer) extractPatternSwitchTag(pat ast.Node) (tag uint32, isADT bool, isList bool, ok bool) {
+	for pat.Kind == ast.KindPatAs {
+		pat = *l.AST.Get(ast.NodeID(pat.Left))
+	}
 	switch pat.Kind {
 	case ast.KindPatDU:
 		if _, isPartial := l.PartialActivePats[token.StringID(pat.Data)]; isPartial {
@@ -234,7 +245,14 @@ func (l *Lowerer) extractPatternSwitchTag(pat ast.Node) (tag uint32, isADT bool,
 	case ast.KindPatConst:
 		if pat.Left != 0 {
 			lit := l.AST.Get(ast.NodeID(pat.Left))
-			if lit.Kind == ast.KindInt || lit.Kind == ast.KindBool || lit.Kind == ast.KindString {
+			if lit.Kind == ast.KindInt {
+				v := int64(lit.Data)
+				if v >= 0 && v <= math.MaxUint32 {
+					return uint32(v), false, false, true
+				}
+				return 0, false, false, false
+			}
+			if lit.Kind == ast.KindBool || lit.Kind == ast.KindString {
 				return uint32(lit.Data), false, false, true
 			}
 		}
@@ -264,6 +282,10 @@ func (l *Lowerer) hasNestedPatternCondition(patID ast.NodeID) bool {
 	switch pat.Kind {
 	case ast.KindPatWildcard, ast.KindPatVar:
 		return false
+	case ast.KindPatAs:
+		return l.hasNestedPatternCondition(ast.NodeID(pat.Left))
+	case ast.KindPatAnd:
+		return l.hasNestedPatternCondition(ast.NodeID(pat.Left)) || l.hasNestedPatternCondition(ast.NodeID(pat.Right))
 	case ast.KindPatTuple, ast.KindPatRecord:
 		subs := l.AST.ExtraSlice(pat.Left, pat.Right)
 		for _, s := range subs {
@@ -286,6 +308,14 @@ func (l *Lowerer) emitPatternCondition(pat ast.Node, scrutVar InstrID) InstrID {
 	switch pat.Kind {
 	case ast.KindPatWildcard, ast.KindPatVar:
 		return NoInstr
+
+	case ast.KindPatAs:
+		return l.emitPatternCondition(*l.AST.Get(ast.NodeID(pat.Left)), scrutVar)
+
+	case ast.KindPatAnd:
+		c1 := l.emitPatternCondition(*l.AST.Get(ast.NodeID(pat.Left)), scrutVar)
+		c2 := l.emitPatternCondition(*l.AST.Get(ast.NodeID(pat.Right)), scrutVar)
+		return l.combineConditions(c1, c2)
 
 	case ast.KindPatConst:
 		if pat.Left != 0 {
@@ -455,6 +485,36 @@ func (l *Lowerer) emitPatternBindings(patID ast.NodeID, valInstr InstrID) []Inst
 				Data: pat.Data,
 			}),
 		}
+	case ast.KindPatAs:
+		aliasBind := l.Prog.Emit(IRInstr{
+			Kind: IRLet,
+			Arg0: uint32(valInstr),
+			Arg1: uint32(NoInstr),
+			Data: pat.Data,
+		})
+		aliasVar := l.Prog.Emit(IRInstr{
+			Kind: IRVar,
+			Data: pat.Data,
+		})
+		out := []InstrID{aliasBind}
+		out = append(out, l.emitPatternBindings(ast.NodeID(pat.Left), aliasVar)...)
+		return out
+	case ast.KindPatAnd:
+		tmpSym := l.freshTemp("and_pat")
+		tmpBind := l.Prog.Emit(IRInstr{
+			Kind: IRLet,
+			Arg0: uint32(valInstr),
+			Arg1: uint32(NoInstr),
+			Data: uint64(tmpSym),
+		})
+		tmpVar := l.Prog.Emit(IRInstr{
+			Kind: IRVar,
+			Data: uint64(tmpSym),
+		})
+		out := []InstrID{tmpBind}
+		out = append(out, l.emitPatternBindings(ast.NodeID(pat.Left), tmpVar)...)
+		out = append(out, l.emitPatternBindings(ast.NodeID(pat.Right), tmpVar)...)
+		return out
 	case ast.KindPatDU:
 		if pat.Left == 0 {
 			return nil

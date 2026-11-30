@@ -395,6 +395,37 @@ func (p *Parser) parseModuleOrFunctor() ast.NodeID {
 }
 
 func (p *Parser) parseModuleBody() ast.NodeID {
+	// Support SML/OCaml `struct ... end` module blocks
+	if p.match(token.TokenStruct) {
+		indented := p.match(token.TokenIndent)
+		var stmts []ast.NodeID
+		for !p.isEOF() && p.peek().Kind != token.TokenEnd {
+			p.skipSeparators()
+			if p.peek().Kind == token.TokenEnd {
+				break
+			}
+			if indented && p.peek().Kind == token.TokenDedent {
+				p.advance()
+				indented = false
+				continue
+			}
+			stmt := p.parseTopLevelItem()
+			if stmt != ast.NoNode {
+				stmts = append(stmts, stmt)
+			}
+			p.skipSeparators()
+		}
+		if indented {
+			p.match(token.TokenDedent)
+		}
+		p.expect(token.TokenEnd)
+		start, count := p.Arena.AddExtra(stmts)
+		return p.Arena.Add(ast.Node{
+			Kind:  ast.KindBlock,
+			Left:  start,
+			Right: count,
+		})
+	}
 	// Support functor application `module M = MakeMap(IntOrd)`
 	if p.peek().Kind == token.TokenIdent && p.peekAt(1).Kind == token.TokenLParen {
 		fnTok := p.advance()
@@ -432,7 +463,9 @@ func (p *Parser) parseMemberList() ast.NodeID {
 		if indented && p.peek().Kind == token.TokenDedent {
 			break
 		}
-		if p.peek().Kind != token.TokenMember && p.peek().Kind != token.TokenAbstract && p.peek().Kind != token.TokenStatic {
+		if p.peek().Kind != token.TokenMember && p.peek().Kind != token.TokenAbstract &&
+			p.peek().Kind != token.TokenStatic && p.peek().Kind != token.TokenInherit &&
+			p.peek().Kind != token.TokenVal {
 			break
 		}
 		members = append(members, p.parseSingleMember())
@@ -473,6 +506,34 @@ func (p *Parser) parseMemberListUntilBrace() ast.NodeID {
 
 func (p *Parser) parseSingleMember() ast.NodeID {
 	tokIdx := uint32(p.pos)
+	if p.match(token.TokenInherit) {
+		baseExpr := p.parseExpr(0)
+		return p.Arena.Add(ast.Node{
+			Kind:     ast.KindMember,
+			Flags:    ast.FlagAbstract,
+			Op:       uint16(token.TokenInherit),
+			TokenIdx: tokIdx,
+			Left:     uint32(baseExpr),
+		})
+	}
+	if p.match(token.TokenVal) {
+		var flags uint8 = ast.FlagAbstract
+		if p.match(token.TokenMutable) {
+			flags |= ast.FlagMutable
+		}
+		nameTok := p.expect(token.TokenIdent)
+		nameID := p.internTok(nameTok)
+		p.expect(token.TokenColon)
+		sig := p.parseTypeExpr()
+		return p.Arena.Add(ast.Node{
+			Kind:     ast.KindMember,
+			Flags:    flags,
+			Op:       uint16(token.TokenVal),
+			TokenIdx: tokIdx,
+			Left:     uint32(sig),
+			Data:     uint64(nameID),
+		})
+	}
 	var flags uint8
 	if p.match(token.TokenStatic) {
 		flags |= ast.FlagStatic

@@ -1,7 +1,10 @@
 package runtime
 
 import (
+	"errors"
+	"sync"
 	"testing"
+	"time"
 
 	"fml/internal/ir"
 	"fml/internal/parser"
@@ -314,4 +317,125 @@ let ts = "2026-11-22T09:00:00Z"
 			}
 		}
 	})
+}
+
+func TestNegativeAsAndPatternsAndStructModules(t *testing.T) {
+	src := `
+module Calc = struct
+    let classify n =
+        match n with
+        | -1 -> 100
+        | -42 -> 200
+        | 0 -> 0
+        | x -> x
+
+    let classifyFloat f =
+        match f with
+        | -3.5 -> 10
+        | _ -> 0
+
+    let headPlusLen xs =
+        match xs with
+        | [] -> 0
+        | (h :: _) as all ->
+            match all with
+            | [a; b; c] -> h + a + b + c
+            | _ -> h
+
+    let sumPair p =
+        match p with
+        | (x, _) & (_, y) -> x + y
+end
+
+let (p1, p2) as whole = (3, 4)
+let (w1, w2) = whole
+Calc.classify (-1) + Calc.classify (-42) + Calc.classifyFloat (-3.5) + Calc.headPlusLen [5; 6; 7] + Calc.sumPair (8, 9) + p1 + p2 + w1 + w2
+`
+	val := evalSource(t, src)
+	// 100 + 200 + 10 + (5+5+6+7=23) + 17 + 3 + 4 + 3 + 4 = 364
+	iv, ok := val.(IntVal)
+	if !ok || iv.V != 364 {
+		t.Fatalf("expected IntVal(364), got %v", val)
+	}
+}
+
+func TestVMStepLimitsAndTimeouts(t *testing.T) {
+	compile := func(src string) *ir.Program {
+		p, root, err := parser.ParseSource([]byte(src), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		chk := types.NewChecker(p.Arena, nil)
+		if _, err := chk.Infer(root); err != nil {
+			t.Fatalf("type error: %v", err)
+		}
+		return ir.Lower(p.Arena, chk.Types, root)
+	}
+
+	// 1. Step limit aborts tail-recursive infinite loop
+	infRec := compile(`
+let rec spin n = spin (n + 1)
+spin 0
+`)
+	vm1 := NewVM(infRec)
+	vm1.SetStepLimit(500)
+	if _, err := vm1.Run(); !errors.Is(err, ErrStepLimitExceeded) {
+		t.Fatalf("expected ErrStepLimitExceeded, got %v", err)
+	}
+
+	// 2. try...with wildcard MUST NOT swallow step limit errors
+	wrappedInf := compile(`
+let rec spin n = spin (n + 1)
+try
+    spin 0
+with
+| _ -> 999
+`)
+	vm2 := NewVM(wrappedInf)
+	vm2.SetStepLimit(500)
+	if _, err := vm2.Run(); !errors.Is(err, ErrStepLimitExceeded) {
+		t.Fatalf("expected try...with to propagate ErrStepLimitExceeded, got %v", err)
+	}
+
+	// 3. Context timeout aborts infinite while loop even inside try...with
+	infWhile := compile(`
+try
+    let mutable i = 0
+    while true do
+        i <- i + 1
+    i
+with
+| _ -> -1
+`)
+	vm3 := NewVM(infWhile)
+	cancel := vm3.SetTimeout(25 * time.Millisecond)
+	defer cancel()
+	if _, err := vm3.Run(); !errors.Is(err, ErrExecutionCancelled) {
+		t.Fatalf("expected ErrExecutionCancelled on timeout, got %v", err)
+	}
+}
+
+func TestConcurrentRefCellAndArraySafety(t *testing.T) {
+	cell := &RefCell{Val: IntVal{V: 0}}
+	arr := &ArrayVal{Elems: []Value{IntVal{V: 0}, IntVal{V: 1}, IntVal{V: 2}, IntVal{V: 3}}}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				cell.Set(IntVal{V: int64(id*1000 + i)})
+				_ = Deref(cell)
+				_ = cell.String()
+
+				arr.Set(i%4, IntVal{V: int64(id*100 + i)})
+				_, _ = arr.Get(i % 4)
+				_ = arr.Len()
+				_ = arr.Snapshot()
+				_ = arr.String()
+			}
+		}(g)
+	}
+	wg.Wait()
 }
