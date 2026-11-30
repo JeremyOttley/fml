@@ -24,7 +24,7 @@
    * Compiles `match ... with` expressions into grouped `IRSwitch` decision trees and performs free-variable analysis for flat closure conversion.
    * Executes on a tail-call-optimized Virtual Machine (`runtime.VM`) using closed Go sum-type interfaces (`isValue()`).
 5. **"Batteries-Included" Standard Library (`internal/stdlib`):**
-   * Ships natively with persistent AVL `Map` and `Set` (`sync.Pool`-backed), lazy pull-based `Seq` generators, Wadler's `Format` pretty-printer, Erlang/F#-style `Mailbox` actors over Go goroutines and channels, and native `File`, `Json`, and `Http` bindings.
+   * Ships natively with persistent AVL `Map` and `Set` (`sync.Pool`-backed), thread-safe mutable $O(1)$ `Dict` and `StringBuilder`, lazy pull-based `Seq` generators, Wadler's `Format` pretty-printer, Erlang/F#-style `Mailbox` actors, first-class CSP `Chan` channels with `Chan.select` multiplexing, `Async` workflows, and native `File`, `Json`, and `Http` bindings.
    * See [**STDLIB.md**](./STDLIB.md) for the complete Standard Library Reference Manual.
 
 ---
@@ -236,7 +236,7 @@ go test -bench=. -benchmem ./internal/token ./internal/lexer ./cmd/fml
 │   ├── codegen/             # Ahead-of-Time (AOT) Go jump-table emitter, unboxed scalar specializer & binary builder
 │   ├── repl/                # Interactive REPL session, :type/:ir/:quote/:fmt inspectors, LSP server & file checker
 │   ├── runtime/             # Closed Value sum-type interface and tail-call-optimized VM
-│   └── stdlib/              # Map, Set, List, Array, String, Option, Result, Seq, Format, Mailbox, Async, File, Json, Http, Quote, Regex, Math, Time, Test
+│   └── stdlib/              # Map, Set, Dict, StringBuilder, List, Array, String, Option, Result, Seq, Format, Mailbox, Chan, Async, File, Json, Http, Quote, Regex, Math, Time, Test
 ├── STDLIB.md                # User-facing Standard Library Reference Manual
 ├── f_language_elements.md   # F# Core Language Elements Reference
 ├── PLAN.md                  # BABOK Requirements Synthesis & PMBOK Work Breakdown Structure

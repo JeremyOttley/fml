@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"testing"
@@ -438,4 +439,107 @@ func TestConcurrentRefCellAndArraySafety(t *testing.T) {
 		}(g)
 	}
 	wg.Wait()
+}
+
+func TestDictStringBuilderAndChanRuntimeSafety(t *testing.T) {
+	// 1. DictVal scalar & compound (non-Go-comparable) keys + structural equality
+	d := NewDictVal(8)
+	d.Set(StringVal{V: "alpha"}, IntVal{V: 1})
+	d.Set(IntVal{V: 42}, StringVal{V: "answer"})
+
+	// Compound keys: TupleVal, ListVal, RecordVal (must not panic on Go map hash)
+	tup1 := TupleVal{Elems: []Value{IntVal{V: 1}, StringVal{V: "x"}}}
+	tup2 := TupleVal{Elems: []Value{IntVal{V: 1}, StringVal{V: "x"}}}
+	d.Set(tup1, IntVal{V: 100})
+	if got, ok := d.Get(tup2); !ok || !ValuesEqual(got, IntVal{V: 100}) {
+		t.Fatalf("expected structural tuple key lookup to return 100, got (%v, %v)", got, ok)
+	}
+	d.Set(tup2, IntVal{V: 200}) // overwrite existing compound key
+	if d.Count() != 3 {
+		t.Fatalf("expected dict count 3 after compound key overwrite, got %d", d.Count())
+	}
+
+	rec1 := &RecordVal{ByName: map[string]Value{"a": IntVal{V: 1}, "b": IntVal{V: 2}}}
+	rec2 := &RecordVal{ByName: map[string]Value{"b": IntVal{V: 2}, "a": IntVal{V: 1}}}
+	d.Set(rec1, StringVal{V: "rec-ok"})
+	if got, ok := d.Get(rec2); !ok || !ValuesEqual(got, StringVal{V: "rec-ok"}) {
+		t.Fatalf("expected order-independent record key lookup, got (%v, %v)", got, ok)
+	}
+	if !d.Remove(tup2) || d.Remove(tup2) {
+		t.Fatalf("expected first compound key remove true and second false")
+	}
+	if !ValuesEqual(d, d) || ValuesEqual(d, NewDictVal(0)) {
+		t.Fatalf("unexpected DictVal identity equality")
+	}
+
+	// 2. Concurrent DictVal & StringBuilderVal safety
+	sb := NewStringBuilderVal(32)
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				k := IntVal{V: int64(i % 16)}
+				d.Set(k, IntVal{V: int64(id*100 + i)})
+				_, _ = d.Get(k)
+				_ = d.ContainsKey(k)
+				_ = d.Count()
+				_ = d.String()
+
+				sb.Append("x")
+				_ = sb.Len()
+				_ = sb.String()
+			}
+		}(g)
+	}
+	wg.Wait()
+	if sb.Len() != 800 {
+		t.Fatalf("expected StringBuilder length 800, got %d", sb.Len())
+	}
+	sb.Clear()
+	if sb.Len() != 0 || sb.ToString() != "" {
+		t.Fatalf("expected cleared StringBuilder to be empty")
+	}
+
+	// 3. ChanVal double-close protection, send-on-closed, and context cancellation
+	ch := NewChanVal(2)
+	if !ch.TrySend(IntVal{V: 10}) || !ch.TrySend(IntVal{V: 20}) || ch.TrySend(IntVal{V: 30}) {
+		t.Fatalf("unexpected TrySend behavior on cap=2 channel")
+	}
+	if ch.Len() != 2 {
+		t.Fatalf("expected channel len 2, got %d", ch.Len())
+	}
+	if !ch.Close() || ch.Close() {
+		t.Fatalf("expected first Close true and second Close false")
+	}
+	if !ch.IsClosed() {
+		t.Fatalf("expected channel to report IsClosed() == true")
+	}
+	if err := ch.Send(nil, IntVal{V: 99}); !errors.Is(err, ErrChanClosed) {
+		t.Fatalf("expected ErrChanClosed sending on closed channel, got %v", err)
+	}
+	if ch.TrySend(IntVal{V: 99}) {
+		t.Fatalf("expected TrySend on closed channel to return false")
+	}
+	// Draining buffered values after close succeeds, then returns ok=false
+	v1, ok1, err1 := ch.Receive(nil)
+	v2, ok2, err2 := ch.Receive(nil)
+	_, ok3, err3 := ch.Receive(nil)
+	if err1 != nil || err2 != nil || err3 != nil || !ok1 || !ok2 || ok3 || !ValuesEqual(v1, IntVal{V: 10}) || !ValuesEqual(v2, IntVal{V: 20}) {
+		t.Fatalf("unexpected drain sequence: (%v,%v,%v) (%v,%v,%v) (%v,%v)", v1, ok1, err1, v2, ok2, err2, ok3, err3)
+	}
+
+	// Context cancellation unblocks Receive and Send on unbuffered channel
+	unbuf := NewChanVal(0)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, _, err := unbuf.Receive(ctx); !errors.Is(err, ErrExecutionCancelled) {
+		t.Fatalf("expected ErrExecutionCancelled on blocked Receive, got %v", err)
+	}
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel2()
+	if err := unbuf.Send(ctx2, IntVal{V: 1}); !errors.Is(err, ErrExecutionCancelled) {
+		t.Fatalf("expected ErrExecutionCancelled on blocked Send, got %v", err)
+	}
 }

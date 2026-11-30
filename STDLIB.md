@@ -15,6 +15,12 @@ FML follows a **"batteries-included"** standard library philosophy inspired by O
 7. [`File` — File System I/O & Scoped Resources](#7-file--file-system-io--scoped-resources)
 8. [`Json` — Native JSON Serialization](#8-json--native-json-serialization)
 9. [`Http` — Native HTTP Client](#9-http--native-http-client)
+10. [`option`, `result` & `Quote` — Computation Expression Builders & AST Quotations](#10-option-result--quote--computation-expression-builders--ast-quotations)
+11. [`List`, `Array`, `String`, `Option` & `Result` — Core Combinators](#11-list-array-string-option--result--core-combinators)
+12. [`Async` — Concurrent Goroutine Workflows (`async { ... }`)](#12-async--concurrent-goroutine-workflows-async---)
+13. [`Dict` — Mutable $O(1)$ Thread-Safe Hash Dictionaries](#13-dict--mutable-o1-thread-safe-hash-dictionaries)
+14. [`StringBuilder` — Mutable Linear-Time String Assembly](#14-stringbuilder--mutable-linear-time-string-assembly)
+15. [`Chan` — First-Class CSP Channels & `select` Multiplexing](#15-chan--first-class-csp-channels--select-multiplexing)
 
 ---
 
@@ -364,5 +370,118 @@ First-class code quotations `<@ expr @>` reify FML expressions into the built-in
 | `Async.Sleep` | `int -> Async<unit>` | Suspends the current workflow for `ms` milliseconds. |
 | `Async.Start` | `Async<unit> -> unit` | Spawns a workflow in the background on a Go goroutine and returns `()` immediately. |
 | `Async.Return` | `'a -> Async<'a>` | Wraps a pure value in an `Async<'a>` workflow. |
+
+---
+
+## 13. `Dict` — Mutable $O(1)$ Thread-Safe Hash Dictionaries
+
+**Implementation:** [`internal/stdlib/dict.go`](file:///home/jottley/.projects/go/fml/internal/stdlib/dict.go)
+
+`Dict<'k, 'v>` provides an $O(1)$ amortized mutable hash table backed by Go's native map and protected by a `sync.RWMutex` for race-free access across concurrent goroutines and actors. Scalar keys (`int`, `string`, `bool`, `float`, `unit`) hit Go's hash map directly, while compound keys (tuples, lists, records, ADTs) fall back to structural FNV-1a bucketing with `ValuesEqual`.
+
+### Functions
+
+| Symbol | Signature | Description |
+| :--- | :--- | :--- |
+| `Dict.create` | `int -> Dict<'k, 'v>` | Allocates a new mutable dictionary with initial capacity hint. |
+| `Dict.add` | `Dict<'k, 'v> -> 'k -> 'v -> unit` | Inserts or overwrites `(key, value)` in place. |
+| `Dict.set` | `Dict<'k, 'v> -> 'k -> 'v -> unit` | Alias for `Dict.add`. |
+| `Dict.tryFind` | `Dict<'k, 'v> -> 'k -> 'v option` | Looks up `key`, returning `Some value` or `None`. |
+| `Dict.get` | `Dict<'k, 'v> -> 'k -> 'v` | Looks up `key` or raises a `Failure` exception if absent. |
+| `Dict.remove` | `Dict<'k, 'v> -> 'k -> bool` | Removes `key` and returns `true` if it was present. |
+| `Dict.containsKey` | `Dict<'k, 'v> -> 'k -> bool` | Returns `true` if `key` exists in the dictionary. |
+| `Dict.count` | `Dict<'k, 'v> -> int` | Returns the current entry count. |
+| `Dict.clear` | `Dict<'k, 'v> -> unit` | Removes all entries from the dictionary. |
+| `Dict.keys` | `Dict<'k, 'v> -> 'k list` | Returns a snapshot list of all keys. |
+| `Dict.values` | `Dict<'k, 'v> -> 'v list` | Returns a snapshot list of all values. |
+| `Dict.toList` | `Dict<'k, 'v> -> ('k * 'v) list` | Materializes all `(key, value)` pairs as a list. |
+| `Dict.ofList` | `('k * 'v) list -> Dict<'k, 'v>` | Creates a mutable dictionary populated from `(key, value)` pairs. |
+| `Dict.toMap` | `Dict<'k, 'v> -> Map<'k, 'v>` | Snapshots the dictionary into a persistent AVL `Map<'k, 'v>`. |
+
+### Example
+```fsharp
+let countFrequencies (tokens: string list) =
+    let dict = Dict.create (List.length tokens)
+    for t in tokens do
+        let count = Dict.tryFind dict t |> Option.defaultValue 0
+        Dict.add dict t (count + 1)
+    dict
+```
+
+---
+
+## 14. `StringBuilder` — Mutable Linear-Time String Assembly
+
+**Implementation:** [`internal/stdlib/string_builder.go`](file:///home/jottley/.projects/go/fml/internal/stdlib/string_builder.go)
+
+`StringBuilder` wraps Go's `strings.Builder` with mutex synchronization for $O(N)$ amortized text assembly without intermediate string allocations.
+
+### Functions
+
+| Symbol | Signature | Description |
+| :--- | :--- | :--- |
+| `StringBuilder.create` | `unit -> StringBuilder` | Allocates a new mutable `StringBuilder`. |
+| `StringBuilder.append` | `StringBuilder -> string -> unit` | Appends a string to the buffer. |
+| `StringBuilder.appendLine` | `StringBuilder -> string -> unit` | Appends a string followed by `\n` to the buffer. |
+| `StringBuilder.clear` | `StringBuilder -> unit` | Resets the buffer to empty. |
+| `StringBuilder.length` | `StringBuilder -> int` | Returns the current byte length of the buffer. |
+| `StringBuilder.toString` | `StringBuilder -> string` | Materializes the accumulated string. |
+
+### Example
+```fsharp
+let sb = StringBuilder.create ()
+StringBuilder.appendLine sb "=== System Report ==="
+StringBuilder.append sb ($"Status: {"OK"} | Count: {42}\n")
+let report = StringBuilder.toString sb
+```
+
+---
+
+## 15. `Chan` — First-Class CSP Channels & `select` Multiplexing
+
+**Implementation:** [`internal/stdlib/channel.go`](file:///home/jottley/.projects/go/fml/internal/stdlib/channel.go)
+
+`Chan<'a>` exposes Go's native CSP channels and dynamic `reflect.Select` multiplexing directly to FML with atomic double-close protection, leak-free timer cleanup, and VM context cancellation support.
+
+### Functions
+
+| Symbol | Signature | Description |
+| :--- | :--- | :--- |
+| `Chan.create` | `int -> Chan<'a>` | Allocates a buffered (`cap > 0`) or unbuffered (`cap <= 0`) channel. |
+| `Chan.send` | `Chan<'a> -> 'a -> unit` | Blocks until `val` is sent (or raises `Failure` if closed). |
+| `Chan.trySend` | `Chan<'a> -> 'a -> bool` | Non-blocking send; returns `true` if sent, `false` if full or closed. |
+| `Chan.receive` | `Chan<'a> -> 'a` | Blocks until a value is received (or raises `Failure` if closed & empty). |
+| `Chan.receiveOption` | `Chan<'a> -> 'a option` | Blocks until a value arrives (`Some v`) or the channel closes (`None`). |
+| `Chan.tryReceive` | `Chan<'a> -> 'a option` | Non-blocking receive; returns `Some v` if ready, `None` otherwise. |
+| `Chan.close` | `Chan<'a> -> unit` | Idempotently closes the channel using atomic double-close protection. |
+| `Chan.isClosed` | `Chan<'a> -> bool` | Returns `true` if the channel has been closed. |
+| `Chan.len` | `Chan<'a> -> int` | Returns the number of elements currently queued in the buffer. |
+| `Chan.cap` | `Chan<'a> -> int` | Returns the channel buffer capacity. |
+| `Chan.onReceive` | `Chan<'a> -> ('a -> 'b) -> SelectCase<'b>` | Builds a `select` case that receives from a channel and invokes the handler. |
+| `Chan.onReceiveOption` | `Chan<'a> -> ('a option -> 'b) -> SelectCase<'b>` | Builds a `select` case passing `Some v` or `None` (on closed channel) to the handler. |
+| `Chan.onSend` | `Chan<'a> -> 'a -> (unit -> 'b) -> SelectCase<'b>` | Builds a `select` case that sends `val` when the channel is ready. |
+| `Chan.onTimeout` | `int -> (unit -> 'a) -> SelectCase<'a>` | Builds a `select` timeout branch in milliseconds (timer automatically stopped if unused). |
+| `Chan.onDefault` | `(unit -> 'a) -> SelectCase<'a>` | Builds a non-blocking default branch for `Chan.select`. |
+| `Chan.select` | `SelectCase<'a> list -> 'a` | Multiplexes across channel sends, receives, timeouts, and default cases via `reflect.Select`. |
+
+### Example
+```fsharp
+let jobs = Chan.create 100
+let results = Chan.create 100
+
+Async.Start (async {
+    let job = Chan.receive jobs
+    Chan.send results (job * 2)
+})
+
+Chan.send jobs 21
+
+let event =
+    Chan.select [
+        Chan.onReceive results (fun r -> $"Completed: {r}");
+        Chan.onTimeout 2000 (fun () -> "Timed out waiting for worker")
+    ]
+```
+
 
 

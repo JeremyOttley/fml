@@ -285,3 +285,83 @@ $"Bad: {name:0.00}"
 		t.Fatalf("expected format specifier type error for string with :0.00")
 	}
 }
+
+func TestPhase3DictStringBuilderAndChanInference(t *testing.T) {
+	src := []byte(`
+let d: Dict<string, int> = Dict.create 16
+Dict.add d "hits" 1
+let hits: int = Dict.tryFind d "hits" |> Option.defaultValue 0
+let m: Map<string, int> = Dict.toMap d
+
+let sb: StringBuilder = StringBuilder.create ()
+StringBuilder.append sb "hello"
+StringBuilder.appendLine sb "!"
+let text: string = StringBuilder.toString sb
+
+let ch: Chan<int> = Chan.create 4
+Chan.send ch hits
+let msg: string =
+    Chan.select [
+        Chan.onReceive ch (fun n -> $"got {n}");
+        Chan.onTimeout 100 (fun () -> "timeout");
+        Chan.onDefault (fun () -> "none")
+    ]
+(text, msg, Map.count m)
+`)
+	p, root, err := parser.ParseSource(src, nil)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	chk := NewChecker(p.Arena, nil)
+	ty, err := chk.Infer(root)
+	if err != nil {
+		t.Fatalf("Phase 3 inference failed: %v", err)
+	}
+	if got := chk.Types.Format(ty); got != "(string * string * int)" {
+		t.Fatalf("expected (string * string * int), got %s", got)
+	}
+
+	// Value restriction must prevent mixing key/value types on a mutable Dict
+	badDict := []byte(`
+let d = Dict.create 8
+Dict.add d "k" 1
+Dict.add d 42 2
+`)
+	pBD, rBD, err := parser.ParseSource(badDict, nil)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	if _, err := NewChecker(pBD.Arena, nil).Infer(rBD); err == nil {
+		t.Fatalf("expected type error when inserting int key into Dict<string, int>")
+	}
+
+	// Mixing element types on a Chan must fail type checking
+	badChan := []byte(`
+let ch = Chan.create 4
+Chan.send ch 10
+Chan.send ch "oops"
+`)
+	pBC, rBC, err := parser.ParseSource(badChan, nil)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	if _, err := NewChecker(pBC.Arena, nil).Infer(rBC); err == nil {
+		t.Fatalf("expected type error when sending string on Chan<int>")
+	}
+
+	// Mismatched handler return types in Chan.select must fail type checking
+	badSelect := []byte(`
+let ch = Chan.create 4
+Chan.select [
+    Chan.onReceive ch (fun (n: int) -> n + 1);
+    Chan.onTimeout 50 (fun () -> "string-mismatch")
+]
+`)
+	pBS, rBS, err := parser.ParseSource(badSelect, nil)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	if _, err := NewChecker(pBS.Arena, nil).Infer(rBS); err == nil {
+		t.Fatalf("expected type error when Chan.select branches return int vs string")
+	}
+}

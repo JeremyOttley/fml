@@ -101,12 +101,27 @@ func RegisterAsync(vm *runtime.VM) {
 			}), nil
 		},
 	}
+	asyncDelay := &runtime.BuiltinVal{
+		Name:  "async.Delay",
+		Arity: 1,
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			thunk := runtime.Deref(args[0])
+			return wrapAsync(func(execVM *runtime.VM) (runtime.Value, error) {
+				inner, err := execVM.Apply(thunk, runtime.Unit)
+				if err != nil {
+					return nil, err
+				}
+				return runAsyncVal(execVM, inner)
+			}), nil
+		},
+	}
 
 	builderMembers := map[string]runtime.Value{
 		"Bind":       asyncBind,
 		"Return":     asyncReturn,
 		"ReturnFrom": asyncReturnFrom,
 		"Zero":       asyncZero,
+		"Delay":      asyncDelay,
 	}
 	defineModuleRecord(vm, "async", builderMembers)
 	defineModuleRecord(vm, "task", builderMembers)

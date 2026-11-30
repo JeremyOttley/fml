@@ -846,5 +846,50 @@ printfn ($"{tag}={total}")
 	}
 }
 
+func TestAOTPhase3DictStringBuilderAndChannels(t *testing.T) {
+	tmpDir := t.TempDir()
+	srcPath := filepath.Join(tmpDir, "phase3_aot.fml")
+	binPath := filepath.Join(tmpDir, "phase3_aot_bin")
+
+	src := `
+let d = Dict.create 8
+for w in ["a"; "b"; "a"; "c"; "a"] do
+    let n = Dict.tryFind d w |> Option.defaultValue 0
+    Dict.add d w (n + 1)
+
+let sb = StringBuilder.create ()
+StringBuilder.append sb ($"a={Dict.get d "a"}")
+StringBuilder.append sb ($",count={Dict.count d}")
+
+let jobs = Chan.create 4
+let results = Chan.create 4
+Async.Start (async {
+    let x = Chan.receive jobs
+    Chan.send results (x * 10)
+})
+Chan.send jobs 7
+let reply =
+    Chan.select [
+        Chan.onReceive results (fun r -> $"res={r}");
+        Chan.onTimeout 2000 (fun () -> "timeout")
+    ]
+StringBuilder.append sb ($",{reply}")
+printfn (StringBuilder.toString sb)
+`
+	if err := os.WriteFile(srcPath, []byte(src), 0o644); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+	if err := BuildBinary(srcPath, binPath); err != nil {
+		t.Fatalf("BuildBinary failed: %v", err)
+	}
+	out, err := exec.Command(binPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("running compiled binary failed: %v\noutput: %s", err, string(out))
+	}
+	if got := strings.TrimSpace(string(out)); got != "a=3,count=3,res=70" {
+		t.Fatalf("expected 'a=3,count=3,res=70', got %q", got)
+	}
+}
+
 
 

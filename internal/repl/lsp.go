@@ -1819,7 +1819,7 @@ func (s *LSPServer) computeSemanticTokens(uri string) *lspSemanticTokens {
 	src := p.Source()
 
 	typeSyms := make(map[token.StringID]bool)
-	for _, builtinTy := range []string{"int", "float", "string", "bool", "unit", "list", "array", "option", "Result", "Map", "Set", "Seq", "Async"} {
+	for _, builtinTy := range []string{"int", "float", "string", "bool", "unit", "list", "array", "option", "Result", "Map", "Set", "Dict", "StringBuilder", "Chan", "SelectCase", "Seq", "Async"} {
 		typeSyms[p.Arena.Strings.InternString(builtinTy)] = true
 	}
 	ctorSyms := make(map[token.StringID]bool)

@@ -7,10 +7,14 @@
 package runtime
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"fml/internal/ir"
 	"fml/internal/token"
@@ -269,6 +273,465 @@ func (n *NativeVal) String() string {
 		return n.Format()
 	}
 	return fmt.Sprintf("<%s>", n.Kind)
+}
+
+// DictEntry stores a single (key, value) pair in a DictVal.
+type DictEntry struct {
+	Key Value
+	Val Value
+}
+
+// DictVal represents an O(1) amortized, thread-safe mutable hash dictionary (`Dict<'k, 'v>`).
+// Comparable scalar keys (IntVal, StringVal, BoolVal, FloatVal, UnitVal) hit Go's native map
+// directly with zero extra hashing; compound keys (TupleVal, *ListVal, ADTVal, *RecordVal)
+// fall back to structural FNV-1a bucketing with ValuesEqual so unhashable Go types never panic.
+type DictVal struct {
+	Lock     sync.RWMutex
+	Data     map[any]Value
+	fallback map[uint64][]DictEntry
+	fbCount  int
+}
+
+// NewDictVal allocates a DictVal with an optional initial capacity hint.
+func NewDictVal(capacity int) *DictVal {
+	if capacity < 0 {
+		capacity = 0
+	}
+	return &DictVal{
+		Data: make(map[any]Value, capacity),
+	}
+}
+
+func (*DictVal) isValue() {}
+
+func isScalarHashKey(v Value) bool {
+	switch v.(type) {
+	case IntVal, StringVal, BoolVal, FloatVal, UnitVal:
+		return true
+	default:
+		return false
+	}
+}
+
+func fnvMix(h, x uint64) uint64 {
+	const fnvPrime = 1099511628211
+	h ^= x
+	h *= fnvPrime
+	return h
+}
+
+func fnvHashString(h uint64, s string) uint64 {
+	const fnvPrime = 1099511628211
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= fnvPrime
+	}
+	return h
+}
+
+func hashValue(v Value) uint64 {
+	v = Deref(v)
+	const fnvOffset = 14695981039346656037
+	h := uint64(fnvOffset)
+	switch tv := v.(type) {
+	case UnitVal:
+		return fnvMix(h, 1)
+	case BoolVal:
+		if tv.V {
+			return fnvMix(h, 2)
+		}
+		return fnvMix(h, 3)
+	case IntVal:
+		return fnvMix(fnvMix(h, 4), uint64(tv.V))
+	case FloatVal:
+		f := tv.V
+		if f == 0 {
+			f = 0 // normalize -0.0 to +0.0
+		}
+		return fnvMix(fnvMix(h, 5), math.Float64bits(f))
+	case StringVal:
+		return fnvHashString(fnvMix(h, 6), tv.V)
+	case TupleVal:
+		h = fnvMix(h, 7)
+		h = fnvMix(h, uint64(len(tv.Elems)))
+		for _, e := range tv.Elems {
+			h = fnvMix(h, hashValue(e))
+		}
+		return h
+	case *ListVal:
+		h = fnvMix(h, 8)
+		curr := tv
+		for curr != nil && !curr.Empty {
+			h = fnvMix(h, hashValue(curr.Head))
+			curr = curr.Tail
+		}
+		return h
+	case ADTVal:
+		h = fnvMix(fnvMix(h, 9), uint64(tv.Tag))
+		if tv.Payload != nil {
+			h = fnvMix(h, hashValue(tv.Payload))
+		}
+		return h
+	case *RecordVal:
+		h = fnvMix(fnvMix(h, 10), uint64(len(tv.ByName)))
+		var xorAcc uint64
+		for k, fv := range tv.ByName {
+			fh := fnvHashString(fnvOffset, k)
+			fh = fnvMix(fh, hashValue(fv))
+			xorAcc ^= fh
+		}
+		return fnvMix(h, xorAcc)
+	default:
+		return fnvHashString(fnvMix(h, 11), fmt.Sprintf("%p", v))
+	}
+}
+
+// Set inserts or updates key k with value v under a write lock.
+func (d *DictVal) Set(k, v Value) {
+	k = Deref(k)
+	v = Deref(v)
+	d.Lock.Lock()
+	defer d.Lock.Unlock()
+	if isScalarHashKey(k) {
+		if d.Data == nil {
+			d.Data = make(map[any]Value)
+		}
+		d.Data[k] = v
+		return
+	}
+	if d.fallback == nil {
+		d.fallback = make(map[uint64][]DictEntry)
+	}
+	h := hashValue(k)
+	bucket := d.fallback[h]
+	for i := range bucket {
+		if ValuesEqual(bucket[i].Key, k) {
+			bucket[i].Val = v
+			return
+		}
+	}
+	d.fallback[h] = append(bucket, DictEntry{Key: k, Val: v})
+	d.fbCount++
+}
+
+// Get looks up key k under a read lock.
+func (d *DictVal) Get(k Value) (Value, bool) {
+	k = Deref(k)
+	d.Lock.RLock()
+	defer d.Lock.RUnlock()
+	if isScalarHashKey(k) {
+		v, ok := d.Data[k]
+		return v, ok
+	}
+	if d.fallback == nil {
+		return nil, false
+	}
+	h := hashValue(k)
+	for _, entry := range d.fallback[h] {
+		if ValuesEqual(entry.Key, k) {
+			return entry.Val, true
+		}
+	}
+	return nil, false
+}
+
+// Remove deletes key k under a write lock, returning true if the key was present.
+func (d *DictVal) Remove(k Value) bool {
+	k = Deref(k)
+	d.Lock.Lock()
+	defer d.Lock.Unlock()
+	if isScalarHashKey(k) {
+		if _, ok := d.Data[k]; !ok {
+			return false
+		}
+		delete(d.Data, k)
+		return true
+	}
+	if d.fallback == nil {
+		return false
+	}
+	h := hashValue(k)
+	bucket := d.fallback[h]
+	for i := range bucket {
+		if ValuesEqual(bucket[i].Key, k) {
+			last := len(bucket) - 1
+			bucket[i] = bucket[last]
+			bucket[last] = DictEntry{}
+			bucket = bucket[:last]
+			if len(bucket) == 0 {
+				delete(d.fallback, h)
+			} else {
+				d.fallback[h] = bucket
+			}
+			d.fbCount--
+			return true
+		}
+	}
+	return false
+}
+
+// ContainsKey reports whether key k is present in the dictionary.
+func (d *DictVal) ContainsKey(k Value) bool {
+	_, ok := d.Get(k)
+	return ok
+}
+
+// Count returns the total number of entries in the dictionary.
+func (d *DictVal) Count() int {
+	d.Lock.RLock()
+	n := len(d.Data) + d.fbCount
+	d.Lock.RUnlock()
+	return n
+}
+
+// Clear removes all entries from the dictionary.
+func (d *DictVal) Clear() {
+	d.Lock.Lock()
+	clear(d.Data)
+	clear(d.fallback)
+	d.fbCount = 0
+	d.Lock.Unlock()
+}
+
+// Entries returns a race-free snapshot of all (key, value) pairs.
+func (d *DictVal) Entries() []DictEntry {
+	d.Lock.RLock()
+	out := make([]DictEntry, 0, len(d.Data)+d.fbCount)
+	for k, v := range d.Data {
+		if kv, ok := k.(Value); ok {
+			out = append(out, DictEntry{Key: kv, Val: v})
+		}
+	}
+	for _, bucket := range d.fallback {
+		out = append(out, bucket...)
+	}
+	d.Lock.RUnlock()
+	return out
+}
+
+// Keys returns a race-free snapshot of all keys.
+func (d *DictVal) Keys() []Value {
+	d.Lock.RLock()
+	out := make([]Value, 0, len(d.Data)+d.fbCount)
+	for k := range d.Data {
+		if kv, ok := k.(Value); ok {
+			out = append(out, kv)
+		}
+	}
+	for _, bucket := range d.fallback {
+		for _, entry := range bucket {
+			out = append(out, entry.Key)
+		}
+	}
+	d.Lock.RUnlock()
+	return out
+}
+
+// Values returns a race-free snapshot of all values.
+func (d *DictVal) Values() []Value {
+	d.Lock.RLock()
+	out := make([]Value, 0, len(d.Data)+d.fbCount)
+	for _, v := range d.Data {
+		out = append(out, v)
+	}
+	for _, bucket := range d.fallback {
+		for _, entry := range bucket {
+			out = append(out, entry.Val)
+		}
+	}
+	d.Lock.RUnlock()
+	return out
+}
+
+func (d *DictVal) String() string {
+	return fmt.Sprintf("dict[count=%d]", d.Count())
+}
+
+// StringBuilderVal represents a mutable, thread-safe string builder backed by
+// Go's strings.Builder for O(N) string assembly without intermediate allocations.
+type StringBuilderVal struct {
+	Lock    sync.Mutex
+	Builder strings.Builder
+}
+
+// NewStringBuilderVal allocates a StringBuilderVal with an optional initial byte capacity.
+func NewStringBuilderVal(capacity int) *StringBuilderVal {
+	sb := &StringBuilderVal{}
+	if capacity > 0 {
+		sb.Builder.Grow(capacity)
+	}
+	return sb
+}
+
+func (*StringBuilderVal) isValue() {}
+
+// Append appends s to the builder.
+func (sb *StringBuilderVal) Append(s string) {
+	sb.Lock.Lock()
+	sb.Builder.WriteString(s)
+	sb.Lock.Unlock()
+}
+
+// AppendLine appends s followed by a newline to the builder.
+func (sb *StringBuilderVal) AppendLine(s string) {
+	sb.Lock.Lock()
+	sb.Builder.WriteString(s)
+	sb.Builder.WriteByte('\n')
+	sb.Lock.Unlock()
+}
+
+// Clear resets the builder to empty.
+func (sb *StringBuilderVal) Clear() {
+	sb.Lock.Lock()
+	sb.Builder.Reset()
+	sb.Lock.Unlock()
+}
+
+// Len returns the current accumulated byte length.
+func (sb *StringBuilderVal) Len() int {
+	sb.Lock.Lock()
+	n := sb.Builder.Len()
+	sb.Lock.Unlock()
+	return n
+}
+
+// ToString returns the accumulated string.
+func (sb *StringBuilderVal) ToString() string {
+	sb.Lock.Lock()
+	s := sb.Builder.String()
+	sb.Lock.Unlock()
+	return s
+}
+
+func (sb *StringBuilderVal) String() string {
+	return sb.ToString()
+}
+
+// ErrChanClosed is returned when sending on a closed ChanVal.
+var ErrChanClosed = errors.New("channel is closed")
+
+// ChanVal represents a first-class typed CSP channel (`Chan<'a>`) backed by a
+// native Go channel with atomic double-close protection and context cancellation.
+type ChanVal struct {
+	Ch       chan Value
+	Capacity int
+	Closed   atomic.Bool
+}
+
+// NewChanVal allocates a buffered (capacity > 0) or unbuffered (capacity <= 0) ChanVal.
+func NewChanVal(capacity int) *ChanVal {
+	if capacity < 0 {
+		capacity = 0
+	}
+	return &ChanVal{
+		Ch:       make(chan Value, capacity),
+		Capacity: capacity,
+	}
+}
+
+func (*ChanVal) isValue() {}
+
+// Send sends v onto the channel, blocking until accepted, closed, or ctx cancelled.
+func (c *ChanVal) Send(ctx context.Context, v Value) (err error) {
+	if c.Closed.Load() {
+		return ErrChanClosed
+	}
+	v = Deref(v)
+	defer func() {
+		if r := recover(); r != nil {
+			if c.Closed.Load() {
+				err = ErrChanClosed
+				return
+			}
+			panic(r)
+		}
+	}()
+	if ctx != nil {
+		select {
+		case c.Ch <- v:
+			return nil
+		case <-ctx.Done():
+			return ErrExecutionCancelled
+		}
+	}
+	c.Ch <- v
+	return nil
+}
+
+// TrySend attempts a non-blocking send, returning true if sent and false if full or closed.
+func (c *ChanVal) TrySend(v Value) (sent bool) {
+	if c.Closed.Load() {
+		return false
+	}
+	v = Deref(v)
+	defer func() {
+		if r := recover(); r != nil {
+			if c.Closed.Load() {
+				sent = false
+				return
+			}
+			panic(r)
+		}
+	}()
+	select {
+	case c.Ch <- v:
+		return true
+	default:
+		return false
+	}
+}
+
+// Receive blocks until a value arrives, the channel closes and drains, or ctx is cancelled.
+func (c *ChanVal) Receive(ctx context.Context) (Value, bool, error) {
+	if ctx != nil {
+		select {
+		case v, ok := <-c.Ch:
+			return v, ok, nil
+		case <-ctx.Done():
+			return nil, false, ErrExecutionCancelled
+		}
+	}
+	v, ok := <-c.Ch
+	return v, ok, nil
+}
+
+// TryReceive performs a non-blocking receive, returning (v, true) if a value was ready.
+func (c *ChanVal) TryReceive() (Value, bool) {
+	select {
+	case v, ok := <-c.Ch:
+		if !ok {
+			return nil, false
+		}
+		return v, true
+	default:
+		return nil, false
+	}
+}
+
+// Close closes the channel safely at most once, returning true if this call closed it.
+func (c *ChanVal) Close() bool {
+	if c.Closed.CompareAndSwap(false, true) {
+		close(c.Ch)
+		return true
+	}
+	return false
+}
+
+// IsClosed reports whether the channel has been closed.
+func (c *ChanVal) IsClosed() bool {
+	return c.Closed.Load()
+}
+
+// Len returns the number of elements currently queued in the channel buffer.
+func (c *ChanVal) Len() int {
+	return len(c.Ch)
+}
+
+func (c *ChanVal) String() string {
+	if c.Closed.Load() {
+		return fmt.Sprintf("<chan cap=%d closed>", c.Capacity)
+	}
+	return fmt.Sprintf("<chan cap=%d len=%d>", c.Capacity, len(c.Ch))
 }
 
 // ValuesEqual performs structural equality across FML Values.

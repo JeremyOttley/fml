@@ -549,3 +549,36 @@ List.sum results
 	}
 }
 
+func TestPhase3EndToEndDictStringBuilderAndChannels(t *testing.T) {
+	src := []byte(`
+let counts = Dict.create 16
+for k in ["x"; "y"; "x"; "z"; "x"] do
+    let c = Dict.tryFind counts k |> Option.defaultValue 0
+    Dict.add counts k (c + 1)
+
+let sb = StringBuilder.create ()
+StringBuilder.append sb ($"x={Dict.get counts "x"}")
+StringBuilder.append sb ($"|json={Json.encode (Dict.ofList [("ok", 1)])}")
+
+let ch = Chan.create 2
+Async.Start (async {
+    Chan.send ch 50
+})
+let got =
+    Chan.select [
+        Chan.onReceive ch (fun v -> v * 2);
+        Chan.onTimeout 2000 (fun () -> -1)
+    ]
+StringBuilder.append sb ($"|chan={got}")
+StringBuilder.toString sb
+`)
+	val, err := ExecuteSource(src, nil)
+	if err != nil {
+		t.Fatalf("Phase 3 end-to-end execution failed: %v", err)
+	}
+	want := `x=3|json={"ok":1}|chan=100`
+	if sv, ok := val.(runtime.StringVal); !ok || sv.V != want {
+		t.Fatalf("expected %q, got %v", want, val)
+	}
+}
+

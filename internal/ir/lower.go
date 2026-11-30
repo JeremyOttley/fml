@@ -563,6 +563,24 @@ func (l *Lowerer) lowerCompExpr(n ast.Node, tailPos bool) InstrID {
 	} else {
 		stmts = []uint32{n.Left}
 	}
+	builderName := l.AST.Strings.String(builderSym)
+	if builderName == "async" || builderName == "task" {
+		bodyInstr := l.lowerCompStmts(builderSym, stmts, true)
+		thunkSym := l.freshTemp("async_delay")
+		thunkFn := l.Prog.Emit(IRInstr{
+			Kind: IRFn,
+			Arg0: uint32(bodyInstr),
+			Arg1: uint32(NoInstr),
+			Data: uint64(thunkSym),
+		})
+		delayFn := l.emitBuilderMethod(builderSym, "Delay")
+		return l.Prog.Emit(IRInstr{
+			Kind:  IRApp,
+			Flags: tailFlags(tailPos),
+			Arg0:  uint32(delayFn),
+			Arg1:  uint32(thunkFn),
+		})
+	}
 	return l.lowerCompStmts(builderSym, stmts, tailPos)
 }
 

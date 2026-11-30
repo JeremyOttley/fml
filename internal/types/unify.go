@@ -240,7 +240,18 @@ func (ta *TypeArena) Format(id TypeID) string {
 		}
 		return "{ .. }"
 	case TyADT:
-		return ta.Strings.String(n.Name)
+		name := ta.Strings.String(n.Name)
+		if n.Right == 0 {
+			return name
+		}
+		out := name + "<"
+		for i := uint32(0); i < n.Right; i++ {
+			if i > 0 {
+				out += ", "
+			}
+			out += ta.Format(ta.Extra[n.Left+i])
+		}
+		return out + ">"
 	case TyMeasure:
 		return fmt.Sprintf("%s<%s>", ta.Format(TypeID(n.Left)), ta.FormatMeasure(n.Right))
 	default:

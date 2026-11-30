@@ -200,6 +200,24 @@ func (c *Checker) registerCombinatorTypes() {
 		start, count := c.Types.AddExtra([]TypeID{k, v})
 		return c.Types.Add(TypeNode{Kind: TyADT, Name: mapName, Left: start, Right: count})
 	}
+	dictName := s.InternString("Dict")
+	dictOf := func(k, v TypeID) TypeID {
+		start, count := c.Types.AddExtra([]TypeID{k, v})
+		return c.Types.Add(TypeNode{Kind: TyADT, Name: dictName, Left: start, Right: count})
+	}
+	sbName := s.InternString("StringBuilder")
+	sbTy := c.Types.Add(TypeNode{Kind: TyADT, Name: sbName})
+	c.NamedTypes[sbName] = sbTy
+	chanName := s.InternString("Chan")
+	chanOf := func(elem TypeID) TypeID {
+		start, count := c.Types.AddExtra([]TypeID{elem})
+		return c.Types.Add(TypeNode{Kind: TyADT, Name: chanName, Left: start, Right: count})
+	}
+	selectCaseName := s.InternString("SelectCase")
+	selectCaseOf := func(ret TypeID) TypeID {
+		start, count := c.Types.AddExtra([]TypeID{ret})
+		return c.Types.Add(TypeNode{Kind: TyADT, Name: selectCaseName, Left: start, Right: count})
+	}
 
 	a := c.Types.FreshVar()
 	b := c.Types.FreshVar()
@@ -442,6 +460,48 @@ func (c *Checker) registerCombinatorTypes() {
 	c.define(s.InternString("Http.getResult"), TypeScheme{Body: arrow(TypeString, resOf(TypeString, TypeString))}, false)
 	c.define(s.InternString("Http.post"), TypeScheme{Body: arrow(TypeString, arrow(TypeString, arrow(TypeString, TypeString)))}, false)
 	c.define(s.InternString("Http.serveOnce"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(TypeString, arrow(arrow(a, b), TypeString))}, false)
+
+	// Mutable Dict combinators (F05)
+	c.define(s.InternString("Dict.create"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(TypeInt, dictOf(a, b))}, false)
+	c.define(s.InternString("Dict.add"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(dictOf(a, b), arrow(a, arrow(b, TypeUnit)))}, false)
+	c.define(s.InternString("Dict.set"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(dictOf(a, b), arrow(a, arrow(b, TypeUnit)))}, false)
+	c.define(s.InternString("Dict.tryFind"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(dictOf(a, b), arrow(a, optOf(b)))}, false)
+	c.define(s.InternString("Dict.get"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(dictOf(a, b), arrow(a, b))}, false)
+	c.define(s.InternString("Dict.remove"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(dictOf(a, b), arrow(a, TypeBool))}, false)
+	c.define(s.InternString("Dict.containsKey"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(dictOf(a, b), arrow(a, TypeBool))}, false)
+	c.define(s.InternString("Dict.count"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(dictOf(a, b), TypeInt)}, false)
+	c.define(s.InternString("Dict.clear"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(dictOf(a, b), TypeUnit)}, false)
+	c.define(s.InternString("Dict.keys"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(dictOf(a, b), listOf(a))}, false)
+	c.define(s.InternString("Dict.values"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(dictOf(a, b), listOf(b))}, false)
+	c.define(s.InternString("Dict.toList"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(dictOf(a, b), listOf(kvPairTy))}, false)
+	c.define(s.InternString("Dict.ofList"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(listOf(kvPairTy), dictOf(a, b))}, false)
+	c.define(s.InternString("Dict.toMap"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(dictOf(a, b), mapOf(a, b))}, false)
+
+	// Mutable StringBuilder combinators (F05)
+	c.define(s.InternString("StringBuilder.create"), TypeScheme{Body: arrow(TypeUnit, sbTy)}, false)
+	c.define(s.InternString("StringBuilder.append"), TypeScheme{Body: arrow(sbTy, arrow(TypeString, TypeUnit))}, false)
+	c.define(s.InternString("StringBuilder.appendLine"), TypeScheme{Body: arrow(sbTy, arrow(TypeString, TypeUnit))}, false)
+	c.define(s.InternString("StringBuilder.clear"), TypeScheme{Body: arrow(sbTy, TypeUnit)}, false)
+	c.define(s.InternString("StringBuilder.length"), TypeScheme{Body: arrow(sbTy, TypeInt)}, false)
+	c.define(s.InternString("StringBuilder.toString"), TypeScheme{Body: arrow(sbTy, TypeString)}, false)
+
+	// CSP Channel & select combinators (F06)
+	c.define(s.InternString("Chan.create"), TypeScheme{Vars: []TypeID{a}, Body: arrow(TypeInt, chanOf(a))}, false)
+	c.define(s.InternString("Chan.send"), TypeScheme{Vars: []TypeID{a}, Body: arrow(chanOf(a), arrow(a, TypeUnit))}, false)
+	c.define(s.InternString("Chan.trySend"), TypeScheme{Vars: []TypeID{a}, Body: arrow(chanOf(a), arrow(a, TypeBool))}, false)
+	c.define(s.InternString("Chan.receive"), TypeScheme{Vars: []TypeID{a}, Body: arrow(chanOf(a), a)}, false)
+	c.define(s.InternString("Chan.receiveOption"), TypeScheme{Vars: []TypeID{a}, Body: arrow(chanOf(a), optOf(a))}, false)
+	c.define(s.InternString("Chan.tryReceive"), TypeScheme{Vars: []TypeID{a}, Body: arrow(chanOf(a), optOf(a))}, false)
+	c.define(s.InternString("Chan.close"), TypeScheme{Vars: []TypeID{a}, Body: arrow(chanOf(a), TypeUnit)}, false)
+	c.define(s.InternString("Chan.isClosed"), TypeScheme{Vars: []TypeID{a}, Body: arrow(chanOf(a), TypeBool)}, false)
+	c.define(s.InternString("Chan.len"), TypeScheme{Vars: []TypeID{a}, Body: arrow(chanOf(a), TypeInt)}, false)
+	c.define(s.InternString("Chan.cap"), TypeScheme{Vars: []TypeID{a}, Body: arrow(chanOf(a), TypeInt)}, false)
+	c.define(s.InternString("Chan.onReceive"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(chanOf(a), arrow(arrow(a, b), selectCaseOf(b)))}, false)
+	c.define(s.InternString("Chan.onReceiveOption"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(chanOf(a), arrow(arrow(optOf(a), b), selectCaseOf(b)))}, false)
+	c.define(s.InternString("Chan.onSend"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(chanOf(a), arrow(a, arrow(arrow(TypeUnit, b), selectCaseOf(b))))}, false)
+	c.define(s.InternString("Chan.onTimeout"), TypeScheme{Vars: []TypeID{a}, Body: arrow(TypeInt, arrow(arrow(TypeUnit, a), selectCaseOf(a)))}, false)
+	c.define(s.InternString("Chan.onDefault"), TypeScheme{Vars: []TypeID{a}, Body: arrow(arrow(TypeUnit, a), selectCaseOf(a))}, false)
+	c.define(s.InternString("Chan.select"), TypeScheme{Vars: []TypeID{a}, Body: arrow(listOf(selectCaseOf(a)), a)}, false)
 }
 
 func (c *Checker) pushScope() {
@@ -2361,6 +2421,20 @@ func (c *Checker) resolveTypeASTWithSubst(nodeID ast.NodeID, subst map[token.Str
 			return c.Types.Add(TypeNode{Kind: TyResult, Left: uint32(okTy), Right: uint32(errTy)})
 		case "async", "Async", "task", "Task":
 			return c.resolveTypeASTWithSubst(argNodes[0], subst, visiting)
+		case "Map", "Dict":
+			kTy := c.resolveTypeASTWithSubst(argNodes[0], subst, visiting)
+			var vTy TypeID
+			if len(argNodes) > 1 {
+				vTy = c.resolveTypeASTWithSubst(argNodes[1], subst, visiting)
+			} else {
+				vTy = c.Types.FreshVar()
+			}
+			start, count := c.Types.AddExtra([]TypeID{kTy, vTy})
+			return c.Types.Add(TypeNode{Kind: TyADT, Name: baseSym, Left: start, Right: count})
+		case "Set", "Chan", "SelectCase":
+			elemTy := c.resolveTypeASTWithSubst(argNodes[0], subst, visiting)
+			start, count := c.Types.AddExtra([]TypeID{elemTy})
+			return c.Types.Add(TypeNode{Kind: TyADT, Name: baseSym, Left: start, Right: count})
 		}
 
 		baseTy := c.resolveTypeASTWithSubst(ast.NodeID(n.Left), subst, visiting)

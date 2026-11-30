@@ -163,5 +163,161 @@ else
 	}
 }
 
+func runWithAllStdlib(t *testing.T, src string) runtime.Value {
+	t.Helper()
+	p, root, err := parser.ParseSource([]byte(src), nil)
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	chk := types.NewChecker(p.Arena, nil)
+	if _, err := chk.Infer(root); err != nil {
+		t.Fatalf("type error: %v", err)
+	}
+	prog := ir.Lower(p.Arena, chk.Types, root)
+	vm := runtime.NewVM(prog)
+	RegisterAll(vm)
+	val, err := vm.Run()
+	if err != nil {
+		t.Fatalf("runtime error: %v", err)
+	}
+	return val
+}
+
+func TestDictOperationsAndConversions(t *testing.T) {
+	src := `
+// Frequency counter using mutable O(1) Dict and for-in loop
+let countFrequencies (tokens: string list) =
+    let d = Dict.create (List.length tokens)
+    for t in tokens do
+        let c = Dict.tryFind d t |> Option.defaultValue 0
+        Dict.add d t (c + 1)
+    d
+
+let freq = countFrequencies ["go"; "fml"; "go"; "ml"; "go"; "fml"]
+let goCount = Dict.get freq "go"
+let fmlCount = Dict.get freq "fml"
+let hasMl = Dict.containsKey freq "ml"
+let removedMl = Dict.remove freq "ml"
+let removedAgain = Dict.remove freq "ml"
+let countAfterRemove = Dict.count freq
+
+// Snapshot to persistent Map
+let snap = Dict.toMap freq
+Dict.set freq "go" 999
+let snapGo = Map.find "go" snap
+let liveGo = Dict.get freq "go"
+
+// Catch missing key via try...with
+let missingVal =
+    try
+        Dict.get freq "nonexistent"
+    with
+    | Failure _ -> -1
+
+// Compound tuple keys + ofList / toList / keys / values / clear
+let coords = Dict.ofList [((1, 2), 10); ((3, 4), 20)]
+let c1 = Dict.get coords (1, 2)
+let keySum = List.length (Dict.keys coords) + List.length (Dict.values coords) + List.length (Dict.toList coords)
+Dict.clear coords
+let clearedCount = Dict.count coords
+
+if hasMl && removedMl && (not removedAgain) && (clearedCount == 0) then
+    goCount + fmlCount + countAfterRemove + snapGo + liveGo + missingVal + c1 + keySum
+else
+    0
+`
+	res := runWithAllStdlib(t, src)
+	// goCount(3) + fmlCount(2) + countAfterRemove(2) + snapGo(3) + liveGo(999) + missingVal(-1) + c1(10) + keySum(6) = 1024
+	if iv, ok := res.(runtime.IntVal); !ok || iv.V != 1024 {
+		t.Fatalf("expected 1024 from Dict operations, got %v", res)
+	}
+}
+
+func TestStringBuilderOperations(t *testing.T) {
+	src := `
+type Item = { Name: string; Score: float }
+let buildReport (items: Item list) =
+    let sb = StringBuilder.create ()
+    StringBuilder.appendLine sb "=== Report ==="
+    for item in items do
+        StringBuilder.append sb ($"{item.Name}:{item.Score:0.0};")
+    let lenBefore = StringBuilder.length sb
+    let out = StringBuilder.toString sb
+    StringBuilder.clear sb
+    let lenAfter = StringBuilder.length sb
+    (out, lenBefore, lenAfter)
+
+let (report, lenBefore, lenAfter) =
+    buildReport [{ Name = "A"; Score = 9.5 }; { Name = "B"; Score = 10.0 }]
+
+if lenAfter == 0 && lenBefore == String.length report then report else "FAIL"
+`
+	res := runWithAllStdlib(t, src)
+	want := "=== Report ===\nA:9.5;B:10.0;"
+	if sv, ok := res.(runtime.StringVal); !ok || sv.V != want {
+		t.Fatalf("expected %q, got %v", want, res)
+	}
+}
+
+func BenchmarkDictInsertLookup(b *testing.B) {
+	const n = 500
+	keys := make([]runtime.Value, n)
+	for i := 0; i < n; i++ {
+		keys[i] = runtime.IntVal{V: int64(i)}
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		d := runtime.NewDictVal(n)
+		for j := 0; j < n; j++ {
+			d.Set(keys[j], keys[j])
+		}
+		for j := 0; j < n; j++ {
+			_, _ = d.Get(keys[j])
+		}
+	}
+}
+
+func BenchmarkAVLMapInsertLookup(b *testing.B) {
+	const n = 500
+	keys := make([]runtime.Value, n)
+	for i := 0; i < n; i++ {
+		keys[i] = runtime.IntVal{V: int64(i)}
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var root *AVLNode
+		for j := 0; j < n; j++ {
+			root = AVLInsert(root, keys[j], keys[j])
+		}
+		for j := 0; j < n; j++ {
+			_, _ = AVLFind(root, keys[j])
+		}
+	}
+}
+
+func BenchmarkStringBuilderConcat(b *testing.B) {
+	const n = 200
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		sb := runtime.NewStringBuilderVal(0)
+		for j := 0; j < n; j++ {
+			sb.Append("item-payload;")
+		}
+		_ = sb.ToString()
+	}
+}
+
+func BenchmarkImmutableStringConcat(b *testing.B) {
+	const n = 200
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		acc := ""
+		for j := 0; j < n; j++ {
+			acc += "item-payload;"
+		}
+		_ = acc
+	}
+}
+
 
 

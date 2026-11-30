@@ -18,7 +18,7 @@ import (
 )
 
 // RegisterAll binds the complete "batteries-included" standard library
-// (Map, Set, Seq, Format, Mailbox, File, Json, Http) into vm.
+// (Map, Set, Dict, StringBuilder, Seq, Format, Mailbox, Chan, File, Json, Http, Async) into vm.
 //
 // Jaime says: One call wires the entire runtime library before evaluation starts.
 // No dynamic plugin loaders, no package managers, no external dependencies.
@@ -28,6 +28,7 @@ func RegisterAll(vm *runtime.VM) {
 	RegisterSeq(vm)
 	RegisterFormat(vm)
 	RegisterMailbox(vm)
+	RegisterChannels(vm)
 	RegisterIONetJSON(vm)
 	RegisterCompAndQuotes(vm)
 	RegisterAsync(vm)
@@ -453,6 +454,13 @@ func fmlValueToGoJSON(v runtime.Value) any {
 		m := make(map[string]any, len(tv.ByName))
 		for k, fv := range tv.ByName {
 			m[k] = fmlValueToGoJSON(fv)
+		}
+		return m
+	case *runtime.DictVal:
+		entries := tv.Entries()
+		m := make(map[string]any, len(entries))
+		for _, e := range entries {
+			m[e.Key.String()] = fmlValueToGoJSON(e.Val)
 		}
 		return m
 	default:

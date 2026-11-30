@@ -105,3 +105,32 @@ Test.assertEq "negative int pattern matching" "minus-one|minus-forty-two" (TechD
 Test.assertEq "as pattern aliasing whole list" 13 (TechDebtLib.listWithAlias [10; 20; 30])
 Test.assertEq "and pattern conjunction" 42 (TechDebtLib.sumAndPair (19, 23))
 Test.assertEq "let destructuring with as alias" 84 (pa + pb + oa + ob)
+
+// Phase III Feature Suite: F05 (Mutable Dict & StringBuilder), F06 (CSP Channels & select)
+let freqDict: Dict<string, int> = Dict.create 8
+for tok in ["fml"; "go"; "fml"; "csp"; "fml"] do
+    let prev = Dict.tryFind freqDict tok |> Option.defaultValue 0
+    Dict.add freqDict tok (prev + 1)
+
+let snapMap: Map<string, int> = Dict.toMap freqDict
+let sb: StringBuilder = StringBuilder.create ()
+StringBuilder.append sb "freq:"
+StringBuilder.append sb ($"fml={Dict.get freqDict "fml"}")
+StringBuilder.append sb ($",keys={Dict.count freqDict}")
+
+let chJobs: Chan<int> = Chan.create 4
+let chDone: Chan<int> = Chan.create 4
+Async.Start (async {
+    let v = Chan.receive chJobs
+    Chan.send chDone (v + 100)
+})
+Chan.send chJobs 23
+let chRes =
+    Chan.select [
+        Chan.onReceive chDone (fun r -> r);
+        Chan.onTimeout 2000 (fun () -> -1)
+    ]
+
+Test.assertEq "mutable Dict frequency & toMap snapshot" 3 (Map.find "fml" snapMap)
+Test.assertEq "StringBuilder assembly" "freq:fml=3,keys=3" (StringBuilder.toString sb)
+Test.assertEq "CSP Chan send/receive with select" 123 chRes

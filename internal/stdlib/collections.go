@@ -900,6 +900,9 @@ func RegisterCollections(vm *runtime.VM) {
 		"minElement": setMinElement,
 		"maxElement": setMaxElement,
 	})
+
+	RegisterDict(vm)
+	RegisterStringBuilder(vm)
 }
 
 func defineModuleRecord(vm *runtime.VM, modName string, members map[string]runtime.Value) {
