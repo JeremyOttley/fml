@@ -86,40 +86,40 @@ Async.Start (async {
 // 1. onSend via select
 let sendStatus =
     Chan.select [
-        Chan.onSend jobs 21 (fun () -> "sent");
-        Chan.onTimeout 1000 (fun () -> "timeout")
+        Chan.onSend jobs 21 (fn () -> "sent");
+        Chan.onTimeout 1000 (fn () -> "timeout")
     ]
 
 // 2. onReceive via select
 let recvVal =
     Chan.select [
-        Chan.onReceive results (fun r -> r);
-        Chan.onTimeout 1000 (fun () -> -1)
+        Chan.onReceive results (fn r -> r);
+        Chan.onTimeout 1000 (fn () -> -1)
     ]
 
 // 3. onTimeout fires when no channel is ready
 let timedOut =
     Chan.select [
-        Chan.onReceive neverReady (fun _ -> "unexpected");
-        Chan.onTimeout 20 (fun () -> "timed-out")
+        Chan.onReceive neverReady (fn _ -> "unexpected");
+        Chan.onTimeout 20 (fn () -> "timed-out")
     ]
 
 // 4. onDefault fires immediately when non-blocking
 let defVal =
     Chan.select [
-        Chan.onReceive neverReady (fun _ -> "unexpected");
-        Chan.onDefault (fun () -> "default-hit")
+        Chan.onReceive neverReady (fn _ -> "unexpected");
+        Chan.onDefault (fn () -> "default-hit")
     ]
 
 // 5. Close jobs -> worker closes results -> onReceiveOption observes None
 Chan.close jobs
 let closedRes =
     Chan.select [
-        Chan.onReceiveOption results (fun opt ->
+        Chan.onReceiveOption results (fn opt ->
             match opt with
             | Some _ -> "still-open"
             | None -> "closed-clean");
-        Chan.onTimeout 1000 (fun () -> "timeout")
+        Chan.onTimeout 1000 (fn () -> "timeout")
     ]
 
 $"{sendStatus}|{recvVal}|{timedOut}|{defVal}|{closedRes}"
@@ -148,8 +148,8 @@ with
 	dupDefaultSrc := `
 try
     Chan.select [
-        Chan.onDefault (fun () -> 1);
-        Chan.onDefault (fun () -> 2)
+        Chan.onDefault (fn () -> 1);
+        Chan.onDefault (fn () -> 2)
     ]
 with
 | Failure _ -> 99
@@ -174,7 +174,7 @@ func TestChannelContextCancellation(t *testing.T) {
 		},
 		{
 			name: "blocked select",
-			src:  "let ch = Chan.create 0\nChan.select [Chan.onReceive ch (fun x -> x); Chan.onTimeout 5000 (fun () -> 0)]\n",
+			src:  "let ch = Chan.create 0\nChan.select [Chan.onReceive ch (fn x -> x); Chan.onTimeout 5000 (fn () -> 0)]\n",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -252,9 +252,9 @@ let mutable total = 0
 while received < 100 do
     let v =
         Chan.select [
-            Chan.onReceive outA (fun x -> x);
-            Chan.onReceive outB (fun x -> x);
-            Chan.onTimeout 5000 (fun () -> -100000)
+            Chan.onReceive outA (fn x -> x);
+            Chan.onReceive outB (fn x -> x);
+            Chan.onTimeout 5000 (fn () -> -100000)
         ]
     total <- total + v
     let prev = Dict.tryFind counts v |> Option.defaultValue 0

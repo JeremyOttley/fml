@@ -45,7 +45,7 @@ Test.assertEq "tail-recursive sumRange" 5050 (sumRange 1 100 0)
 Test.assertEq "persistent Map lookup" 8080 (Map.find "port" m)
 Test.assertEq "persistent Set deduplication" 3 (Set.count s)
 Test.assertEq "EnvProvider cluster name" "us-east-prod" env.CLUSTER_NAME
-Test.forall "all CSV nodes healthy and positive requests" rows (fun r -> r.healthy && r.requests >= 100)
+Test.forall "all CSV nodes healthy and positive requests" rows (fn r -> r.healthy && r.requests >= 100)
 Test.forall "reversing list twice preserves length" [1; 2; 3; 4; 5] (_ > 0)
 
 // Phase I Feature Suite: F01 (Pattern Destructuring), F03 (Type Aliases), F07 (Lambda Shorthand)
@@ -127,8 +127,8 @@ Async.Start (async {
 Chan.send chJobs 23
 let chRes =
     Chan.select [
-        Chan.onReceive chDone (fun r -> r);
-        Chan.onTimeout 2000 (fun () -> -1)
+        Chan.onReceive chDone (fn r -> r);
+        Chan.onTimeout 2000 (fn () -> -1)
     ]
 
 Test.assertEq "mutable Dict frequency & toMap snapshot" 3 (Map.find "fml" snapMap)

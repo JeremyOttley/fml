@@ -15,12 +15,12 @@ let p = momentum 12.0<kg> 15.0<m/s>
 let ke = kineticEnergy 12.0<kg> 15.0<m/s>
 
 let evenHarmonicsSum =
-    Seq.init 8 (fun i -> i + 1)
-    |> Seq.filter (fun n ->
+    Seq.init 8 (fn i -> i + 1)
+    |> Seq.filter (fn n ->
         match n with
         | Even -> true
         | Odd -> false)
-    |> Seq.map (fun n -> n * 25)
+    |> Seq.map (fn n -> n * 25)
     |> Seq.sum
 
 let report =

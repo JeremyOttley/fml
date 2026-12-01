@@ -95,18 +95,18 @@ else
 func TestMapAndSetHigherOrderCombinators(t *testing.T) {
 	src := `
 let m = Map.ofList [("a", 10); ("b", 20); ("c", 30)]
-let mDoubled = Map.map (fun _ v -> v * 2) m
-let mFiltered = Map.filter (fun _ v -> v > 20) mDoubled
-let mSum = Map.fold (fun acc _ v -> acc + v) 0 mFiltered
+let mDoubled = Map.map (fn _ v -> v * 2) m
+let mFiltered = Map.filter (fn _ v -> v > 20) mDoubled
+let mSum = Map.fold (fn acc _ v -> acc + v) 0 mFiltered
 let pairsLen =
     match Map.toList mFiltered with
     | [_; _] -> 2
     | _ -> 0
 
 let s = Set.ofList [1; 2; 3; 4]
-let sMapped = Set.map (fun x -> x * 10) s
-let sFiltered = Set.filter (fun x -> x >= 20) sMapped
-let sSum = Set.fold (fun acc x -> acc + x) 0 sFiltered
+let sMapped = Set.map (fn x -> x * 10) s
+let sFiltered = Set.filter (fn x -> x >= 20) sMapped
+let sSum = Set.fold (fn acc x -> acc + x) 0 sFiltered
 
 mSum + pairsLen + sSum
 `
@@ -124,18 +124,18 @@ func TestMapAndSetPredicatesPartitionAndExtrema(t *testing.T) {
 let m = Map.ofList [(1, 10); (2, 20); (3, 30); (4, 40)]
 let mEmpty = Map.isEmpty Map.empty
 let mNonEmpty = not (Map.isEmpty m)
-let mHas30 = Map.exists (fun _ v -> v == 30) m
-let mAllPos = Map.forall (fun k v -> k > 0 && v > 0) m
-let kFound = Map.findKey (fun _ v -> v >= 25) m
+let mHas30 = Map.exists (fn _ v -> v == 30) m
+let mAllPos = Map.forall (fn k v -> k > 0 && v > 0) m
+let kFound = Map.findKey (fn _ v -> v >= 25) m
 let kTryFound =
-    match Map.tryFindKey (fun k _ -> k == 4) m with
+    match Map.tryFindKey (fn k _ -> k == 4) m with
     | Some k -> k
     | None -> 0
 let kTryMissing =
-    match Map.tryFindKey (fun k _ -> k == 99) m with
+    match Map.tryFindKey (fn k _ -> k == 99) m with
     | Some _ -> 1
     | None -> 0
-let mParts = Map.partition (fun _ v -> v >= 25) m
+let mParts = Map.partition (fn _ v -> v >= 25) m
 let mYes = fst mParts
 let mNo = snd mParts
 
@@ -143,9 +143,9 @@ let s1 = Set.ofList [10; 20; 30; 40]
 let s2 = Set.ofList [20; 30]
 let sEmpty = Set.isEmpty Set.empty
 let sSup = Set.isSuperset s1 s2
-let sHas20 = Set.exists (fun x -> x == 20) s1
-let sAllTens = Set.forall (fun x -> x % 10 == 0) s1
-let sParts = Set.partition (fun x -> x > 20) s1
+let sHas20 = Set.exists (fn x -> x == 20) s1
+let sAllTens = Set.forall (fn x -> x % 10 == 0) s1
+let sParts = Set.partition (fn x -> x > 20) s1
 let sYes = fst sParts
 let sNo = snd sParts
 let sMin = Set.minElement s1

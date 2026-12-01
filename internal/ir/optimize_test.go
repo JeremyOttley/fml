@@ -64,7 +64,7 @@ func TestAlgebraicIdentitiesAndCSE(t *testing.T) {
 	// into the same value number, algebraic simplification folds (s1 - s2) -> 0,
 	// (x * 0) -> 0, (y * 1 - y) -> 0, and (s1 == s2) -> true, collapsing the function body to 42.
 	src := []byte(`
-fun (x: int) (y: int) ->
+fn (x: int) (y: int) ->
     let s1 = x + y in
     let s2 = y + x in
     let zeroDiff = s1 - s2 in
@@ -173,7 +173,7 @@ piped + composed + fused3
 	srcFn := []byte(`
 let add a b = a + b
 let mul a b = a * b
-fun x -> x |> add 5 |> mul 2
+fn x -> x |> add 5 |> mul 2
 `)
 	p2, root2, err := parser.ParseSource(srcFn, nil)
 	if err != nil {
@@ -261,7 +261,7 @@ else
 	// boolean complement/branch identities (`(x == x) || (x != x)`, `if cond then x else x`),
 	// and associative constant folding (`(x + 10) - 10 -> x`) inside a lambda.
 	srcSymbolic := []byte(`
-fun (x: int) ->
+fn (x: int) ->
     let deadLocal =
         match Ok (x + 99) with
         | Ok k -> k * 2
@@ -292,7 +292,7 @@ fun (x: int) ->
 	// matched = (x + 5) - 5 -> x
 	// sameBranch = if x > 0 then x else x -> x
 	// condition = true && true && true -> true
-	// body of `fun (x: int) -> ...` collapses to IRVar(x)!
+	// body of `fn (x: int) -> ...` collapses to IRVar(x)!
 	fnInstr := prog2.Instrs[prog2.Root]
 	if fnInstr.Kind != IRFn {
 		t.Fatalf("expected IRFn at root, got %+v", fnInstr)
@@ -314,13 +314,13 @@ let r2 = { r1 with z = 300 }
 let recSum = r2.x + r2.y + r2.z
 
 let xs = [1; 2; 3; 4]
-let mappedList = List.map (fun x -> x + 1) (List.rev xs)
+let mappedList = List.map (fn x -> x + 1) (List.rev xs)
 let listLen = List.length mappedList
-let listNotEmpty = not (List.isEmpty (List.map (fun x -> x * 2) xs))
+let listNotEmpty = not (List.isEmpty (List.map (fn x -> x * 2) xs))
 let revTwiceHead = List.head (List.rev (List.rev [7; 8; 9]))
 
 let arr = [| 10; 20; 30 |]
-let mappedArr = Array.map (fun x -> x * 3) (Array.rev arr)
+let mappedArr = Array.map (fn x -> x * 3) (Array.rev arr)
 let arrLen = Array.length mappedArr
 
 if listNotEmpty then
@@ -350,10 +350,10 @@ else
 	// 2. Verify multi-stage List.map pipeline (`xs |> List.map f |> List.map g |> List.map h`)
 	// fuses into a single `List.map` call with a beta-reduced composed callback body.
 	srcPipe := []byte(`
-fun xs ->
-    let step1 = xs |> List.map (fun x -> x + 1) in
-    let step2 = step1 |> List.map (fun y -> y * 2) in
-    step2 |> List.map (fun z -> z - 3)
+fn xs ->
+    let step1 = xs |> List.map (fn x -> x + 1) in
+    let step2 = step1 |> List.map (fn y -> y * 2) in
+    step2 |> List.map (fn z -> z - 3)
 `)
 	p2, root2, err := parser.ParseSource(srcPipe, nil)
 	if err != nil {

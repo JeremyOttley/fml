@@ -14,7 +14,7 @@ func TestLexerAllTokens(t *testing.T) {
 let mutable x = 10
 x <- 20
 let rec fact n = if n <= 1 then 1 else n * fact (n - 1)
-let f = fun a -> a |> g >> h <| 5.0<kg>
+let f = fn a -> a |> g >> h <| 5.0<kg>
 let arr = [| 1; 2; 3 |]
 let xs = [1 .. 10]
 let q = <@ 1 + 1 @>
@@ -32,7 +32,7 @@ match x with | :? Exn -> true | _ -> false
 		token.TokenLet, token.TokenMutable, token.TokenIdent, token.TokenAssign, token.TokenInt,
 		token.TokenIdent, token.TokenMutate, token.TokenInt,
 		token.TokenLet, token.TokenRec,
-		token.TokenPipeRight, token.TokenComposeRight, token.TokenPipeLeft, token.TokenFloat,
+		token.TokenFn, token.TokenPipeRight, token.TokenComposeRight, token.TokenPipeLeft, token.TokenFloat,
 		token.TokenLArray, token.TokenRArray,
 		token.TokenRange,
 		token.TokenLQuote, token.TokenRQuote,
@@ -128,5 +128,37 @@ func TestLexerInterpolatedStrings(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Fatalf("expected 0 allocs/op scanning interpolated string, got %v", allocs)
+	}
+}
+
+func TestFnKeywordAndFunIdent(t *testing.T) {
+	src := []byte("let fun = fn x -> function | _ -> functor")
+	l := New(src, make([]token.Token, 0, 32))
+	toks := l.ScanRaw()
+
+	expected := []token.TokenKind{
+		token.TokenLet,
+		token.TokenIdent, // fun is now a regular identifier
+		token.TokenAssign,
+		token.TokenFn, // fn is the lambda keyword
+		token.TokenIdent,
+		token.TokenArrow,
+		token.TokenFunction, // function remains a keyword
+		token.TokenPipe,
+		token.TokenUnderscore,
+		token.TokenArrow,
+		token.TokenFunctor, // functor remains a keyword
+		token.TokenEOF,
+	}
+	if len(toks) != len(expected) {
+		t.Fatalf("expected %d tokens, got %d: %v", len(expected), len(toks), toks)
+	}
+	for i, want := range expected {
+		if toks[i].Kind != want {
+			t.Fatalf("token[%d]: expected %v, got %v (%q)", i, want, toks[i].Kind, toks[i].Slice(src))
+		}
+	}
+	if token.TokenFn.String() != "fn" {
+		t.Fatalf("expected TokenFn.String() == %q, got %q", "fn", token.TokenFn.String())
 	}
 }

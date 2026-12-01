@@ -69,7 +69,7 @@ if exists && getObj.ok then port + postObj.code else 0
 
 func TestHttpServeOnceGetResultAndJsonTryDecode(t *testing.T) {
 	src := `
-let baseUrl = Http.serveOnce "127.0.0.1:0" (fun req ->
+let baseUrl = Http.serveOnce "127.0.0.1:0" (fn req ->
     let payload = Json.encode { Method = req.Method; Path = req.Path; Value = 321 }
     { Status = 200; Body = payload }
 )

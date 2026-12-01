@@ -225,7 +225,7 @@ type ClosureVal struct {
 }
 
 func (*ClosureVal) isValue()       {}
-func (c *ClosureVal) String() string { return "<fun>" }
+func (c *ClosureVal) String() string { return "<fn>" }
 
 // BuiltinVal represents a curried native Go standard library function exposed to FML.
 type BuiltinVal struct {

@@ -164,7 +164,7 @@ func formatQuotedExpr(v runtime.Value) string {
 		}
 		param := runtime.Deref(tup.Elems[0]).String()
 		body := formatQuotedExpr(tup.Elems[1])
-		return fmt.Sprintf("(fun %s -> %s)", param, body)
+		return fmt.Sprintf("(fn %s -> %s)", param, body)
 	case "QLet":
 		tup, ok := runtime.Deref(adt.Payload).(runtime.TupleVal)
 		if !ok || len(tup.Elems) < 3 {

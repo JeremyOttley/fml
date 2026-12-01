@@ -39,15 +39,15 @@ func TestLambdaShorthandASTEquivalence(t *testing.T) {
 		shorthand string
 		explicit  string
 	}{
-		{"_.Field", "(fun x -> x.Field)"},
-		{"_.Order.Customer.Name", "(fun x -> x.Order.Customer.Name)"},
-		{"(_.Age >= 18)", "(fun x -> x.Age >= 18)"},
-		{"(_ * 2)", "(fun x -> x * 2)"},
-		{"(_ > 0)", "(fun x -> x > 0)"},
-		{"users |> List.map _.Name", "users |> List.map (fun x -> x.Name)"},
-		{"orders |> List.map _.Customer.Address.City", "orders |> List.map (fun x -> x.Customer.Address.City)"},
-		{"users |> List.filter (_.Age >= 18)", "users |> List.filter (fun x -> x.Age >= 18)"},
-		{"[1; 2; 3; 4] |> List.map (_ * 2)", "[1; 2; 3; 4] |> List.map (fun x -> x * 2)"},
+		{"_.Field", "(fn x -> x.Field)"},
+		{"_.Order.Customer.Name", "(fn x -> x.Order.Customer.Name)"},
+		{"(_.Age >= 18)", "(fn x -> x.Age >= 18)"},
+		{"(_ * 2)", "(fn x -> x * 2)"},
+		{"(_ > 0)", "(fn x -> x > 0)"},
+		{"users |> List.map _.Name", "users |> List.map (fn x -> x.Name)"},
+		{"orders |> List.map _.Customer.Address.City", "orders |> List.map (fn x -> x.Customer.Address.City)"},
+		{"users |> List.filter (_.Age >= 18)", "users |> List.filter (fn x -> x.Age >= 18)"},
+		{"[1; 2; 3; 4] |> List.map (_ * 2)", "[1; 2; 3; 4] |> List.map (fn x -> x * 2)"},
 	}
 	for _, tc := range cases {
 		assertASTArenaEquivalent(t, tc.shorthand, tc.explicit)
@@ -98,5 +98,28 @@ let e = $"Nested {$"inner {x}"}"
 	}
 	if got := p.Arena.Strings.String(token.StringID(hole2.Data)); got != "0.00" {
 		t.Fatalf("expected format spec %q, got %q", "0.00", got)
+	}
+}
+
+func TestFnLambdaAndFunIdentifier(t *testing.T) {
+	p, root, err := ParseSource([]byte("let fun = fn x -> x + 1"), nil)
+	if err != nil {
+		t.Fatalf("expected 'let fun = fn x -> x + 1' to parse cleanly, got: %v", err)
+	}
+	prog := p.Arena.Get(root)
+	items := p.Arena.ExtraSlice(prog.Left, prog.Right)
+	if len(items) != 1 {
+		t.Fatalf("expected 1 top-level item, got %d", len(items))
+	}
+	letNode := p.Arena.Get(ast.NodeID(items[0]))
+	if got := p.Arena.Strings.String(token.StringID(letNode.Data)); got != "fun" {
+		t.Fatalf("expected identifier name %q, got %q", "fun", got)
+	}
+	if rhs := p.Arena.Get(ast.NodeID(letNode.Left)); rhs.Kind != ast.KindLambda {
+		t.Fatalf("expected KindLambda RHS, got %v", rhs.Kind)
+	}
+
+	if _, _, err := ParseSource([]byte("let inc = fun x -> x + 1"), nil); err == nil {
+		t.Fatalf("expected parse error for legacy 'fun x -> ...' syntax")
 	}
 }

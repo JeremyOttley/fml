@@ -17,7 +17,7 @@ let store2 = Map.add "closing" ledger store1
 let tags =
     Set.ofList ["verified"; "immutable"; "verified"; "avl"]
 
-let worker = Mailbox.Start (fun inbox ->
+let worker = Mailbox.Start (fn inbox ->
     let req = Mailbox.Receive inbox
     let v = fst req
     let reply = snd req

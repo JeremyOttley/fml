@@ -38,11 +38,11 @@ let m1 = Map.add "base" (sumRange 1 10) m0
 let baseVal = Map.find "base" m1
 
 let seqTotal =
-    Seq.init 5 (fun i -> i * 10)
-    |> Seq.filter (fun x -> x >= 20)
+    Seq.init 5 (fn i -> i * 10)
+    |> Seq.filter (fn x -> x >= 20)
     |> Seq.sum
 
-let worker = Mailbox.Start (fun inbox ->
+let worker = Mailbox.Start (fn inbox ->
     let req = Mailbox.Receive inbox
     let v = fst req
     let reply = snd req
@@ -97,7 +97,7 @@ let optShortCircuit = option {
 }
 
 type Builder = { Bind: int -> (int -> int) -> int; Return: int -> int; ReturnFrom: int -> int; Zero: unit -> int }
-let doubled = { Bind = fun m f -> f (m * 2); Return = fun x -> x; ReturnFrom = fun x -> x; Zero = fun () -> 0 }
+let doubled = { Bind = fn m f -> f (m * 2); Return = fn x -> x; ReturnFrom = fn x -> x; Zero = fn () -> 0 }
 
 let customVal = doubled {
     let! x = 3
@@ -304,7 +304,7 @@ let recovered =
 // Verify pure lambda has zero unnecessary lexical capture overhead
 let pureFn =
     let unusedLocal = 12345
-    fun x -> x + 1
+    fn x -> x + 1
 
 evalUser u1 + evalUser u2 + evalUser u3 + recovered + pureFn 0
 `)
@@ -349,13 +349,13 @@ let env = AppEnv.Sample
 let firstRow = List.head rows
 let totalLatency =
     rows
-    |> List.map (fun r -> r.latency)
+    |> List.map (fn r -> r.latency)
     |> List.sum
 
 Test.assert "first row is healthy" firstRow.healthy
 Test.assertEq "region matches" "us-east" env.REGION
 Test.assertEq "latency sum + base" 52 (totalLatency + env.BASE_LATENCY)
-Test.forall "all latencies positive" rows (fun r -> r.latency > 0)
+Test.forall "all latencies positive" rows (fn r -> r.latency > 0)
 `
 	if err := os.WriteFile(testFilePath, []byte(testSrc), 0600); err != nil {
 		t.Fatalf("write test file failed: %v", err)
@@ -466,7 +466,7 @@ func TestBenchSuiteAndREPLBenchMetaCommand(t *testing.T) {
 		"let rec sumTo n acc =",
 		"    if n <= 0 then acc else sumTo (n - 1) (acc + n)",
 		"let bench_sumTo () = sumTo 50 0",
-		"let bench_listMap () = List.map (fun x -> x + 1) [1; 2; 3; 4]",
+		"let bench_listMap () = List.map (fn x -> x + 1) [1; 2; 3; 4]",
 	}, "\n") + "\n"
 	if err := os.WriteFile(benchPath, []byte(benchSrc), 0600); err != nil {
 		t.Fatalf("WriteFile failed: %v", err)
@@ -566,8 +566,8 @@ Async.Start (async {
 })
 let got =
     Chan.select [
-        Chan.onReceive ch (fun v -> v * 2);
-        Chan.onTimeout 2000 (fun () -> -1)
+        Chan.onReceive ch (fn v -> v * 2);
+        Chan.onTimeout 2000 (fn () -> -1)
     ]
 StringBuilder.append sb ($"|chan={got}")
 StringBuilder.toString sb

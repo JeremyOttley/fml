@@ -594,7 +594,7 @@ var (
 	kwMutable    = []byte("mutable")
 	kwRec        = []byte("rec")
 	kwUse        = []byte("use")
-	kwFun        = []byte("fun")
+	kwFn         = []byte("fn")
 	kwIn         = []byte("in")
 	kwAnd        = []byte("and")
 	kwReturn     = []byte("return")
@@ -654,6 +654,8 @@ func classifyKeyword(w []byte) token.TokenKind {
 		}
 	case 2:
 		switch {
+		case bytes.Equal(w, kwFn):
+			return token.TokenFn
 		case bytes.Equal(w, kwIn):
 			return token.TokenIn
 		case bytes.Equal(w, kwOf):
@@ -677,8 +679,6 @@ func classifyKeyword(w []byte) token.TokenKind {
 			return token.TokenRec
 		case bytes.Equal(w, kwUse):
 			return token.TokenUse
-		case bytes.Equal(w, kwFun):
-			return token.TokenFun
 		case bytes.Equal(w, kwAnd):
 			return token.TokenAnd
 		case bytes.Equal(w, kwSeq):

@@ -571,7 +571,7 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 	case ast.KindLambda:
 		pStr, nextRHS := formatLambdaParam(arena, n)
 		body := astToDoc(arena, nextRHS)
-		lamDoc := dSeq(dText("fun "+pStr+" ->"), dNest(4, dSeq(dLine(), body)))
+		lamDoc := dSeq(dText("fn "+pStr+" ->"), dNest(4, dSeq(dLine(), body)))
 		if !isMultilineNode(arena, nextRHS) {
 			return dGroup(lamDoc)
 		}
@@ -622,7 +622,7 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 		fnDoc := astToDoc(arena, ast.NodeID(n.Left))
 		argNode := arena.Get(ast.NodeID(n.Right))
 		argDoc := astToDoc(arena, ast.NodeID(n.Right))
-		if argNode.Kind == ast.KindApply || argNode.Kind == ast.KindInfix || argNode.Kind == ast.KindOption || argNode.Kind == ast.KindResult {
+		if argNode.Kind == ast.KindApply || argNode.Kind == ast.KindInfix || argNode.Kind == ast.KindOption || argNode.Kind == ast.KindResult || argNode.Kind == ast.KindLambda {
 			if argNode.Kind != ast.KindOption || argNode.Left != 0 {
 				argDoc = dSeq(dText("("), argDoc, dText(")"))
 			}
@@ -636,7 +636,7 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 		argID := ast.NodeID(n.Left)
 		argNode := arena.Get(argID)
 		argDoc := astToDoc(arena, argID)
-		if argNode.Kind == ast.KindApply || argNode.Kind == ast.KindInfix || argNode.Kind == ast.KindOption || argNode.Kind == ast.KindResult {
+		if argNode.Kind == ast.KindApply || argNode.Kind == ast.KindInfix || argNode.Kind == ast.KindOption || argNode.Kind == ast.KindResult || argNode.Kind == ast.KindLambda {
 			argDoc = dSeq(dText("("), argDoc, dText(")"))
 		}
 		return dSeq(dText("Some "), argDoc)
@@ -649,7 +649,7 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 		argID := ast.NodeID(n.Left)
 		argNode := arena.Get(argID)
 		argDoc := astToDoc(arena, argID)
-		if argNode.Kind == ast.KindApply || argNode.Kind == ast.KindInfix || argNode.Kind == ast.KindOption || argNode.Kind == ast.KindResult {
+		if argNode.Kind == ast.KindApply || argNode.Kind == ast.KindInfix || argNode.Kind == ast.KindOption || argNode.Kind == ast.KindResult || argNode.Kind == ast.KindLambda {
 			argDoc = dSeq(dText("("), argDoc, dText(")"))
 		}
 		return dSeq(dText(ctor), argDoc)

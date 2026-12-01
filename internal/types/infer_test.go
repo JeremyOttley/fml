@@ -74,9 +74,9 @@ module M =
 
 let origin: Point = (0.0, 0.0)
 let translate (dx: float) (dy: float) : Transform =
-    fun (x, y) -> (x + dx, y + dy)
+    fn (x, y) -> (x + dx, y + dy)
 let isSeniorUser: Predicate<int> =
-    fun age -> age >= 65
+    fn age -> age >= 65
 let getUser (id: UserID) : AsyncResult<string> =
     async { return Ok ("User:" ^ id) }
 let modId (x: M.ID) : int = x + 1
@@ -302,9 +302,9 @@ let ch: Chan<int> = Chan.create 4
 Chan.send ch hits
 let msg: string =
     Chan.select [
-        Chan.onReceive ch (fun n -> $"got {n}");
-        Chan.onTimeout 100 (fun () -> "timeout");
-        Chan.onDefault (fun () -> "none")
+        Chan.onReceive ch (fn n -> $"got {n}");
+        Chan.onTimeout 100 (fn () -> "timeout");
+        Chan.onDefault (fn () -> "none")
     ]
 (text, msg, Map.count m)
 `)
@@ -353,8 +353,8 @@ Chan.send ch "oops"
 	badSelect := []byte(`
 let ch = Chan.create 4
 Chan.select [
-    Chan.onReceive ch (fun (n: int) -> n + 1);
-    Chan.onTimeout 50 (fun () -> "string-mismatch")
+    Chan.onReceive ch (fn (n: int) -> n + 1);
+    Chan.onTimeout 50 (fn () -> "string-mismatch")
 ]
 `)
 	pBS, rBS, err := parser.ParseSource(badSelect, nil)

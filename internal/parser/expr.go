@@ -171,7 +171,7 @@ func (p *Parser) parsePrefix() ast.NodeID {
 		return p.parseBangBinding()
 	case token.TokenReturn, token.TokenReturnBang, token.TokenYield:
 		return p.parseReturnOrYield()
-	case token.TokenFun:
+	case token.TokenFn:
 		return p.parseLambda()
 	case token.TokenFunction:
 		return p.parseFunctionMatchLambda()
@@ -413,7 +413,7 @@ func (p *Parser) finishPlaceholderLambda(body ast.NodeID) ast.NodeID {
 
 func (p *Parser) parseLambda() ast.NodeID {
 	tokIdx := uint32(p.pos)
-	p.expect(token.TokenFun)
+	p.expect(token.TokenFn)
 	var params []ast.NodeID
 	for !p.isEOF() && p.peek().Kind != token.TokenArrow {
 		param := p.parseParamPattern()

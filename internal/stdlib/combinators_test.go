@@ -34,15 +34,15 @@ func TestListArrayStringOptionResultCombinators(t *testing.T) {
 let nums = [4; 1; 3; 2; 5]
 let sortedEvens =
     nums
-    |> List.sortBy (fun x -> x)
-    |> List.filter (fun x -> x % 2 == 0)
-    |> List.map (fun x -> x * 10)
+    |> List.sortBy (fn x -> x)
+    |> List.filter (fn x -> x % 2 == 0)
+    |> List.map (fn x -> x * 10)
 
-let listFolded = List.fold (fun acc x -> acc + x) 0 sortedEvens
+let listFolded = List.fold (fn acc x -> acc + x) 0 sortedEvens
 
 let arr = Array.ofList [10; 20; 30]
 Array.set arr 1 50
-let arrMapped = Array.map (fun x -> x + 1) arr
+let arrMapped = Array.map (fn x -> x + 1) arr
 let arrVal = Array.get arrMapped 1
 
 let csv = "  alpha,beta,gamma  " |> String.trim
@@ -53,13 +53,13 @@ let strLen = String.length joined
 
 let optVal =
     Some 12
-    |> Option.map (fun x -> x + 3)
-    |> Option.bind (fun x -> if x > 10 then Some (x * 2) else None)
+    |> Option.map (fn x -> x + 3)
+    |> Option.bind (fn x -> if x > 10 then Some (x * 2) else None)
     |> Option.defaultValue 0
 
 let resVal =
     Ok 7
-    |> Result.map (fun x -> x * 3)
+    |> Result.map (fn x -> x * 3)
     |> Result.defaultValue 0
 
 listFolded + arrVal + strLen + optVal + resVal
@@ -129,7 +129,7 @@ let fl = Math.floor 3.9
 let cl = Math.ceil 3.1
 let rn = Math.round 3.6
 let t0 = Time.nowUnixMs ()
-let measured = Time.measureMs (fun () -> a + mn + mx)
+let measured = Time.measureMs (fn () -> a + mn + mx)
 let computed = fst measured
 let elapsed = snd measured
 
@@ -203,18 +203,18 @@ else
 func TestListAndArrayExtendedCombinators(t *testing.T) {
 	src := `
 let nums = [1; 2; 3; 4; 5]
-let found = List.tryFind (fun x -> x > 3) nums |> Option.defaultValue 0
-let missing = List.tryFind (fun x -> x > 10) nums
-let hasEven = List.exists (fun x -> x == 4) nums
-let allPos = List.forall (fun x -> x > 0) nums
+let found = List.tryFind (fn x -> x > 3) nums |> Option.defaultValue 0
+let missing = List.tryFind (fn x -> x > 10) nums
+let hasEven = List.exists (fn x -> x == 4) nums
+let allPos = List.forall (fn x -> x > 0) nums
 let zipped = List.zip [1; 2] [10; 20]
-let (evens, odds) = List.partition (fun x -> (x % 2) == 0) [1; 2; 3; 4]
-let chosen = List.choose (fun x -> if x > 2 then Some (x * 10) else None) [1; 2; 3; 4]
-let collected = List.collect (fun x -> [x; x * 10]) [1; 2]
+let (evens, odds) = List.partition (fn x -> (x % 2) == 0) [1; 2; 3; 4]
+let chosen = List.choose (fn x -> if x > 2 then Some (x * 10) else None) [1; 2; 3; 4]
+let collected = List.collect (fn x -> [x; x * 10]) [1; 2]
 
 let arr = [| 10; 20; 30; 40 |]
-let arrFiltered = Array.filter (fun x -> x >= 20) arr
-let arrSum = Array.fold (fun acc x -> acc + x) 0 arrFiltered
+let arrFiltered = Array.filter (fn x -> x >= 20) arr
+let arrSum = Array.fold (fn acc x -> acc + x) 0 arrFiltered
 
 if (Option.isNone missing) && hasEven && allPos && (List.length zipped == 2) then
     found + List.sum evens + List.sum odds + List.sum chosen + List.sum collected + arrSum
@@ -261,8 +261,8 @@ else
 
 func TestOptionAndResultExtendedCombinators(t *testing.T) {
 	src := `
-let opt1 = Some 10 |> Option.filter (fun x -> x > 5)
-let opt2 = Some 3 |> Option.filter (fun x -> x > 5) |> Option.orElse (Some 20)
+let opt1 = Some 10 |> Option.filter (fn x -> x > 5)
+let opt2 = Some 3 |> Option.filter (fn x -> x > 5) |> Option.orElse (Some 20)
 let optList = Option.toList opt1
 let res1 = opt2 |> Option.toResult "missing"
 let res2 = None |> Option.toResult "missing" |> Result.orElse (Ok 30)
@@ -281,24 +281,24 @@ v1 + v2 + v3 + List.sum optList
 
 func TestListAndArrayAdvancedCombinators(t *testing.T) {
 	src := `
-let inited = List.init 4 (fun i -> (i + 1) * 10)
+let inited = List.init 4 (fn i -> (i + 1) * 10)
 let dist = List.distinct [1; 2; 2; 3; 1; 4]
-let distBy = List.distinctBy (fun x -> x % 3) [1; 4; 2; 5; 3]
-let grouped = List.groupBy (fun x -> x % 2) [1; 2; 3; 4; 5]
+let distBy = List.distinctBy (fn x -> x % 3) [1; 4; 2; 5; 3]
+let grouped = List.groupBy (fn x -> x % 2) [1; 2; 3; 4; 5]
 let chunks = List.chunkBySize 2 [1; 2; 3; 4; 5]
 let windows = List.windowed 3 [1; 2; 3; 4]
 
-let arrInit = Array.init 4 (fun i -> (4 - i) * 10)
+let arrInit = Array.init 4 (fn i -> (4 - i) * 10)
 let arrSorted = Array.sort arrInit
-let arrSortedBy = Array.sortBy (fun x -> 0 - x) arrSorted
+let arrSortedBy = Array.sortBy (fn x -> 0 - x) arrSorted
 let arrRev = Array.rev arrSorted
 let arrApp = Array.append [| 1; 2 |] [| 3; 4 |]
 let arrSub = Array.sub arrApp 1 2
-let arrFound = Array.find (fun x -> x > 25) arrSorted
-let arrTryFound = Array.tryFind (fun x -> x == 20) arrSorted |> Option.defaultValue 0
-let arrTryMissing = Array.tryFind (fun x -> x == 99) arrSorted
-let arrHas30 = Array.exists (fun x -> x == 30) arrSorted
-let arrAllPos = Array.forall (fun x -> x > 0) arrSorted
+let arrFound = Array.find (fn x -> x > 25) arrSorted
+let arrTryFound = Array.tryFind (fn x -> x == 20) arrSorted |> Option.defaultValue 0
+let arrTryMissing = Array.tryFind (fn x -> x == 99) arrSorted
+let arrHas30 = Array.exists (fn x -> x == 30) arrSorted
+let arrAllPos = Array.forall (fn x -> x > 0) arrSorted
 
 let chunkSums = List.map List.sum chunks |> List.sum
 let winSums = List.map List.sum windows |> List.sum
@@ -334,8 +334,8 @@ let padL = String.padLeft 5 "0" "42"
 let padR = String.padRight 5 "." "hi"
 let lns = String.lines "alpha\nbeta\ngamma"
 let revS = String.rev "stressed"
-let allLower = String.forall (fun ch -> ch >= "a" && ch <= "z") "fml"
-let hasDigit = String.exists (fun ch -> ch >= "0" && ch <= "9") "v2"
+let allLower = String.forall (fn ch -> ch >= "a" && ch <= "z") "fml"
+let hasDigit = String.exists (fn ch -> ch >= "0" && ch <= "9") "v2"
 
 if emptyOk && (rep == "hahaha") && (padL == "00042") && (padR == "hi...") && (revS == "desserts") && allLower && hasDigit then
     lastIdx + (List.length lns) + (String.length padL)

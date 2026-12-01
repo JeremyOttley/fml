@@ -260,7 +260,7 @@ func TestLSPInlayHints(t *testing.T) {
 		"let time = 10.0<s>",
 		"let velocity = dist / time",
 		"let scale factor = velocity * factor",
-		"let mapped = List.map (fun x -> x + 1) [1; 2; 3]",
+		"let mapped = List.map (fn x -> x + 1) [1; 2; 3]",
 	}, "\n") + "\n"
 
 	requests := strings.Join([]string{
@@ -590,6 +590,40 @@ func TestLSPInlineVariableIfToMatchAndDocumentLinks(t *testing.T) {
 		if !strings.Contains(resp, exp) {
 			t.Fatalf("expected %s in LSP response, got:\n%s", exp, resp)
 		}
+	}
+}
+
+func TestFormatAndQuoteFnLambda(t *testing.T) {
+	formatted, err := FormatSource([]byte("let xs = List.map (fn x -> x + 1) [1; 2; 3]\n"), 80)
+	if err != nil {
+		t.Fatalf("FormatSource failed: %v", err)
+	}
+	if !strings.Contains(formatted, "fn x ->") {
+		t.Fatalf("expected formatted output to use 'fn x ->', got:\n%s", formatted)
+	}
+	formatted2, err := FormatSource([]byte(formatted), 80)
+	if err != nil {
+		t.Fatalf("FormatSource second pass failed: %v", err)
+	}
+	if formatted != formatted2 {
+		t.Fatalf("FormatSource not idempotent:\n%s\n---\n%s", formatted, formatted2)
+	}
+
+	var buf bytes.Buffer
+	sess := NewSession(&buf)
+	qOut, err := sess.EvalLine("Quote.toString <@ fn x -> x + 1 @>")
+	if err != nil {
+		t.Fatalf("Quote.toString failed: %v", err)
+	}
+	if !strings.Contains(qOut, "(fn x -> (x + 1))") {
+		t.Fatalf("expected quoted lambda to format with 'fn', got: %q", qOut)
+	}
+	fnOut, err := sess.EvalLine("fn x -> x + 1")
+	if err != nil {
+		t.Fatalf("lambda eval failed: %v", err)
+	}
+	if !strings.Contains(fnOut, "<fn>") {
+		t.Fatalf("expected closure display '<fn>', got: %q", fnOut)
 	}
 }
 

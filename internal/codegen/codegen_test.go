@@ -80,7 +80,7 @@ let rec sumDown n acc =
     else sumDown (n - 1) (acc + n)
 
 let makeAdder base =
-    fun x -> x + base
+    fn x -> x + base
 
 let add10 = makeAdder 10
 
@@ -95,7 +95,7 @@ let c1 = { c0 with Base = c0.Base + 7 }
 let mapped = List.map add10 [1; 2; 3]
 let listSum = List.sum mapped
 
-let actor = Mailbox.Start (fun inbox ->
+let actor = Mailbox.Start (fn inbox ->
     let req = Mailbox.Receive inbox
     let v = fst req
     let reply = snd req
@@ -652,19 +652,19 @@ printfn (computeComposite 23 5)
 func TestAOTNativeListAndArraySliceAndLoopSpecialization(t *testing.T) {
 	src := `
 let buildScaledList (n: int) (scale: int) =
-    let raw = List.init n (fun i -> i + 1)
-    let mapped = List.map (fun x -> x * scale) raw
-    List.filter (fun x -> x >= 20) mapped
+    let raw = List.init n (fn i -> i + 1)
+    let mapped = List.map (fn x -> x * scale) raw
+    List.filter (fn x -> x >= 20) mapped
 
 let computeSlicePipeline (n: int) (scale: int) =
     let xs = buildScaledList n scale
     let sumVal = List.sum xs
-    let foldVal = List.fold (fun acc x -> acc + (x / 2)) 0 xs
-    let has40 = List.exists (fun x -> x == 40) xs
-    let allPos = List.forall (fun x -> x > 0) xs
+    let foldVal = List.fold (fn acc x -> acc + (x / 2)) 0 xs
+    let has40 = List.exists (fn x -> x == 40) xs
+    let allPos = List.forall (fn x -> x > 0) xs
     let arr = [| 5; 10; 15; 20 |]
-    let arrMapped = Array.map (fun x -> x + 1) arr
-    let arrFolded = Array.fold (fun acc x -> acc + x) 0 arrMapped
+    let arrMapped = Array.map (fn x -> x + 1) arr
+    let arrFolded = Array.fold (fn acc x -> acc + x) 0 arrMapped
     let firstElem = Array.get arrMapped 0
     if has40 && allPos then
         sumVal + foldVal + arrFolded + firstElem + (List.length xs)
@@ -870,8 +870,8 @@ Async.Start (async {
 Chan.send jobs 7
 let reply =
     Chan.select [
-        Chan.onReceive results (fun r -> $"res={r}");
-        Chan.onTimeout 2000 (fun () -> "timeout")
+        Chan.onReceive results (fn r -> $"res={r}");
+        Chan.onTimeout 2000 (fn () -> "timeout")
     ]
 StringBuilder.append sb ($",{reply}")
 printfn (StringBuilder.toString sb)

@@ -35,7 +35,7 @@ func TestVMEvaluatorAndClosures(t *testing.T) {
 	// 1. Recursive factorial, curried closures, pipelines, composition
 	src1 := `
 let rec fact n = if n <= 1 then 1 else n * fact (n - 1)
-let makeAdder k = fun x -> x + k
+let makeAdder k = fn x -> x + k
 let add5 = makeAdder 5
 let double x = x * 2
 let pipelineRes = 5 |> fact |> add5 |> (add5 >> double)

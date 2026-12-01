@@ -17,7 +17,7 @@ let env  = ClusterEnv.Sample
 
 let totalRequests =
     rows
-    |> List.map (fun r -> r.requests)
+    |> List.map (fn r -> r.requests)
     |> List.sum
 
 let validateRequests n =

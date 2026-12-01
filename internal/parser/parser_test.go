@@ -13,7 +13,7 @@ let mutable m = 10
 m <- 20
 let rec fact n = if n <= 1 then 1 else n * fact (n - 1)
 let use reader = openResource "data.txt"
-let inc = fun a -> a + 1
+let inc = fn a -> a + 1
 let add x y = x + y
 let piped = 10 |> inc |> add 5
 let composed = inc >> inc
@@ -82,7 +82,7 @@ func TestGeneralizedPatternDestructuring(t *testing.T) {
 		{"9_let_tuple_nested", "let ({ X = x }, [a; b]) = pair", ast.KindPatTuple, false},
 		{"10_fn_record_params", "let getDistance { X = x1; Y = y1 } { X = x2; Y = y2 } = x1 + x2", ast.KindPatRecord, true},
 		{"11_fn_list_param", "let sumTwo [a; b] = a + b", ast.KindPatList, true},
-		{"12_lambda_record_param", "let proj = fun { X = x; Y = y } -> x + y", ast.KindPatRecord, true},
+		{"12_lambda_record_param", "let proj = fn { X = x; Y = y } -> x + y", ast.KindPatRecord, true},
 	}
 
 	for _, tc := range cases {

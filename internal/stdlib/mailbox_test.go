@@ -10,7 +10,7 @@ func TestMailboxProcessor(t *testing.T) {
 	// Spawn a stateful accumulator actor that processes 3 Post messages
 	// and replies to a final PostAndAsyncReply request.
 	src := `
-let agent = Mailbox.Start (fun inbox ->
+let agent = Mailbox.Start (fn inbox ->
     let rec loop state =
         let m1 = Mailbox.Receive inbox
         let m2 = Mailbox.Receive inbox

@@ -28,7 +28,7 @@ const (
 	TokenMutable // mutable
 	TokenRec     // rec
 	TokenUse     // use
-	TokenFun     // fun
+	TokenFn      // fn
 	TokenIn      // in
 	TokenAnd     // and
 
@@ -194,7 +194,7 @@ var kindNames = [...]string{
 	TokenMutable:      "mutable",
 	TokenRec:          "rec",
 	TokenUse:          "use",
-	TokenFun:          "fun",
+	TokenFn:           "fn",
 	TokenIn:           "in",
 	TokenAnd:          "and",
 	TokenLetBang:      "let!",

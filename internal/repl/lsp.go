@@ -1488,7 +1488,7 @@ func (s *LSPServer) computeCodeActions(uri string, rng lspRange) []lspCodeAction
 						rhsText := strings.TrimSpace(lineStr[eqCol:])
 						rhsText = strings.TrimSuffix(rhsText, " in")
 						rhsText = strings.TrimSpace(rhsText)
-						if rhsText != "" && !strings.HasPrefix(rhsText, "fun ") && !strings.HasPrefix(rhsText, "match ") {
+						if rhsText != "" && !strings.HasPrefix(rhsText, "fn ") && !strings.HasPrefix(rhsText, "match ") {
 							subText := rhsText
 							if strings.ContainsAny(rhsText, " +-*/<>|&") && !(strings.HasPrefix(rhsText, "(") && strings.HasSuffix(rhsText, ")")) {
 								subText = "(" + rhsText + ")"
@@ -2446,7 +2446,7 @@ func (s *LSPServer) computeDocumentHighlights(uri string, pos lspPosition) []lsp
 					continue
 				}
 				switch toks[j].Kind {
-				case token.TokenLet, token.TokenMutable, token.TokenRec, token.TokenUse, token.TokenFun, token.TokenFor:
+				case token.TokenLet, token.TokenMutable, token.TokenRec, token.TokenUse, token.TokenFn, token.TokenFor:
 					isWrite = true
 				}
 				break

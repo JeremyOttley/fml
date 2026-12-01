@@ -43,7 +43,7 @@ const (
 	KindUse        // use r = expr (or let use r = expr)
 
 	// Functions & Operators
-	KindLambda    // fun x -> expr
+	KindLambda    // fn x -> expr
 	KindApply     // f x
 	KindInfix     // a + b, a == b, etc. (Op stored in Node.Op)
 	KindPrefix    // -x, not x

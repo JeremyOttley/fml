@@ -214,7 +214,7 @@ func (l *Lowerer) lowerNode(id ast.NodeID, tailPos bool) InstrID {
 		})
 
 	case ast.KindCompose:
-		// Desugar `f >> g` into `fun __x -> g (f __x)` (or `f (g __x)` for `<<`)
+		// Desugar `f >> g` into `fn __x -> g (f __x)` (or `f (g __x)` for `<<`)
 		paramSym := l.freshTemp("comp")
 		fID := l.lowerNode(ast.NodeID(n.Left), false)
 		gID := l.lowerNode(ast.NodeID(n.Right), false)
@@ -768,7 +768,7 @@ func (l *Lowerer) lowerTypeProvider(n ast.Node) InstrID {
 	// Parse = <Provider>.decode
 	parseVal := l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(decodeSym)})
 
-	// Load = fun __p -> <Provider>.decode (File.readText __p)
+	// Load = fn __p -> <Provider>.decode (File.readText __p)
 	pSym := l.freshTemp("prov_path")
 	readFn := l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(fileReadSym)})
 	pVar := l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(pSym)})
