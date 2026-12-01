@@ -56,12 +56,12 @@ let accel = 9.8<m/s^2>
 let force = mass * accel
 
 let summary =
-    Seq.init 6 (fun i -> i + 1)
-    |> Seq.filter (fun n ->
+    Seq.init 6 (fn i -> i + 1)
+    |> Seq.filter (fn n ->
         match n with
         | Even -> true
         | Odd -> false)
-    |> Seq.map (fun n -> n * 10)
+    |> Seq.map (fn n -> n * 10)
     |> Seq.sum
 
 printfn "Force (N):"
@@ -98,10 +98,10 @@ let rec fact n =                  // Recursive function
 let use content = File.openReader "config.json" // Automatically disposed at scope exit
 ```
 
-### 2. Curried Functions, Pipelines & Composition
+### 2. Lambdas (`fn`), Curried Functions, Pipelines & Composition
 ```fsharp
 let add x y = x + y
-let double x = x * 2
+let double = fn x -> x * 2
 
 let forward = 10 |> add 5 |> double     // 30
 let backward = double <| add 5 10       // 30
