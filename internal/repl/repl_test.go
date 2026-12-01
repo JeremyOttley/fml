@@ -627,6 +627,51 @@ func TestFormatAndQuoteFnLambda(t *testing.T) {
 	}
 }
 
+func TestFormatAndLSPModuleSignatures(t *testing.T) {
+	src := `module type COUNTER = sig
+    type t
+    val create : unit -> t
+    val read : t -> int
+end
+module Counter : COUNTER =
+    type t = { count: int }
+    let create () = { count = 0 }
+    let read c = c.count
+`
+	formatted, err := FormatSource([]byte(src), 80)
+	if err != nil {
+		t.Fatalf("FormatSource failed: %v", err)
+	}
+	if !strings.Contains(formatted, "module type COUNTER = sig") || !strings.Contains(formatted, "module Counter : COUNTER =") {
+		t.Fatalf("expected formatted module signature and constrained module, got:\n%s", formatted)
+	}
+	formatted2, err := FormatSource([]byte(formatted), 80)
+	if err != nil {
+		t.Fatalf("FormatSource second pass failed: %v", err)
+	}
+	if formatted != formatted2 {
+		t.Fatalf("FormatSource not idempotent for module signatures:\n%s\n---\n%s", formatted, formatted2)
+	}
+
+	var lspBuf bytes.Buffer
+	srv := NewLSPServer(&lspBuf)
+	uri := "file:///sig_test.fml"
+	srv.Docs[uri] = src
+	syms := srv.computeDocumentSymbols(uri)
+	var foundSig, foundMod bool
+	for _, sym := range syms {
+		if sym.Name == "COUNTER" && sym.Kind == 11 {
+			foundSig = true
+		}
+		if sym.Name == "Counter" && sym.Kind == 2 {
+			foundMod = true
+		}
+	}
+	if !foundSig || !foundMod {
+		t.Fatalf("expected COUNTER (Interface=11) and Counter (Module=2) in LSP symbols, got: %+v", syms)
+	}
+}
+
 
 
 

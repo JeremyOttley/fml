@@ -54,6 +54,9 @@ func CheckFile(path string) (string, error) {
 				ty := chk.NodeTypes[chID]
 				fmt.Fprintf(&buf, "val %s : %s\n", p.Arena.Strings.String(name), chk.Types.Format(ty))
 			}
+		case ast.KindSig:
+			sigName := token.StringID(n.Data)
+			fmt.Fprintf(&buf, "module type %s\n", p.Arena.Strings.String(sigName))
 		case ast.KindModule:
 			modName := token.StringID(n.Data)
 			fmt.Fprintf(&buf, "module %s\n", p.Arena.Strings.String(modName))
@@ -436,7 +439,7 @@ func isMultilineNode(arena *ast.Arena, id ast.NodeID) bool {
 	}
 	switch arena.Get(id).Kind {
 	case ast.KindBlock, ast.KindMatch, ast.KindCompExpr, ast.KindSeq,
-		ast.KindWhile, ast.KindForIn, ast.KindForTo, ast.KindModule:
+		ast.KindWhile, ast.KindForIn, ast.KindForTo, ast.KindModule, ast.KindSig:
 		return true
 	default:
 		return false
@@ -918,9 +921,58 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 	case ast.KindOpen:
 		return dText("open " + s.String(token.StringID(n.Data)))
 
+	case ast.KindTypeAlias:
+		name := s.String(token.StringID(n.Data))
+		header := "type " + name
+		if n.Right != 0 {
+			pBlock := arena.Get(ast.NodeID(n.Right))
+			params := arena.ExtraSlice(pBlock.Left, pBlock.Right)
+			if len(params) > 0 {
+				var pNames []string
+				for _, pID := range params {
+					pNames = append(pNames, s.String(token.StringID(arena.Get(ast.NodeID(pID)).Data)))
+				}
+				header += "<" + strings.Join(pNames, ", ") + ">"
+			}
+		}
+		if n.Flags&ast.FlagAbstract != 0 || n.Left == 0 {
+			return dText(header)
+		}
+		return dSeq(dText(header+" = "), astToDoc(arena, ast.NodeID(n.Left)))
+
+	case ast.KindValDecl:
+		name := s.String(token.StringID(n.Data))
+		kw := "val "
+		if n.Flags&ast.FlagMutable != 0 {
+			kw = "val mutable "
+		}
+		return dSeq(dText(kw+name+" : "), astToDoc(arena, ast.NodeID(n.Left)))
+
+	case ast.KindSig:
+		specs := arena.ExtraSlice(n.Left, n.Right)
+		var specDocs []*stdlib.Doc
+		for i, spID := range specs {
+			if i > 0 {
+				specDocs = append(specDocs, dLine())
+			}
+			specDocs = append(specDocs, astToDoc(arena, ast.NodeID(spID)))
+		}
+		prefix := "sig"
+		if n.Data != 0 {
+			prefix = "module type " + s.String(token.StringID(n.Data)) + " = sig"
+		}
+		if len(specDocs) == 0 {
+			return dText(prefix + " end")
+		}
+		return dSeq(dText(prefix), dNest(4, dSeq(dLine(), dSeq(specDocs...))), dLine(), dText("end"))
+
 	case ast.KindModule:
 		name := s.String(token.StringID(n.Data))
 		bodyDoc := astToDoc(arena, ast.NodeID(n.Left))
+		if n.Right != 0 {
+			sigDoc := astToDoc(arena, ast.NodeID(n.Right))
+			return dSeq(dText("module "+name+" : "), sigDoc, dText(" ="), dNest(4, dSeq(dLine(), bodyDoc)))
+		}
 		return dSeq(dText("module "+name+" ="), dNest(4, dSeq(dLine(), bodyDoc)))
 
 	case ast.KindQuote:

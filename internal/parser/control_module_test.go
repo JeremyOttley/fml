@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"fml/internal/ast"
+	"fml/internal/token"
 )
 
 func TestParseControlModulesAndMetaprogramming(t *testing.T) {
@@ -119,5 +120,120 @@ type Child(x: int) =
 	memBlock := p.Arena.Get(ast.NodeID(clsNode.Right))
 	if memBlock.Right != 3 {
 		t.Fatalf("expected 3 class members (inherit, val, member), got %d", memBlock.Right)
+	}
+}
+
+func TestParseModuleSignaturesAndConstraints(t *testing.T) {
+	src := []byte(`
+module type COUNTER = sig
+    type t
+    val create : unit -> t
+    val increment : t -> int -> t
+    val read : t -> int
+end
+
+module type STACK = sig
+    type t<'a>
+    type size = int
+    val empty : unit -> t<'a>
+    val push : 'a -> t<'a> -> t<'a>
+end
+
+module Counter : COUNTER =
+    type t = { count: int }
+    let validateStep step = if step <= 0 then 1 else step
+    let create () = { count = 0 }
+    let increment c step = { count = c.count + (validateStep step) }
+    let read c = c.count
+
+module InlineMod : sig
+    type secret
+    val make : int -> secret
+end = struct
+    type secret = int
+    let make x = x
+end
+
+module MakeBox (X: COUNTER) : COUNTER = struct
+    type t = X.t
+    let create () = X.create ()
+    let increment c s = X.increment c s
+    let read c = X.read c
+end
+`)
+	p, root, err := ParseSource(src, nil)
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	prog := p.Arena.Get(root)
+	items := p.Arena.ExtraSlice(prog.Left, prog.Right)
+	if len(items) != 5 {
+		t.Fatalf("expected 5 top-level declarations, got %d", len(items))
+	}
+
+	// 1. Named signature COUNTER
+	sig1 := p.Arena.Get(ast.NodeID(items[0]))
+	if sig1.Kind != ast.KindSig {
+		t.Fatalf("expected KindSig, got %v", sig1.Kind)
+	}
+	if got := p.Arena.Strings.String(token.StringID(sig1.Data)); got != "COUNTER" {
+		t.Fatalf("expected signature name COUNTER, got %q", got)
+	}
+	specs1 := p.Arena.ExtraSlice(sig1.Left, sig1.Right)
+	if len(specs1) != 4 {
+		t.Fatalf("expected 4 specs in COUNTER, got %d", len(specs1))
+	}
+	tSpec := p.Arena.Get(ast.NodeID(specs1[0]))
+	if tSpec.Kind != ast.KindTypeAlias || tSpec.Flags&ast.FlagAbstract == 0 || tSpec.Left != 0 {
+		t.Fatalf("expected abstract KindTypeAlias for `type t`, got kind=%v flags=%d left=%d", tSpec.Kind, tSpec.Flags, tSpec.Left)
+	}
+	valSpec := p.Arena.Get(ast.NodeID(specs1[1]))
+	if valSpec.Kind != ast.KindValDecl {
+		t.Fatalf("expected KindValDecl for `val create`, got %v", valSpec.Kind)
+	}
+
+	// 2. Named signature STACK with parameterized abstract type and transparent alias
+	sig2 := p.Arena.Get(ast.NodeID(items[1]))
+	if sig2.Kind != ast.KindSig || sig2.Right != 4 {
+		t.Fatalf("expected KindSig STACK with 4 specs, got kind=%v count=%d", sig2.Kind, sig2.Right)
+	}
+	specs2 := p.Arena.ExtraSlice(sig2.Left, sig2.Right)
+	paramSpec := p.Arena.Get(ast.NodeID(specs2[0]))
+	if paramSpec.Kind != ast.KindTypeAlias || paramSpec.Flags&ast.FlagAbstract == 0 || paramSpec.Right == 0 {
+		t.Fatalf("expected parameterized abstract type t<'a>, got kind=%v flags=%d right=%d", paramSpec.Kind, paramSpec.Flags, paramSpec.Right)
+	}
+	transSpec := p.Arena.Get(ast.NodeID(specs2[1]))
+	if transSpec.Kind != ast.KindTypeAlias || transSpec.Flags&ast.FlagAbstract != 0 || transSpec.Left == 0 {
+		t.Fatalf("expected transparent alias `type size = int`, got kind=%v flags=%d left=%d", transSpec.Kind, transSpec.Flags, transSpec.Left)
+	}
+
+	// 3. Constrained offside module Counter : COUNTER
+	mod1 := p.Arena.Get(ast.NodeID(items[2]))
+	if mod1.Kind != ast.KindModule || mod1.Right == 0 {
+		t.Fatalf("expected constrained KindModule, got kind=%v right=%d", mod1.Kind, mod1.Right)
+	}
+	sigRef := p.Arena.Get(ast.NodeID(mod1.Right))
+	if sigRef.Kind != ast.KindIdent || p.Arena.Strings.String(token.StringID(sigRef.Data)) != "COUNTER" {
+		t.Fatalf("expected KindIdent COUNTER constraint, got kind=%v name=%q", sigRef.Kind, p.Arena.Strings.String(token.StringID(sigRef.Data)))
+	}
+
+	// 4. Inline anonymous signature constraint + struct...end body
+	mod2 := p.Arena.Get(ast.NodeID(items[3]))
+	if mod2.Kind != ast.KindModule || mod2.Right == 0 {
+		t.Fatalf("expected inline-constrained KindModule, got kind=%v right=%d", mod2.Kind, mod2.Right)
+	}
+	inlineSig := p.Arena.Get(ast.NodeID(mod2.Right))
+	if inlineSig.Kind != ast.KindSig || inlineSig.Data != 0 || inlineSig.Right != 2 {
+		t.Fatalf("expected anonymous KindSig with 2 specs, got kind=%v data=%d count=%d", inlineSig.Kind, inlineSig.Data, inlineSig.Right)
+	}
+
+	// 5. Functor with return signature constraint
+	functor := p.Arena.Get(ast.NodeID(items[4]))
+	if functor.Kind != ast.KindFunctor {
+		t.Fatalf("expected KindFunctor, got %v", functor.Kind)
+	}
+	paramNode := p.Arena.Get(ast.NodeID(functor.Left))
+	if paramNode.Right == 0 {
+		t.Fatalf("expected functor output signature node in paramNode.Right")
 	}
 }

@@ -7,24 +7,48 @@ import (
 	"fml/internal/token"
 )
 
-// ModuleSig defines a named structural interface required by a Parametric Functor.
+// SigTypeSpec describes a type specification inside a module signature (`sig ... end`).
+// When Abstract is true (`type t`), consumers outside the constrained module cannot
+// inspect or construct its underlying representation.
+type SigTypeSpec struct {
+	Name       token.StringID
+	Abstract   bool
+	TypeParams []token.StringID
+	ASTNode    ast.NodeID
+}
+
+// ModuleSig defines a named or inline structural interface (`module type S = sig ... end`)
+// used for signature-constrained modules and SML-style parametric functors.
+//
+// Jaime says: A signature is a compile-time filter and abstraction wall.
+// Check every required value and type once at the module boundary, then seal
+// the abstract types behind rigid nominal tags. Zero runtime dispatch cost.
 type ModuleSig struct {
-	Name   token.StringID
-	Values map[token.StringID]TypeID
-}
-
-// ModuleDef stores the exported value bindings of a concrete module.
-type ModuleDef struct {
-	Name    token.StringID
-	Exports map[token.StringID]TypeScheme
-}
-
-// FunctorDef stores a parameterized SML-style module functor `module F (X: Sig) = Body`.
-type FunctorDef struct {
 	Name      token.StringID
-	ParamName token.StringID
-	SigName   token.StringID
-	BodyNode  ast.NodeID
+	Values    map[token.StringID]TypeID      // Programmatically registered signatures
+	ValNodes  map[token.StringID]ast.NodeID  // Parsed `val x : TypeExpr` AST nodes
+	ValOrder  []token.StringID               // Deterministic `val` declaration order
+	Types     map[token.StringID]SigTypeSpec // Parsed `type t` / `type t = ...` specs
+	TypeOrder []token.StringID               // Deterministic `type` declaration order
+}
+
+// ModuleDef stores the exported value bindings and types of a concrete module.
+type ModuleDef struct {
+	Name        token.StringID
+	Exports     map[token.StringID]TypeScheme
+	Types       map[token.StringID]TypeID
+	TypeAliases map[token.StringID]TypeAliasInfo
+	SigName     token.StringID
+	Sealed      bool
+}
+
+// FunctorDef stores a parameterized SML-style module functor `module F (X: Sig) [: OutSig] = Body`.
+type FunctorDef struct {
+	Name       token.StringID
+	ParamName  token.StringID
+	SigName    token.StringID
+	OutSigNode ast.NodeID
+	BodyNode   ast.NodeID
 }
 
 // FunctorResolver manages module signatures, concrete modules, and static
@@ -55,6 +79,545 @@ func (fr *FunctorResolver) RegisterSignature(sig ModuleSig) {
 	fr.Signatures[sig.Name] = sig
 }
 
+type typeEnvSnapshot struct {
+	namedTypes   map[token.StringID]TypeID
+	typeAliases  map[token.StringID]TypeAliasInfo
+	records      map[token.StringID]RecordInfo
+	fieldToRec   map[token.StringID]token.StringID
+	constructors map[token.StringID]ConstructorInfo
+}
+
+func (c *Checker) snapshotTypeEnv() typeEnvSnapshot {
+	snap := typeEnvSnapshot{
+		namedTypes:   make(map[token.StringID]TypeID, len(c.NamedTypes)),
+		typeAliases:  make(map[token.StringID]TypeAliasInfo, len(c.TypeAliases)),
+		records:      make(map[token.StringID]RecordInfo, len(c.Records)),
+		fieldToRec:   make(map[token.StringID]token.StringID, len(c.FieldToRec)),
+		constructors: make(map[token.StringID]ConstructorInfo, len(c.Constructors)),
+	}
+	for k, v := range c.NamedTypes {
+		snap.namedTypes[k] = v
+	}
+	for k, v := range c.TypeAliases {
+		snap.typeAliases[k] = v
+	}
+	for k, v := range c.Records {
+		snap.records[k] = v
+	}
+	for k, v := range c.FieldToRec {
+		snap.fieldToRec[k] = v
+	}
+	for k, v := range c.Constructors {
+		snap.constructors[k] = v
+	}
+	return snap
+}
+
+func (c *Checker) restoreTypeEnv(snap typeEnvSnapshot) {
+	c.NamedTypes = snap.namedTypes
+	c.TypeAliases = snap.typeAliases
+	c.Records = snap.records
+	c.FieldToRec = snap.fieldToRec
+	c.Constructors = snap.constructors
+}
+
+func (c *Checker) buildModuleSig(n ast.Node) ModuleSig {
+	sig := ModuleSig{
+		Name:     token.StringID(n.Data),
+		Values:   make(map[token.StringID]TypeID),
+		ValNodes: make(map[token.StringID]ast.NodeID),
+		Types:    make(map[token.StringID]SigTypeSpec),
+	}
+	specs := c.AST.ExtraSlice(n.Left, n.Right)
+	for _, specID := range specs {
+		sn := *c.AST.Get(ast.NodeID(specID))
+		switch sn.Kind {
+		case ast.KindValDecl:
+			vName := token.StringID(sn.Data)
+			if _, exists := sig.ValNodes[vName]; !exists {
+				sig.ValOrder = append(sig.ValOrder, vName)
+			}
+			sig.ValNodes[vName] = ast.NodeID(sn.Left)
+		case ast.KindTypeAlias:
+			tName := token.StringID(sn.Data)
+			var params []token.StringID
+			if sn.Right != 0 {
+				pBlock := c.AST.Get(ast.NodeID(sn.Right))
+				for _, pID := range c.AST.ExtraSlice(pBlock.Left, pBlock.Right) {
+					pn := c.AST.Get(ast.NodeID(pID))
+					params = append(params, token.StringID(pn.Data))
+				}
+			}
+			isAbstract := (sn.Flags&ast.FlagAbstract != 0) || sn.Left == 0
+			if _, exists := sig.Types[tName]; !exists {
+				sig.TypeOrder = append(sig.TypeOrder, tName)
+			}
+			sig.Types[tName] = SigTypeSpec{
+				Name:       tName,
+				Abstract:   isAbstract,
+				TypeParams: params,
+				ASTNode:    ast.NodeID(specID),
+			}
+		case ast.KindRecordType, ast.KindDUType:
+			tName := token.StringID(sn.Data)
+			if _, exists := sig.Types[tName]; !exists {
+				sig.TypeOrder = append(sig.TypeOrder, tName)
+			}
+			sig.Types[tName] = SigTypeSpec{
+				Name:     tName,
+				Abstract: false,
+				ASTNode:  ast.NodeID(specID),
+			}
+		}
+	}
+	return sig
+}
+
+func (c *Checker) inferSig(id ast.NodeID, n ast.Node) (TypeID, error) {
+	sig := c.buildModuleSig(n)
+	if sig.Name != token.NoString {
+		c.Functors.RegisterSignature(sig)
+	}
+	return c.recordNodeType(id, TypeUnit), nil
+}
+
+func (c *Checker) resolveSigConstraint(sigNodeID ast.NodeID) (ModuleSig, error) {
+	sn := *c.AST.Get(sigNodeID)
+	if sn.Kind == ast.KindSig {
+		return c.buildModuleSig(sn), nil
+	}
+	sigName := token.StringID(sn.Data)
+	sig, ok := c.Functors.Signatures[sigName]
+	if !ok {
+		return ModuleSig{}, fmt.Errorf("unknown module signature %q", c.AST.Strings.String(sigName))
+	}
+	return sig, nil
+}
+
+func (c *Checker) collectModuleDeclaredTypes(bodyID ast.NodeID) map[token.StringID]bool {
+	declared := make(map[token.StringID]bool)
+	if bodyID == ast.NoNode {
+		return declared
+	}
+	bn := *c.AST.Get(bodyID)
+	var stmts []uint32
+	if bn.Kind == ast.KindBlock {
+		stmts = c.AST.ExtraSlice(bn.Left, bn.Right)
+	} else {
+		stmts = []uint32{uint32(bodyID)}
+	}
+	for _, sID := range stmts {
+		sn := *c.AST.Get(ast.NodeID(sID))
+		switch sn.Kind {
+		case ast.KindTypeAlias, ast.KindRecordType, ast.KindDUType:
+			declared[token.StringID(sn.Data)] = true
+		}
+	}
+	return declared
+}
+
+func (c *Checker) collectTypeVarNames(nodeID ast.NodeID, seen map[token.StringID]bool, order *[]token.StringID) {
+	if nodeID == ast.NoNode {
+		return
+	}
+	n := *c.AST.Get(nodeID)
+	switch n.Kind {
+	case ast.KindTypeIdent:
+		name := token.StringID(n.Data)
+		s := c.AST.Strings.String(name)
+		if len(s) > 0 && s[0] == '\'' && !seen[name] {
+			seen[name] = true
+			*order = append(*order, name)
+		}
+	case ast.KindTypeArrow:
+		c.collectTypeVarNames(ast.NodeID(n.Left), seen, order)
+		c.collectTypeVarNames(ast.NodeID(n.Right), seen, order)
+	case ast.KindTypeTuple, ast.KindBlock:
+		for _, ch := range c.AST.ExtraSlice(n.Left, n.Right) {
+			c.collectTypeVarNames(ast.NodeID(ch), seen, order)
+		}
+	case ast.KindTypeApp:
+		c.collectTypeVarNames(ast.NodeID(n.Left), seen, order)
+		c.collectTypeVarNames(ast.NodeID(n.Right), seen, order)
+	}
+}
+
+func (c *Checker) sigDisplayName(sig ModuleSig) string {
+	if sig.Name != token.NoString {
+		return fmt.Sprintf("signature %q", c.AST.Strings.String(sig.Name))
+	}
+	return "inline signature"
+}
+
+func (c *Checker) validateAndSealModule(
+	modName token.StringID,
+	sig ModuleSig,
+	localBindings map[token.StringID]Binding,
+	declaredTypes map[token.StringID]bool,
+	preSnap typeEnvSnapshot,
+) (ModuleDef, error) {
+	modStr := c.AST.Strings.String(modName)
+	sigLabel := c.sigDisplayName(sig)
+
+	// 1. Validate required types in the signature against the module's concrete type env.
+	type savedTransparent struct {
+		spec      SigTypeSpec
+		namedTy   TypeID
+		hasNamed  bool
+		aliasInfo TypeAliasInfo
+		hasAlias  bool
+		recInfo   RecordInfo
+		hasRec    bool
+		ctors     map[token.StringID]ConstructorInfo
+	}
+	savedTrans := make([]savedTransparent, 0, len(sig.TypeOrder))
+
+	for _, tName := range sig.TypeOrder {
+		spec := sig.Types[tName]
+		tStr := c.AST.Strings.String(tName)
+		if !declaredTypes[tName] {
+			c.restoreTypeEnv(preSnap)
+			return ModuleDef{}, fmt.Errorf("module %q does not implement required type %q of %s", modStr, tStr, sigLabel)
+		}
+		_, hasAlias := c.TypeAliases[tName]
+		namedTy, hasNamed := c.NamedTypes[tName]
+		if !hasAlias && !hasNamed {
+			c.restoreTypeEnv(preSnap)
+			return ModuleDef{}, fmt.Errorf("module %q does not implement required type %q of %s", modStr, tStr, sigLabel)
+		}
+		if hasAlias && len(spec.TypeParams) != len(c.TypeAliases[tName].TypeParams) {
+			c.restoreTypeEnv(preSnap)
+			return ModuleDef{}, fmt.Errorf("signature mismatch in module %q for type %q (%s): expected %d type parameter(s), got %d",
+				modStr, tStr, sigLabel, len(spec.TypeParams), len(c.TypeAliases[tName].TypeParams))
+		}
+
+		if !spec.Abstract && spec.ASTNode != ast.NoNode {
+			sigTypeNode := *c.AST.Get(spec.ASTNode)
+			switch sigTypeNode.Kind {
+			case ast.KindTypeAlias:
+				if sigTypeNode.Left != 0 {
+					skolemSubst := make(map[token.StringID]TypeID, len(spec.TypeParams))
+					for _, p := range spec.TypeParams {
+						skolemSubst[p] = c.Types.Add(TypeNode{Kind: TyADT, Name: p, Flags: TypeFlagRigid})
+					}
+					expectedTy := c.resolveTypeASTWithSubst(ast.NodeID(sigTypeNode.Left), skolemSubst, nil)
+					var actualTy TypeID
+					if hasAlias {
+						alias := c.TypeAliases[tName]
+						aliasSubst := make(map[token.StringID]TypeID, len(alias.TypeParams))
+						for i, p := range alias.TypeParams {
+							if i < len(spec.TypeParams) {
+								aliasSubst[p] = skolemSubst[spec.TypeParams[i]]
+							} else {
+								aliasSubst[p] = c.Types.FreshVar()
+							}
+						}
+						actualTy = c.resolveTypeASTWithSubst(alias.TargetAST, aliasSubst, nil)
+					} else {
+						actualTy = namedTy
+					}
+					expStr := c.Types.Format(expectedTy)
+					actStr := c.Types.Format(actualTy)
+					if err := c.Types.Unify(actualTy, expectedTy); err != nil {
+						c.restoreTypeEnv(preSnap)
+						return ModuleDef{}, fmt.Errorf("signature mismatch in module %q for type %q (%s): expected %s, got %s (%w)",
+							modStr, tStr, sigLabel, expStr, actStr, err)
+					}
+				}
+			case ast.KindRecordType:
+				recInfo, ok := c.Records[tName]
+				if !ok {
+					c.restoreTypeEnv(preSnap)
+					return ModuleDef{}, fmt.Errorf("signature mismatch in module %q for type %q (%s): expected record type",
+						modStr, tStr, sigLabel)
+				}
+				sigFields := c.AST.ExtraSlice(sigTypeNode.Left, sigTypeNode.Right)
+				if len(sigFields) != len(recInfo.FieldNames) {
+					c.restoreTypeEnv(preSnap)
+					return ModuleDef{}, fmt.Errorf("signature mismatch in module %q for record type %q (%s): expected %d field(s), got %d",
+						modStr, tStr, sigLabel, len(sigFields), len(recInfo.FieldNames))
+				}
+				implFields := make(map[token.StringID]TypeID, len(recInfo.FieldNames))
+				for i, fn := range recInfo.FieldNames {
+					implFields[fn] = recInfo.FieldTypes[i]
+				}
+				for _, sfID := range sigFields {
+					sfn := *c.AST.Get(ast.NodeID(sfID))
+					fName := token.StringID(sfn.Data)
+					implFTy, exists := implFields[fName]
+					if !exists {
+						c.restoreTypeEnv(preSnap)
+						return ModuleDef{}, fmt.Errorf("signature mismatch in module %q for record type %q (%s): missing field %q",
+							modStr, tStr, sigLabel, c.AST.Strings.String(fName))
+					}
+					expFTy := c.resolveTypeAST(ast.NodeID(sfn.Left))
+					expStr := c.Types.Format(expFTy)
+					actStr := c.Types.Format(implFTy)
+					if err := c.Types.Unify(implFTy, expFTy); err != nil {
+						c.restoreTypeEnv(preSnap)
+						return ModuleDef{}, fmt.Errorf("signature mismatch in module %q for record field %s.%s (%s): expected %s, got %s (%w)",
+							modStr, tStr, c.AST.Strings.String(fName), sigLabel, expStr, actStr, err)
+					}
+				}
+			case ast.KindDUType:
+				if !hasNamed || c.Types.Nodes[c.Types.Find(namedTy)].Kind != TyADT {
+					c.restoreTypeEnv(preSnap)
+					return ModuleDef{}, fmt.Errorf("signature mismatch in module %q for type %q (%s): expected discriminated union type",
+						modStr, tStr, sigLabel)
+				}
+				sigCases := c.AST.ExtraSlice(sigTypeNode.Left, sigTypeNode.Right)
+				for _, scID := range sigCases {
+					scn := *c.AST.Get(ast.NodeID(scID))
+					caseName := token.StringID(scn.Data)
+					ctor, ok := c.Constructors[caseName]
+					if !ok || c.Types.Find(ctor.ADTType) != c.Types.Find(namedTy) {
+						c.restoreTypeEnv(preSnap)
+						return ModuleDef{}, fmt.Errorf("signature mismatch in module %q for union type %q (%s): missing constructor %q",
+							modStr, tStr, sigLabel, c.AST.Strings.String(caseName))
+					}
+					if scn.Left != 0 {
+						if ctor.Payload == NoType {
+							c.restoreTypeEnv(preSnap)
+							return ModuleDef{}, fmt.Errorf("signature mismatch in module %q for constructor %q (%s): expected payload",
+								modStr, c.AST.Strings.String(caseName), sigLabel)
+						}
+						expPay := c.resolveTypeAST(ast.NodeID(scn.Left))
+						expStr := c.Types.Format(expPay)
+						actStr := c.Types.Format(ctor.Payload)
+						if err := c.Types.Unify(ctor.Payload, expPay); err != nil {
+							c.restoreTypeEnv(preSnap)
+							return ModuleDef{}, fmt.Errorf("signature mismatch in module %q for constructor %q (%s): expected %s, got %s (%w)",
+								modStr, c.AST.Strings.String(caseName), sigLabel, expStr, actStr, err)
+						}
+					} else if ctor.Payload != NoType {
+						c.restoreTypeEnv(preSnap)
+						return ModuleDef{}, fmt.Errorf("signature mismatch in module %q for constructor %q (%s): expected nullary constructor",
+							modStr, c.AST.Strings.String(caseName), sigLabel)
+					}
+				}
+			}
+
+			// Capture concrete definitions for transparent re-export after restoring preSnap.
+			st := savedTransparent{spec: spec}
+			if hasNamed {
+				st.namedTy = namedTy
+				st.hasNamed = true
+			}
+			if hasAlias {
+				st.aliasInfo = c.TypeAliases[tName]
+				st.hasAlias = true
+			}
+			if rec, ok := c.Records[tName]; ok {
+				st.recInfo = rec
+				st.hasRec = true
+			}
+			if hasNamed {
+				for ctorName, ctorInfo := range c.Constructors {
+					if c.Types.Find(ctorInfo.ADTType) == c.Types.Find(namedTy) {
+						if st.ctors == nil {
+							st.ctors = make(map[token.StringID]ConstructorInfo)
+						}
+						st.ctors[ctorName] = ctorInfo
+					}
+				}
+			}
+			savedTrans = append(savedTrans, st)
+		}
+	}
+
+	// 2. Validate required values using Skolemized signature types (structural subtyping).
+	for _, vName := range sig.ValOrder {
+		valAST := sig.ValNodes[vName]
+		vStr := c.AST.Strings.String(vName)
+		b, found := localBindings[vName]
+		if !found {
+			c.restoreTypeEnv(preSnap)
+			return ModuleDef{}, fmt.Errorf("module %q does not implement required member %q of %s", modStr, vStr, sigLabel)
+		}
+		var tvOrder []token.StringID
+		tvSeen := make(map[token.StringID]bool)
+		c.collectTypeVarNames(valAST, tvSeen, &tvOrder)
+		skolemSubst := make(map[token.StringID]TypeID, len(tvOrder))
+		for _, tv := range tvOrder {
+			skolemSubst[tv] = c.Types.Add(TypeNode{Kind: TyADT, Name: tv, Flags: TypeFlagRigid})
+		}
+		expectedTy := c.resolveTypeASTWithSubst(valAST, skolemSubst, nil)
+		actualTy := c.Instantiate(b.Scheme)
+		expStr := c.Types.Format(expectedTy)
+		actStr := c.Types.Format(actualTy)
+		if err := c.Types.Unify(actualTy, expectedTy); err != nil {
+			c.restoreTypeEnv(preSnap)
+			return ModuleDef{}, fmt.Errorf("signature mismatch in module %q for member %q (%s): expected %s, got %s (%w)",
+				modStr, vStr, sigLabel, expStr, actStr, err)
+		}
+	}
+
+	// Also support legacy programmatically registered `sig.Values`.
+	for reqSym, reqType := range sig.Values {
+		if _, already := sig.ValNodes[reqSym]; already {
+			continue
+		}
+		b, found := localBindings[reqSym]
+		if !found {
+			c.restoreTypeEnv(preSnap)
+			return ModuleDef{}, fmt.Errorf("module %q does not implement required member %q of %s",
+				modStr, c.AST.Strings.String(reqSym), sigLabel)
+		}
+		actualTy := c.Instantiate(b.Scheme)
+		reqCopy := c.Instantiate(c.Generalize(reqType))
+		expStr := c.Types.Format(reqCopy)
+		actStr := c.Types.Format(actualTy)
+		if err := c.Types.Unify(actualTy, reqCopy); err != nil {
+			c.restoreTypeEnv(preSnap)
+			return ModuleDef{}, fmt.Errorf("signature mismatch in module %q for member %q (%s): expected %s, got %s (%w)",
+				modStr, c.AST.Strings.String(reqSym), sigLabel, expStr, actStr, err)
+		}
+	}
+
+	// 3. Restore outer type environment so private types/fields/constructors never leak.
+	c.restoreTypeEnv(preSnap)
+
+	// 4. Seal exported types (abstract types become rigid opaque nominal types).
+	sealedTypeSubst := make(map[token.StringID]TypeID, len(sig.TypeOrder))
+	exportedTypes := make(map[token.StringID]TypeID, len(sig.TypeOrder))
+	exportedAliases := make(map[token.StringID]TypeAliasInfo)
+	transMap := make(map[token.StringID]savedTransparent, len(savedTrans))
+	for _, st := range savedTrans {
+		transMap[st.spec.Name] = st
+	}
+
+	for _, tName := range sig.TypeOrder {
+		spec := sig.Types[tName]
+		qualTypeName := c.AST.Strings.InternString(modStr + "." + c.AST.Strings.String(tName))
+		if spec.Abstract {
+			opaqueTy := c.Types.Add(TypeNode{
+				Kind:  TyADT,
+				Flags: TypeFlagRigid,
+				Name:  qualTypeName,
+			})
+			sealedTypeSubst[tName] = opaqueTy
+			c.NamedTypes[qualTypeName] = opaqueTy
+			exportedTypes[tName] = opaqueTy
+			continue
+		}
+		if st, ok := transMap[tName]; ok {
+			if st.hasAlias {
+				qualAlias := TypeAliasInfo{
+					Name:       qualTypeName,
+					TypeParams: st.aliasInfo.TypeParams,
+					TargetAST:  st.aliasInfo.TargetAST,
+				}
+				c.TypeAliases[qualTypeName] = qualAlias
+				exportedAliases[tName] = st.aliasInfo
+				if len(st.aliasInfo.TypeParams) == 0 {
+					resolved := c.resolveTypeAST(st.aliasInfo.TargetAST)
+					sealedTypeSubst[tName] = resolved
+					c.NamedTypes[qualTypeName] = resolved
+					exportedTypes[tName] = resolved
+				}
+			} else if st.hasNamed {
+				sealedTypeSubst[tName] = st.namedTy
+				c.NamedTypes[qualTypeName] = st.namedTy
+				exportedTypes[tName] = st.namedTy
+			}
+			if st.hasRec {
+				c.Records[qualTypeName] = st.recInfo
+				for _, fn := range st.recInfo.FieldNames {
+					c.FieldToRec[fn] = qualTypeName
+				}
+			}
+			for ctorName, ctorInfo := range st.ctors {
+				c.Constructors[ctorName] = ctorInfo
+			}
+		}
+	}
+
+	// 5. Build sealed exported schemes for signature-listed members ONLY.
+	// Temporarily bind transparent generic aliases under their unqualified names
+	// while resolving signature val types.
+	prevAliases := make(map[token.StringID]TypeAliasInfo)
+	hadPrevAlias := make(map[token.StringID]bool)
+	for tName, aInfo := range exportedAliases {
+		if prev, ok := c.TypeAliases[tName]; ok {
+			prevAliases[tName] = prev
+			hadPrevAlias[tName] = true
+		}
+		c.TypeAliases[tName] = aInfo
+	}
+
+	exports := make(map[token.StringID]TypeScheme, len(sig.ValOrder))
+	for _, vName := range sig.ValOrder {
+		valAST := sig.ValNodes[vName]
+		var tvOrder []token.StringID
+		tvSeen := make(map[token.StringID]bool)
+		c.collectTypeVarNames(valAST, tvSeen, &tvOrder)
+
+		valSubst := make(map[token.StringID]TypeID, len(sealedTypeSubst)+len(tvOrder))
+		for k, v := range sealedTypeSubst {
+			valSubst[k] = v
+		}
+		polyVars := make([]TypeID, 0, len(tvOrder))
+		for _, tv := range tvOrder {
+			fv := c.Types.FreshVar()
+			valSubst[tv] = fv
+			polyVars = append(polyVars, fv)
+		}
+		sealedTy := c.resolveTypeASTWithSubst(valAST, valSubst, nil)
+		sealedScheme := TypeScheme{Vars: polyVars, Body: sealedTy}
+		exports[vName] = sealedScheme
+		qualVal := c.AST.Strings.InternString(modStr + "." + c.AST.Strings.String(vName))
+		c.Scopes[0][qualVal] = Binding{Scheme: sealedScheme, Mutable: false}
+	}
+	for reqSym := range sig.Values {
+		if _, already := exports[reqSym]; already {
+			continue
+		}
+		b := localBindings[reqSym]
+		exports[reqSym] = b.Scheme
+		qualVal := c.AST.Strings.InternString(modStr + "." + c.AST.Strings.String(reqSym))
+		c.Scopes[0][qualVal] = b
+	}
+
+	for tName := range exportedAliases {
+		if hadPrevAlias[tName] {
+			c.TypeAliases[tName] = prevAliases[tName]
+		} else {
+			delete(c.TypeAliases, tName)
+		}
+	}
+
+	return ModuleDef{
+		Name:        modName,
+		Exports:     exports,
+		Types:       exportedTypes,
+		TypeAliases: exportedAliases,
+		SigName:     sig.Name,
+		Sealed:      true,
+	}, nil
+}
+
+func (c *Checker) inferModuleBody(bodyID ast.NodeID) error {
+	if bodyID == ast.NoNode {
+		return nil
+	}
+	bn := *c.AST.Get(bodyID)
+	if bn.Kind == ast.KindBlock {
+		children := c.AST.ExtraSlice(bn.Left, bn.Right)
+		lastTy := TypeUnit
+		for _, ch := range children {
+			ty, err := c.inferNode(ast.NodeID(ch))
+			if err != nil {
+				return err
+			}
+			lastTy = ty
+		}
+		c.recordNodeType(bodyID, lastTy)
+		return nil
+	}
+	_, err := c.inferNode(bodyID)
+	return err
+}
+
 func (c *Checker) inferModuleOrFunctor(id ast.NodeID, n ast.Node) (TypeID, error) {
 	modName := token.StringID(n.Data)
 
@@ -63,10 +626,11 @@ func (c *Checker) inferModuleOrFunctor(id ast.NodeID, n ast.Node) (TypeID, error
 		paramName := token.StringID(paramNode.Data)
 		sigName := token.StringID(paramNode.Left)
 		c.Functors.Functors[modName] = FunctorDef{
-			Name:      modName,
-			ParamName: paramName,
-			SigName:   sigName,
-			BodyNode:  ast.NodeID(n.Right),
+			Name:       modName,
+			ParamName:  paramName,
+			SigName:    sigName,
+			OutSigNode: ast.NodeID(paramNode.Right),
+			BodyNode:   ast.NodeID(n.Right),
 		}
 		return c.recordNodeType(id, TypeUnit), nil
 	}
@@ -75,41 +639,84 @@ func (c *Checker) inferModuleOrFunctor(id ast.NodeID, n ast.Node) (TypeID, error
 		return c.recordNodeType(id, TypeUnit), nil
 	}
 
+	var sig ModuleSig
+	hasSig := n.Right != 0
+	if hasSig {
+		var err error
+		sig, err = c.resolveSigConstraint(ast.NodeID(n.Right))
+		if err != nil {
+			return NoType, err
+		}
+	}
+
 	bodyNode := c.AST.Get(ast.NodeID(n.Left))
-	// Check if this is a Functor instantiation: `module IntSet = MakeSet(IntOrd)`
+	// Check if this is a Functor instantiation: `module IntSet [: SET] = MakeSet(IntOrd)`
 	if bodyNode.Kind == ast.KindApply {
 		fnNode := c.AST.Get(ast.NodeID(bodyNode.Left))
 		argNode := c.AST.Get(ast.NodeID(bodyNode.Right))
 		functorName := token.StringID(fnNode.Data)
 		argModName := token.StringID(argNode.Data)
-		if err := c.Functors.InstantiateFunctor(modName, functorName, argModName); err != nil {
+		if err := c.Functors.InstantiateFunctorWithSig(modName, functorName, argModName, ast.NodeID(n.Right)); err != nil {
 			return NoType, err
 		}
 		return c.recordNodeType(id, TypeUnit), nil
 	}
 
+	var preSnap typeEnvSnapshot
+	if hasSig {
+		preSnap = c.snapshotTypeEnv()
+	}
+
 	c.pushScope()
 	prevMod := c.CurrentModule
 	c.CurrentModule = modName
-	if _, err := c.inferNode(ast.NodeID(n.Left)); err != nil {
+	if err := c.inferModuleBody(ast.NodeID(n.Left)); err != nil {
 		c.CurrentModule = prevMod
 		c.popScope()
+		if hasSig {
+			c.restoreTypeEnv(preSnap)
+		}
 		return NoType, err
 	}
 	c.CurrentModule = prevMod
-	exports := make(map[token.StringID]TypeScheme)
 	topScope := c.Scopes[len(c.Scopes)-1]
+	c.popScope()
+
+	declaredTypes := c.collectModuleDeclaredTypes(ast.NodeID(n.Left))
+
+	if hasSig {
+		modDef, err := c.validateAndSealModule(modName, sig, topScope, declaredTypes, preSnap)
+		if err != nil {
+			return NoType, err
+		}
+		c.Functors.Modules[modName] = modDef
+		return c.recordNodeType(id, TypeUnit), nil
+	}
+
+	exports := make(map[token.StringID]TypeScheme, len(topScope))
+	modStr := c.AST.Strings.String(modName)
 	for k, v := range topScope {
 		exports[k] = v.Scheme
 		// Also bind `Module.member` in outer scope
-		qual := c.AST.Strings.InternString(c.AST.Strings.String(modName) + "." + c.AST.Strings.String(k))
+		qual := c.AST.Strings.InternString(modStr + "." + c.AST.Strings.String(k))
 		c.Scopes[0][qual] = v
 	}
-	c.popScope()
+	modTypes := make(map[token.StringID]TypeID)
+	modAliases := make(map[token.StringID]TypeAliasInfo)
+	for tName := range declaredTypes {
+		if ty, ok := c.NamedTypes[tName]; ok {
+			modTypes[tName] = ty
+		}
+		if aInfo, ok := c.TypeAliases[tName]; ok {
+			modAliases[tName] = aInfo
+		}
+	}
 
 	c.Functors.Modules[modName] = ModuleDef{
-		Name:    modName,
-		Exports: exports,
+		Name:        modName,
+		Exports:     exports,
+		Types:       modTypes,
+		TypeAliases: modAliases,
 	}
 	return c.recordNodeType(id, TypeUnit), nil
 }
@@ -117,66 +724,203 @@ func (c *Checker) inferModuleOrFunctor(id ast.NodeID, n ast.Node) (TypeID, error
 // InstantiateFunctor verifies that argModName satisfies the signature of functorName
 // and type-checks the functor body to produce targetModName.
 func (fr *FunctorResolver) InstantiateFunctor(targetModName, functorName, argModName token.StringID) error {
+	return fr.InstantiateFunctorWithSig(targetModName, functorName, argModName, ast.NoNode)
+}
+
+// InstantiateFunctorWithSig instantiates functorName on argModName and optionally
+// seals the resulting targetModName against an explicit signature constraint node.
+func (fr *FunctorResolver) InstantiateFunctorWithSig(targetModName, functorName, argModName token.StringID, explicitSigNode ast.NodeID) error {
+	c := fr.checker
 	fDef, ok := fr.Functors[functorName]
 	if !ok {
-		return fmt.Errorf("unknown functor %q", fr.checker.AST.Strings.String(functorName))
+		return fmt.Errorf("unknown functor %q", c.AST.Strings.String(functorName))
 	}
 	argMod, ok := fr.Modules[argModName]
 	if !ok {
 		return fmt.Errorf("unknown argument module %q for functor %q",
-			fr.checker.AST.Strings.String(argModName),
-			fr.checker.AST.Strings.String(functorName))
+			c.AST.Strings.String(argModName),
+			c.AST.Strings.String(functorName))
 	}
 
-	// Verify signature requirements if the signature is registered
+	// Verify argument module against functor parameter signature if registered
 	if sig, hasSig := fr.Signatures[fDef.SigName]; hasSig {
-		for reqSymbol, reqType := range sig.Values {
-			expScheme, found := argMod.Exports[reqSymbol]
-			if !found {
-				return fmt.Errorf("module %q does not implement required member %q of signature %q",
-					fr.checker.AST.Strings.String(argModName),
-					fr.checker.AST.Strings.String(reqSymbol),
-					fr.checker.AST.Strings.String(fDef.SigName))
-			}
-			instTy := fr.checker.Instantiate(expScheme)
-			reqCopy := fr.checker.Instantiate(fr.checker.Generalize(reqType))
-			if err := fr.checker.Types.Unify(instTy, reqCopy); err != nil {
-				return fmt.Errorf("signature mismatch on %s.%s: %w",
-					fr.checker.AST.Strings.String(argModName),
-					fr.checker.AST.Strings.String(reqSymbol), err)
-			}
+		if err := fr.verifyArgModuleSignature(argMod, sig); err != nil {
+			return err
 		}
 	}
 
-	fr.checker.pushScope()
-	paramPrefix := fr.checker.AST.Strings.String(fDef.ParamName)
-	for sym, scheme := range argMod.Exports {
-		qual := fr.checker.AST.Strings.InternString(paramPrefix + "." + fr.checker.AST.Strings.String(sym))
-		fr.checker.define(qual, scheme, false)
+	// Determine effective output signature constraint (explicit constraint wins, else functor return sig)
+	outSigNode := explicitSigNode
+	if outSigNode == ast.NoNode {
+		outSigNode = fDef.OutSigNode
+	}
+	var outSig ModuleSig
+	hasOutSig := outSigNode != ast.NoNode
+	if hasOutSig {
+		var err error
+		outSig, err = c.resolveSigConstraint(outSigNode)
+		if err != nil {
+			return err
+		}
 	}
 
-	prevMod := fr.checker.CurrentModule
-	fr.checker.CurrentModule = targetModName
-	if _, err := fr.checker.inferNode(fDef.BodyNode); err != nil {
-		fr.checker.CurrentModule = prevMod
-		fr.checker.popScope()
+	var preSnap typeEnvSnapshot
+	if hasOutSig {
+		preSnap = c.snapshotTypeEnv()
+	}
+
+	c.pushScope()
+	paramPrefix := c.AST.Strings.String(fDef.ParamName)
+	for sym, scheme := range argMod.Exports {
+		qual := c.AST.Strings.InternString(paramPrefix + "." + c.AST.Strings.String(sym))
+		c.define(qual, scheme, false)
+	}
+	// Expose argument module types as `ParamName.t` during functor body type checking.
+	var tempNamedKeys []token.StringID
+	var tempAliasKeys []token.StringID
+	for tName, ty := range argMod.Types {
+		qual := c.AST.Strings.InternString(paramPrefix + "." + c.AST.Strings.String(tName))
+		c.NamedTypes[qual] = ty
+		tempNamedKeys = append(tempNamedKeys, qual)
+	}
+	for tName, aInfo := range argMod.TypeAliases {
+		qual := c.AST.Strings.InternString(paramPrefix + "." + c.AST.Strings.String(tName))
+		c.TypeAliases[qual] = TypeAliasInfo{
+			Name:       qual,
+			TypeParams: aInfo.TypeParams,
+			TargetAST:  aInfo.TargetAST,
+		}
+		tempAliasKeys = append(tempAliasKeys, qual)
+	}
+	cleanupParamTypes := func() {
+		for _, k := range tempNamedKeys {
+			delete(c.NamedTypes, k)
+		}
+		for _, k := range tempAliasKeys {
+			delete(c.TypeAliases, k)
+		}
+	}
+
+	prevMod := c.CurrentModule
+	c.CurrentModule = targetModName
+	if err := c.inferModuleBody(fDef.BodyNode); err != nil {
+		c.CurrentModule = prevMod
+		c.popScope()
+		cleanupParamTypes()
+		if hasOutSig {
+			c.restoreTypeEnv(preSnap)
+		}
 		return err
 	}
-	fr.checker.CurrentModule = prevMod
+	c.CurrentModule = prevMod
+	topScope := c.Scopes[len(c.Scopes)-1]
+	c.popScope()
 
-	exports := make(map[token.StringID]TypeScheme)
-	topScope := fr.checker.Scopes[len(fr.checker.Scopes)-1]
-	targetPrefix := fr.checker.AST.Strings.String(targetModName)
+	declaredTypes := c.collectModuleDeclaredTypes(fDef.BodyNode)
+
+	if hasOutSig {
+		modDef, err := c.validateAndSealModule(targetModName, outSig, topScope, declaredTypes, preSnap)
+		cleanupParamTypes()
+		if err != nil {
+			return err
+		}
+		fr.Modules[targetModName] = modDef
+		return nil
+	}
+	cleanupParamTypes()
+
+	exports := make(map[token.StringID]TypeScheme, len(topScope))
+	targetPrefix := c.AST.Strings.String(targetModName)
 	for sym, b := range topScope {
 		exports[sym] = b.Scheme
-		qual := fr.checker.AST.Strings.InternString(targetPrefix + "." + fr.checker.AST.Strings.String(sym))
-		fr.checker.Scopes[0][qual] = b
+		qual := c.AST.Strings.InternString(targetPrefix + "." + c.AST.Strings.String(sym))
+		c.Scopes[0][qual] = b
 	}
-	fr.checker.popScope()
+	modTypes := make(map[token.StringID]TypeID)
+	modAliases := make(map[token.StringID]TypeAliasInfo)
+	for tName := range declaredTypes {
+		if ty, ok := c.NamedTypes[tName]; ok {
+			modTypes[tName] = ty
+		}
+		if aInfo, ok := c.TypeAliases[tName]; ok {
+			modAliases[tName] = aInfo
+		}
+	}
 
 	fr.Modules[targetModName] = ModuleDef{
-		Name:    targetModName,
-		Exports: exports,
+		Name:        targetModName,
+		Exports:     exports,
+		Types:       modTypes,
+		TypeAliases: modAliases,
+	}
+	return nil
+}
+
+func (fr *FunctorResolver) verifyArgModuleSignature(argMod ModuleDef, sig ModuleSig) error {
+	c := fr.checker
+	argModStr := c.AST.Strings.String(argMod.Name)
+	sigLabel := c.sigDisplayName(sig)
+
+	// Build substitution mapping signature type names to argMod's exported types.
+	argTypeSubst := make(map[token.StringID]TypeID, len(sig.TypeOrder))
+	for _, tName := range sig.TypeOrder {
+		if ty, ok := argMod.Types[tName]; ok {
+			argTypeSubst[tName] = ty
+		} else if aInfo, ok := argMod.TypeAliases[tName]; ok && len(aInfo.TypeParams) == 0 {
+			argTypeSubst[tName] = c.resolveTypeAST(aInfo.TargetAST)
+		} else if _, ok := argMod.TypeAliases[tName]; !ok {
+			return fmt.Errorf("module %q does not implement required type %q of %s",
+				argModStr, c.AST.Strings.String(tName), sigLabel)
+		}
+	}
+
+	// Verify parsed `val` declarations in signature.
+	for _, reqSym := range sig.ValOrder {
+		valAST := sig.ValNodes[reqSym]
+		expScheme, found := argMod.Exports[reqSym]
+		if !found {
+			return fmt.Errorf("module %q does not implement required member %q of %s",
+				argModStr, c.AST.Strings.String(reqSym), sigLabel)
+		}
+		var tvOrder []token.StringID
+		tvSeen := make(map[token.StringID]bool)
+		c.collectTypeVarNames(valAST, tvSeen, &tvOrder)
+		subst := make(map[token.StringID]TypeID, len(argTypeSubst)+len(tvOrder))
+		for k, v := range argTypeSubst {
+			subst[k] = v
+		}
+		for _, tv := range tvOrder {
+			subst[tv] = c.Types.Add(TypeNode{Kind: TyADT, Name: tv, Flags: TypeFlagRigid})
+		}
+		reqTy := c.resolveTypeASTWithSubst(valAST, subst, nil)
+		instTy := c.Instantiate(expScheme)
+		expStr := c.Types.Format(reqTy)
+		actStr := c.Types.Format(instTy)
+		if err := c.Types.Unify(instTy, reqTy); err != nil {
+			return fmt.Errorf("signature mismatch on %s.%s (%s): expected %s, got %s (%w)",
+				argModStr, c.AST.Strings.String(reqSym), sigLabel, expStr, actStr, err)
+		}
+	}
+
+	// Verify legacy programmatically registered `sig.Values`.
+	for reqSymbol, reqType := range sig.Values {
+		if _, already := sig.ValNodes[reqSymbol]; already {
+			continue
+		}
+		expScheme, found := argMod.Exports[reqSymbol]
+		if !found {
+			return fmt.Errorf("module %q does not implement required member %q of signature %q",
+				argModStr,
+				c.AST.Strings.String(reqSymbol),
+				c.AST.Strings.String(sig.Name))
+		}
+		instTy := c.Instantiate(expScheme)
+		reqCopy := c.Instantiate(c.Generalize(reqType))
+		if err := c.Types.Unify(instTy, reqCopy); err != nil {
+			return fmt.Errorf("signature mismatch on %s.%s: %w",
+				argModStr,
+				c.AST.Strings.String(reqSymbol), err)
+		}
 	}
 	return nil
 }

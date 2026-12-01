@@ -543,3 +543,126 @@ func TestDictStringBuilderAndChanRuntimeSafety(t *testing.T) {
 		t.Fatalf("expected ErrExecutionCancelled on blocked Send, got %v", err)
 	}
 }
+
+func TestVMModuleSignaturesEncapsulationAndIsolation(t *testing.T) {
+	src := `
+module type COUNTER = sig
+    type t
+    val create : unit -> t
+    val increment : t -> int -> t
+    val read : t -> int
+end
+
+module CounterA : COUNTER = struct
+    type t = { count: int }
+    let validateStep step = if step <= 0 then 1 else step
+    let create () = { count = 0 }
+    let increment c step = { count = c.count + (validateStep step) }
+    let read c = c.count
+end
+
+module CounterB : COUNTER = struct
+    type t = int
+    let validateStep step = step * 10
+    let create () = 0
+    let increment c step = c + (validateStep step)
+    let read c = c
+end
+
+module type ACCUM = sig
+    val add : int -> unit
+    val get : unit -> int
+end
+
+module Accum : ACCUM = struct
+    let mutable total = 0
+    let clamp n = if n < 0 then 0 else n
+    let add n = total <- total + (clamp n)
+    let get () = total
+end
+
+module type STACK = sig
+    type t<'a>
+    val empty : unit -> t<'a>
+    val push : 'a -> t<'a> -> t<'a>
+    val pop : t<'a> -> ('a * t<'a>) option
+end
+
+module Stack : STACK = struct
+    type t<'a> = 'a list
+    let empty () = []
+    let push x s = x :: s
+    let pop s =
+        match s with
+        | [] -> None
+        | h :: rest -> Some (h, rest)
+end
+
+let a0 = CounterA.create ()
+let a1 = CounterA.increment a0 (-5)
+let a2 = CounterA.increment a1 4
+
+let b0 = CounterB.create ()
+let b1 = CounterB.increment b0 3
+
+Accum.add (-10)
+Accum.add 7
+Accum.add 8
+
+let s = Stack.empty () |> Stack.push 10 |> Stack.push 25
+let topVal =
+    match Stack.pop s with
+    | Some (v, _) -> v
+    | None -> 0
+
+CounterA.read a2 + CounterB.read b1 + Accum.get () + topVal
+`
+	p, root, err := parser.ParseSource([]byte(src), nil)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	chk := types.NewChecker(p.Arena, nil)
+	if _, err := chk.Infer(root); err != nil {
+		t.Fatalf("type check failed: %v", err)
+	}
+	prog := ir.Lower(p.Arena, chk.Types, root)
+	vm := NewVM(prog)
+	res, err := vm.Run()
+	if err != nil {
+		t.Fatalf("VM run failed: %v", err)
+	}
+	// CounterA: 1 + 4 = 5; CounterB: 3 * 10 = 30; Accum: 0 + 7 + 8 = 15; Stack top: 25 => 75
+	iv, ok := res.(IntVal)
+	if !ok || iv.V != 75 {
+		t.Fatalf("expected 75, got %v", res)
+	}
+
+	// Verify runtime module RecordVal for CounterA does NOT contain validateStep.
+	counterAVal, ok := vm.Globals[p.Arena.Strings.InternString("CounterA")]
+	if !ok {
+		t.Fatalf("expected CounterA in Globals")
+	}
+	rec, ok := counterAVal.(*RecordVal)
+	if !ok {
+		t.Fatalf("expected CounterA to be *RecordVal, got %T", counterAVal)
+	}
+	if _, leaked := rec.Fields[p.Arena.Strings.InternString("validateStep")]; leaked {
+		t.Fatalf("private helper validateStep leaked into runtime RecordVal for CounterA")
+	}
+	if len(rec.Fields) != 3 {
+		t.Fatalf("expected exactly 3 runtime exports on CounterA, got %d", len(rec.Fields))
+	}
+
+	// Verify Accum runtime RecordVal does NOT contain mutable `total` or `clamp`.
+	accumVal, ok := vm.Globals[p.Arena.Strings.InternString("Accum")]
+	if !ok {
+		t.Fatalf("expected Accum in Globals")
+	}
+	accumRec := accumVal.(*RecordVal)
+	if _, leaked := accumRec.Fields[p.Arena.Strings.InternString("total")]; leaked {
+		t.Fatalf("private mutable total leaked into runtime RecordVal for Accum")
+	}
+	if _, leaked := accumRec.Fields[p.Arena.Strings.InternString("clamp")]; leaked {
+		t.Fatalf("private helper clamp leaked into runtime RecordVal for Accum")
+	}
+}

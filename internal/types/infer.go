@@ -651,7 +651,7 @@ func (c *Checker) applySubst(id TypeID, subst map[TypeID]TypeID) TypeID {
 			return id
 		}
 		start, count := c.Types.AddExtra(elems)
-		return c.Types.Add(TypeNode{Kind: n.Kind, Name: n.Name, Left: start, Right: count})
+		return c.Types.Add(TypeNode{Kind: n.Kind, Flags: n.Flags, Name: n.Name, Left: start, Right: count})
 	default:
 		return id
 	}
@@ -1028,6 +1028,10 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 		}
 		c.Records[recName] = RecordInfo{RecordType: recTy, FieldNames: fNames, FieldTypes: fTypes}
 		c.NamedTypes[recName] = recTy
+		if c.CurrentModule != token.NoString {
+			qualName := c.AST.Strings.InternString(c.AST.Strings.String(c.CurrentModule) + "." + c.AST.Strings.String(recName))
+			c.NamedTypes[qualName] = recTy
+		}
 		return c.recordNodeType(id, TypeUnit), nil
 
 	case ast.KindRecordLit:
@@ -1049,6 +1053,9 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 				return NoType, err
 			}
 			baseRoot := c.Types.Find(baseTy)
+			if c.Types.Nodes[baseRoot].Flags&TypeFlagRigid != 0 {
+				return NoType, fmt.Errorf("cannot update fields on abstract type %s", c.Types.Format(baseRoot))
+			}
 			if c.Types.Nodes[baseRoot].Kind == TyRecord {
 				for i, fName := range fNames {
 					if declTy, ok := c.Types.RowFields[baseRoot][fName]; ok {
@@ -1123,13 +1130,22 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 		leftNode := c.AST.Get(ast.NodeID(n.Left))
 		fName := token.StringID(n.Data)
 		if leftNode.Kind == ast.KindIdent {
-			modPrefix := c.AST.Strings.String(token.StringID(leftNode.Data))
+			modID := token.StringID(leftNode.Data)
+			modPrefix := c.AST.Strings.String(modID)
 			qualID := c.AST.Strings.InternString(modPrefix + "." + c.AST.Strings.String(fName))
 			if b, ok := c.lookup(qualID); ok {
 				return c.recordNodeType(id, c.Instantiate(b.Scheme)), nil
 			}
+			if modDef, isMod := c.Functors.Modules[modID]; isMod && modDef.Sealed {
+				if modDef.SigName != token.NoString {
+					return NoType, fmt.Errorf("symbol %q is not exported by module %q (constrained by signature %q)",
+						c.AST.Strings.String(fName), modPrefix, c.AST.Strings.String(modDef.SigName))
+				}
+				return NoType, fmt.Errorf("symbol %q is not exported by module %q",
+					c.AST.Strings.String(fName), modPrefix)
+			}
 			if len(modPrefix) > 0 && modPrefix[0] >= 'A' && modPrefix[0] <= 'Z' {
-				if _, isBound := c.lookup(token.StringID(leftNode.Data)); !isBound {
+				if _, isBound := c.lookup(modID); !isBound {
 					return c.recordNodeType(id, c.Types.FreshVar()), nil
 				}
 			}
@@ -1139,6 +1155,9 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 			return NoType, err
 		}
 		recvRoot := c.Types.Find(recvTy)
+		if c.Types.Nodes[recvRoot].Flags&TypeFlagRigid != 0 {
+			return NoType, fmt.Errorf("cannot access field %q on abstract type %s", c.AST.Strings.String(fName), c.Types.Format(recvRoot))
+		}
 		if c.Types.Nodes[recvRoot].Kind == TyRecord {
 			if fTy, ok := c.Types.RowFields[recvRoot][fName]; ok {
 				return c.recordNodeType(id, fTy), nil
@@ -1168,6 +1187,10 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 		duName := token.StringID(n.Data)
 		duTy := c.Types.Add(TypeNode{Kind: TyADT, Name: duName})
 		c.NamedTypes[duName] = duTy
+		if c.CurrentModule != token.NoString {
+			qualName := c.AST.Strings.InternString(c.AST.Strings.String(c.CurrentModule) + "." + c.AST.Strings.String(duName))
+			c.NamedTypes[qualName] = duTy
+		}
 		cases := c.AST.ExtraSlice(n.Left, n.Right)
 		for _, cID := range cases {
 			cn := c.AST.Get(ast.NodeID(cID))
@@ -1400,6 +1423,9 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 		}
 		return c.recordNodeType(id, valTy), nil
 
+	case ast.KindSig:
+		return c.inferSig(id, n)
+
 	case ast.KindModule, ast.KindFunctor:
 		return c.inferModuleOrFunctor(id, n)
 
@@ -1413,6 +1439,12 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 		if modDef, ok := c.Functors.Modules[modName]; ok {
 			for sym, scheme := range modDef.Exports {
 				c.define(sym, scheme, false)
+			}
+			for tName, tID := range modDef.Types {
+				c.NamedTypes[tName] = tID
+			}
+			for aName, aInfo := range modDef.TypeAliases {
+				c.TypeAliases[aName] = aInfo
 			}
 		}
 		return c.recordNodeType(id, TypeUnit), nil
@@ -2438,6 +2470,21 @@ func (c *Checker) resolveTypeASTWithSubst(nodeID ast.NodeID, subst map[token.Str
 		}
 
 		baseTy := c.resolveTypeASTWithSubst(ast.NodeID(n.Left), subst, visiting)
+		baseRoot := c.Types.Find(baseTy)
+		if c.Types.Nodes[baseRoot].Kind == TyADT && c.Types.Nodes[baseRoot].Flags&TypeFlagRigid != 0 {
+			resolvedArgs := make([]TypeID, len(argNodes))
+			for i, an := range argNodes {
+				resolvedArgs[i] = c.resolveTypeASTWithSubst(an, subst, visiting)
+			}
+			start, count := c.Types.AddExtra(resolvedArgs)
+			return c.Types.Add(TypeNode{
+				Kind:  TyADT,
+				Flags: c.Types.Nodes[baseRoot].Flags,
+				Name:  c.Types.Nodes[baseRoot].Name,
+				Left:  start,
+				Right: count,
+			})
+		}
 		mID := c.Types.BuildMeasureFromAST(c.AST, ast.NodeID(n.Right))
 		return c.Types.MakeMeasureType(baseTy, mID)
 	default:

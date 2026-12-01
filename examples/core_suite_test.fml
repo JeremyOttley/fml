@@ -134,3 +134,65 @@ let chRes =
 Test.assertEq "mutable Dict frequency & toMap snapshot" 3 (Map.find "fml" snapMap)
 Test.assertEq "StringBuilder assembly" "freq:fml=3,keys=3" (StringBuilder.toString sb)
 Test.assertEq "CSP Chan send/receive with select" 123 chRes
+
+// Phase IV Feature Suite: F08 (Module Signatures & Information Hiding)
+module type COUNTER = sig
+    type t
+    val create : unit -> t
+    val increment : t -> int -> t
+    val read : t -> int
+end
+
+module Counter : COUNTER =
+    type t = { count: int }
+    let validateStep step = if step <= 0 then 1 else step
+    let create () = { count = 0 }
+    let increment c step = { count = c.count + (validateStep step) }
+    let read c = c.count
+
+module type STACK = sig
+    type t<'a>
+    val empty : unit -> t<'a>
+    val push : 'a -> t<'a> -> t<'a>
+    val pop : t<'a> -> ('a * t<'a>) option
+end
+
+module Stack : STACK = struct
+    type t<'a> = 'a list
+    let empty () = []
+    let push x s = x :: s
+    let pop s =
+        match s with
+        | [] -> None
+        | h :: rest -> Some (h, rest)
+end
+
+module type ACCUM = sig
+    val add : int -> unit
+    val total : unit -> int
+end
+
+module Accum : ACCUM = struct
+    let mutable sum = 0
+    let clamp n = if n < 0 then 0 else n
+    let add n = sum <- sum + (clamp n)
+    let total () = sum
+end
+
+let c0 = Counter.create ()
+let c1 = Counter.increment c0 (-10)
+let c2 = Counter.increment c1 6
+
+let st = Stack.empty () |> Stack.push 10 |> Stack.push 42
+let popped =
+    match Stack.pop st with
+    | Some (top, _) -> top
+    | None -> 0
+
+Accum.add (-5)
+Accum.add 9
+Accum.add 11
+
+Test.assertEq "sealed Counter abstract type & private helper" 7 (Counter.read c2)
+Test.assertEq "parameterized abstract Stack pop" 42 popped
+Test.assertEq "encapsulated private mutable state in sealed module" 20 (Accum.total ())

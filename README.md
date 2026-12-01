@@ -136,13 +136,36 @@ let f = m1 * (d / (t * t))        // Inferred as float<kg*m*s^-2>
 // let bad = m1 + d               // Compile-time error: unit-of-measure mismatch <kg> vs <m>
 ```
 
-### 5. SML Parametric Module Functors & Multi-File `open`
+### 5. SML Module Signatures (`sig ... end`), Parametric Functors & Multi-File `open`
 ```fsharp
 // Automatically loads `math_utils.fml` from the same directory if present
 open MathUtils
 
-module IntOrd =
+// Abstract module signature with information hiding
+module type COUNTER = sig
+    type t
+    val create : unit -> t
+    val increment : t -> int -> t
+    val read : t -> int
+end
+
+module Counter : COUNTER =
+    type t = { count: int }
+    let validateStep step = if step <= 0 then 1 else step  // private (hidden outside Counter)
+    let create () = { count = 0 }
+    let increment c step = { count = c.count + (validateStep step) }
+    let read c = c.count
+
+// SML parametric functor validated against a declared signature
+module type COMPARABLE = sig
+    type t
+    val eq : t -> t -> bool
+end
+
+module IntOrd = struct
+    type t = int
     let eq a b = a == b
+end
 
 module MakeSetChecker (Ord: COMPARABLE) =
     let isSame x y = Ord.eq x y

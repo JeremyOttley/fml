@@ -728,7 +728,7 @@ func isDeclarationNode(k ast.NodeKind) bool {
 	switch k {
 	case ast.KindLet, ast.KindLetRec, ast.KindLetMutable,
 		ast.KindRecordType, ast.KindDUType, ast.KindDUCase,
-		ast.KindActivePattern, ast.KindLambda, ast.KindModule:
+		ast.KindActivePattern, ast.KindLambda, ast.KindModule, ast.KindSig:
 		return true
 	default:
 		return false
@@ -838,6 +838,11 @@ func (s *LSPServer) computeDocumentSymbols(uri string) []lspDocumentSymbol {
 			symKind = 10 // Enum
 		case ast.KindModule:
 			symKind = 2 // Module
+		case ast.KindSig:
+			if n.Data == 0 {
+				continue
+			}
+			symKind = 11 // Interface
 		case ast.KindActivePattern:
 			symKind = 12 // Function
 		default:
@@ -2034,7 +2039,7 @@ func (s *LSPServer) computeFoldingRanges(uri string) []lspFoldingRange {
 		n := p.Arena.Nodes[id]
 		switch n.Kind {
 		case ast.KindLet, ast.KindLetRec, ast.KindLetMutable, ast.KindMatch,
-			ast.KindCompExpr, ast.KindSeq, ast.KindModule, ast.KindRecordType,
+			ast.KindCompExpr, ast.KindSeq, ast.KindModule, ast.KindSig, ast.KindRecordType,
 			ast.KindDUType, ast.KindWhile, ast.KindForIn, ast.KindForTo:
 			minLine, maxLine := nodeLineBounds(p.Arena, toks, ast.NodeID(id), make(map[ast.NodeID]bool))
 			if maxLine > minLine && minLine >= 0 {

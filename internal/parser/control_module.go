@@ -344,11 +344,17 @@ func toSnakeCase(s string) string {
 	return b.String()
 }
 
-// parseModuleOrFunctor parses `module M [= ...]` or SML-style parametric functor
-// `module MakeMap (Ord: COMPARABLE) = ...`.
+// parseModuleOrFunctor parses `module type S = sig ... end`, `module M [: S] [= ...]`,
+// or SML-style parametric functor `module MakeMap (Ord: COMPARABLE) [: OUT] = ...`.
 func (p *Parser) parseModuleOrFunctor() ast.NodeID {
 	tokIdx := uint32(p.pos)
 	p.expect(token.TokenModule)
+
+	// Module signature declaration: `module type S = sig ... end`
+	if p.match(token.TokenType) {
+		return p.parseModuleTypeSig(tokIdx)
+	}
+
 	nameID := p.parseQualifiedIdent()
 
 	// Check for Parametric Module Functor parameter `(ArgMod: Sig)`
@@ -361,10 +367,15 @@ func (p *Parser) parseModuleOrFunctor() ast.NodeID {
 			sigID = p.parseQualifiedIdent()
 		}
 		p.expect(token.TokenRParen)
+		var outSigNode ast.NodeID
+		if p.match(token.TokenColon) {
+			outSigNode = p.parseSigConstraint()
+		}
 		paramNode := p.Arena.Add(ast.Node{
-			Kind: ast.KindIdent,
-			Left: uint32(sigID),
-			Data: uint64(argID),
+			Kind:  ast.KindIdent,
+			Left:  uint32(sigID),
+			Right: uint32(outSigNode),
+			Data:  uint64(argID),
 		})
 		p.expect(token.TokenAssign)
 		body := p.parseModuleBody()
@@ -377,12 +388,18 @@ func (p *Parser) parseModuleOrFunctor() ast.NodeID {
 		})
 	}
 
+	var sigNode ast.NodeID
+	if p.match(token.TokenColon) {
+		sigNode = p.parseSigConstraint()
+	}
+
 	if p.match(token.TokenAssign) {
 		body := p.parseModuleBody()
 		return p.Arena.Add(ast.Node{
 			Kind:     ast.KindModule,
 			TokenIdx: tokIdx,
 			Left:     uint32(body),
+			Right:    uint32(sigNode),
 			Data:     uint64(nameID),
 		})
 	}
@@ -390,6 +407,120 @@ func (p *Parser) parseModuleOrFunctor() ast.NodeID {
 	return p.Arena.Add(ast.Node{
 		Kind:     ast.KindModule,
 		TokenIdx: tokIdx,
+		Right:    uint32(sigNode),
+		Data:     uint64(nameID),
+	})
+}
+
+func (p *Parser) parseModuleTypeSig(tokIdx uint32) ast.NodeID {
+	nameID := p.parseQualifiedIdent()
+	p.expect(token.TokenAssign)
+	outerIndent := p.match(token.TokenIndent)
+	sigNode := p.parseSigBlock(tokIdx, nameID)
+	if outerIndent {
+		p.skipSeparators()
+		p.match(token.TokenDedent)
+	}
+	return sigNode
+}
+
+func (p *Parser) parseSigConstraint() ast.NodeID {
+	if p.peek().Kind == token.TokenSig {
+		return p.parseSigBlock(uint32(p.pos), token.NoString)
+	}
+	sigTokIdx := uint32(p.pos)
+	sigName := p.parseQualifiedIdent()
+	return p.Arena.Add(ast.Node{
+		Kind:     ast.KindIdent,
+		TokenIdx: sigTokIdx,
+		Data:     uint64(sigName),
+	})
+}
+
+func (p *Parser) parseSigBlock(tokIdx uint32, nameID token.StringID) ast.NodeID {
+	p.expect(token.TokenSig)
+	indented := p.match(token.TokenIndent)
+	var specs []ast.NodeID
+	for !p.isEOF() && p.peek().Kind != token.TokenEnd {
+		p.skipSeparators()
+		if p.peek().Kind == token.TokenEnd {
+			break
+		}
+		if indented && p.peek().Kind == token.TokenDedent {
+			p.advance()
+			indented = false
+			continue
+		}
+		switch p.peek().Kind {
+		case token.TokenVal:
+			specs = append(specs, p.parseSigValDecl())
+		case token.TokenType:
+			specs = append(specs, p.parseSigTypeSpec())
+		case token.TokenException:
+			specs = append(specs, p.parseExceptionDecl())
+		default:
+			p.errorf(p.peek(), "unexpected token %s in module signature", p.peek().Kind)
+			p.advance()
+		}
+		p.skipSeparators()
+	}
+	if indented {
+		p.match(token.TokenDedent)
+	}
+	p.expect(token.TokenEnd)
+	start, count := p.Arena.AddExtra(specs)
+	return p.Arena.Add(ast.Node{
+		Kind:     ast.KindSig,
+		TokenIdx: tokIdx,
+		Left:     start,
+		Right:    count,
+		Data:     uint64(nameID),
+	})
+}
+
+func (p *Parser) parseSigValDecl() ast.NodeID {
+	tokIdx := uint32(p.pos)
+	p.expect(token.TokenVal)
+	var flags uint8
+	if p.match(token.TokenMutable) {
+		flags |= ast.FlagMutable
+	}
+	nameTok := p.expect(token.TokenIdent)
+	nameID := p.internTok(nameTok)
+	p.expect(token.TokenColon)
+	valType := p.parseTypeExpr()
+	return p.Arena.Add(ast.Node{
+		Kind:     ast.KindValDecl,
+		Flags:    flags,
+		TokenIdx: tokIdx,
+		Left:     uint32(valType),
+		Data:     uint64(nameID),
+	})
+}
+
+func (p *Parser) parseSigTypeSpec() ast.NodeID {
+	tokIdx := uint32(p.pos)
+	p.expect(token.TokenType)
+	nameID := p.parseQualifiedIdent()
+	typeParams := p.parseTypeParams()
+	if p.match(token.TokenAssign) {
+		return p.parseTypeDeclRHS(tokIdx, nameID, typeParams)
+	}
+	var paramBlock ast.NodeID
+	if len(typeParams) > 0 {
+		start, count := p.Arena.AddExtra(typeParams)
+		paramBlock = p.Arena.Add(ast.Node{
+			Kind:  ast.KindBlock,
+			Left:  start,
+			Right: count,
+		})
+	}
+	return p.Arena.Add(ast.Node{
+		Kind:     ast.KindTypeAlias,
+		Flags:    ast.FlagAbstract,
+		TokenIdx: tokIdx,
+		Left:     0,
+		Right:    uint32(paramBlock),
 		Data:     uint64(nameID),
 	})
 }

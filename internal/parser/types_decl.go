@@ -47,38 +47,7 @@ func (p *Parser) parseTypeDecl(isMeasure bool) ast.NodeID {
 	nameID := p.Arena.Strings.InternString(fullName)
 
 	// Optional generic type parameters: `'a` or `<'a>` or `<'a, 'b>`
-	var typeParams []ast.NodeID
-	if p.peek().Kind == token.TokenApostrophe {
-		p.advance()
-		tvTok := p.expect(token.TokenIdent)
-		sid := p.Arena.Strings.InternString("'" + string(tvTok.Slice(p.src)))
-		typeParams = append(typeParams, p.Arena.Add(ast.Node{
-			Kind: ast.KindTypeIdent,
-			Data: uint64(sid),
-		}))
-	} else if p.match(token.TokenLt) {
-		for !p.isEOF() && p.peek().Kind != token.TokenGt {
-			if p.match(token.TokenApostrophe) {
-				tvTok := p.expect(token.TokenIdent)
-				sid := p.Arena.Strings.InternString("'" + string(tvTok.Slice(p.src)))
-				typeParams = append(typeParams, p.Arena.Add(ast.Node{
-					Kind: ast.KindTypeIdent,
-					Data: uint64(sid),
-				}))
-			} else if p.peek().Kind == token.TokenIdent {
-				tvTok := p.advance()
-				sid := p.internTok(tvTok)
-				typeParams = append(typeParams, p.Arena.Add(ast.Node{
-					Kind: ast.KindTypeIdent,
-					Data: uint64(sid),
-				}))
-			} else {
-				p.advance()
-			}
-			p.match(token.TokenComma)
-		}
-		p.match(token.TokenGt)
-	}
+	typeParams := p.parseTypeParams()
 
 	// Unit of Measure declaration: `[<Measure>] type kg`
 	if isMeasure && p.peek().Kind != token.TokenAssign {
@@ -122,6 +91,46 @@ func (p *Parser) parseTypeDecl(isMeasure bool) ast.NodeID {
 		})
 	}
 
+	return p.parseTypeDeclRHS(tokIdx, nameID, typeParams)
+}
+
+func (p *Parser) parseTypeParams() []ast.NodeID {
+	var typeParams []ast.NodeID
+	if p.peek().Kind == token.TokenApostrophe {
+		p.advance()
+		tvTok := p.expect(token.TokenIdent)
+		sid := p.Arena.Strings.InternString("'" + string(tvTok.Slice(p.src)))
+		typeParams = append(typeParams, p.Arena.Add(ast.Node{
+			Kind: ast.KindTypeIdent,
+			Data: uint64(sid),
+		}))
+	} else if p.match(token.TokenLt) {
+		for !p.isEOF() && p.peek().Kind != token.TokenGt {
+			if p.match(token.TokenApostrophe) {
+				tvTok := p.expect(token.TokenIdent)
+				sid := p.Arena.Strings.InternString("'" + string(tvTok.Slice(p.src)))
+				typeParams = append(typeParams, p.Arena.Add(ast.Node{
+					Kind: ast.KindTypeIdent,
+					Data: uint64(sid),
+				}))
+			} else if p.peek().Kind == token.TokenIdent {
+				tvTok := p.advance()
+				sid := p.internTok(tvTok)
+				typeParams = append(typeParams, p.Arena.Add(ast.Node{
+					Kind: ast.KindTypeIdent,
+					Data: uint64(sid),
+				}))
+			} else {
+				p.advance()
+			}
+			p.match(token.TokenComma)
+		}
+		p.match(token.TokenGt)
+	}
+	return typeParams
+}
+
+func (p *Parser) parseTypeDeclRHS(tokIdx uint32, nameID token.StringID, typeParams []ast.NodeID) ast.NodeID {
 	if p.match(token.TokenIndent) {
 		defer p.match(token.TokenDedent)
 	}

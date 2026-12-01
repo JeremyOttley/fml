@@ -25,9 +25,10 @@ type Lowerer struct {
 	ActivePatFns      map[token.StringID]token.StringID
 	PartialActivePats map[token.StringID]token.StringID
 	ModuleExports     map[token.StringID][]token.StringID
-	FunctorExports map[token.StringID][]token.StringID
-	BaseDir        string
-	tempCounter    int
+	FunctorExports    map[token.StringID][]token.StringID
+	Signatures        map[token.StringID]map[token.StringID]bool
+	BaseDir           string
+	tempCounter       int
 }
 
 // Lower lowers the AST rooted at root into a flat ir.Program.
@@ -42,15 +43,16 @@ func LowerInDir(astArena *ast.Arena, typeArena *types.TypeArena, root ast.NodeID
 	}
 	prog := NewProgram(len(astArena.Nodes)*2+32, astArena.Strings)
 	l := &Lowerer{
-		AST:            astArena,
-		Types:          typeArena,
-		Prog:           prog,
+		AST:               astArena,
+		Types:             typeArena,
+		Prog:              prog,
 		DUConstructors:    make(map[token.StringID]bool),
 		ActivePatFns:      make(map[token.StringID]token.StringID),
 		PartialActivePats: make(map[token.StringID]token.StringID),
 		ModuleExports:     make(map[token.StringID][]token.StringID),
-		FunctorExports: make(map[token.StringID][]token.StringID),
-		BaseDir:        baseDir,
+		FunctorExports:    make(map[token.StringID][]token.StringID),
+		Signatures:        make(map[token.StringID]map[token.StringID]bool),
+		BaseDir:           baseDir,
 	}
 	l.registerBuiltinDUs()
 	prog.Root = l.lowerNode(root, false)
@@ -529,6 +531,12 @@ func (l *Lowerer) lowerNode(id ast.NodeID, tailPos bool) InstrID {
 	case ast.KindReturn:
 		return l.lowerNode(ast.NodeID(n.Left), tailPos)
 
+	case ast.KindSig:
+		if n.Data != 0 {
+			l.Signatures[token.StringID(n.Data)] = l.extractSigValSet(n)
+		}
+		return l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstUnit})
+
 	case ast.KindModule, ast.KindFunctor:
 		return l.lowerModuleOrFunctor(n)
 
@@ -953,12 +961,39 @@ func (l *Lowerer) lowerQuote(exprID ast.NodeID) InstrID {
 	}
 }
 
+func (l *Lowerer) extractSigValSet(n ast.Node) map[token.StringID]bool {
+	allowed := make(map[token.StringID]bool)
+	specs := l.AST.ExtraSlice(n.Left, n.Right)
+	for _, specID := range specs {
+		sn := *l.AST.Get(ast.NodeID(specID))
+		if sn.Kind == ast.KindValDecl {
+			allowed[token.StringID(sn.Data)] = true
+		}
+	}
+	return allowed
+}
+
+func (l *Lowerer) resolveSigExportSet(sigNodeID ast.NodeID) map[token.StringID]bool {
+	if sigNodeID == ast.NoNode {
+		return nil
+	}
+	sn := *l.AST.Get(sigNodeID)
+	if sn.Kind == ast.KindSig {
+		return l.extractSigValSet(sn)
+	}
+	if sn.Kind == ast.KindIdent {
+		return l.Signatures[token.StringID(sn.Data)]
+	}
+	return nil
+}
+
 func (l *Lowerer) lowerModuleOrFunctor(n ast.Node) InstrID {
 	modName := token.StringID(n.Data)
 	if n.Kind == ast.KindFunctor {
 		paramNode := l.AST.Get(ast.NodeID(n.Left))
 		paramSym := token.StringID(paramNode.Data)
-		modRec, exports := l.lowerModuleRecordBody(ast.NodeID(n.Right))
+		outAllowed := l.resolveSigExportSet(ast.NodeID(paramNode.Right))
+		modRec, exports := l.lowerModuleRecordBody(ast.NodeID(n.Right), outAllowed)
 		l.FunctorExports[modName] = exports
 		fnInstr := l.Prog.Emit(IRInstr{
 			Kind: IRFn,
@@ -977,12 +1012,61 @@ func (l *Lowerer) lowerModuleOrFunctor(n ast.Node) InstrID {
 	if n.Left == 0 {
 		return l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstUnit})
 	}
+	allowed := l.resolveSigExportSet(ast.NodeID(n.Right))
+
 	bodyNode := l.AST.Get(ast.NodeID(n.Left))
-	// Functor application: `module IntMap = MakeMap(IntOrd)`
+	// Functor application: `module IntMap [: MAP] = MakeMap(IntOrd)`
 	if bodyNode.Kind == ast.KindApply {
 		fnNode := l.AST.Get(ast.NodeID(bodyNode.Left))
-		l.ModuleExports[modName] = l.FunctorExports[token.StringID(fnNode.Data)]
+		fnExports := l.FunctorExports[token.StringID(fnNode.Data)]
 		appInstr := l.lowerNode(ast.NodeID(n.Left), false)
+		if allowed != nil {
+			tmpSym := l.freshTemp("mod_app")
+			bindTmp := l.Prog.Emit(IRInstr{
+				Kind: IRLet,
+				Arg0: uint32(appInstr),
+				Arg1: uint32(NoInstr),
+				Data: uint64(tmpSym),
+			})
+			var kvPairs []InstrID
+			var filteredExports []token.StringID
+			for _, sym := range fnExports {
+				if !allowed[sym] {
+					continue
+				}
+				tmpRef := l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(tmpSym)})
+				fieldVal := l.Prog.Emit(IRInstr{
+					Kind:  IRLoad,
+					SubOp: LoadRecordField,
+					Arg0:  uint32(tmpRef),
+					Data:  uint64(sym),
+				})
+				kvPairs = append(kvPairs, InstrID(sym), fieldVal)
+				filteredExports = append(filteredExports, sym)
+			}
+			l.ModuleExports[modName] = filteredExports
+			startKV, countKV := l.Prog.AddExtra(kvPairs)
+			recAlloc := l.Prog.Emit(IRInstr{
+				Kind:  IRAlloc,
+				SubOp: AllocRecord,
+				Arg0:  startKV,
+				Arg1:  countKV,
+			})
+			startSeq, countSeq := l.Prog.AddExtra([]InstrID{bindTmp, recAlloc})
+			seqInstr := l.Prog.Emit(IRInstr{
+				Kind:  IRPrim,
+				SubOp: PrimSeqBlock,
+				Arg0:  startSeq,
+				Arg1:  countSeq,
+			})
+			return l.Prog.Emit(IRInstr{
+				Kind: IRLet,
+				Arg0: uint32(seqInstr),
+				Arg1: uint32(NoInstr),
+				Data: uint64(modName),
+			})
+		}
+		l.ModuleExports[modName] = fnExports
 		return l.Prog.Emit(IRInstr{
 			Kind: IRLet,
 			Arg0: uint32(appInstr),
@@ -991,17 +1075,32 @@ func (l *Lowerer) lowerModuleOrFunctor(n ast.Node) InstrID {
 		})
 	}
 
-	modRec, exports := l.lowerModuleRecordBody(ast.NodeID(n.Left))
+	modRec, exports := l.lowerModuleRecordBody(ast.NodeID(n.Left), allowed)
 	l.ModuleExports[modName] = exports
+	// Isolate module-internal bindings inside a lexical closure scope (IIFE) so
+	// private helpers and mutable cells never leak into or collide in the outer env.
+	scopeSym := l.freshTemp("mod_scope")
+	initFn := l.Prog.Emit(IRInstr{
+		Kind: IRFn,
+		Arg0: uint32(modRec),
+		Arg1: uint32(NoInstr),
+		Data: uint64(scopeSym),
+	})
+	unitVal := l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstUnit})
+	initCall := l.Prog.Emit(IRInstr{
+		Kind: IRApp,
+		Arg0: uint32(initFn),
+		Arg1: uint32(unitVal),
+	})
 	return l.Prog.Emit(IRInstr{
 		Kind: IRLet,
-		Arg0: uint32(modRec),
+		Arg0: uint32(initCall),
 		Arg1: uint32(NoInstr),
 		Data: uint64(modName),
 	})
 }
 
-func (l *Lowerer) lowerModuleRecordBody(bodyAstID ast.NodeID) (InstrID, []token.StringID) {
+func (l *Lowerer) lowerModuleRecordBody(bodyAstID ast.NodeID, allowed map[token.StringID]bool) (InstrID, []token.StringID) {
 	bodyNode := *l.AST.Get(bodyAstID)
 	var stmts []uint32
 	if bodyNode.Kind == ast.KindBlock {
@@ -1020,7 +1119,7 @@ func (l *Lowerer) lowerModuleRecordBody(bodyAstID ast.NodeID) (InstrID, []token.
 			curr := sn
 			for {
 				sym := token.StringID(curr.Data)
-				if sym != token.NoString {
+				if sym != token.NoString && (allowed == nil || allowed[sym]) {
 					varRef := l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(sym)})
 					kvPairs = append(kvPairs, InstrID(sym), varRef)
 					exports = append(exports, sym)

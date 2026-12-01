@@ -127,6 +127,8 @@ const (
 	KindExceptionDecl      // exception NotFound of string
 	KindInterpolatedString // $"Hello, {name}!" (Extra = alternating KindString / KindInterpHole)
 	KindInterpHole         // {expr[:fmtSpec]} inside KindInterpolatedString (Left = expr, Data = fmtSpec StringID)
+	KindSig                // module type S = sig ... end (Data = name StringID or 0 if inline; Left/Right = Extra slice of specs)
+	KindValDecl            // val x : TypeExpr inside sig (Data = name StringID; Left = typeExpr NodeID; Flags = FlagMutable)
 )
 
 // Binding and node flag constants stored in Node.Flags.

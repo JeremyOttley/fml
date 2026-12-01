@@ -891,5 +891,83 @@ printfn (StringBuilder.toString sb)
 	}
 }
 
+func TestAOTPhase4ModuleSignaturesAndEncapsulation(t *testing.T) {
+	tmpDir := t.TempDir()
+	srcPath := filepath.Join(tmpDir, "phase4_sig_aot.fml")
+	binPath := filepath.Join(tmpDir, "phase4_sig_aot_bin")
+
+	src := `
+module type COUNTER = sig
+    type t
+    val create : unit -> t
+    val increment : t -> int -> t
+    val read : t -> int
+end
+
+module Counter : COUNTER =
+    type t = { count: int }
+    let validateStep step = if step <= 0 then 1 else step
+    let create () = { count = 0 }
+    let increment c step = { count = c.count + (validateStep step) }
+    let read c = c.count
+
+module type ACCUM = sig
+    val add : int -> unit
+    val total : unit -> int
+end
+
+module Accum : ACCUM = struct
+    let mutable sum = 0
+    let normalize x = if x < 0 then 0 else x
+    let add x = sum <- sum + (normalize x)
+    let total () = sum
+end
+
+module type COMPARABLE = sig
+    type t
+    val compare : t -> t -> int
+end
+
+module type EQ = sig
+    type item
+    val wrap : int -> item
+    val eq : item -> item -> bool
+end
+
+module IntOrd = struct
+    type t = int
+    let compare a b = a - b
+end
+
+module MakeEq (Ord: COMPARABLE) : EQ = struct
+    type item = Ord.t
+    let diff a b = Ord.compare a b
+    let wrap x = x
+    let eq a b = (diff a b) == 0
+end
+
+module IntEq = MakeEq(IntOrd)
+
+let c = Counter.create () |> (fn x -> Counter.increment x (-3)) |> (fn x -> Counter.increment x 9)
+Accum.add (-4)
+Accum.add 12
+let same = IntEq.eq (IntEq.wrap 7) (IntEq.wrap 7)
+printfn ($"counter={Counter.read c},accum={Accum.total ()},eq={same}")
+`
+	if err := os.WriteFile(srcPath, []byte(src), 0o644); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+	if err := BuildBinary(srcPath, binPath); err != nil {
+		t.Fatalf("BuildBinary failed: %v", err)
+	}
+	out, err := exec.Command(binPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("running compiled binary failed: %v\noutput: %s", err, string(out))
+	}
+	if got := strings.TrimSpace(string(out)); got != "counter=10,accum=12,eq=true" {
+		t.Fatalf("expected 'counter=10,accum=12,eq=true', got %q", got)
+	}
+}
+
 
 
