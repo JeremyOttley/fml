@@ -1,17 +1,13 @@
-// Package token defines the compact lexical token representation and contiguous
+// Package token defines the compact lexical token layout and contiguous
 // string interning table for the FML compiler.
-//
-// Jaime says: Stop allocating a heap string for every identifier in the source
-// file. Store bytes in one flat buffer, hash the byte slice in place, and pass
-// around a 32-bit StringID. Cache lines love contiguous bytes; the garbage
-// collector loves having nothing to scan.
+// It stores bytes in one flat buffer, hashes slices in place, and passes
+// 32-bit StringID indices to avoid heap strings and GC scanning.
 package token
 
 import "bytes"
 
-// StringID is a 1-based index into a StringTable's span array.
-// Jaime says: Pointers are 64 bits and make the GC work for a living.
-// A uint32 index is half the size and twice as fast.
+// StringID is a 1-based index into a StringTable span array.
+// A uint32 index uses half the space of a 64-bit pointer and avoids GC mark work.
 type StringID uint32
 
 // NoString represents the zero/empty StringID.
@@ -24,11 +20,10 @@ type spanEntry struct {
 	length uint32
 }
 
-// StringTable stores unique byte sequences in a single contiguous byte arena
+// StringTable stores unique byte sequences in one contiguous byte arena
 // with an open-addressed FNV-1a index table.
-//
-// Jaime says: One byte slice for raw characters, one slice of 8-byte spans, and
-// a flat power-of-two hash table of uint32 indices. Zero pointer chasing.
+// It uses one byte slice for raw bytes, one slice of 8-byte spans, and a
+// power-of-two hash table of uint32 indices.
 type StringTable struct {
 	buf     []byte
 	spans   []spanEntry
@@ -77,7 +72,7 @@ func fnv1a(b []byte) uint32 {
 }
 
 // Intern returns a canonical StringID for the byte slice b.
-// Lookup of an already-interned slice performs zero heap allocations.
+// Looking up an existing slice allocates zero heap memory.
 func (st *StringTable) Intern(b []byte) StringID {
 	if len(b) == 0 {
 		return NoString
@@ -120,7 +115,7 @@ func (st *StringTable) InternString(s string) StringID {
 }
 
 // Bytes returns the underlying byte slice for id. The returned slice aliases
-// the arena buffer and must not be mutated by callers.
+// the arena buffer. Callers must not mutate it.
 func (st *StringTable) Bytes(id StringID) []byte {
 	if id == NoString || int(id) >= len(st.spans) {
 		return nil

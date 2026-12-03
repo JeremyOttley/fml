@@ -2,13 +2,9 @@ package lexer
 
 import "fml/internal/token"
 
-// handleOffsideNewline processes column alignment after a newline using a fixed
+// handleOffsideNewline processes column alignment after a newline with a fixed
 // 64-entry uint16 indentation stack.
-//
-// Jaime says: Whitespace sensitivity doesn't require an allocation-heavy
-// post-processing pass. Track column numbers on a fixed [64]uint16 stack right
-// inside the lexer. If someone indents past 64 levels, their code has bigger
-// problems than the compiler.
+// Tracking column numbers inside the lexer avoids a separate allocation-heavy pass.
 func (l *Lexer) handleOffsideNewline() {
 	col := l.col
 	prev := l.lastKind

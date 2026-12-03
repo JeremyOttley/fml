@@ -17,11 +17,8 @@ import (
 	"fml/internal/token"
 )
 
-// RegisterAll binds the complete "batteries-included" standard library
-// (Map, Set, Dict, StringBuilder, Seq, Format, Mailbox, Chan, File, Json, Http, Async) into vm.
-//
-// Jaime says: One call wires the entire runtime library before evaluation starts.
-// No dynamic plugin loaders, no package managers, no external dependencies.
+// RegisterAll binds the complete standard library (Map, Set, Dict, StringBuilder,
+// Seq, Format, Mailbox, Chan, File, Json, Http, Async) into vm before evaluation starts.
 func RegisterAll(vm *runtime.VM) {
 	RegisterCollections(vm)
 	RegisterCombinators(vm)

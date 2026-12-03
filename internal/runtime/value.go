@@ -1,9 +1,7 @@
 // Package runtime implements the closed-interface Value representation and
 // tail-call-optimized IR execution engine for FML.
-//
-// Jaime says: Go doesn't have sum types, so we build our own with a closed
-// interface and an unexported `isValue()` marker method. Then a Go type switch
-// is as close to a hardware jump table as the runtime will give us.
+// An unexported `isValue()` marker method closes the interface so Go type
+// switches dispatch over a fixed set of value types.
 package runtime
 
 import (
@@ -352,9 +350,9 @@ type DictEntry struct {
 }
 
 // DictVal represents an O(1) amortized, thread-safe mutable hash dictionary (`Dict<'k, 'v>`).
-// Comparable scalar keys (IntVal, StringVal, BoolVal, FloatVal, UnitVal) hit Go's native map
-// directly with zero extra hashing; compound keys (TupleVal, *ListVal, ADTVal, *RecordVal)
-// fall back to structural FNV-1a bucketing with ValuesEqual so unhashable Go types never panic.
+// Comparable scalar keys (IntVal, StringVal, BoolVal, FloatVal, UnitVal) use a
+// Go map directly. Compound keys (TupleVal, *ListVal, ADTVal, *RecordVal) use
+// structural FNV-1a bucketing with ValuesEqual to avoid Go map panics.
 type DictVal struct {
 	Lock     sync.RWMutex
 	Data     map[any]Value
@@ -485,7 +483,7 @@ func (d *DictVal) Set(k, v Value) {
 	d.fbCount++
 }
 
-// Get looks up key k under a read lock.
+// Get finds key k under a read lock.
 func (d *DictVal) Get(k Value) (Value, bool) {
 	k = Deref(k)
 	d.Lock.RLock()
@@ -766,7 +764,7 @@ func (c *ChanVal) Receive(ctx context.Context) (Value, bool, error) {
 	return v, ok, nil
 }
 
-// TryReceive performs a non-blocking receive, returning (v, true) if a value was ready.
+// TryReceive tries a non-blocking receive and returns (v, true) if a value is ready.
 func (c *ChanVal) TryReceive() (Value, bool) {
 	select {
 	case v, ok := <-c.Ch:
@@ -788,7 +786,7 @@ func (c *ChanVal) Close() bool {
 	return false
 }
 
-// IsClosed reports whether the channel has been closed.
+// IsClosed reports whether the channel is closed.
 func (c *ChanVal) IsClosed() bool {
 	return c.Closed.Load()
 }
@@ -805,7 +803,7 @@ func (c *ChanVal) String() string {
 	return fmt.Sprintf("<chan cap=%d len=%d>", c.Capacity, len(c.Ch))
 }
 
-// ValuesEqual performs structural equality across FML Values.
+// ValuesEqual checks structural equality between two FML Values.
 func ValuesEqual(a, b Value) bool {
 	a = Deref(a)
 	b = Deref(b)

@@ -1,9 +1,7 @@
 // Package repl implements the interactive Read-Eval-Print Loop (`fml repl`) and
-// static type/signature inspector (`fml check`) for FML.
-//
-// Jaime says: An ML compiler without a REPL and `:type` inspector is like an
-// oscilloscope without a probe. Let the programmer inspect inferred principal
-// types, units of measure, AST quotations, and lowered 10-opcode IR on the fly.
+// static type inspector (`fml check`) for FML.
+// Users can inspect inferred types, units of measure, AST quotations, and
+// lowered 10-opcode IR interactively.
 package repl
 
 import (

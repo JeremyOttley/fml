@@ -9,11 +9,9 @@ import (
 )
 
 // AsyncTask represents a lazy asynchronous workflow `func(vm *runtime.VM) (runtime.Value, error)`.
-//
-// Jaime says: An `async { ... }` block shouldn't eagerly spawn a goroutine on
-// construction; it builds a lightweight thunk. Then `Async.RunSynchronously` runs
-// it on the current thread, or `Async.Parallel` fans a list of thunks out across
-// Go goroutines with isolated VM snapshots and joins them with a WaitGroup.
+// An `async { ... }` block creates a thunk instead of starting a goroutine immediately.
+// `Async.RunSynchronously` runs the thunk on the current goroutine. `Async.Parallel`
+// runs thunks on separate goroutines with isolated VM snapshots and waits with a WaitGroup.
 type AsyncTask func(vm *runtime.VM) (runtime.Value, error)
 
 func wrapAsync(task AsyncTask) *runtime.NativeVal {

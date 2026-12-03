@@ -18,13 +18,10 @@ import (
 	"fml/internal/runtime"
 )
 
-// RegisterCombinators binds the higher-order `List`, `Array`, `String`,
-// `Option`, `Result`, `Regex`, `Math`, `Time`, `Sys`, `Crypto`, and `Test` combinator modules into vm.
-//
-// Jaime says: Every functional language lives or dies by its collection and
-// option/result combinators. Convert singly-linked lists to flat Go slices on
-// the way in, run the loop over contiguous memory, and rebuild the list on the
-// way out.
+// RegisterCombinators binds the `List`, `Array`, `String`, `Option`, `Result`,
+// `Regex`, `Math`, `Time`, `Sys`, `Crypto`, and `Test` modules into vm.
+// List combinators convert singly-linked lists to contiguous slices, loop over
+// the slice, and rebuild the result list.
 func RegisterCombinators(vm *runtime.VM) {
 	registerListModule(vm)
 	registerArrayModule(vm)

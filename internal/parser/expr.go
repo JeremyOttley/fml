@@ -8,11 +8,8 @@ import (
 )
 
 // Precedence levels for Pratt expression parsing.
-//
-// Jaime says: Don't write ten levels of mutually recursive parseTerm,
-// parseFactor, parseComparison functions. A single Pratt loop with a binding
-// power table handles every operator from `<-` to function application in one
-// screen of code.
+// One Pratt loop with a binding power table handles every operator from `<-`
+// to function application without recursive precedence functions.
 const (
 	precNone       = 0
 	precMutate     = 10 // <-

@@ -2,13 +2,9 @@ package ir
 
 import "fml/internal/token"
 
-// ConvertClosures performs free-variable analysis across all IRFn instructions
-// in prog and records the flat list of captured StringIDs in Program.Extra
-// (IRFn.Arg1 = start, IRFn.Aux = count).
-//
-// Jaime says: A closure is just a function code index paired with a flat array
-// of captured values. Don't capture the entire lexical universe—compute the
-// exact free variables once at compile time and pack them tightly.
+// ConvertClosures analyzes free variables across all IRFn instructions in prog.
+// It writes the exact captured StringIDs into Program.Extra (IRFn.Arg1 = start,
+// IRFn.Aux = count) so each closure captures only its free variables.
 func ConvertClosures(prog *Program) {
 	for i := 0; i < len(prog.Instrs); i++ {
 		if prog.Instrs[i].Kind != IRFn {

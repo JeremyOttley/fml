@@ -18,13 +18,10 @@ import (
 )
 
 // LSPServer implements a zero-dependency Language Server Protocol (JSON-RPC 2.0)
-// endpoint for FML supporting real-time diagnostics (`textDocument/publishDiagnostics`)
+// endpoint for FML. It provides diagnostics (`textDocument/publishDiagnostics`)
 // and type hover (`textDocument/hover`).
-//
-// Jaime says: An LSP server shouldn't pull in fifty megabytes of framework
-// dependencies. Read the Content-Length header, unmarshal the JSON-RPC envelope,
-// run the flat Arena parser and Union-Find type checker on the buffer, and map
-// the cursor's (Line, Col) directly against our 16-byte Token array.
+// The server reads Content-Length frames, parses the buffer into a flat Arena,
+// checks types, and maps cursor positions to the 16-byte Token slice.
 type LSPServer struct {
 	Docs map[string]string
 	Out  io.Writer
@@ -699,7 +696,7 @@ func (s *LSPServer) computeHover(uri string, pos lspPosition) string {
 		}
 	}
 
-	// 2. Fallback: look up symbol by name in top-level declarations or global scope
+	// 2. Fallback: find symbol by name in top-level declarations or global scope.
 	if symName != "" {
 		symID := p.Arena.Strings.InternString(symName)
 		for id := 1; id < len(p.Arena.Nodes); id++ {

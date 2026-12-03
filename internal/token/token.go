@@ -1,8 +1,7 @@
 package token
 
 // TokenKind identifies the lexical category of a Token.
-// Jaime says: One byte is 256 possible token kinds. If a language has more
-// than 256 token kinds, you're designing PL/I, not ML.
+// A uint8 holds up to 256 token kinds.
 type TokenKind uint8
 
 const (
@@ -150,11 +149,9 @@ const (
 	TokenInterpFmt     // :formatSpec inside {expr:formatSpec}
 )
 
-// Token represents a lexical token backed by byte offsets into the source slice.
-//
-// Jaime says: A token is 16 bytes. Four tokens fit in a single 64-byte L1
-// cache line. It holds zero pointers and zero strings. If you want the text,
-// slice the source buffer with Start and End.
+// Token represents a lexical token with byte offsets into the source slice.
+// Each Token occupies 16 bytes, so four tokens fit in one 64-byte L1 cache line.
+// It holds no pointers and no strings. Slice the source buffer with Start and End to get text.
 type Token struct {
 	Kind  TokenKind
 	Flags uint8

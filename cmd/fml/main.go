@@ -1,9 +1,6 @@
 // Package main is the command-line entry point for the FML compiler and runtime.
-//
-// Jaime says: A compiler shouldn't require a cathedral of configuration files
-// or a 500MB dependency tree. Read the bytes, build the flat arena, unify the
-// types, lower to 10 IR instructions, bind the Go runtime primitives, and run
-// it. Data dominates.
+// It reads source bytes, builds the AST arena, infers types, lowers to 10-opcode
+// IR, binds the Go runtime primitives, and runs the program.
 package main
 
 import (
@@ -518,7 +515,7 @@ func runDoc(query string, out io.Writer) error {
 			matches = append(matches, docEntry{name: name, sig: chk.Types.Format(b.Scheme.Body)})
 		} else if name == query || strings.HasPrefix(name, prefix) {
 			if name == query && strings.Contains(chk.Types.Format(b.Scheme.Body), "{ ") && !strings.Contains(query, ".") {
-				// Module record entry; individual "Module.fn" entries are more readable
+				// Skip module record entries because individual "Module.fn" entries are clearer.
 				continue
 			}
 			matches = append(matches, docEntry{name: name, sig: chk.Types.Format(b.Scheme.Body)})

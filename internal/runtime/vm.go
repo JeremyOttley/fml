@@ -27,10 +27,8 @@ func IsFatalRuntimeError(err error) bool {
 	return errors.Is(err, ErrStepLimitExceeded) || errors.Is(err, ErrExecutionCancelled)
 }
 
-// VM executes a lowered 10-opcode ir.Program with tail-call optimization.
-//
-// Jaime says: Ten opcodes, one switch loop, and an explicit environment map.
-// Tail calls jump back to the top of Eval without growing the Go call stack.
+// VM runs a lowered 10-opcode ir.Program with tail-call optimization.
+// Tail calls jump to the top of Eval in a single loop without growing the Go stack.
 type VM struct {
 	Prog       *ir.Program
 	Globals    map[token.StringID]Value

@@ -8,18 +8,15 @@ import (
 	"fml/internal/token"
 )
 
-// Optimize performs an in-place multi-pass optimization pipeline over prog:
-//  1. Constant & copy propagation across immutable single-assignment IRLet bindings.
-//  2. Beta-reduction / inlining of small non-recursive IRFn lambdas applied to constants.
+// Optimize runs an in-place multi-pass optimization pipeline over prog:
+//  1. Constant and copy propagation across immutable single-assignment IRLet bindings.
+//  2. Beta-reduction and inlining of small non-recursive IRFn lambdas applied to constants.
 //  3. Constant folding on arithmetic, comparison, boolean, and string IRPrim instructions.
-//  4. Dead-branch elimination on IRSwitch instructions when the scrutinee is a known IRConst.
+//  4. Dead-branch elimination on IRSwitch instructions with a known IRConst scrutinee.
 //  5. Dead-code elimination (DCE) of unused pure IRLet bindings and PrimSeqBlock statements.
 //
-// Jaime says: Because IRInstr is a flat 24-byte value in a contiguous slice
-// ordered bottom-up (operands always have lower InstrIDs than their consumers),
-// constant propagation, beta-reduction, constant folding, and dead-code
-// elimination run as linear index sweeps over the flat array. Zero pointer
-// graphs, zero heap churn.
+// Because IRInstr is a 24-byte value in a bottom-up contiguous slice, all
+// passes run as linear index sweeps without pointer graphs.
 func Optimize(prog *Program) {
 	if prog == nil || len(prog.Instrs) == 0 || prog.Root == NoInstr {
 		return
@@ -409,7 +406,7 @@ func tryInlineApp(prog *Program, appIns IRInstr, isReachable bool, fnEnv, allocE
 
 	bodyIns := prog.Instrs[bodyID]
 	if bodyIns.Kind == IRFn {
-		// Partial application; wait for outer spine to supply remaining arguments.
+		// Partial application waits for the outer spine to supply remaining arguments.
 		return IRInstr{}, false
 	}
 
@@ -2093,7 +2090,7 @@ func tryFoldSwitchInstr(prog *Program, ins IRInstr, allocEnv map[token.StringID]
 		return thenIns, true
 	}
 
-	// if cond then true else false -> cond; if cond then false else true -> not cond
+	// Simplify boolean branches: `if cond then true else false` -> `cond`, and `if cond then false else true` -> `not cond`.
 	if isKnownBoolExpr(condIns) {
 		if isBoolConstVal(thenIns, true) && isBoolConstVal(elseIns, false) {
 			return condIns, true

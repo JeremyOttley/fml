@@ -18,11 +18,9 @@ type SigTypeSpec struct {
 }
 
 // ModuleSig defines a named or inline structural interface (`module type S = sig ... end`)
-// used for signature-constrained modules and SML-style parametric functors.
-//
-// Jaime says: A signature is a compile-time filter and abstraction wall.
-// Check every required value and type once at the module boundary, then seal
-// the abstract types behind rigid nominal tags. Zero runtime dispatch cost.
+// for signature-constrained modules and Standard ML parametric functors.
+// The checker verifies required values and types at the module boundary and
+// seals abstract types behind rigid nominal tags with zero runtime cost.
 type ModuleSig struct {
 	Name      token.StringID
 	Values    map[token.StringID]TypeID      // Programmatically registered signatures
@@ -53,10 +51,8 @@ type FunctorDef struct {
 
 // FunctorResolver manages module signatures, concrete modules, and static
 // functor instantiations.
-//
-// Jaime says: SML functors are just compile-time functions from modules to
-// modules. Verify the argument module's exports against the signature and
-// specialize the module bindings statically. Zero vtables required.
+// It checks argument module exports against the signature and specializes
+// module bindings at compile time without vtables.
 type FunctorResolver struct {
 	checker    *Checker
 	Signatures map[token.StringID]ModuleSig

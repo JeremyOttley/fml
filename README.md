@@ -1,48 +1,59 @@
-# FML — Functional ML Compiler & Runtime in Go
+# FML: Functional ML Compiler and Runtime in Go
 
-**FML** is a statically typed, functional programming language combining **F# syntax** (significant whitespace / off-side rule, pipelines, active patterns, computation expressions, units of measure), **OCaml semantics** (flat Lambda-style IR, Wadler pretty-printing, persistent AVL collections), and **Standard ML's parametric module functors**, implemented in **zero-dependency Go** using strict data-oriented design.
+FML is a statically typed functional programming language. The compiler and runtime use Go with zero external dependencies. FML combines F# syntax, OCaml semantics, and Standard ML module functors. F# features include significant whitespace, pipelines, active patterns, computation expressions, and units of measure. OCaml features include a flat Lambda-style IR, Wadler pretty-printing, and persistent AVL collections. The implementation uses a data-oriented design with flat memory layouts.
 
 ---
 
-## Key Architectural Principles
+## Architectural Principles
 
-1. **Flat Indexed Arenas (`internal/token`, `internal/ast`):**
-   * Zero pointer trees or dynamic interface dispatch in the syntax tree.
-   * `token.Token` is packed to **16 bytes** (4 tokens per 64-byte CPU cache line).
-   * `ast.Node` is packed to **24 bytes** in a contiguous `[]ast.Node` slice indexed by 32-bit `NodeID`s.
-   * Identifiers and string literals are interned into a single contiguous `[]byte` arena (`StringTable`) using open-addressed FNV-1a hashing (`0 allocs/op` on existing symbols).
-2. **Zero-Allocation Lexer & Off-Side Indentation Engine (`internal/lexer`):**
-   * Scans raw `[]byte` buffers directly into `[]token.Token` with `0 B/op` and `0 allocs/op`.
-   * Resolves F# significant whitespace via a fixed `[64]uint16` column indentation stack emitting synthetic `INDENT`, `DEDENT`, and `SEMI` tokens.
-3. **Hindley-Milner Type Inference via Union-Find (`internal/types`):**
-   * Implements Algorithm W over a flat `[]TypeNode` disjoint-set forest (20 bytes per node) with iterative path compression (`0 allocs/op`) and an iterative worklist-based `OccursIn` check.
-   * Enforces the **ML Value Restriction** on `let mutable` bindings.
-   * Performs compile-time **Units of Measure (`[<Measure>]`)** dimensional analysis (abelian group exponent normalization) and erases all unit metadata prior to IR lowering for zero runtime overhead.
-   * Performs Maranget-style **pattern match exhaustiveness and redundancy verification** and static **SML Parametric Module Functor** instantiation.
-4. **10-Opcode Flat IR & Decision-Tree Compiler (`internal/ir`, `internal/runtime`):**
-   * Distills the entire language into **10 flat IR instructions** (`IRConst`, `IRVar`, `IRLet`, `IRFn`, `IRApp`, `IRSwitch`, `IRPrim`, `IRAlloc`, `IRLoad`, `IRStore`), each 24 bytes.
-   * Compiles `match ... with` expressions into grouped `IRSwitch` decision trees and performs free-variable analysis for flat closure conversion.
-   * Executes on a tail-call-optimized Virtual Machine (`runtime.VM`) using closed Go sum-type interfaces (`isValue()`).
-5. **"Batteries-Included" Standard Library (`internal/stdlib`):**
-   * Ships natively with persistent AVL `Map` and `Set` (`sync.Pool`-backed), thread-safe mutable $O(1)$ `Dict` and `StringBuilder`, lazy pull-based `Seq` generators, Wadler's `Format` pretty-printer, Erlang/F#-style `Mailbox` actors, first-class CSP `Chan` channels with `Chan.select` multiplexing, `Async` workflows, and native `File`, `Json`, and `Http` bindings.
-   * See [**STDLIB.md**](./STDLIB.md) for the complete Standard Library Reference Manual.
+1. **Flat Indexed Arenas (`internal/token`, `internal/ast`)**
+   * The syntax tree uses flat indexed arrays instead of pointer trees or dynamic interface dispatch.
+   * Each `token.Token` occupies 16 bytes, so four tokens fit in one 64-byte CPU cache line.
+   * Each `ast.Node` occupies 24 bytes in a contiguous `[]ast.Node` slice indexed by 32-bit `NodeID` values.
+   * The `StringTable` interns identifiers and string literals into one contiguous `[]byte` arena.
+   * It uses open-addressed FNV-1a hashing with zero allocations per operation on existing symbols.
+2. **Zero-Allocation Lexer and Off-Side Indentation Engine (`internal/lexer`)**
+   * The lexer scans raw `[]byte` buffers directly into `[]token.Token` with zero heap allocations.
+   * A fixed `[64]uint16` column stack resolves F# significant whitespace and emits synthetic `INDENT`, `DEDENT`, and `SEMI` tokens.
+3. **Hindley-Milner Type Inference (`internal/types`)**
+   * The type checker runs Algorithm W over a flat `[]TypeNode` union-find forest.
+   * Each `TypeNode` occupies 20 bytes and uses iterative path compression with zero allocations.
+   * An iterative worklist checks occurs-in constraints without recursion.
+   * The checker enforces the ML Value Restriction on `let mutable` bindings.
+   * It checks Units of Measure (`[<Measure>]`) at compile time through abelian group exponent normalization.
+   * It erases all unit metadata before IR lowering to avoid runtime cost.
+   * It checks pattern match exhaustiveness and redundancy with a Maranget-style algorithm.
+   * It instantiates Standard ML parametric module functors at compile time.
+4. **10-Opcode Flat IR and Decision-Tree Compiler (`internal/ir`, `internal/runtime`)**
+   * The compiler lowers FML into 10 flat IR instructions, each 24 bytes in size.
+   * The opcodes are `IRConst`, `IRVar`, `IRLet`, `IRFn`, `IRApp`, `IRSwitch`, `IRPrim`, `IRAlloc`, `IRLoad`, and `IRStore`.
+   * It compiles `match ... with` expressions into grouped `IRSwitch` decision trees.
+   * It analyzes free variables for flat closure conversion.
+   * The tail-call-optimized Virtual Machine (`runtime.VM`) runs the IR with closed Go sum-type interfaces (`isValue()`).
+5. **Standard Library (`internal/stdlib`)**
+   * The standard library provides persistent AVL `Map` and `Set` structures that recycle nodes with `sync.Pool`.
+   * It includes thread-safe mutable $O(1)$ `Dict` and `StringBuilder` types and lazy pull-based `Seq` generators.
+   * It also provides Wadler `Format` pretty-printing, `Mailbox` actors, `Chan` channels with `Chan.select`, and `Async` workflows.
+   * Native `File`, `Json`, and `Http` modules handle file I/O, JSON, and networking.
+   * Read [STDLIB.md](./STDLIB.md) for the complete Standard Library Reference Manual.
 
 ---
 
 ## Quick Start
 
 ### Prerequisites
-* Go `1.24+` (zero external dependencies)
 
-### Build the Standalone Binary
+Install Go `1.24` or later. FML requires zero external dependencies.
+
+### Build and Run a Program
+
+1. Build the standalone `fml` binary:
 
 ```bash
 go build -o fml ./cmd/fml
 ```
 
-### Run an FML Program
-
-Create a file `hello.fml`:
+2. Create a file named `hello.fml` with this code:
 
 ```fsharp
 [<Measure>] type kg
@@ -69,13 +80,14 @@ printfn force
 summary
 ```
 
-Execute it with `./fml`:
+3. Run the program with `./fml`:
 
 ```bash
 ./fml hello.fml
 ```
 
-Output:
+The program prints this output:
+
 ```text
 Force (N):
 122.5
@@ -86,19 +98,21 @@ Force (N):
 
 ## Language Tour
 
-### 1. Bindings, Mutability & Scoped Disposal (`use`)
+### 1. Bindings, Mutability, and Scoped Disposal (`use`)
+
 ```fsharp
 let x = 10                        // Immutable binding
-let mutable counter = 0           // Mutable binding (monomorphic via Value Restriction)
+let mutable counter = 0           // Mutable binding (monomorphic by Value Restriction)
 counter <- counter + 1            // In-place mutation
 
 let rec fact n =                  // Recursive function
     if n <= 1 then 1 else n * fact (n - 1)
 
-let use content = File.openReader "config.json" // Automatically disposed at scope exit
+let use content = File.openReader "config.json" // Close the file at scope exit
 ```
 
-### 2. Lambdas (`fn`), Curried Functions, Pipelines & Composition
+### 2. Lambdas (`fn`), Curried Functions, Pipelines, and Composition
+
 ```fsharp
 let add x y = x + y
 let double = fn x -> x * 2
@@ -109,7 +123,8 @@ let transform = add 5 >> double         // Left-to-right composition
 let result = transform 10               // 30
 ```
 
-### 3. Algebraic Data Types (Discriminated Unions), Records & Options
+### 3. Algebraic Data Types, Records, and Options
+
 ```fsharp
 type Person = { Name: string; Age: int }
 type Shape = Circle of float | Rect of float * float | Point
@@ -123,7 +138,8 @@ let describe s =
     | Point -> "point"
 ```
 
-### 4. Units of Measure (Zero Runtime Cost)
+### 4. Units of Measure
+
 ```fsharp
 [<Measure>] type kg
 [<Measure>] type m
@@ -132,13 +148,14 @@ let describe s =
 let m1 = 5.0<kg>
 let d = 20.0<m>
 let t = 2.0<s>
-let f = m1 * (d / (t * t))        // Inferred as float<kg*m*s^-2>
+let f = m1 * (d / (t * t))        // Type is float<kg*m*s^-2>
 // let bad = m1 + d               // Compile-time error: unit-of-measure mismatch <kg> vs <m>
 ```
 
-### 5. SML Module Signatures (`sig ... end`), Parametric Functors & Multi-File `open`
+### 5. Module Signatures (`sig ... end`), Parametric Functors, and Multi-File `open`
+
 ```fsharp
-// Automatically loads `math_utils.fml` from the same directory if present
+// Load `math_utils.fml` from the same directory if the file exists
 open MathUtils
 
 // Abstract module signature with information hiding
@@ -151,12 +168,12 @@ end
 
 module Counter : COUNTER =
     type t = { count: int }
-    let validateStep step = if step <= 0 then 1 else step  // private (hidden outside Counter)
+    let validateStep step = if step <= 0 then 1 else step  // Private to Counter
     let create () = { count = 0 }
     let increment c step = { count = c.count + (validateStep step) }
     let read c = c.count
 
-// SML parametric functor validated against a declared signature
+// Standard ML functor checked against COMPARABLE
 module type COMPARABLE = sig
     type t
     val eq : t -> t -> bool
@@ -174,7 +191,8 @@ module IntChecker = MakeSetChecker(IntOrd)
 let ok = IntChecker.isSame 42 42  // true
 ```
 
-### 6. Custom Computation Expressions (`option`, `result` & Custom Monads)
+### 6. Computation Expressions (`option`, `result`, and Custom Monads)
+
 ```fsharp
 let safeDiv a b = if b == 0 then Error "div_by_zero" else Ok (a / b)
 
@@ -185,9 +203,10 @@ let calc = result {
 }
 ```
 
-### 7. First-Class AST Quotations & Compile-Time Schema Type Providers (`JsonProvider`, `CsvProvider`, `EnvProvider`)
+### 7. AST Quotations and Compile-Time Type Providers (`JsonProvider`, `CsvProvider`, `EnvProvider`)
+
 ```fsharp
-// Statically synthesizes record fields and types from JSON, CSV, and .env files at compile time
+// Generate record fields and types from JSON, CSV, and .env files at compile time
 type ServiceConfig = JsonProvider<"service.json">
 type Metrics       = CsvProvider<"metrics.csv">
 type AppEnv        = EnvProvider<".env">
@@ -196,46 +215,47 @@ let cfg  = ServiceConfig.Sample
 let rows = Metrics.Sample
 let env  = AppEnv.Sample
 
-// Reifies FML syntax into the inspectable `Expr` ADT (`QInfix`, `QInt`, `QVar`, ...)
+// Turn FML syntax into an inspectable `Expr` value (`QInfix`, `QInt`, `QVar`, ...)
 let expr = <@ 20 + 22 @>
 let code = Quote.toString expr    // "(20 + 22)"
 let ans  = Quote.eval expr        // 42
 ```
 
-### 8. Ahead-of-Time (AOT) Native Binary Compilation, Formatter, LSP, Test Runner & REPL
+### 8. Ahead-of-Time Compilation, Formatter, LSP, Test Runner, and REPL
+
 ```bash
-# Compile an FML program into a standalone native executable binary (zero VM.Eval fallback)
+# Compile an FML program into a standalone native binary
 ./fml build program.fml -o program_bin
 ./program_bin
 
-# Statically type-check and print inferred top-level signatures without executing
+# Type-check a program and print inferred top-level signatures
 ./fml check program.fml
 
-# Format an FML source file using the Wadler algebraic layout engine
+# Format an FML source file with the Wadler layout engine
 ./fml fmt program.fml
 
-# Run all *_test.fml unit & property test suites in a directory
+# Run all *_test.fml unit and property test suites in a directory
 ./fml test examples
 
-# Start the JSON-RPC 2.0 Language Server Protocol (hover, definition, symbols, completion, references, rename, formatting & diagnostics)
+# Start the JSON-RPC 2.0 Language Server Protocol server
 ./fml lsp
 
-# Launch the interactive REPL (:type, :ir, :quote, :fmt, :help)
+# Start the interactive REPL (:type, :ir, :quote, :fmt, :help)
 ./fml repl
 ```
 
 ---
 
-## Testing & Benchmarks
+## Testing and Benchmarks
 
-Run the full test suite with the Go race detector enabled:
+1. Run `go vet` and the full test suite with the Go race detector:
 
 ```bash
 go vet ./...
 go test -race -v ./...
 ```
 
-Run zero-allocation lexer and string interner benchmarks:
+2. Run the zero-allocation lexer and string interner benchmarks:
 
 ```bash
 go test -bench=. -benchmem ./internal/token ./internal/lexer ./cmd/fml
@@ -248,20 +268,20 @@ go test -bench=. -benchmem ./internal/token ./internal/lexer ./cmd/fml
 ```text
 .
 ├── cmd/fml/                 # Standalone CLI entry point (`fml run`, `fml build`, `fml emit-go`, `fml check`, `fml fmt`, `fml test`, `fml lsp`, `fml repl`)
-├── examples/                # End-to-end FML example programs, schemas, and `core_suite_test.fml` test suite
+├── examples/                # End-to-end FML example programs, schemas, and `core_suite_test.fml`
 ├── internal/
 │   ├── token/               # 16-byte Token definitions and contiguous []byte StringTable interner
 │   ├── ast/                 # 24-byte indexed AST Node and flat Arena allocator
 │   ├── lexer/               # Zero-allocation state-machine lexer and off-side indentation stack
-│   ├── parser/              # Recursive descent, Pratt expression parser & multi-file module loader
+│   ├── parser/              # Recursive descent parser, Pratt expression parser, and multi-file module loader
 │   ├── types/               # Union-Find TypeArena, Algorithm W, Units of Measure, Functors, TypeProviders, Diagnostics
-│   ├── ir/                  # 10-opcode flat IR, AST lowering, IRSwitch decision trees, optimizer & closure conversion
-│   ├── codegen/             # Ahead-of-Time (AOT) Go jump-table emitter, unboxed scalar specializer & binary builder
-│   ├── repl/                # Interactive REPL session, :type/:ir/:quote/:fmt inspectors, LSP server & file checker
+│   ├── ir/                  # 10-opcode flat IR, AST lowering, IRSwitch decision trees, optimizer, and closure conversion
+│   ├── codegen/             # Ahead-of-Time Go jump-table emitter, unboxed scalar specializer, and binary builder
+│   ├── repl/                # Interactive REPL session, :type/:ir/:quote/:fmt inspectors, LSP server, and file checker
 │   ├── runtime/             # Closed Value sum-type interface and tail-call-optimized VM
 │   └── stdlib/              # Map, Set, Dict, StringBuilder, List, Array, String, Option, Result, Seq, Format, Mailbox, Chan, Async, File, Json, Http, Quote, Regex, Math, Time, Test
-├── STDLIB.md                # User-facing Standard Library Reference Manual
+├── STDLIB.md                # Standard Library Reference Manual
 ├── f_language_elements.md   # F# Core Language Elements Reference
-├── PLAN.md                  # BABOK Requirements Synthesis & PMBOK Work Breakdown Structure
-└── AGENTS.md                # Repository engineering and token-economy constraints
+├── PLAN.md                  # Requirements Synthesis and Work Breakdown Structure
+└── AGENTS.md                # Repository engineering and token-economy rules
 ```

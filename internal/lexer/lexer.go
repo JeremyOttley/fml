@@ -1,10 +1,7 @@
 // Package lexer implements a zero-allocation byte-slice state machine and
 // F# off-side indentation tracker for FML.
-//
-// Jaime says: Lexing is just feeding bytes to a state machine. Stop allocating
-// strings for every identifier. Take a []byte slice and return start/end
-// offsets. The parser's job is to prove the grammar and lower it into the AST
-// array as fast as possible.
+// The lexer reads a []byte slice and records start and end byte offsets
+// instead of allocating strings for each identifier.
 package lexer
 
 import (
@@ -14,9 +11,8 @@ import (
 )
 
 // Lexer scans a raw []byte source buffer into a flat slice of token.Token.
-//
-// Jaime says: No regexes, no heap strings, no channels. Just an index walking
-// forward through contiguous bytes and writing 16-byte structs into a slice.
+// It walks forward through contiguous bytes and writes 16-byte structs into
+// a slice without regular expressions, heap strings, or channels.
 type Lexer struct {
 	src           []byte
 	pos           int
@@ -297,7 +293,7 @@ func (l *Lexer) scanNumber(startPos int, startLine, startCol uint16) token.Token
 		l.pos++
 		l.col++
 	}
-	// Check for fractional part (ensure it is not '..' range operator)
+	// Check for a fractional part and make sure it is not the '..' range operator.
 	if l.pos+1 < n && l.src[l.pos] == '.' && isDigit(l.src[l.pos+1]) {
 		kind = token.TokenFloat
 		l.pos++

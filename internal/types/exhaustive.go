@@ -7,12 +7,9 @@ import (
 	"fml/internal/token"
 )
 
-// CheckExhaustive verifies Maranget-style pattern match exhaustiveness and
-// redundancy for a KindMatch AST node against the inferred scrutinee type.
-//
-// Jaime says: If a compiler lets you match on an Option or an ADT without
-// handling every case, you've just reinvented a null pointer exception with
-// extra steps. Check the constructor matrix at compile time.
+// CheckExhaustive checks pattern match exhaustiveness and redundancy for a
+// KindMatch AST node against the inferred scrutinee type.
+// It validates the constructor matrix at compile time to catch missing cases.
 func (c *Checker) CheckExhaustive(matchNodeID ast.NodeID, scrutTy TypeID) error {
 	matchNode := c.AST.Get(matchNodeID)
 	armsBlock := c.AST.Get(ast.NodeID(matchNode.Right))

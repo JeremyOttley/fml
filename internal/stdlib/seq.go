@@ -7,10 +7,8 @@ import (
 )
 
 // SeqIter is a pull-based lazy iterator factory `func() func() (runtime.Value, bool, error)`.
-//
-// Jaime says: A lazy sequence shouldn't spin up a goroutine and a channel per
-// element. It's a pull-based closure state machine. Call `next()` when you want
-// a value; stop calling it when you're done.
+// It runs as a closure state machine without per-element goroutines or channels.
+// Call `next()` to get each value, and stop calling it when finished.
 type SeqIter func() func() (runtime.Value, bool, error)
 
 func wrapSeq(iter SeqIter) *runtime.NativeVal {

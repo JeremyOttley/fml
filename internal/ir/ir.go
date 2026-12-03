@@ -1,11 +1,8 @@
 // Package ir defines the flat OCaml Lambda-style intermediate representation,
-// AST-to-IR lowering pass, pattern-matching decision tree compiler, and closure
+// AST lowering pass, pattern-matching decision tree compiler, and closure
 // converter for FML.
-//
-// Jaime says: The AST is what the user wrote; the IR is what the machine
-// understands. Strip away the syntax sugar. Turn pattern matching into decision
-// trees. If your IR has more than 10 instruction types, you've failed to distill
-// the semantics.
+// Lowering removes syntax sugar, turns pattern matching into decision trees,
+// and reduces the language to 10 instruction opcodes.
 package ir
 
 import "fml/internal/token"
@@ -125,9 +122,7 @@ type SwitchCase struct {
 }
 
 // IRInstr is a 24-byte flat instruction node stored contiguously in Program.Instrs.
-//
-// Jaime says: 24 bytes per IR instruction. No interfaces, no pointer trees,
-// no heap-allocated operand slices. Everything lives in flat arrays.
+// Instructions avoid interfaces, pointer trees, and heap-allocated operand slices.
 type IRInstr struct {
 	Kind  IRKind
 	Flags uint8

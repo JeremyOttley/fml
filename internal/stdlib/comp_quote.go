@@ -6,15 +6,11 @@ import (
 	"fml/internal/runtime"
 )
 
-// RegisterCompAndQuotes registers the built-in `option` and `result` computation
-// expression builders (`Bind`, `Return`, `ReturnFrom`, `Zero`) as well as the
-// `Quote` introspection module (`Quote.toString`, `Quote.eval`) for first-class
-// AST quotations `<@ ... @>`.
-//
-// Jaime says: Computation expressions shouldn't require compiler magic per monad.
-// A builder is just a 4-field record of functions `{ Bind; Return; ReturnFrom; Zero }`.
-// Quotations are just an ordinary algebraic data type (`Expr`) that user code
-// can pattern-match or fold like any other tree.
+// RegisterCompAndQuotes registers the built-in `option` and `result` builders
+// (`Bind`, `Return`, `ReturnFrom`, `Zero`) and the `Quote` module (`Quote.toString`,
+// `Quote.eval`) for AST quotations `<@ ... @>`.
+// Each builder is a 4-field record of functions, and quotations use the `Expr`
+// algebraic data type so user code can match or fold them directly.
 func RegisterCompAndQuotes(vm *runtime.VM) {
 	someID := vm.Prog.Strings.InternString("Some")
 	noneID := vm.Prog.Strings.InternString("None")

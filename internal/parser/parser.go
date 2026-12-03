@@ -1,10 +1,7 @@
 // Package parser implements a recursive descent and Pratt precedence parser
-// for FML, lowering token streams directly into a flat ast.Arena.
-//
-// Jaime says: A parser shouldn't build a heap-allocated tree of interface
-// nodes just to throw it away in semantic analysis. Consume the flat token
-// array, resolve precedence with a tight Pratt loop, and write 24-byte Node
-// structs straight into the Arena.
+// for FML. It lowers token streams directly into a flat ast.Arena.
+// The parser reads the flat token array, resolves precedence in a Pratt loop,
+// and writes 24-byte Node structs into the Arena without interface trees.
 package parser
 
 import (
@@ -19,9 +16,7 @@ import (
 )
 
 // Parser lowers a flat token slice into an ast.Arena.
-//
-// Jaime says: Keep parser state flat: source bytes, token slice, current
-// cursor, and a pointer to the AST arena.
+// It stores flat state: source bytes, token slice, current cursor, and Arena pointer.
 type Parser struct {
 	src              []byte
 	tokens           []token.Token

@@ -1,12 +1,8 @@
-// Package types implements the Hindley-Milner type inference engine (Algorithm W),
-// Union-Find disjoint-set type arena, Units of Measure abelian group solver,
-// pattern exhaustiveness checker, and parametric functor verifier for FML.
-//
-// Jaime says: Type inference isn't magic; it's just graph unification.
-// Represent type variables as a disjoint-set forest in a flat slice of structs.
-// When you unify `a` and `Int`, you're just pointing index `a` to index `Int`.
-// If you find yourself writing a recursive pointer-chasing nightmare, delete it
-// and start over.
+// Package types implements Hindley-Milner type inference (Algorithm W) and the
+// Union-Find type arena for FML. It also implements the Units of Measure solver,
+// pattern exhaustiveness checker, and parametric functor verifier.
+// Type variables live in a flat slice of structs as a disjoint-set forest, so
+// unification links indices directly without recursive pointer graphs.
 package types
 
 import "fml/internal/token"
@@ -56,10 +52,8 @@ const (
 	TypeFlagErased
 )
 
-// TypeNode is a 20-byte flat struct representing a node in the Union-Find type forest.
-//
-// Jaime says: 20 bytes per type node. Over three nodes fit in a single 64-byte
-// cache line. Parent is a 32-bit index, not a pointer.
+// TypeNode is a 20-byte flat struct in the Union-Find type forest.
+// Three nodes fit inside one 64-byte cache line, and Parent is a 32-bit index.
 type TypeNode struct {
 	Kind   TypeKind
 	Flags  uint8
@@ -189,11 +183,9 @@ func (ta *TypeArena) ExtraSlice(start, count uint32) []TypeID {
 	return ta.Extra[start : start+count]
 }
 
-// Find follows Parent links iteratively with path compression to return the
+// Find follows Parent links iteratively with path compression and returns the
 // canonical representative TypeID for id.
-//
-// Jaime says: Two passes over integer indices. Zero recursion, zero stack frames,
-// zero heap allocations.
+// It runs two index passes with zero recursion and zero heap allocations.
 func (ta *TypeArena) Find(id TypeID) TypeID {
 	if id == NoType || int(id) >= len(ta.Nodes) {
 		return NoType

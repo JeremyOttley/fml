@@ -9,13 +9,9 @@ import (
 	"fml/internal/token"
 )
 
-// AttachSource binds the original source buffer and token slice to c so type
-// inference and exhaustiveness errors include source line/column numbers and
-// caret underlines.
-//
-// Jaime says: Every token already knows its 16-bit Line, 16-bit Col, and 32-bit
-// byte offsets. Don't make the programmer play hide-and-seek when two types
-// fail to unify—slice the source buffer and point straight at the offending token.
+// AttachSource binds the source buffer and token slice to c.
+// Type inference and exhaustiveness errors use token line, column, and byte
+// offsets to slice the source line and underline the target token.
 func (c *Checker) AttachSource(src []byte, tokens []token.Token) {
 	c.Source = src
 	c.Tokens = tokens

@@ -12,11 +12,8 @@ import (
 )
 
 // Lowerer translates a typed ast.Arena into a flat 10-opcode ir.Program.
-//
-// Jaime says: Lowering is where syntax dies and execution begins. Pipelines
-// become direct function applications. Composition becomes a flat lambda.
-// Nested `let` bindings are lifted into linear sequences. Units of measure
-// disappear completely.
+// It lowers pipelines into direct calls, composition into lambdas, and nested
+// `let` bindings into linear sequences. It also erases units of measure.
 type Lowerer struct {
 	AST            *ast.Arena
 	Types          *types.TypeArena

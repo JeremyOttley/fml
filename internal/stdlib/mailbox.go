@@ -19,12 +19,9 @@ var envelopePool = sync.Pool{
 	},
 }
 
-// MailboxActor implements F#'s Erlang-style MailboxProcessor actor backed by a
-// dedicated Go goroutine and a buffered channel.
-//
-// Jaime says: F# calls it MailboxProcessor; Erlang calls it an actor; Go calls
-// it a goroutine reading from a channel. Give the actor its own VM state
-// snapshot so it never contends on shared locks, and pool the message envelopes.
+// MailboxActor implements an F# MailboxProcessor actor on a Go goroutine and a
+// buffered channel. Each actor keeps an isolated VM state snapshot to avoid
+// lock contention and recycles message envelopes with sync.Pool.
 type MailboxActor struct {
 	ch       chan *mailboxEnvelope
 	stopOnce sync.Once

@@ -1,17 +1,14 @@
 // Package ast defines the syntax tree for FML.
-//
-// Jaime says: The AST is a data structure, not an object hierarchy.
-// We don't use interfaces for AST nodes because dynamic dispatch in a tight
-// compiler loop is a fool's errand. We use a flat slice of Node structs.
-// A Node is 24 bytes (well under 32 bytes). We pack the Kind, Flags, TokenIdx,
-// Children indices, and inline Data tightly. Let the CPU prefetcher do its job.
+// The AST uses a flat slice of 24-byte Node structs instead of interfaces or
+// pointer trees. Each Node packs Kind, Flags, TokenIdx, child indices, and
+// inline Data for contiguous cache access.
 package ast
 
 import "fml/internal/token"
 
 // NodeID is an index into Arena.Nodes. Index 0 is reserved for NoNode.
-// Jaime says: A uint32 index can address 4 billion AST nodes while taking half
-// the space of a 64-bit pointer and zero GC mark time.
+// A uint32 index addresses up to 4 billion nodes, uses half the space of a
+// 64-bit pointer, and requires zero GC mark time.
 type NodeID uint32
 
 // NoNode is the null sentinel index in Arena.Nodes.
@@ -144,9 +141,7 @@ const (
 )
 
 // Node represents a single AST element.
-//
-// Jaime says: Keep this struct small. If it grows past 32 bytes (half a cache
-// line), you are storing too much metadata. Right now it is 24 bytes flat.
+// Each Node occupies 24 bytes, which stays under half a 64-byte cache line.
 type Node struct {
 	Kind     NodeKind
 	Flags    uint8
@@ -158,10 +153,8 @@ type Node struct {
 }
 
 // Arena manages flat contiguous slices of AST Nodes and auxiliary child indices.
-//
-// Jaime says: Allocate the arena once per compilation unit. Appending a node
-// is a slice bounds check and an index increment. Freeing the entire tree is
-// resetting the slice length to 1.
+// Allocate one Arena per compilation unit. Appending a node requires one slice
+// append, and resetting the slice length to 1 frees the entire tree.
 type Arena struct {
 	Nodes   []Node
 	Extra   []uint32

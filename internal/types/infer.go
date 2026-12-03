@@ -47,11 +47,8 @@ type TypeAliasInfo struct {
 	TargetAST  ast.NodeID
 }
 
-// Checker holds the typing environment, AST-to-TypeID table, and Functor/Exhaustiveness state.
-//
-// Jaime says: Keep the type checker state flat. NodeTypes is a direct slice
-// indexed by ast.NodeID. Looking up the type of any AST node is a single slice
-// index `NodeTypes[nodeID]`.
+// Checker holds the typing environment, AST-to-TypeID table, and module state.
+// NodeTypes is a flat slice indexed directly by ast.NodeID for O(1) type lookup.
 type Checker struct {
 	AST               *ast.Arena
 	Types             *TypeArena

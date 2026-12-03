@@ -9,11 +9,8 @@ import (
 )
 
 // AddMeasure registers a normalized MeasureExpr in TypeArena.Measures and returns its index.
-//
-// Jaime says: Units of measure are compile-time dimensional analysis. Normalize
-// the base unit exponents into a sorted array of (StringID, int8) pairs, compare
-// them in O(k), and erase them before code generation so the CPU only sees raw
-// floats and ints.
+// Base unit exponents normalize into a sorted array of (StringID, int8) pairs
+// for O(k) comparison. The compiler erases them before code generation.
 func (ta *TypeArena) AddMeasure(terms []MeasureTerm) uint32 {
 	norm := normalizeMeasureTerms(terms)
 	if len(norm) == 0 {

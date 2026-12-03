@@ -2,11 +2,9 @@ package types
 
 import "fmt"
 
-// Unify unifies two types in the TypeArena using an explicit iterative worklist.
-//
-// Jaime says: Unification is graph reachability. Push pairs onto a flat worklist
-// slice, pop them in a loop, and check for cycles iteratively. No call-stack
-// depth bombs allowed.
+// Unify unifies two types in the TypeArena with an iterative worklist.
+// It pushes type pairs onto a flat slice and checks cycles iteratively
+// to avoid deep call stacks.
 func (ta *TypeArena) Unify(a, b TypeID) error {
 	ta.workPairs = ta.workPairs[:0]
 	ta.workPairs = append(ta.workPairs, [2]TypeID{a, b})

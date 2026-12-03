@@ -1,12 +1,7 @@
-// Package stdlib implements the "batteries-included" standard library for FML,
-// providing persistent AVL Map/Set collections backed by sync.Pool, pull-based
-// lazy Seq generators, Wadler's Format pretty-printing algorithm, Erlang-style
-// MailboxProcessor actors over goroutines/channels, and native HTTP/JSON/File I/O.
-//
-// Jaime says: A standard library shouldn't be a 3rd party dependency. Expose
-// Go's goroutines as FML Mailbox processors. Expose Go's sync.Pool as FML's
-// persistent map backing. Give them HTTP, JSON, and File I/O out of the box so
-// they can actually build something.
+// Package stdlib implements the standard library for FML.
+// It provides persistent AVL Map and Set collections with sync.Pool, lazy Seq
+// generators, and Wadler Format pretty-printing. It also provides Mailbox
+// actors on Go goroutines and channels, plus native HTTP, JSON, and File I/O.
 package stdlib
 
 import (
@@ -18,10 +13,7 @@ import (
 )
 
 // AVLNode represents an immutable node in a persistent AVL Map or Set tree.
-//
-// Jaime says: Persistent functional data structures allocate path nodes on
-// updates. Pool the nodes with sync.Pool and keep the tree height-balanced so
-// lookup is strictly O(log N).
+// Pooling nodes with sync.Pool and balancing tree height keeps lookups O(log N).
 type AVLNode struct {
 	Key    runtime.Value
 	Val    runtime.Value

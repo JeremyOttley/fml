@@ -18,11 +18,9 @@ const (
 	DocGroup
 )
 
-// Doc represents an algebraic pretty-printing document node (Wadler's "A Prettier Printer").
-//
-// Jaime says: OCaml's Format module got this right decades ago. Separate
-// document structure from layout width, then flatten groups that fit on the
-// current line and break the ones that don't.
+// Doc represents an algebraic pretty-printing document node based on Wadler's
+// layout algorithm. It separates document structure from target width, flattens
+// groups that fit on one line, and breaks groups that do not fit.
 type Doc struct {
 	Kind   DocKind
 	Text   string

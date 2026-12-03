@@ -7,13 +7,9 @@ import (
 	"fml/internal/token"
 )
 
-// compileMatch compiles a KindMatch AST node into an IRSwitch decision tree,
-// grouping constructor/constant tags without redundant tag checks and chaining
-// `when` guard expressions into fallback branches.
-//
-// Jaime says: Pattern matching isn't a linear chain of slow reflection checks.
-// Group arms by constructor tag into a single flat IRSwitch table, extract
-// payloads with IRLoad, and jump directly to the matching branch.
+// compileMatch compiles a KindMatch AST node into an IRSwitch decision tree.
+// It groups unguarded arms by constructor tag into a flat switch table, loads
+// payloads with IRLoad, and chains `when` guards into fallback branches.
 func (l *Lowerer) compileMatch(n ast.Node, tailPos bool) InstrID {
 	scrutInstr := l.lowerNode(ast.NodeID(n.Left), false)
 	scrutSym := l.freshTemp("scrut")
