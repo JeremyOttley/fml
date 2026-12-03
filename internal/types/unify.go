@@ -111,7 +111,8 @@ func (ta *TypeArena) Unify(a, b TypeID) error {
 
 func (ta *TypeArena) unifyRowVar(varID, targetID TypeID) error {
 	rowA := ta.RowFields[varID]
-	if len(rowA) == 0 {
+	mutA := ta.RowMutable[varID]
+	if len(rowA) == 0 && len(mutA) == 0 {
 		return nil
 	}
 	nt := ta.Nodes[targetID]
@@ -121,6 +122,11 @@ func (ta *TypeArena) unifyRowVar(varID, targetID TypeID) error {
 				ta.workPairs = append(ta.workPairs, [2]TypeID{fTyA, fTyB})
 			} else {
 				ta.SetRowField(targetID, fName, fTyA)
+			}
+		}
+		for fName, isMut := range mutA {
+			if isMut {
+				ta.SetRowMutable(targetID, fName, true)
 			}
 		}
 		return nil
@@ -135,6 +141,17 @@ func (ta *TypeArena) unifyRowVar(varID, targetID TypeID) error {
 			return fmt.Errorf("record %s is missing required field '%s'", ta.Format(targetID), ta.Strings.String(fName))
 		}
 		ta.workPairs = append(ta.workPairs, [2]TypeID{fTyA, fTyB})
+	}
+	for fName, isMut := range mutA {
+		if !isMut {
+			continue
+		}
+		if _, ok := rowB[fName]; !ok {
+			return fmt.Errorf("record %s is missing required field '%s'", ta.Format(targetID), ta.Strings.String(fName))
+		}
+		if !ta.IsRowMutable(targetID, fName) {
+			return fmt.Errorf("cannot mutate immutable field %q on record %s", ta.Strings.String(fName), ta.Format(targetID))
+		}
 	}
 	return nil
 }

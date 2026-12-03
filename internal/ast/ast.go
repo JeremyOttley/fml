@@ -166,6 +166,7 @@ type Arena struct {
 	Nodes   []Node
 	Extra   []uint32
 	Strings *token.StringTable
+	Tokens  []token.Token
 }
 
 // NewArena creates a pre-allocated AST Arena with index 0 reserved as NoNode.

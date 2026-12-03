@@ -138,6 +138,18 @@ func (l *Lowerer) lowerNode(id ast.NodeID, tailPos bool) InstrID {
 		return l.lowerLet(n, tailPos)
 
 	case ast.KindMutate:
+		lhsAst := l.AST.Get(ast.NodeID(n.Left))
+		if lhsAst.Kind == ast.KindFieldAccess {
+			recvID := l.lowerNode(ast.NodeID(lhsAst.Left), false)
+			valID := l.lowerNode(ast.NodeID(n.Right), false)
+			return l.Prog.Emit(IRInstr{
+				Kind:  IRStore,
+				SubOp: StoreRecordField,
+				Arg0:  uint32(recvID),
+				Arg1:  uint32(valID),
+				Data:  lhsAst.Data,
+			})
+		}
 		valID := l.lowerNode(ast.NodeID(n.Right), false)
 		return l.Prog.Emit(IRInstr{
 			Kind:  IRStore,
@@ -1259,7 +1271,7 @@ func (l *Lowerer) lowerLet(n ast.Node, tailPos bool) InstrID {
 		flags |= IRFlagDispose
 	}
 
-	// Tuple destructuring `let (a, b) = rhs`
+	// Pattern destructuring `let pat = rhs`
 	if n.Op == 1 {
 		extra := l.AST.ExtraSlice(n.Left, 3)
 		patID := ast.NodeID(extra[0])
@@ -1275,6 +1287,47 @@ func (l *Lowerer) lowerLet(n ast.Node, tailPos bool) InstrID {
 			Data: uint64(tmpSym),
 		}))
 		tmpVar := l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(tmpSym)})
+		dispatchVar := tmpVar
+		checkPat := *l.AST.Get(patID)
+		innerPat := checkPat
+		for innerPat.Kind == ast.KindPatAs {
+			innerPat = *l.AST.Get(ast.NodeID(innerPat.Left))
+		}
+		if innerPat.Kind == ast.KindPatDU {
+			if aFnSym, isActive := l.ActivePatFns[token.StringID(innerPat.Data)]; isActive {
+				if _, isPartial := l.PartialActivePats[token.StringID(innerPat.Data)]; !isPartial {
+					fnVar := l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(aFnSym)})
+					dispatchVar = l.Prog.Emit(IRInstr{
+						Kind: IRApp,
+						Arg0: uint32(fnVar),
+						Arg1: uint32(tmpVar),
+					})
+				}
+			}
+		}
+		if condInstr := l.emitPatternCondition(checkPat, dispatchVar); condInstr != NoInstr {
+			okConst := l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstUnit})
+			failMsg := l.formatLetMatchFailure(patID, n.TokenIdx)
+			failStr := l.Prog.Emit(IRInstr{
+				Kind:  IRConst,
+				SubOp: ConstString,
+				Data:  uint64(l.AST.Strings.InternString(failMsg)),
+			})
+			failRaise := l.Prog.Emit(IRInstr{
+				Kind:  IRPrim,
+				SubOp: PrimRaise,
+				Arg0:  uint32(failStr),
+			})
+			start, count := l.Prog.AddSwitchCases([]SwitchCase{{Tag: 1, Target: okConst}})
+			checkSwitch := l.Prog.Emit(IRInstr{
+				Kind: IRSwitch,
+				Arg0: uint32(condInstr),
+				Arg1: start,
+				Aux:  uint32(failRaise),
+				Data: uint64(count),
+			})
+			seq = append(seq, checkSwitch)
+		}
 		seq = append(seq, l.emitPatternBindings(patID, tmpVar)...)
 		if inID != ast.NoNode {
 			seq = append(seq, l.lowerNode(inID, tailPos))
@@ -1431,4 +1484,51 @@ func (l *Lowerer) lowerInfix(n ast.Node) InstrID {
 		Arg0:  uint32(lhs),
 		Arg1:  uint32(rhs),
 	})
+}
+
+func (l *Lowerer) formatLetMatchFailure(patID ast.NodeID, letTokIdx uint32) string {
+	if l.AST != nil && len(l.AST.Tokens) > 0 {
+		if tk, ok := l.findTokenForNode(patID); ok && tk.Line > 0 {
+			return fmt.Sprintf("match failure in let binding at line %d, col %d", tk.Line, tk.Col)
+		}
+		if int(letTokIdx) < len(l.AST.Tokens) {
+			tk := l.AST.Tokens[letTokIdx]
+			if tk.Line > 0 {
+				return fmt.Sprintf("match failure in let binding at line %d, col %d", tk.Line, tk.Col)
+			}
+		}
+	}
+	return "match failure in let binding"
+}
+
+func (l *Lowerer) findTokenForNode(id ast.NodeID) (token.Token, bool) {
+	if id == ast.NoNode || l.AST == nil || len(l.AST.Tokens) == 0 || int(id) >= len(l.AST.Nodes) {
+		return token.Token{}, false
+	}
+	n := *l.AST.Get(id)
+	if n.TokenIdx > 0 && int(n.TokenIdx) < len(l.AST.Tokens) {
+		tk := l.AST.Tokens[n.TokenIdx]
+		if tk.Line > 0 {
+			return tk, true
+		}
+	}
+	if n.Kind == ast.KindPatList || n.Kind == ast.KindPatTuple || n.Kind == ast.KindPatRecord {
+		for _, ch := range l.AST.ExtraSlice(n.Left, n.Right) {
+			if tk, ok := l.findTokenForNode(ast.NodeID(ch)); ok {
+				return tk, true
+			}
+		}
+		return token.Token{}, false
+	}
+	if n.Left != 0 && int(n.Left) < len(l.AST.Nodes) {
+		if tk, ok := l.findTokenForNode(ast.NodeID(n.Left)); ok {
+			return tk, true
+		}
+	}
+	if n.Right != 0 && int(n.Right) < len(l.AST.Nodes) {
+		if tk, ok := l.findTokenForNode(ast.NodeID(n.Right)); ok {
+			return tk, true
+		}
+	}
+	return token.Token{}, false
 }

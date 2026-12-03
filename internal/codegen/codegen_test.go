@@ -1,6 +1,7 @@
 package codegen
 
 import (
+	"bytes"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -966,6 +967,114 @@ printfn ($"counter={Counter.read c},accum={Accum.total ()},eq={same}")
 	}
 	if got := strings.TrimSpace(string(out)); got != "counter=10,accum=12,eq=true" {
 		t.Fatalf("expected 'counter=10,accum=12,eq=true', got %q", got)
+	}
+}
+
+func TestAOTMutableRecordFields(t *testing.T) {
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "mut_record.fml")
+	binPath := filepath.Join(dir, "mut_record_bin")
+	src := `
+type Counter = { mutable count: int; name: string }
+
+let bump c delta = c.count <- c.count + delta
+
+module type COUNTER = sig
+    type t
+    val create : unit -> t
+    val increment : t -> int -> unit
+    val read : t -> int
+end
+
+module EncapCounter : COUNTER =
+    type t = { mutable count: int }
+    let validateStep step = if step <= 0 then 1 else step
+    let create () = { count = 0 }
+    let increment r s = r.count <- r.count + (validateStep s)
+    let read r = r.count
+
+let c = { count = 0; name = "hits" }
+c.count <- 5
+bump c 7
+let snap = { c with count = 99 }
+let inc = fn () -> c.count <- c.count + 2
+inc ()
+inc ()
+
+let ec = EncapCounter.create ()
+EncapCounter.increment ec (-3)
+EncapCounter.increment ec 9
+
+printfn ($"c={c.count},snap={snap.count},ec={EncapCounter.read ec}")
+`
+	if err := os.WriteFile(srcPath, []byte(src), 0o644); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+	if err := BuildBinary(srcPath, binPath); err != nil {
+		t.Fatalf("BuildBinary failed: %v", err)
+	}
+	out, err := exec.Command(binPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("running compiled binary failed: %v\noutput: %s", err, string(out))
+	}
+	if got := strings.TrimSpace(string(out)); got != "c=16,snap=99,ec=10" {
+		t.Fatalf("expected 'c=16,snap=99,ec=10', got %q", got)
+	}
+}
+
+func TestAOTRefutableLetDestructuringAndWarnings(t *testing.T) {
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "refutable_let.fml")
+	binPath := filepath.Join(dir, "refutable_let_bin")
+	src := `
+let runCase f =
+    try
+        let res = f ()
+        "ok"
+    with
+    | Failure msg -> msg
+
+let m1 = runCase (fn () ->
+    let [a] = [1; 2]
+    a)
+let m2 = runCase (fn () ->
+    let [a; b] = [1]
+    a + b)
+let m3 = runCase (fn () ->
+    let Some x = None
+    x)
+printfn ($"{m1}|{m2}|{m3}")
+`
+	if err := os.WriteFile(srcPath, []byte(src), 0o644); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+
+	var warnBuf bytes.Buffer
+	origWarn := WarningWriter
+	WarningWriter = &warnBuf
+	defer func() { WarningWriter = origWarn }()
+
+	if err := BuildBinary(srcPath, binPath); err != nil {
+		t.Fatalf("BuildBinary failed: %v", err)
+	}
+	warnStr := warnBuf.String()
+	if !strings.Contains(warnStr, "warning: refutable pattern in let binding") || !strings.Contains(warnStr, "line 10") {
+		t.Fatalf("expected BuildBinary to emit refutable let warnings with line/col, got %q", warnStr)
+	}
+
+	out, err := exec.Command(binPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("running compiled binary failed: %v\noutput: %s", err, string(out))
+	}
+	got := strings.TrimSpace(string(out))
+	for _, want := range []string{
+		"match failure in let binding at line 10",
+		"match failure in let binding at line 13",
+		"match failure in let binding at line 16",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected AOT output to contain %q, got %q", want, got)
+		}
 	}
 }
 

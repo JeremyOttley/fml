@@ -401,19 +401,26 @@ func (l *Lowerer) emitPatternCondition(pat ast.Node, scrutVar InstrID) InstrID {
 			Arg0:  uint32(isEmpty),
 			Arg1:  uint32(zero),
 		})
-		headLoad := l.Prog.Emit(IRInstr{
-			Kind:  IRLoad,
-			SubOp: LoadListHead,
-			Arg0:  uint32(scrutVar),
-		})
-		tailLoad := l.Prog.Emit(IRInstr{
-			Kind:  IRLoad,
-			SubOp: LoadListTail,
-			Arg0:  uint32(scrutVar),
-		})
-		hCond := l.emitPatternCondition(*l.AST.Get(ast.NodeID(pat.Left)), headLoad)
-		tCond := l.emitPatternCondition(*l.AST.Get(ast.NodeID(pat.Right)), tailLoad)
-		return l.combineConditions(nonEmpty, l.combineConditions(hCond, tCond))
+		cond := nonEmpty
+		leftPat := *l.AST.Get(ast.NodeID(pat.Left))
+		if leftPat.Kind != ast.KindPatWildcard && leftPat.Kind != ast.KindPatVar {
+			headLoad := l.Prog.Emit(IRInstr{
+				Kind:  IRLoad,
+				SubOp: LoadListHead,
+				Arg0:  uint32(scrutVar),
+			})
+			cond = l.combineConditions(cond, l.emitPatternCondition(leftPat, headLoad))
+		}
+		rightPat := *l.AST.Get(ast.NodeID(pat.Right))
+		if rightPat.Kind != ast.KindPatWildcard && rightPat.Kind != ast.KindPatVar {
+			tailLoad := l.Prog.Emit(IRInstr{
+				Kind:  IRLoad,
+				SubOp: LoadListTail,
+				Arg0:  uint32(scrutVar),
+			})
+			cond = l.combineConditions(cond, l.emitPatternCondition(rightPat, tailLoad))
+		}
+		return cond
 
 	case ast.KindPatList:
 		subs := l.AST.ExtraSlice(pat.Left, pat.Right)
@@ -425,9 +432,12 @@ func (l *Lowerer) emitPatternCondition(pat ast.Node, scrutVar InstrID) InstrID {
 			isEmpty := l.Prog.Emit(IRInstr{Kind: IRLoad, SubOp: LoadListIsEmpty, Arg0: uint32(curr)})
 			nonEmpty := l.Prog.Emit(IRInstr{Kind: IRPrim, SubOp: PrimEq, Arg0: uint32(isEmpty), Arg1: uint32(zero)})
 			cond = l.combineConditions(cond, nonEmpty)
-			head := l.Prog.Emit(IRInstr{Kind: IRLoad, SubOp: LoadListHead, Arg0: uint32(curr)})
-			subCond := l.emitPatternCondition(*l.AST.Get(ast.NodeID(sub)), head)
-			cond = l.combineConditions(cond, subCond)
+			subPat := *l.AST.Get(ast.NodeID(sub))
+			if subPat.Kind != ast.KindPatWildcard && subPat.Kind != ast.KindPatVar {
+				head := l.Prog.Emit(IRInstr{Kind: IRLoad, SubOp: LoadListHead, Arg0: uint32(curr)})
+				subCond := l.emitPatternCondition(subPat, head)
+				cond = l.combineConditions(cond, subCond)
+			}
 			curr = l.Prog.Emit(IRInstr{Kind: IRLoad, SubOp: LoadListTail, Arg0: uint32(curr)})
 		}
 		endEmpty := l.Prog.Emit(IRInstr{Kind: IRLoad, SubOp: LoadListIsEmpty, Arg0: uint32(curr)})
@@ -462,11 +472,16 @@ func (l *Lowerer) combineConditions(a, b InstrID) InstrID {
 	if b == NoInstr {
 		return a
 	}
+	// Short-circuiting logical AND via IRSwitch so nested LoadListHead / LoadADTPayload
+	// conditions are never evaluated when an outer tag or non-empty check fails.
+	falseConst := l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstBool, Data: 0})
+	start, count := l.Prog.AddSwitchCases([]SwitchCase{{Tag: 1, Target: b}})
 	return l.Prog.Emit(IRInstr{
-		Kind:  IRPrim,
-		SubOp: PrimAnd,
-		Arg0:  uint32(a),
-		Arg1:  uint32(b),
+		Kind: IRSwitch,
+		Arg0: uint32(a),
+		Arg1: start,
+		Aux:  uint32(falseConst),
+		Data: uint64(count),
 	})
 }
 

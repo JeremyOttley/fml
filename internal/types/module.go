@@ -338,8 +338,12 @@ func (c *Checker) validateAndSealModule(
 						modStr, tStr, sigLabel, len(sigFields), len(recInfo.FieldNames))
 				}
 				implFields := make(map[token.StringID]TypeID, len(recInfo.FieldNames))
+				implMut := make(map[token.StringID]bool, len(recInfo.FieldNames))
 				for i, fn := range recInfo.FieldNames {
 					implFields[fn] = recInfo.FieldTypes[i]
+					if i < len(recInfo.FieldMutable) {
+						implMut[fn] = recInfo.FieldMutable[i]
+					}
 				}
 				for _, sfID := range sigFields {
 					sfn := *c.AST.Get(ast.NodeID(sfID))
@@ -349,6 +353,12 @@ func (c *Checker) validateAndSealModule(
 						c.restoreTypeEnv(preSnap)
 						return ModuleDef{}, fmt.Errorf("signature mismatch in module %q for record type %q (%s): missing field %q",
 							modStr, tStr, sigLabel, c.AST.Strings.String(fName))
+					}
+					expMut := sfn.Flags&ast.FlagMutable != 0
+					if implMut[fName] != expMut {
+						c.restoreTypeEnv(preSnap)
+						return ModuleDef{}, fmt.Errorf("signature mismatch in module %q for record field %s.%s (%s): mutability mismatch",
+							modStr, tStr, c.AST.Strings.String(fName), sigLabel)
 					}
 					expFTy := c.resolveTypeAST(ast.NodeID(sfn.Left))
 					expStr := c.Types.Format(expFTy)

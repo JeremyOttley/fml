@@ -3,12 +3,14 @@ package runtime
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"fml/internal/ir"
 	"fml/internal/parser"
+	"fml/internal/token"
 	"fml/internal/types"
 )
 
@@ -664,5 +666,204 @@ CounterA.read a2 + CounterB.read b1 + Accum.get () + topVal
 	}
 	if _, leaked := accumRec.Fields[p.Arena.Strings.InternString("clamp")]; leaked {
 		t.Fatalf("private helper clamp leaked into runtime RecordVal for Accum")
+	}
+}
+
+func TestMutableRecordFieldsVMAndConcurrency(t *testing.T) {
+	src := `
+type Counter = { mutable count: int; name: string }
+type Wrapper = { inner: Counter }
+
+let bump c delta = c.count <- c.count + delta
+
+let c = { count = 0; name = "hits" }
+c.count <- 5
+bump c 7
+let w = { inner = c }
+w.inner.count <- w.inner.count + 3
+
+let snap = { c with count = 100 }
+let makeStepper r = fn () -> r.count <- r.count + 1
+let step = makeStepper c
+step ()
+step ()
+
+module type COUNTER = sig
+    type t
+    val create : unit -> t
+    val increment : t -> int -> unit
+    val read : t -> int
+end
+
+module EncapCounter : COUNTER =
+    type t = { mutable count: int }
+    let validateStep step = if step <= 0 then 1 else step
+    let create () = { count = 0 }
+    let increment r s = r.count <- r.count + (validateStep s)
+    let read r = r.count
+
+let ec = EncapCounter.create ()
+EncapCounter.increment ec (-5)
+EncapCounter.increment ec 9
+
+(c.count, snap.count, EncapCounter.read ec)
+`
+	for _, optimize := range []bool{false, true} {
+		p, root, err := parser.ParseSource([]byte(src), nil)
+		if err != nil {
+			t.Fatalf("optimize=%v parse error: %v", optimize, err)
+		}
+		chk := types.NewChecker(p.Arena, nil)
+		if _, err := chk.Infer(root); err != nil {
+			t.Fatalf("optimize=%v type error: %v", optimize, err)
+		}
+		prog := ir.Lower(p.Arena, chk.Types, root)
+		if optimize {
+			ir.Optimize(prog)
+		}
+		val, err := NewVM(prog).Run()
+		if err != nil {
+			t.Fatalf("optimize=%v runtime error: %v", optimize, err)
+		}
+		tup, ok := val.(TupleVal)
+		if !ok || len(tup.Elems) != 3 {
+			t.Fatalf("optimize=%v expected 3-tuple, got %T (%v)", optimize, val, val)
+		}
+		// c.count: 0 -> 5 -> +7 (12) -> +3 (15) -> +1 (16) -> +1 (17)
+		// snap.count: 100 (isolated copy-with)
+		// EncapCounter.read ec: 0 -> +1 (1) -> +9 (10)
+		if tup.Elems[0].(IntVal).V != 17 || tup.Elems[1].(IntVal).V != 100 || tup.Elems[2].(IntVal).V != 10 {
+			t.Fatalf("optimize=%v expected (17, 100, 10), got %v", optimize, val)
+		}
+	}
+
+	// Thread-safety stress test on RecordVal concurrent reads, writes, equality, and snapshots under -race
+	st := token.NewStringTable(64, 16)
+	fID := st.InternString("count")
+	rec := &RecordVal{
+		Fields: map[token.StringID]Value{fID: IntVal{V: 0}},
+		ByName: map[string]Value{"count": IntVal{V: 0}},
+	}
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				rec.SetField(fID, "count", IntVal{V: int64(id*1000 + i)})
+				if _, ok := rec.GetField(fID, "count"); !ok {
+					t.Errorf("missing field during concurrent access")
+				}
+				_ = rec.String()
+				_ = ValuesEqual(rec, rec)
+				dstF := make(map[token.StringID]Value, 2)
+				dstN := make(map[string]Value, 2)
+				rec.CopyInto(dstF, dstN)
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestRefutableLetDestructuringVM(t *testing.T) {
+	failCases := []struct {
+		name     string
+		src      string
+		wantLine string
+	}{
+		{
+			name:     "list pattern too short for scrutinee",
+			src:      "let x = 1\nlet [a] = [1; 2]\na\n",
+			wantLine: "line 2, col 5",
+		},
+		{
+			name:     "list pattern too long for scrutinee",
+			src:      "let [a; b] = [1]\na + b\n",
+			wantLine: "line 1, col 5",
+		},
+		{
+			name:     "empty list pattern against non-empty list",
+			src:      "let [] = [1]\n0\n",
+			wantLine: "line 1, col 5",
+		},
+		{
+			name:     "cons pattern against empty list",
+			src:      "let h :: t = []\nh\n",
+			wantLine: "line 1, col 5",
+		},
+		{
+			name:     "Some pattern against None",
+			src:      "let x = None\nlet Some v = x\nv\n",
+			wantLine: "line 2, col 5",
+		},
+		{
+			name:     "None pattern against Some",
+			src:      "let None = Some 1\n0\n",
+			wantLine: "line 1, col 5",
+		},
+		{
+			name:     "nested refutable pattern in tuple",
+			src:      "let (Some a, [b; 2]) = (Some 10, [20; 3])\na + b\n",
+			wantLine: "line 1, col 5",
+		},
+		{
+			name:     "short-circuit nested list head on short list",
+			src:      "let [Some a; Some b] = [Some 1]\na + b\n",
+			wantLine: "line 1, col 5",
+		},
+		{
+			name:     "constant pattern mismatch",
+			src:      "let (a, 42) = (1, 99)\na\n",
+			wantLine: "line 1, col 5",
+		},
+	}
+
+	for _, optimize := range []bool{false, true} {
+		for _, tc := range failCases {
+			p, root, err := parser.ParseSource([]byte(tc.src), nil)
+			if err != nil {
+				t.Fatalf("%s (opt=%v): parse error: %v", tc.name, optimize, err)
+			}
+			chk := types.NewChecker(p.Arena, nil)
+			chk.AttachSource(p.Source(), p.Tokens())
+			if _, err := chk.Infer(root); err != nil {
+				t.Fatalf("%s (opt=%v): type error: %v", tc.name, optimize, err)
+			}
+			if len(chk.Warnings) == 0 {
+				t.Fatalf("%s (opt=%v): expected refutability warning, got none", tc.name, optimize)
+			}
+			prog := ir.Lower(p.Arena, chk.Types, root)
+			if optimize {
+				ir.Optimize(prog)
+			}
+			_, runErr := NewVM(prog).Run()
+			if runErr == nil {
+				t.Fatalf("%s (opt=%v): expected runtime match failure, got nil", tc.name, optimize)
+			}
+			msg := runErr.Error()
+			if !strings.Contains(msg, "match failure in let binding") || !strings.Contains(msg, tc.wantLine) {
+				t.Fatalf("%s (opt=%v): expected match failure containing %q, got %q", tc.name, optimize, tc.wantLine, msg)
+			}
+		}
+	}
+
+	// Positive cases + try/with catchability of refutable let failure
+	okSrc := `
+let [a; b] = [10; 20]
+let h :: t = [3; 4; 5]
+let Some s = Some 7
+let [] = []
+let caught =
+    try
+        let [only] = [1; 2]
+        only
+    with
+    | Failure msg -> 999
+(a + b + h + s, caught)
+`
+	val := evalSource(t, okSrc)
+	tup, ok := val.(TupleVal)
+	if !ok || tup.Elems[0].(IntVal).V != 40 || tup.Elems[1].(IntVal).V != 999 {
+		t.Fatalf("expected (40, 999), got %v", val)
 	}
 }

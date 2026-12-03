@@ -26,6 +26,7 @@ func Optimize(prog *Program) {
 	}
 
 	unsafeSyms := collectUnsafeSymbols(prog)
+	prog.mutatedFields = collectMutatedFields(prog)
 
 	for pass := 0; pass < 8; pass++ {
 		changed := false
@@ -162,9 +163,11 @@ func collectUnsafeSymbols(prog *Program) map[token.StringID]bool {
 				}
 			}
 		case IRStore:
-			sym := token.StringID(ins.Data)
-			if sym != token.NoString {
-				unsafe[sym] = true
+			if ins.SubOp == StoreVar || ins.SubOp == StoreRef {
+				sym := token.StringID(ins.Data)
+				if sym != token.NoString {
+					unsafe[sym] = true
+				}
 			}
 		}
 	}
@@ -175,6 +178,19 @@ func collectUnsafeSymbols(prog *Program) map[token.StringID]bool {
 		}
 	}
 	return unsafe
+}
+
+func collectMutatedFields(prog *Program) map[token.StringID]bool {
+	var mutated map[token.StringID]bool
+	for _, ins := range prog.Instrs {
+		if ins.Kind == IRStore && ins.SubOp == StoreRecordField && ins.Data != 0 {
+			if mutated == nil {
+				mutated = make(map[token.StringID]bool, 4)
+			}
+			mutated[token.StringID(ins.Data)] = true
+		}
+	}
+	return mutated
 }
 
 func resolveKnownAlloc(prog *Program, id InstrID, allocEnv map[token.StringID]IRInstr, unsafeSyms map[token.StringID]bool) (IRInstr, bool) {
@@ -1131,6 +1147,9 @@ func tryFoldLoad(prog *Program, ins IRInstr, allocEnv map[token.StringID]IRInstr
 			}
 		}
 	case LoadRecordField:
+		if prog.mutatedFields[token.StringID(ins.Data)] {
+			return IRInstr{}, false
+		}
 		if srcIns.SubOp == AllocRecord {
 			wantField := uint32(ins.Data)
 			cur := srcIns
@@ -1261,6 +1280,16 @@ func isPureExprDepth(prog *Program, ins IRInstr, unsafeSyms map[token.StringID]b
 			}
 			return true
 		case AllocRecord:
+			if len(prog.mutatedFields) > 0 {
+				if ins.Flags != 0 {
+					return false
+				}
+				for i := uint32(0); i+1 < ins.Arg1; i += 2 {
+					if int(ins.Arg0+i) < len(prog.Extra) && prog.mutatedFields[token.StringID(prog.Extra[ins.Arg0+i])] {
+						return false
+					}
+				}
+			}
 			if ins.Flags != 0 {
 				if int(ins.Aux) >= len(prog.Instrs) || !isPureExprDepth(prog, prog.Instrs[ins.Aux], unsafeSyms, depth+1) {
 					return false
@@ -1277,7 +1306,12 @@ func isPureExprDepth(prog *Program, ins IRInstr, unsafeSyms map[token.StringID]b
 		}
 	case IRLoad:
 		switch ins.SubOp {
-		case LoadTupleElem, LoadRecordField, LoadADTPayload, LoadADTTag, LoadListHead, LoadListTail, LoadListIsEmpty:
+		case LoadRecordField:
+			if prog.mutatedFields[token.StringID(ins.Data)] {
+				return false
+			}
+			return int(ins.Arg0) < len(prog.Instrs) && isPureExprDepth(prog, prog.Instrs[ins.Arg0], unsafeSyms, depth+1)
+		case LoadTupleElem, LoadADTPayload, LoadADTTag, LoadListHead, LoadListTail, LoadListIsEmpty:
 			return int(ins.Arg0) < len(prog.Instrs) && isPureExprDepth(prog, prog.Instrs[ins.Arg0], unsafeSyms, depth+1)
 		}
 	case IRApp:
@@ -1409,9 +1443,11 @@ func markReachableUses(prog *Program, id InstrID, uses map[token.StringID]int, v
 		}
 		markReachableUses(prog, InstrID(ins.Arg0), uses, visited)
 	case IRStore:
-		sym := token.StringID(ins.Data)
-		if sym != token.NoString {
-			uses[sym]++
+		if ins.SubOp == StoreVar || ins.SubOp == StoreRef {
+			sym := token.StringID(ins.Data)
+			if sym != token.NoString {
+				uses[sym]++
+			}
 		}
 		markReachableUses(prog, InstrID(ins.Arg0), uses, visited)
 		markReachableUses(prog, InstrID(ins.Arg1), uses, visited)

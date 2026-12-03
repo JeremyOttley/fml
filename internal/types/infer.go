@@ -34,9 +34,10 @@ type ConstructorInfo struct {
 
 // RecordInfo stores the canonical field list for a declared record type.
 type RecordInfo struct {
-	RecordType TypeID
-	FieldNames []token.StringID
-	FieldTypes []TypeID
+	RecordType   TypeID
+	FieldNames   []token.StringID
+	FieldTypes   []TypeID
+	FieldMutable []bool
 }
 
 // TypeAliasInfo stores the generic parameters and target AST node of a transparent type alias.
@@ -571,6 +572,14 @@ func (c *Checker) Instantiate(scheme TypeScheme) TypeID {
 				c.Types.SetRowField(freshVar, fName, c.applySubst(fTy, subst))
 			}
 		}
+		if mutMap, ok := c.Types.RowMutable[rv]; ok && len(mutMap) > 0 {
+			freshVar := subst[rv]
+			for fName, isMut := range mutMap {
+				if isMut {
+					c.Types.SetRowMutable(freshVar, fName, true)
+				}
+			}
+		}
 	}
 	return c.applySubst(scheme.Body, subst)
 }
@@ -761,15 +770,57 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 		return c.inferLet(id, n)
 
 	case ast.KindMutate:
-		targetName := token.StringID(n.Data)
-		if targetName != token.NoString {
-			if b, ok := c.lookup(targetName); ok && !b.Mutable {
-				return NoType, fmt.Errorf("cannot mutate immutable binding %q", c.AST.Strings.String(targetName))
-			}
-		}
-		lhsTy, err := c.inferNode(ast.NodeID(n.Left))
+		lhsID := ast.NodeID(n.Left)
+		lhsNode := c.AST.Get(lhsID)
+		lhsTy, err := c.inferNode(lhsID)
 		if err != nil {
 			return NoType, err
+		}
+		switch lhsNode.Kind {
+		case ast.KindIdent:
+			targetName := token.StringID(lhsNode.Data)
+			if targetName != token.NoString {
+				if b, ok := c.lookup(targetName); ok && !b.Mutable {
+					return NoType, fmt.Errorf("cannot mutate immutable binding %q", c.AST.Strings.String(targetName))
+				}
+			}
+		case ast.KindFieldAccess:
+			fName := token.StringID(lhsNode.Data)
+			recvNode := c.AST.Get(ast.NodeID(lhsNode.Left))
+			isQualModSym := false
+			if recvNode.Kind == ast.KindIdent {
+				modID := token.StringID(recvNode.Data)
+				modPrefix := c.AST.Strings.String(modID)
+				qualID := c.AST.Strings.InternString(modPrefix + "." + c.AST.Strings.String(fName))
+				if b, ok := c.lookup(qualID); ok {
+					isQualModSym = true
+					if !b.Mutable {
+						return NoType, fmt.Errorf("cannot mutate immutable binding %q", modPrefix+"."+c.AST.Strings.String(fName))
+					}
+				}
+			}
+			if !isQualModSym {
+				var recvTy TypeID
+				if int(lhsNode.Left) < len(c.NodeTypes) {
+					recvTy = c.NodeTypes[lhsNode.Left]
+				}
+				recvRoot := c.Types.Find(recvTy)
+				if c.Types.Nodes[recvRoot].Flags&TypeFlagRigid != 0 {
+					return NoType, fmt.Errorf("cannot mutate field %q on abstract type %s", c.AST.Strings.String(fName), c.Types.Format(recvRoot))
+				}
+				switch c.Types.Nodes[recvRoot].Kind {
+				case TyRecord:
+					if !c.Types.IsRowMutable(recvRoot, fName) {
+						return NoType, fmt.Errorf("cannot mutate immutable field %q on record %s", c.AST.Strings.String(fName), c.Types.Format(recvRoot))
+					}
+				case TyVar:
+					c.Types.SetRowMutable(recvRoot, fName, true)
+				default:
+					return NoType, fmt.Errorf("cannot mutate field %q on non-record type %s", c.AST.Strings.String(fName), c.Types.Format(recvRoot))
+				}
+			}
+		default:
+			return NoType, fmt.Errorf("invalid mutation target: left-hand side of '<-' must be a mutable binding or mutable record field")
 		}
 		rhsTy, err := c.inferNode(ast.NodeID(n.Right))
 		if err != nil {
@@ -1015,18 +1066,23 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 		fields := c.AST.ExtraSlice(n.Left, n.Right)
 		fNames := make([]token.StringID, len(fields))
 		fTypes := make([]TypeID, len(fields))
+		fMutable := make([]bool, len(fields))
 		for i, fNodeID := range fields {
 			fn := c.AST.Get(ast.NodeID(fNodeID))
 			fNames[i] = token.StringID(fn.Data)
 			fTypes[i] = c.resolveTypeAST(ast.NodeID(fn.Left))
+			fMutable[i] = fn.Flags&ast.FlagMutable != 0
 			c.FieldToRec[fNames[i]] = recName
 		}
 		start, count := c.Types.AddExtra(fTypes)
 		recTy := c.Types.Add(TypeNode{Kind: TyRecord, Name: recName, Left: start, Right: count})
 		for i, fName := range fNames {
 			c.Types.SetRowField(recTy, fName, fTypes[i])
+			if fMutable[i] {
+				c.Types.SetRowMutable(recTy, fName, true)
+			}
 		}
-		c.Records[recName] = RecordInfo{RecordType: recTy, FieldNames: fNames, FieldTypes: fTypes}
+		c.Records[recName] = RecordInfo{RecordType: recTy, FieldNames: fNames, FieldTypes: fTypes, FieldMutable: fMutable}
 		c.NamedTypes[recName] = recTy
 		if c.CurrentModule != token.NoString {
 			qualName := c.AST.Strings.InternString(c.AST.Strings.String(c.CurrentModule) + "." + c.AST.Strings.String(recName))

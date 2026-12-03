@@ -138,13 +138,18 @@ func collectFreeIR(prog *Program, id InstrID, bound map[token.StringID]bool, fre
 	case IRLoad:
 		collectFreeIR(prog, InstrID(ins.Arg0), bound, freeMap, freeList)
 	case IRStore:
-		sym := token.StringID(ins.Data)
-		if sym != token.NoString && !bound[sym] && !freeMap[sym] {
-			freeMap[sym] = true
-			*freeList = append(*freeList, InstrID(sym))
+		if ins.SubOp == StoreVar || ins.SubOp == StoreRef {
+			sym := token.StringID(ins.Data)
+			if sym != token.NoString && !bound[sym] && !freeMap[sym] {
+				freeMap[sym] = true
+				*freeList = append(*freeList, InstrID(sym))
+			}
 		}
 		collectFreeIR(prog, InstrID(ins.Arg0), bound, freeMap, freeList)
 		collectFreeIR(prog, InstrID(ins.Arg1), bound, freeMap, freeList)
+		if ins.SubOp == StoreArrayElem {
+			collectFreeIR(prog, InstrID(ins.Aux), bound, freeMap, freeList)
+		}
 	}
 }
 

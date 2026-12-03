@@ -582,3 +582,46 @@ StringBuilder.toString sb
 	}
 }
 
+func TestCLIWarningsSurfacedForRefutableLet(t *testing.T) {
+	// 1. Refutable let pattern surfaces compile warning to Stderr via ExecuteSourceWithOptions
+	var errBuf bytes.Buffer
+	val, err := ExecuteSourceWithOptions([]byte("let Some x = Some 42\nx\n"), nil, ExecOptions{Stderr: &errBuf})
+	if err != nil {
+		t.Fatalf("ExecuteSourceWithOptions failed: %v", err)
+	}
+	if iv, ok := val.(runtime.IntVal); !ok || iv.V != 42 {
+		t.Fatalf("expected IntVal(42), got %v", val)
+	}
+	if !strings.Contains(errBuf.String(), "warning: refutable pattern in let binding") || !strings.Contains(errBuf.String(), "line 1") {
+		t.Fatalf("expected refutable warning with line number on stderr, got %q", errBuf.String())
+	}
+
+	// 2. Refutable let warning also surfaces via ExecuteFileWithOptions (including cached compiles)
+	tmpFile := filepath.Join(t.TempDir(), "refut.fml")
+	if err := os.WriteFile(tmpFile, []byte("let h :: _ = [7; 8]\nh\n"), 0o644); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+	for pass := 0; pass < 2; pass++ {
+		var fileErr bytes.Buffer
+		v, err := ExecuteFileWithOptions(tmpFile, nil, ExecOptions{Stderr: &fileErr})
+		if err != nil {
+			t.Fatalf("pass %d ExecuteFileWithOptions failed: %v", pass, err)
+		}
+		if iv, ok := v.(runtime.IntVal); !ok || iv.V != 7 {
+			t.Fatalf("pass %d expected IntVal(7), got %v", pass, v)
+		}
+		if !strings.Contains(fileErr.String(), "warning: refutable pattern in let binding") {
+			t.Fatalf("pass %d expected warning on stderr, got %q", pass, fileErr.String())
+		}
+	}
+
+	// 3. Irrefutable tuple destructuring produces zero warnings
+	var cleanErr bytes.Buffer
+	if _, err := ExecuteSourceWithOptions([]byte("let (a, b) = (1, 2)\na + b\n"), nil, ExecOptions{Stderr: &cleanErr}); err != nil {
+		t.Fatalf("irrefutable let failed: %v", err)
+	}
+	if cleanErr.Len() != 0 {
+		t.Fatalf("expected no warnings for irrefutable tuple destructuring, got %q", cleanErr.String())
+	}
+}
+

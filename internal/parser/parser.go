@@ -39,6 +39,9 @@ func New(src []byte, tokens []token.Token, arena *ast.Arena) *Parser {
 	if arena == nil {
 		arena = ast.NewArena(512, 512, token.NewStringTable(4096, 512))
 	}
+	if len(arena.Tokens) == 0 && len(tokens) > 0 {
+		arena.Tokens = tokens
+	}
 	return &Parser{
 		src:           src,
 		tokens:        tokens,

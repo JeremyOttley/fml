@@ -731,12 +731,7 @@ func (vm *VM) evalAlloc(ins ir.IRInstr, env map[token.StringID]Value) (Value, er
 				return nil, err
 			}
 			if baseRec, ok := Deref(baseVal).(*RecordVal); ok {
-				for k, v := range baseRec.Fields {
-					fields[k] = v
-				}
-				for k, v := range baseRec.ByName {
-					byName[k] = v
-				}
+				baseRec.CopyInto(fields, byName)
 			}
 		}
 		for i := uint32(0); i < ins.Arg1; i += 2 {
@@ -805,13 +800,11 @@ func (vm *VM) evalLoad(ins ir.IRInstr, env map[token.StringID]Value) (Value, err
 			return nil, fmt.Errorf("field access on non-record value %v", target)
 		}
 		fID := token.StringID(ins.Data)
-		if v, exists := rec.Fields[fID]; exists {
+		fName := vm.Prog.Strings.String(fID)
+		if v, exists := rec.GetField(fID, fName); exists {
 			return v, nil
 		}
-		if v, exists := rec.ByName[vm.Prog.Strings.String(fID)]; exists {
-			return v, nil
-		}
-		return nil, fmt.Errorf("missing record field %q", vm.Prog.Strings.String(fID))
+		return nil, fmt.Errorf("missing record field %q", fName)
 
 	case ir.LoadADTTag:
 		if adt, ok := target.(ADTVal); ok {
@@ -861,6 +854,28 @@ func (vm *VM) evalLoad(ins ir.IRInstr, env map[token.StringID]Value) (Value, err
 }
 
 func (vm *VM) evalStore(ins ir.IRInstr, env map[token.StringID]Value) (Value, error) {
+	if ins.SubOp == ir.StoreRecordField {
+		recvVal, err := vm.Eval(ir.InstrID(ins.Arg0), env)
+		if err != nil {
+			return nil, err
+		}
+		val, err := vm.Eval(ir.InstrID(ins.Arg1), env)
+		if err != nil {
+			return nil, err
+		}
+		val = Deref(val)
+		recv := Deref(recvVal)
+		rec, ok := recv.(*RecordVal)
+		if !ok {
+			return nil, fmt.Errorf("field mutation on non-record value %v", recv)
+		}
+		fID := token.StringID(ins.Data)
+		fName := vm.Prog.Strings.String(fID)
+		if !rec.SetField(fID, fName, val) {
+			return nil, fmt.Errorf("missing record field %q", fName)
+		}
+		return Unit, nil
+	}
 	val, err := vm.Eval(ir.InstrID(ins.Arg1), env)
 	if err != nil {
 		return nil, err

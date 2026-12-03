@@ -158,18 +158,88 @@ func (a *ArrayVal) String() string {
 }
 
 // RecordVal represents a structural record or module namespace table.
+// Access to mutable record fields is synchronized via mu for thread safety.
 type RecordVal struct {
+	mu     sync.RWMutex
 	Fields map[token.StringID]Value
 	ByName map[string]Value
 }
 
 func (*RecordVal) isValue() {}
+
+// GetField retrieves a record field by StringID or name under a read lock.
+func (r *RecordVal) GetField(fID token.StringID, fName string) (Value, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if fID != token.NoString {
+		if v, exists := r.Fields[fID]; exists {
+			return v, true
+		}
+	}
+	if fName != "" {
+		if v, exists := r.ByName[fName]; exists {
+			return v, true
+		}
+	}
+	return nil, false
+}
+
+// SetField updates an existing record field under a write lock.
+// Returns false if the field does not exist on the record.
+func (r *RecordVal) SetField(fID token.StringID, fName string, v Value) bool {
+	v = Deref(v)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, inFields := r.Fields[fID]
+	_, inByName := r.ByName[fName]
+	if !inFields && !inByName {
+		return false
+	}
+	if r.Fields == nil {
+		r.Fields = make(map[token.StringID]Value, 4)
+	}
+	if r.ByName == nil {
+		r.ByName = make(map[string]Value, 4)
+	}
+	if fID != token.NoString {
+		r.Fields[fID] = v
+	}
+	if fName != "" {
+		r.ByName[fName] = v
+	}
+	return true
+}
+
+// CopyInto copies all fields of r into dstFields and dstByName under a read lock.
+func (r *RecordVal) CopyInto(dstFields map[token.StringID]Value, dstByName map[string]Value) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for k, v := range r.Fields {
+		dstFields[k] = v
+	}
+	for k, v := range r.ByName {
+		dstByName[k] = v
+	}
+}
+
+// SnapshotByName returns a shallow copy of r.ByName taken under a read lock.
+func (r *RecordVal) SnapshotByName() map[string]Value {
+	r.mu.RLock()
+	snap := make(map[string]Value, len(r.ByName))
+	for k, v := range r.ByName {
+		snap[k] = v
+	}
+	r.mu.RUnlock()
+	return snap
+}
+
 func (r *RecordVal) String() string {
-	if len(r.ByName) == 0 {
+	snap := r.SnapshotByName()
+	if len(snap) == 0 {
 		return "{}"
 	}
 	var parts []string
-	for k, v := range r.ByName {
+	for k, v := range snap {
 		parts = append(parts, fmt.Sprintf("%s = %s", k, v.String()))
 	}
 	return "{ " + strings.Join(parts, "; ") + " }"
@@ -373,9 +443,10 @@ func hashValue(v Value) uint64 {
 		}
 		return h
 	case *RecordVal:
-		h = fnvMix(fnvMix(h, 10), uint64(len(tv.ByName)))
+		snap := tv.SnapshotByName()
+		h = fnvMix(fnvMix(h, 10), uint64(len(snap)))
 		var xorAcc uint64
-		for k, fv := range tv.ByName {
+		for k, fv := range snap {
 			fh := fnvHashString(fnvOffset, k)
 			fh = fnvMix(fh, hashValue(fv))
 			xorAcc ^= fh
@@ -793,11 +864,19 @@ func ValuesEqual(a, b Value) bool {
 		return ValuesEqual(va.Payload, vb.Payload)
 	case *RecordVal:
 		vb, ok := b.(*RecordVal)
-		if !ok || len(va.ByName) != len(vb.ByName) {
+		if !ok {
 			return false
 		}
-		for k, fv := range va.ByName {
-			other, exists := vb.ByName[k]
+		if va == vb {
+			return true
+		}
+		snapA := va.SnapshotByName()
+		snapB := vb.SnapshotByName()
+		if len(snapA) != len(snapB) {
+			return false
+		}
+		for k, fv := range snapA {
+			other, exists := snapB[k]
 			if !exists || !ValuesEqual(fv, other) {
 				return false
 			}

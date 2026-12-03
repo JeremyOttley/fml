@@ -14,6 +14,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"go/format"
+	"io"
 	"math"
 	"os"
 	"os/exec"
@@ -29,6 +30,9 @@ import (
 	"fml/internal/token"
 	"fml/internal/types"
 )
+
+// WarningWriter receives compiler warnings emitted by BuildBinary.
+var WarningWriter io.Writer = os.Stderr
 
 type cacheEntry struct {
 	digest [32]byte
@@ -109,11 +113,17 @@ func cloneProgram(src *ir.Program) *ir.Program {
 	copy(instrs, src.Instrs)
 	extra := make([]uint32, len(src.Extra))
 	copy(extra, src.Extra)
+	var warnings []string
+	if len(src.Warnings) > 0 {
+		warnings = make([]string, len(src.Warnings))
+		copy(warnings, src.Warnings)
+	}
 	return &ir.Program{
-		Instrs:  instrs,
-		Extra:   extra,
-		Root:    src.Root,
-		Strings: stringsCopy,
+		Instrs:   instrs,
+		Extra:    extra,
+		Root:     src.Root,
+		Strings:  stringsCopy,
+		Warnings: warnings,
 	}
 }
 
@@ -141,7 +151,8 @@ func Disassemble(prog *ir.Program) string {
 		var sym string
 		if (ins.Kind == ir.IRLet || ins.Kind == ir.IRVar || ins.Kind == ir.IRFn ||
 			(ins.Kind == ir.IRAlloc && ins.SubOp == ir.AllocADT) ||
-			(ins.Kind == ir.IRLoad && ins.SubOp == ir.LoadRecordField)) && ins.Data != 0 {
+			(ins.Kind == ir.IRLoad && ins.SubOp == ir.LoadRecordField) ||
+			(ins.Kind == ir.IRStore && ins.SubOp != ir.StoreArrayElem)) && ins.Data != 0 {
 			sym = prog.Strings.String(token.StringID(ins.Data))
 		} else if ins.Kind == ir.IRConst && ins.SubOp == ir.ConstString {
 			sym = fmt.Sprintf("%q", prog.Strings.String(token.StringID(ins.Data)))
@@ -193,6 +204,9 @@ func CompileFile(srcPath string) (*ir.Program, error) {
 		return nil, err
 	}
 	prog := ir.LowerInDir(p.Arena, chk.Types, root, baseDir)
+	if len(chk.Warnings) > 0 {
+		prog.Warnings = append([]string(nil), chk.Warnings...)
+	}
 	ir.Optimize(prog)
 
 	if hasDigest {
@@ -933,6 +947,13 @@ func analyzeAOTScalars(prog *ir.Program) *aotScalarInfo {
 		return false
 	}
 
+	mutatedRecordFields := make(map[token.StringID]bool)
+	for _, ins := range prog.Instrs {
+		if ins.Kind == ir.IRStore && ins.SubOp == ir.StoreRecordField && ins.Data != 0 {
+			mutatedRecordFields[token.StringID(ins.Data)] = true
+		}
+	}
+
 	for pass := 0; pass < 10; pass++ {
 		changed := false
 		for i, ins := range prog.Instrs {
@@ -995,6 +1016,14 @@ func analyzeAOTScalars(prog *ir.Program) *aotScalarInfo {
 								break
 							}
 							fieldMap[fID] = info.instr[valID]
+						}
+						if allOK && len(fieldMap) > 0 {
+							for fID := range fieldMap {
+								if mutatedRecordFields[fID] {
+									allOK = false
+									break
+								}
+							}
 						}
 						if allOK && len(fieldMap) > 0 {
 							fIDs := make([]token.StringID, 0, len(fieldMap))
@@ -1297,7 +1326,7 @@ func analyzeAOTScalars(prog *ir.Program) *aotScalarInfo {
 				}
 
 			case ir.IRStore:
-				if ins.SubOp != ir.StoreArrayElem {
+				if ins.SubOp == ir.StoreVar || ins.SubOp == ir.StoreRef {
 					if defID, ok := info.storeDef[id]; ok && defID != ir.NoInstr && int(ins.Arg1) < len(info.instr) {
 						arg1 := ir.InstrID(ins.Arg1)
 						m := joinScalar(info.def[defID], info.instr[arg1])
@@ -3324,7 +3353,7 @@ func resolveLexicalDefs(prog *ir.Program, id ir.InstrID, scope map[token.StringI
 	case ir.IRLoad:
 		resolveLexicalDefs(prog, ir.InstrID(ins.Arg0), scope, info, visited)
 	case ir.IRStore:
-		if ins.SubOp != ir.StoreArrayElem {
+		if ins.SubOp == ir.StoreVar || ins.SubOp == ir.StoreRef {
 			if defID, ok := scope[token.StringID(ins.Data)]; ok {
 				info.storeDef[id] = defID
 			}
@@ -3724,6 +3753,29 @@ func emitCompiledCase(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 		emitCompiledLoad(buf, prog, id, ins, scalars)
 
 	case ir.IRStore:
+		if ins.SubOp == ir.StoreRecordField {
+			if int(ins.Arg0) < len(prog.Instrs) && prog.Instrs[ins.Arg0].Kind == ir.IRVar {
+				fmt.Fprintf(buf, "\t\t\trecvVal := aotLoadValue(vm, env, token.StringID(%d))\n", prog.Instrs[ins.Arg0].Data)
+			} else {
+				fmt.Fprintf(buf, "\t\t\trecvVal, err := evalAOT(vm, %d, env)\n", ins.Arg0)
+				buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
+				buf.WriteString("\t\t\trecvVal = runtime.Deref(recvVal)\n")
+			}
+			if uVal, ok := unboxedValueExpr(prog, ir.InstrID(ins.Arg1), scalars); ok {
+				fmt.Fprintf(buf, "\t\t\tval := runtime.Value(%s)\n", uVal)
+			} else {
+				fmt.Fprintf(buf, "\t\t\tval, err := evalAOT(vm, %d, env)\n", ins.Arg1)
+				buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
+				buf.WriteString("\t\t\tval = runtime.Deref(val)\n")
+			}
+			fID := token.StringID(ins.Data)
+			fName := prog.Strings.String(fID)
+			buf.WriteString("\t\t\trec, ok := recvVal.(*runtime.RecordVal)\n")
+			buf.WriteString("\t\t\tif !ok {\n\t\t\t\treturn nil, fmt.Errorf(\"field mutation on non-record value %v\", recvVal)\n\t\t\t}\n")
+			fmt.Fprintf(buf, "\t\t\tif !rec.SetField(token.StringID(%d), %q, val) {\n\t\t\t\treturn nil, fmt.Errorf(\"missing record field %%q\", %q)\n\t\t\t}\n", fID, fName, fName)
+			buf.WriteString("\t\t\treturn runtime.Unit, nil\n")
+			return
+		}
 		if uVal, ok := unboxedValueExpr(prog, ir.InstrID(ins.Arg1), scalars); ok {
 			fmt.Fprintf(buf, "\t\t\tval := runtime.Value(%s)\n", uVal)
 		} else {
@@ -4031,8 +4083,7 @@ func emitCompiledAlloc(buf *bytes.Buffer, prog *ir.Program, ins ir.IRInstr, scal
 			fmt.Fprintf(buf, "\t\t\tbaseVal, err := evalAOT(vm, %d, env)\n", ins.Aux)
 			buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
 			buf.WriteString("\t\t\tif baseRec, ok := runtime.Deref(baseVal).(*runtime.RecordVal); ok {\n")
-			buf.WriteString("\t\t\t\tfor k, v := range baseRec.Fields {\n\t\t\t\t\tfields[k] = v\n\t\t\t\t}\n")
-			buf.WriteString("\t\t\t\tfor k, v := range baseRec.ByName {\n\t\t\t\t\tbyName[k] = v\n\t\t\t\t}\n")
+			buf.WriteString("\t\t\t\tbaseRec.CopyInto(fields, byName)\n")
 			buf.WriteString("\t\t\t}\n")
 		}
 		needsEval := false
@@ -4117,8 +4168,7 @@ func emitCompiledLoad(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 		fName := prog.Strings.String(fID)
 		buf.WriteString("\t\t\trec, ok := target.(*runtime.RecordVal)\n")
 		buf.WriteString("\t\t\tif !ok {\n\t\t\t\treturn nil, fmt.Errorf(\"field access on non-record value %v\", target)\n\t\t\t}\n")
-		fmt.Fprintf(buf, "\t\t\tif v, exists := rec.Fields[token.StringID(%d)]; exists {\n\t\t\t\treturn v, nil\n\t\t\t}\n", fID)
-		fmt.Fprintf(buf, "\t\t\tif v, exists := rec.ByName[%q]; exists {\n\t\t\t\treturn v, nil\n\t\t\t}\n", fName)
+		fmt.Fprintf(buf, "\t\t\tif v, exists := rec.GetField(token.StringID(%d), %q); exists {\n\t\t\t\treturn v, nil\n\t\t\t}\n", fID, fName)
 		fmt.Fprintf(buf, "\t\t\treturn nil, fmt.Errorf(\"missing record field %%q\", %q)\n", fName)
 
 	case ir.LoadADTTag:
@@ -4166,6 +4216,11 @@ func BuildBinary(srcPath, outBinPath string) error {
 	prog, err := CompileFile(srcPath)
 	if err != nil {
 		return err
+	}
+	if WarningWriter != nil {
+		for _, w := range prog.Warnings {
+			fmt.Fprintln(WarningWriter, w)
+		}
 	}
 	goSrc, err := EmitGoSource(prog)
 	if err != nil {

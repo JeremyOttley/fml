@@ -90,9 +90,10 @@ type TypeArena struct {
 	Nodes     []TypeNode
 	Extra     []TypeID
 	Measures  []MeasureExpr
-	Strings   *token.StringTable
-	RowFields map[TypeID]map[token.StringID]TypeID
-	workPairs [][2]TypeID
+	Strings    *token.StringTable
+	RowFields  map[TypeID]map[token.StringID]TypeID
+	RowMutable map[TypeID]map[token.StringID]bool
+	workPairs  [][2]TypeID
 	workStack []TypeID
 }
 
@@ -108,9 +109,10 @@ func NewTypeArena(nodeCap int, strings *token.StringTable) *TypeArena {
 		Nodes:     make([]TypeNode, 7, nodeCap),
 		Extra:     make([]TypeID, 0, nodeCap),
 		Measures:  make([]MeasureExpr, 1, 64), // Index 0 is dimensionless (1)
-		Strings:   strings,
-		RowFields: make(map[TypeID]map[token.StringID]TypeID),
-		workPairs: make([][2]TypeID, 0, 64),
+		Strings:    strings,
+		RowFields:  make(map[TypeID]map[token.StringID]TypeID),
+		RowMutable: make(map[TypeID]map[token.StringID]bool),
+		workPairs:  make([][2]TypeID, 0, 64),
 		workStack: make([]TypeID, 0, 64),
 	}
 	ta.Nodes[TypeUnit] = TypeNode{Kind: TyUnit, Parent: TypeUnit}
@@ -130,6 +132,27 @@ func (ta *TypeArena) SetRowField(id TypeID, field token.StringID, fieldTy TypeID
 		ta.RowFields[id] = m
 	}
 	m[field] = fieldTy
+}
+
+// SetRowMutable marks whether a structural or nominal record field on TypeID id is mutable.
+func (ta *TypeArena) SetRowMutable(id TypeID, field token.StringID, mutable bool) {
+	if !mutable {
+		return
+	}
+	m := ta.RowMutable[id]
+	if m == nil {
+		m = make(map[token.StringID]bool, 4)
+		ta.RowMutable[id] = m
+	}
+	m[field] = true
+}
+
+// IsRowMutable reports whether field on TypeID id is declared or required to be mutable.
+func (ta *TypeArena) IsRowMutable(id TypeID, field token.StringID) bool {
+	if m := ta.RowMutable[id]; m != nil {
+		return m[field]
+	}
+	return false
 }
 
 // FreshVar allocates a new unbound type variable in the Union-Find forest.

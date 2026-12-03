@@ -291,12 +291,12 @@ func RegisterIONetJSON(vm *runtime.VM) {
 					status := http.StatusOK
 					respBody := ""
 					if rec, ok := runtime.Deref(res).(*runtime.RecordVal); ok {
-						if stVal, hasSt := rec.ByName["Status"]; hasSt {
+						if stVal, hasSt := rec.GetField(token.NoString, "Status"); hasSt {
 							if iv, okInt := runtime.Deref(stVal).(runtime.IntVal); okInt {
 								status = int(iv.V)
 							}
 						}
-						if bdVal, hasBd := rec.ByName["Body"]; hasBd {
+						if bdVal, hasBd := rec.GetField(token.NoString, "Body"); hasBd {
 							if sv, okStr := runtime.Deref(bdVal).(runtime.StringVal); okStr {
 								respBody = sv.V
 							} else {
@@ -451,8 +451,9 @@ func fmlValueToGoJSON(v runtime.Value) any {
 		}
 		return out
 	case *runtime.RecordVal:
-		m := make(map[string]any, len(tv.ByName))
-		for k, fv := range tv.ByName {
+		snap := tv.SnapshotByName()
+		m := make(map[string]any, len(snap))
+		for k, fv := range snap {
 			m[k] = fmlValueToGoJSON(fv)
 		}
 		return m

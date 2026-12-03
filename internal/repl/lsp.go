@@ -595,11 +595,13 @@ var diagLineColRe = regexp.MustCompile(`line (\d+), col (\d+)`)
 
 func (s *LSPServer) analyzeAndPublishDiagnostics(uri, text string) {
 	diags := make([]lspDiagnostic, 0)
+	var warnings []string
 	p, root, err := parser.ParseSource([]byte(text), nil)
 	if err == nil {
 		chk := types.NewChecker(p.Arena, nil)
 		chk.AttachSource(p.Source(), p.Tokens())
 		_, err = chk.Infer(root)
+		warnings = chk.Warnings
 	}
 	if err != nil {
 		lineIdx, colIdx := 0, 0
@@ -619,6 +621,26 @@ func (s *LSPServer) analyzeAndPublishDiagnostics(uri, text string) {
 			Severity: 1,
 			Source:   "fml",
 			Message:  err.Error(),
+		})
+	}
+	for _, w := range warnings {
+		lineIdx, colIdx := 0, 0
+		if m := diagLineColRe.FindStringSubmatch(w); len(m) == 3 {
+			if l, e1 := strconv.Atoi(m[1]); e1 == nil && l > 0 {
+				lineIdx = l - 1
+			}
+			if c, e2 := strconv.Atoi(m[2]); e2 == nil && c > 0 {
+				colIdx = c - 1
+			}
+		}
+		diags = append(diags, lspDiagnostic{
+			Range: lspRange{
+				Start: lspPosition{Line: lineIdx, Character: colIdx},
+				End:   lspPosition{Line: lineIdx, Character: colIdx + 1},
+			},
+			Severity: 2,
+			Source:   "fml",
+			Message:  w,
 		})
 	}
 	s.sendNotification("textDocument/publishDiagnostics", map[string]any{

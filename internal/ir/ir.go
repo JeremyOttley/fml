@@ -114,6 +114,7 @@ const (
 	StoreVar uint16 = iota
 	StoreRef
 	StoreArrayElem
+	StoreRecordField
 )
 
 // SwitchCase represents a single branch in an IRSwitch decision tree node,
@@ -140,10 +141,12 @@ type IRInstr struct {
 // Program holds the lowered flat instruction array, auxiliary operand indices,
 // and shared StringTable.
 type Program struct {
-	Instrs  []IRInstr
-	Extra   []uint32
-	Root    InstrID
-	Strings *token.StringTable
+	Instrs        []IRInstr
+	Extra         []uint32
+	Root          InstrID
+	Strings       *token.StringTable
+	Warnings      []string
+	mutatedFields map[token.StringID]bool
 }
 
 // NewProgram allocates a flat IR Program container.

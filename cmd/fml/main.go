@@ -28,10 +28,20 @@ import (
 	"fml/internal/types"
 )
 
-// ExecOptions configures optional VM runtime safety limits.
+// ExecOptions configures optional VM runtime safety limits and diagnostic output.
 type ExecOptions struct {
 	MaxSteps int64
 	Timeout  time.Duration
+	Stderr   io.Writer
+}
+
+func emitWarnings(w io.Writer, warnings []string) {
+	if w == nil {
+		return
+	}
+	for _, msg := range warnings {
+		fmt.Fprintln(w, msg)
+	}
 }
 
 // ExecuteSource compiles, type-checks, lowers, and evaluates an FML source buffer.
@@ -51,6 +61,7 @@ func ExecuteSourceWithOptions(src []byte, stdout io.Writer, opts ExecOptions) (r
 	if _, err := chk.Infer(root); err != nil {
 		return nil, err
 	}
+	emitWarnings(opts.Stderr, chk.Warnings)
 	prog := ir.Lower(p.Arena, chk.Types, root)
 	ir.Optimize(prog)
 	vm := runtime.NewVM(prog)
@@ -81,6 +92,7 @@ func ExecuteFileWithOptions(path string, stdout io.Writer, opts ExecOptions) (ru
 	if err != nil {
 		return nil, err
 	}
+	emitWarnings(opts.Stderr, prog.Warnings)
 	vm := runtime.NewVM(prog)
 	if stdout != nil {
 		vm.Stdout = stdout
@@ -195,6 +207,7 @@ func main() {
 			fmt.Fprintf(os.Stderr, "fml error: %v\n", err)
 			os.Exit(1)
 		}
+		emitWarnings(os.Stderr, prog.Warnings)
 		goSrc, err := codegen.EmitGoSource(prog)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "fml emit-go error: %v\n", err)
@@ -266,6 +279,9 @@ func parseRunArgs(args []string) (string, ExecOptions, error) {
 }
 
 func runCLIFile(path string, opts ExecOptions) {
+	if opts.Stderr == nil {
+		opts.Stderr = os.Stderr
+	}
 	val, err := ExecuteFileWithOptions(path, os.Stdout, opts)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "fml error: %v\n", err)

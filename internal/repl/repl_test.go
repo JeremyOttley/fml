@@ -672,6 +672,215 @@ module Counter : COUNTER =
 	}
 }
 
+func TestFormatPhase2AndTechDebtSyntax(t *testing.T) {
+	// 1. Executable program exercising exceptions, try/with, try/finally, raise,
+	// interpolated strings with format specs and escaped braces, as/& patterns,
+	// mutable records, record copy-with, active patterns, functors, and attributes.
+	src := `exception NotFound of string
+exception Empty
+
+[<CLIMutable>]
+type State = { mutable count: int; tag: string }
+
+let (|Even|Odd|) n = if n % 2 == 0 then Even else Odd
+
+let safeLookup key =
+    try
+        if key == "" then raise Empty else raise (NotFound key)
+    with
+    | Empty -> "empty"
+    | NotFound msg -> $"missing:{msg}"
+
+let withCleanup () =
+    let s = { count = 1; tag = "ok" }
+    try
+        s.count <- s.count + 4
+        let s2 = { s with count = 99 }
+        s.count + s2.count
+    finally
+        s.count <- s.count + 1
+
+let patDemo xs pair =
+    let a =
+        match xs with
+        | (h :: _) as all -> h + List.length all
+        | [] -> 0
+    let b =
+        match pair with
+        | (x, _) & (_, y) -> x + y
+    a + b
+
+let fmtDemo name pi = $"hi {name}, pi={pi:.2f}, braces={{ok}}"
+
+module type ORD = sig
+    type t
+    val cmp : t -> t -> int
+end
+
+module type EQ = sig
+    type item
+    val wrap : int -> item
+    val eq : item -> item -> bool
+end
+
+module IntOrd =
+    type t = int
+    let cmp a b = a - b
+
+module MakeEq (O: ORD) : EQ =
+    type item = O.t
+    let wrap x = x
+    let eq a b = (O.cmp a b) == 0
+
+module IntEq = MakeEq(IntOrd)
+
+(safeLookup "k", withCleanup (), patDemo [10; 20] (3, 4), fmtDemo "fml" 3.14159, IntEq.eq (IntEq.wrap 7) (IntEq.wrap 7))
+`
+	fmt1, err := FormatSource([]byte(src), 80)
+	if err != nil {
+		t.Fatalf("FormatSource pass 1 failed: %v", err)
+	}
+	for _, want := range []string{
+		"exception NotFound of string",
+		"exception Empty",
+		"[<CLIMutable>]",
+		"type State = { mutable count: int; tag: string }",
+		"let (|Even|Odd|) n =",
+		"try",
+		"raise (NotFound key)",
+		"finally",
+		"{ s with count = 99 }",
+		"(h :: _) as all",
+		"(x, _) & (_, y)",
+		`$"hi {name}, pi={pi:.2f}, braces={{ok}}"`,
+		"module MakeEq (O: ORD) : EQ =",
+		"module IntEq = MakeEq(IntOrd)",
+	} {
+		if !strings.Contains(fmt1, want) {
+			t.Fatalf("formatted output missing %q:\n%s", want, fmt1)
+		}
+	}
+	fmt2, err := FormatSource([]byte(fmt1), 80)
+	if err != nil {
+		t.Fatalf("FormatSource pass 2 failed: %v\nfmt1:\n%s", err, fmt1)
+	}
+	if fmt1 != fmt2 {
+		t.Fatalf("FormatSource not idempotent:\n--- pass 1 ---\n%s\n--- pass 2 ---\n%s", fmt1, fmt2)
+	}
+
+	// Verify semantic equivalence before and after formatting
+	var bufOrig, bufFmt bytes.Buffer
+	resOrig, err := NewSession(&bufOrig).EvalLine(src)
+	if err != nil {
+		t.Fatalf("EvalLine original failed: %v", err)
+	}
+	resFmt, err := NewSession(&bufFmt).EvalLine(fmt1)
+	if err != nil {
+		t.Fatalf("EvalLine formatted failed: %v\nformatted:\n%s", err, fmt1)
+	}
+	if resOrig != resFmt {
+		t.Fatalf("semantics changed after formatting:\norig: %s\nfmt:  %s", resOrig, resFmt)
+	}
+
+	// 2. Syntax-only roundtrip for namespace, type-test patterns, and OO declarations
+	syntaxSrc := `namespace Demo.App
+
+type IPrintable =
+    abstract member Print : unit -> unit
+
+type Greeter(name: string) =
+    member this.Greet () = name
+
+let catcher e =
+    match e with
+    | :? System.Exception -> "exn"
+    | _ -> "other"
+`
+	sFmt1, err := FormatSource([]byte(syntaxSrc), 80)
+	if err != nil {
+		t.Fatalf("FormatSource syntaxSrc pass 1 failed: %v", err)
+	}
+	sFmt2, err := FormatSource([]byte(sFmt1), 80)
+	if err != nil {
+		t.Fatalf("FormatSource syntaxSrc pass 2 failed: %v\nsFmt1:\n%s", err, sFmt1)
+	}
+	if sFmt1 != sFmt2 {
+		t.Fatalf("FormatSource syntaxSrc not idempotent:\n--- pass 1 ---\n%s\n--- pass 2 ---\n%s", sFmt1, sFmt2)
+	}
+
+	// 3. Every example file in examples/ must format cleanly and idempotently
+	matches, err := filepath.Glob(filepath.Join("..", "..", "examples", "*.fml"))
+	if err != nil {
+		t.Fatalf("glob examples failed: %v", err)
+	}
+	if len(matches) == 0 {
+		t.Fatalf("expected at least one example .fml file")
+	}
+	for _, path := range matches {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		f1, err := FormatSource(raw, 80)
+		if err != nil {
+			t.Fatalf("FormatSource(%s) pass 1 failed: %v", path, err)
+		}
+		f2, err := FormatSource([]byte(f1), 80)
+		if err != nil {
+			t.Fatalf("FormatSource(%s) pass 2 failed: %v\n--- f1 ---\n%s", path, err, f1)
+		}
+		if f1 != f2 {
+			t.Fatalf("FormatSource(%s) not idempotent:\n--- pass 1 ---\n%s\n--- pass 2 ---\n%s", path, f1, f2)
+		}
+	}
+}
+
+func TestRefutableLetWarningsSurfacedInCheckREPLAndLSP(t *testing.T) {
+	// 1. CheckFile includes refutable let warning with line/col
+	tmpFile := filepath.Join(t.TempDir(), "warn.fml")
+	if err := os.WriteFile(tmpFile, []byte("let a = 1\nlet Some x = Some 10\nx\n"), 0o644); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+	summary, err := CheckFile(tmpFile)
+	if err != nil {
+		t.Fatalf("CheckFile failed: %v", err)
+	}
+	if !strings.Contains(summary, "warning: refutable pattern in let binding") || !strings.Contains(summary, "line 2, col 5") {
+		t.Fatalf("expected CheckFile summary to include refutable let warning at line 2 col 5, got:\n%s", summary)
+	}
+
+	// 2. REPL Session prints warning once on the triggering line, not repeated on subsequent lines
+	var replOut bytes.Buffer
+	sess := NewSession(&replOut)
+	if _, err := sess.EvalLine("let Some x = Some 42"); err != nil {
+		t.Fatalf("EvalLine failed: %v", err)
+	}
+	if !strings.Contains(replOut.String(), "warning: refutable pattern in let binding") {
+		t.Fatalf("expected REPL stdout to contain refutable warning, got %q", replOut.String())
+	}
+	if len(sess.LastWarnings) != 1 {
+		t.Fatalf("expected 1 LastWarning, got %d", len(sess.LastWarnings))
+	}
+	replOut.Reset()
+	if _, err := sess.EvalLine("x + 1"); err != nil {
+		t.Fatalf("EvalLine follow-up failed: %v", err)
+	}
+	if replOut.Len() != 0 || len(sess.LastWarnings) != 0 {
+		t.Fatalf("expected no repeated warning on follow-up line, got stdout=%q warnings=%v", replOut.String(), sess.LastWarnings)
+	}
+
+	// 3. LSP publishes Severity=2 Warning diagnostic at exact 0-based line/col
+	var lspBuf bytes.Buffer
+	srv := NewLSPServer(&lspBuf)
+	srv.analyzeAndPublishDiagnostics("file:///warn.fml", "let a = 1\nlet [x] = [1]\nx\n")
+	lspPayload := lspBuf.String()
+	if !strings.Contains(lspPayload, `"severity":2`) ||
+		!strings.Contains(lspPayload, "warning: refutable pattern in let binding") ||
+		!strings.Contains(lspPayload, `"line":1,"character":4`) {
+		t.Fatalf("expected LSP warning diagnostic (severity 2) at line 1 char 4, got:\n%s", lspPayload)
+	}
+}
+
 
 
 

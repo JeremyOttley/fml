@@ -196,3 +196,35 @@ Accum.add 11
 Test.assertEq "sealed Counter abstract type & private helper" 7 (Counter.read c2)
 Test.assertEq "parameterized abstract Stack pop" 42 popped
 Test.assertEq "encapsulated private mutable state in sealed module" 20 (Accum.total ())
+
+// P0 Verification Suite: Mutable Record Fields & Refutable Let Match Failures
+type MutCounter = { mutable count: int }
+let mc = { count = 0 }
+mc.count <- 5
+mc.count <- mc.count + 7
+Test.assertEq "mutable record field assignment" 12 mc.count
+
+let refutListTooLong =
+    try
+        let [only] = [1; 2]
+        only
+    with
+    | Failure _ -> -1
+
+let refutListTooShort =
+    try
+        let [a; b] = [1]
+        a + b
+    with
+    | Failure _ -> -2
+
+let refutOptNone =
+    try
+        let Some v = None
+        v
+    with
+    | Failure _ -> -3
+
+Test.assertEq "refutable let list too long raises match failure" (-1) refutListTooLong
+Test.assertEq "refutable let list too short raises match failure" (-2) refutListTooShort
+Test.assertEq "refutable let Some against None raises match failure" (-3) refutOptNone

@@ -14,6 +14,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -63,13 +64,17 @@ func CheckFile(path string) (string, error) {
 		}
 	}
 	fmt.Fprintf(&buf, "result : %s\n", chk.Types.Format(rootTy))
+	for _, w := range chk.Warnings {
+		fmt.Fprintf(&buf, "%s\n", w)
+	}
 	return buf.String(), nil
 }
 
 // Session maintains persistent declaration history for an interactive REPL session.
 type Session struct {
-	History []string
-	Stdout  io.Writer
+	History      []string
+	Stdout       io.Writer
+	LastWarnings []string
 }
 
 // NewSession creates a new interactive REPL Session.
@@ -121,6 +126,24 @@ func (s *Session) EvalLine(line string) (string, error) {
 	ty, err := chk.Infer(root)
 	if err != nil {
 		return "", err
+	}
+	historyLines := 0
+	for _, h := range s.History {
+		historyLines += strings.Count(h, "\n") + 1
+	}
+	s.LastWarnings = nil
+	for _, w := range chk.Warnings {
+		if historyLines > 0 {
+			if m := diagLineColRe.FindStringSubmatch(w); len(m) == 3 {
+				if lineNum, convErr := strconv.Atoi(m[1]); convErr == nil && lineNum <= historyLines {
+					continue
+				}
+			}
+		}
+		s.LastWarnings = append(s.LastWarnings, w)
+		if s.Stdout != nil {
+			fmt.Fprintln(s.Stdout, w)
+		}
 	}
 	// Format inferred type before Lower erases units of measure!
 	tyStr := chk.Types.Format(ty)
@@ -438,12 +461,66 @@ func isMultilineNode(arena *ast.Arena, id ast.NodeID) bool {
 		return false
 	}
 	switch arena.Get(id).Kind {
-	case ast.KindBlock, ast.KindMatch, ast.KindCompExpr, ast.KindSeq,
-		ast.KindWhile, ast.KindForIn, ast.KindForTo, ast.KindModule, ast.KindSig:
+	case ast.KindBlock, ast.KindMatch, ast.KindTryWith, ast.KindTryFinally,
+		ast.KindCompExpr, ast.KindSeq, ast.KindWhile, ast.KindForIn, ast.KindForTo,
+		ast.KindModule, ast.KindFunctor, ast.KindSig,
+		ast.KindClass, ast.KindInterface, ast.KindTypeExt, ast.KindAttr:
 		return true
 	default:
 		return false
 	}
+}
+
+func needsApplyArgParens(argNode *ast.Node) bool {
+	switch argNode.Kind {
+	case ast.KindApply, ast.KindInfix, ast.KindPrefix, ast.KindLambda,
+		ast.KindPipeRight, ast.KindPipeLeft, ast.KindCompose, ast.KindRange,
+		ast.KindMutate, ast.KindIf, ast.KindMatch, ast.KindTryWith, ast.KindTryFinally,
+		ast.KindRaise, ast.KindLet, ast.KindLetMutable, ast.KindLetRec, ast.KindUse,
+		ast.KindCompExpr, ast.KindSeq, ast.KindWhile, ast.KindForIn, ast.KindForTo,
+		ast.KindResult:
+		return true
+	case ast.KindOption:
+		return argNode.Left != 0
+	default:
+		return false
+	}
+}
+
+func needsApplyFnParens(fnNode *ast.Node) bool {
+	switch fnNode.Kind {
+	case ast.KindLambda, ast.KindInfix, ast.KindPrefix, ast.KindPipeRight, ast.KindPipeLeft,
+		ast.KindCompose, ast.KindIf, ast.KindMatch, ast.KindTryWith, ast.KindTryFinally,
+		ast.KindRaise, ast.KindLet, ast.KindLetMutable, ast.KindLetRec, ast.KindUse, ast.KindMutate:
+		return true
+	default:
+		return false
+	}
+}
+
+func escapeInterpLiteral(str string) string {
+	var b strings.Builder
+	for i := 0; i < len(str); i++ {
+		switch str[i] {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '{':
+			b.WriteString("{{")
+		case '}':
+			b.WriteString("}}")
+		default:
+			b.WriteByte(str[i])
+		}
+	}
+	return b.String()
 }
 
 func formatLambdaParam(arena *ast.Arena, rn ast.Node) (string, ast.NodeID) {
@@ -500,7 +577,7 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 	case ast.KindIdent, ast.KindTypeIdent:
 		return dText(s.String(token.StringID(n.Data)))
 
-	case ast.KindBlock:
+	case ast.KindProgram, ast.KindBlock:
 		ch := arena.ExtraSlice(n.Left, n.Right)
 		var parts []*stdlib.Doc
 		for i, c := range ch {
@@ -622,13 +699,15 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 		return dGroup(dSeq(astToDoc(arena, ast.NodeID(n.Left)), dText(" <- "), astToDoc(arena, ast.NodeID(n.Right))))
 
 	case ast.KindApply:
+		fnNode := arena.Get(ast.NodeID(n.Left))
 		fnDoc := astToDoc(arena, ast.NodeID(n.Left))
+		if needsApplyFnParens(fnNode) {
+			fnDoc = dSeq(dText("("), fnDoc, dText(")"))
+		}
 		argNode := arena.Get(ast.NodeID(n.Right))
 		argDoc := astToDoc(arena, ast.NodeID(n.Right))
-		if argNode.Kind == ast.KindApply || argNode.Kind == ast.KindInfix || argNode.Kind == ast.KindOption || argNode.Kind == ast.KindResult || argNode.Kind == ast.KindLambda {
-			if argNode.Kind != ast.KindOption || argNode.Left != 0 {
-				argDoc = dSeq(dText("("), argDoc, dText(")"))
-			}
+		if needsApplyArgParens(argNode) {
+			argDoc = dSeq(dText("("), argDoc, dText(")"))
 		}
 		return dGroup(dSeq(fnDoc, dText(" "), argDoc))
 
@@ -639,7 +718,7 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 		argID := ast.NodeID(n.Left)
 		argNode := arena.Get(argID)
 		argDoc := astToDoc(arena, argID)
-		if argNode.Kind == ast.KindApply || argNode.Kind == ast.KindInfix || argNode.Kind == ast.KindOption || argNode.Kind == ast.KindResult || argNode.Kind == ast.KindLambda {
+		if needsApplyArgParens(argNode) {
 			argDoc = dSeq(dText("("), argDoc, dText(")"))
 		}
 		return dSeq(dText("Some "), argDoc)
@@ -652,7 +731,7 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 		argID := ast.NodeID(n.Left)
 		argNode := arena.Get(argID)
 		argDoc := astToDoc(arena, argID)
-		if argNode.Kind == ast.KindApply || argNode.Kind == ast.KindInfix || argNode.Kind == ast.KindOption || argNode.Kind == ast.KindResult || argNode.Kind == ast.KindLambda {
+		if needsApplyArgParens(argNode) {
 			argDoc = dSeq(dText("("), argDoc, dText(")"))
 		}
 		return dSeq(dText(ctor), argDoc)
@@ -696,6 +775,9 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 		}
 		return armDoc
 
+	case ast.KindGuard:
+		return dSeq(dText("when "), astToDoc(arena, ast.NodeID(n.Left)))
+
 	case ast.KindPatWildcard:
 		return dText("_")
 	case ast.KindPatVar:
@@ -726,7 +808,19 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 		}
 		return dSeq(dText("["), dSeq(parts...), dText("]"))
 	case ast.KindPatCons:
-		return dSeq(astToDoc(arena, ast.NodeID(n.Left)), dText(" :: "), astToDoc(arena, ast.NodeID(n.Right)))
+		lID := ast.NodeID(n.Left)
+		lNode := arena.Get(lID)
+		lDoc := astToDoc(arena, lID)
+		if lNode.Kind == ast.KindPatCons || lNode.Kind == ast.KindPatAnd || lNode.Kind == ast.KindPatAs {
+			lDoc = dSeq(dText("("), lDoc, dText(")"))
+		}
+		rID := ast.NodeID(n.Right)
+		rNode := arena.Get(rID)
+		rDoc := astToDoc(arena, rID)
+		if rNode.Kind == ast.KindPatAnd || rNode.Kind == ast.KindPatAs {
+			rDoc = dSeq(dText("("), rDoc, dText(")"))
+		}
+		return dSeq(lDoc, dText(" :: "), rDoc)
 	case ast.KindPatRecord:
 		fields := arena.ExtraSlice(n.Left, n.Right)
 		var parts []*stdlib.Doc
@@ -747,10 +841,34 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 		subID := ast.NodeID(n.Left)
 		subNode := arena.Get(subID)
 		subDoc := astToDoc(arena, subID)
-		if subNode.Kind == ast.KindPatDU && subNode.Left != 0 {
+		if (subNode.Kind == ast.KindPatDU && subNode.Left != 0) ||
+			subNode.Kind == ast.KindPatCons || subNode.Kind == ast.KindPatAs || subNode.Kind == ast.KindPatAnd {
 			subDoc = dSeq(dText("("), subDoc, dText(")"))
 		}
 		return dSeq(dText(ctor+" "), subDoc)
+	case ast.KindPatAs:
+		innerID := ast.NodeID(n.Left)
+		innerNode := arena.Get(innerID)
+		innerDoc := astToDoc(arena, innerID)
+		if innerNode.Kind == ast.KindPatCons || innerNode.Kind == ast.KindPatAnd || innerNode.Kind == ast.KindPatAs ||
+			(innerNode.Kind == ast.KindPatDU && innerNode.Left != 0) {
+			innerDoc = dSeq(dText("("), innerDoc, dText(")"))
+		}
+		return dSeq(innerDoc, dText(" as "+s.String(token.StringID(n.Data))))
+	case ast.KindPatAnd:
+		lID := ast.NodeID(n.Left)
+		rID := ast.NodeID(n.Right)
+		lDoc := astToDoc(arena, lID)
+		rDoc := astToDoc(arena, rID)
+		if arena.Get(lID).Kind == ast.KindPatAs {
+			lDoc = dSeq(dText("("), lDoc, dText(")"))
+		}
+		if arena.Get(rID).Kind == ast.KindPatAs {
+			rDoc = dSeq(dText("("), rDoc, dText(")"))
+		}
+		return dSeq(lDoc, dText(" & "), rDoc)
+	case ast.KindPatTypeTest:
+		return dText(":? " + s.String(token.StringID(n.Data)))
 
 	case ast.KindTuple:
 		ch := arena.ExtraSlice(n.Left, n.Right)
@@ -799,7 +917,14 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 			fName := s.String(token.StringID(fn.Data))
 			parts = append(parts, dSeq(dText(fName+" = "), astToDoc(arena, ast.NodeID(fn.Left))))
 		}
+		if n.Data != 0 {
+			return dSeq(dText("{ "), astToDoc(arena, ast.NodeID(n.Data)), dText(" with "), dSeq(parts...), dText(" }"))
+		}
 		return dSeq(dText("{ "), dSeq(parts...), dText(" }"))
+
+	case ast.KindRecordField:
+		fName := s.String(token.StringID(n.Data))
+		return dSeq(dText(fName+" = "), astToDoc(arena, ast.NodeID(n.Left)))
 
 	case ast.KindFieldAccess:
 		recvDoc := astToDoc(arena, ast.NodeID(n.Left))
@@ -828,9 +953,19 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 			}
 			fn := arena.Get(ast.NodeID(fID))
 			fName := s.String(token.StringID(fn.Data))
+			if fn.Flags&ast.FlagMutable != 0 {
+				fName = "mutable " + fName
+			}
 			parts = append(parts, dSeq(dText(fName+": "), astToDoc(arena, ast.NodeID(fn.Left))))
 		}
 		return dSeq(dText("type "+name+" = { "), dSeq(parts...), dText(" }"))
+
+	case ast.KindDUCase:
+		cName := s.String(token.StringID(n.Data))
+		if n.Left != 0 {
+			return dSeq(dText(cName+" of "), astToDoc(arena, ast.NodeID(n.Left)))
+		}
+		return dText(cName)
 
 	case ast.KindDUType:
 		name := s.String(token.StringID(n.Data))
@@ -857,14 +992,34 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 			if i > 0 {
 				parts = append(parts, dText(" * "))
 			}
-			parts = append(parts, astToDoc(arena, ast.NodeID(c)))
+			cd := astToDoc(arena, ast.NodeID(c))
+			if arena.Get(ast.NodeID(c)).Kind == ast.KindTypeArrow {
+				cd = dSeq(dText("("), cd, dText(")"))
+			}
+			parts = append(parts, cd)
 		}
 		return dSeq(parts...)
 
 	case ast.KindTypeArrow:
-		return dSeq(astToDoc(arena, ast.NodeID(n.Left)), dText(" -> "), astToDoc(arena, ast.NodeID(n.Right)))
+		lDoc := astToDoc(arena, ast.NodeID(n.Left))
+		if arena.Get(ast.NodeID(n.Left)).Kind == ast.KindTypeArrow {
+			lDoc = dSeq(dText("("), lDoc, dText(")"))
+		}
+		return dSeq(lDoc, dText(" -> "), astToDoc(arena, ast.NodeID(n.Right)))
 
 	case ast.KindTypeApp:
+		rightNode := arena.Get(ast.NodeID(n.Right))
+		if rightNode.Kind == ast.KindBlock {
+			args := arena.ExtraSlice(rightNode.Left, rightNode.Right)
+			var parts []*stdlib.Doc
+			for i, aID := range args {
+				if i > 0 {
+					parts = append(parts, dText(", "))
+				}
+				parts = append(parts, astToDoc(arena, ast.NodeID(aID)))
+			}
+			return dSeq(astToDoc(arena, ast.NodeID(n.Left)), dText("<"), dSeq(parts...), dText(">"))
+		}
 		return dSeq(astToDoc(arena, ast.NodeID(n.Left)), dText("<"), astToDoc(arena, ast.NodeID(n.Right)), dText(">"))
 
 	case ast.KindTypeProvider:
@@ -921,6 +1076,162 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 	case ast.KindOpen:
 		return dText("open " + s.String(token.StringID(n.Data)))
 
+	case ast.KindNamespace:
+		return dText("namespace " + s.String(token.StringID(n.Data)))
+
+	case ast.KindExceptionDecl:
+		name := s.String(token.StringID(n.Data))
+		if n.Left != 0 {
+			return dSeq(dText("exception "+name+" of "), astToDoc(arena, ast.NodeID(n.Left)))
+		}
+		return dText("exception " + name)
+
+	case ast.KindTryWith:
+		bodyDoc := astToDoc(arena, ast.NodeID(n.Left))
+		armsBlock := arena.Get(ast.NodeID(n.Right))
+		arms := arena.ExtraSlice(armsBlock.Left, armsBlock.Right)
+		var armDocs []*stdlib.Doc
+		for _, armID := range arms {
+			armDocs = append(armDocs, dLine(), astToDoc(arena, ast.NodeID(armID)))
+		}
+		return dSeq(append([]*stdlib.Doc{
+			dText("try"),
+			dNest(4, dSeq(dLine(), bodyDoc)),
+			dLine(), dText("with"),
+		}, armDocs...)...)
+
+	case ast.KindTryFinally:
+		bodyDoc := astToDoc(arena, ast.NodeID(n.Left))
+		cleanupDoc := astToDoc(arena, ast.NodeID(n.Right))
+		return dSeq(
+			dText("try"),
+			dNest(4, dSeq(dLine(), bodyDoc)),
+			dLine(), dText("finally"),
+			dNest(4, dSeq(dLine(), cleanupDoc)),
+		)
+
+	case ast.KindRaise:
+		argID := ast.NodeID(n.Left)
+		argNode := arena.Get(argID)
+		argDoc := astToDoc(arena, argID)
+		if needsApplyArgParens(argNode) {
+			argDoc = dSeq(dText("("), argDoc, dText(")"))
+		}
+		return dSeq(dText("raise "), argDoc)
+
+	case ast.KindInterpolatedString:
+		parts := arena.ExtraSlice(n.Left, n.Right)
+		docs := make([]*stdlib.Doc, 0, len(parts)+2)
+		docs = append(docs, dText(`$"`))
+		for _, pID := range parts {
+			pn := *arena.Get(ast.NodeID(pID))
+			if pn.Kind == ast.KindString {
+				docs = append(docs, dText(escapeInterpLiteral(s.String(token.StringID(pn.Data)))))
+			} else {
+				docs = append(docs, astToDoc(arena, ast.NodeID(pID)))
+			}
+		}
+		docs = append(docs, dText(`"`))
+		return dSeq(docs...)
+
+	case ast.KindInterpHole:
+		exprStr := strings.ReplaceAll(stdlib.Pretty(1000, astToDoc(arena, ast.NodeID(n.Left))), "\n", " ")
+		if n.Data != 0 {
+			return dText("{" + exprStr + ":" + s.String(token.StringID(n.Data)) + "}")
+		}
+		return dText("{" + exprStr + "}")
+
+	case ast.KindAttr:
+		attrDoc := dText("[<" + s.String(token.StringID(n.Data)) + ">]")
+		if n.Left != 0 {
+			return dSeq(attrDoc, dLine(), astToDoc(arena, ast.NodeID(n.Left)))
+		}
+		return attrDoc
+
+	case ast.KindFunctor:
+		name := s.String(token.StringID(n.Data))
+		paramNode := *arena.Get(ast.NodeID(n.Left))
+		argName := s.String(token.StringID(paramNode.Data))
+		paramSpec := "(" + argName + ")"
+		if paramNode.Left != 0 {
+			paramSpec = "(" + argName + ": " + s.String(token.StringID(paramNode.Left)) + ")"
+		}
+		bodyDoc := astToDoc(arena, ast.NodeID(n.Right))
+		if paramNode.Right != 0 {
+			outSigDoc := astToDoc(arena, ast.NodeID(paramNode.Right))
+			return dSeq(dText("module "+name+" "+paramSpec+" : "), outSigDoc, dText(" ="), dNest(4, dSeq(dLine(), bodyDoc)))
+		}
+		return dSeq(dText("module "+name+" "+paramSpec+" ="), dNest(4, dSeq(dLine(), bodyDoc)))
+
+	case ast.KindClass:
+		name := s.String(token.StringID(n.Data))
+		ctorID := ast.NodeID(n.Left)
+		ctorNode := arena.Get(ctorID)
+		ctorDoc := astToDoc(arena, ctorID)
+		if ctorNode.Kind != ast.KindTypeAnnot && ctorNode.Kind != ast.KindUnit && ctorNode.Kind != ast.KindPatTuple {
+			ctorDoc = dSeq(dText("("), ctorDoc, dText(")"))
+		}
+		membersDoc := astToDoc(arena, ast.NodeID(n.Right))
+		return dSeq(dText("type "+name), ctorDoc, dText(" ="), dNest(4, dSeq(dLine(), membersDoc)))
+
+	case ast.KindInterface:
+		name := s.String(token.StringID(n.Data))
+		membersDoc := astToDoc(arena, ast.NodeID(n.Left))
+		return dSeq(dText("type "+name+" ="), dNest(4, dSeq(dLine(), membersDoc)))
+
+	case ast.KindTypeExt:
+		name := s.String(token.StringID(n.Data))
+		membersDoc := astToDoc(arena, ast.NodeID(n.Left))
+		return dSeq(dText("type "+name+" with"), dNest(4, dSeq(dLine(), membersDoc)))
+
+	case ast.KindObjExpr:
+		iface := s.String(token.StringID(n.Data))
+		membersDoc := astToDoc(arena, ast.NodeID(n.Left))
+		return dSeq(dText("{ new "+iface+" with"), dNest(4, dSeq(dLine(), membersDoc)), dLine(), dText("}"))
+
+	case ast.KindMember:
+		if token.TokenKind(n.Op) == token.TokenInherit {
+			return dSeq(dText("inherit "), astToDoc(arena, ast.NodeID(n.Left)))
+		}
+		if token.TokenKind(n.Op) == token.TokenVal {
+			kw := "val "
+			if n.Flags&ast.FlagMutable != 0 {
+				kw = "val mutable "
+			}
+			return dSeq(dText(kw+s.String(token.StringID(n.Data))+" : "), astToDoc(arena, ast.NodeID(n.Left)))
+		}
+		prefix := ""
+		if n.Flags&ast.FlagStatic != 0 {
+			prefix += "static "
+		}
+		if n.Flags&ast.FlagAbstract != 0 {
+			return dSeq(dText(prefix+"abstract member "+s.String(token.StringID(n.Data))+" : "), astToDoc(arena, ast.NodeID(n.Left)))
+		}
+		name := s.String(token.StringID(n.Data))
+		var params []string
+		rhsID := ast.NodeID(n.Left)
+		for rhsID != ast.NoNode {
+			rn := *arena.Get(rhsID)
+			if rn.Kind == ast.KindLambda {
+				pStr, nextRHS := formatLambdaParam(arena, rn)
+				params = append(params, pStr)
+				rhsID = nextRHS
+			} else {
+				break
+			}
+		}
+		header := prefix + "member this." + name
+		if len(params) > 0 {
+			header += " " + strings.Join(params, " ")
+		}
+		header += " ="
+		rhsDoc := astToDoc(arena, rhsID)
+		memDoc := dSeq(dText(header), dNest(4, dSeq(dLine(), rhsDoc)))
+		if !isMultilineNode(arena, rhsID) {
+			return dGroup(memDoc)
+		}
+		return memDoc
+
 	case ast.KindTypeAlias:
 		name := s.String(token.StringID(n.Data))
 		header := "type " + name
@@ -968,7 +1279,22 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 
 	case ast.KindModule:
 		name := s.String(token.StringID(n.Data))
-		bodyDoc := astToDoc(arena, ast.NodeID(n.Left))
+		if n.Left == 0 {
+			if n.Right != 0 {
+				return dSeq(dText("module "+name+" : "), astToDoc(arena, ast.NodeID(n.Right)))
+			}
+			return dText("module " + name)
+		}
+		bodyID := ast.NodeID(n.Left)
+		bodyNode := *arena.Get(bodyID)
+		if bodyNode.Kind == ast.KindApply {
+			appDoc := dSeq(astToDoc(arena, ast.NodeID(bodyNode.Left)), dText("("), astToDoc(arena, ast.NodeID(bodyNode.Right)), dText(")"))
+			if n.Right != 0 {
+				return dSeq(dText("module "+name+" : "), astToDoc(arena, ast.NodeID(n.Right)), dText(" = "), appDoc)
+			}
+			return dSeq(dText("module "+name+" = "), appDoc)
+		}
+		bodyDoc := astToDoc(arena, bodyID)
 		if n.Right != 0 {
 			sigDoc := astToDoc(arena, ast.NodeID(n.Right))
 			return dSeq(dText("module "+name+" : "), sigDoc, dText(" ="), dNest(4, dSeq(dLine(), bodyDoc)))
@@ -979,12 +1305,38 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 		return dSeq(dText("<@ "), astToDoc(arena, ast.NodeID(n.Left)), dText(" @>"))
 
 	case ast.KindActivePattern:
-		tags := s.String(token.StringID(n.Data))
-		paramName := s.String(token.StringID(arena.Get(ast.NodeID(n.Left)).Data))
-		bodyID := ast.NodeID(n.Right)
-		bodyDoc := astToDoc(arena, bodyID)
-		apDoc := dSeq(dText("let ("+tags+") "+paramName+" ="), dNest(4, dSeq(dLine(), bodyDoc)))
-		if !isMultilineNode(arena, bodyID) {
+		items := arena.ExtraSlice(n.Left, n.Right)
+		if len(items) == 0 {
+			return dText("let (||) = ()")
+		}
+		var tagNames []string
+		for i := 0; i < len(items)-1; i++ {
+			tagNames = append(tagNames, s.String(token.StringID(arena.Get(ast.NodeID(items[i])).Data)))
+		}
+		if n.Flags&ast.FlagPartialPat != 0 {
+			tagNames = append(tagNames, "_")
+		}
+		tagHeader := "(|" + strings.Join(tagNames, "|") + "|)"
+		var params []string
+		rhsID := ast.NodeID(items[len(items)-1])
+		for rhsID != ast.NoNode {
+			rn := *arena.Get(rhsID)
+			if rn.Kind == ast.KindLambda {
+				pStr, nextRHS := formatLambdaParam(arena, rn)
+				params = append(params, pStr)
+				rhsID = nextRHS
+			} else {
+				break
+			}
+		}
+		header := "let " + tagHeader
+		if len(params) > 0 {
+			header += " " + strings.Join(params, " ")
+		}
+		header += " ="
+		bodyDoc := astToDoc(arena, rhsID)
+		apDoc := dSeq(dText(header), dNest(4, dSeq(dLine(), bodyDoc)))
+		if !isMultilineNode(arena, rhsID) {
 			return dGroup(apDoc)
 		}
 		return apDoc

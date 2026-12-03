@@ -365,3 +365,125 @@ Chan.select [
 		t.Fatalf("expected type error when Chan.select branches return int vs string")
 	}
 }
+
+func TestMutableRecordFieldTypeChecking(t *testing.T) {
+	// 1. Valid direct, polymorphic, and sealed-module mutable record field updates
+	goodSrc := []byte(`
+type Counter = { mutable count: int; label: string }
+let bump c n = c.count <- c.count + n
+let c = { count = 0; label = "hits" }
+c.count <- 5
+bump c 3
+
+module type COUNTER = sig
+    type t
+    val create : unit -> t
+    val increment : t -> int -> unit
+    val read : t -> int
+end
+
+module ModCounter : COUNTER =
+    type t = { mutable count: int }
+    let validateStep step = if step <= 0 then 1 else step
+    let create () = { count = 0 }
+    let increment c step = c.count <- c.count + (validateStep step)
+    let read c = c.count
+
+let mc = ModCounter.create ()
+ModCounter.increment mc 4
+ModCounter.read mc
+`)
+	p, root, err := parser.ParseSource(goodSrc, nil)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	chk := NewChecker(p.Arena, nil)
+	ty, err := chk.Infer(root)
+	if err != nil {
+		t.Fatalf("expected valid mutable record program to type-check, got: %v", err)
+	}
+	if got := chk.Types.Format(ty); got != "int" {
+		t.Fatalf("expected int, got %s", got)
+	}
+
+	// 2. Reject mutating immutable nominal record field
+	badCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "immutable nominal field",
+			src: `
+type Point = { x: int; y: int }
+let p = { x = 1; y = 2 }
+p.x <- 10
+`,
+		},
+		{
+			name: "immutable field alongside mutable field",
+			src: `
+type Counter = { mutable count: int; label: string }
+let c = { count = 0; label = "a" }
+c.label <- "b"
+`,
+		},
+		{
+			name: "anonymous record field is immutable",
+			src: `
+let r = { a = 1; b = 2 }
+r.a <- 99
+`,
+		},
+		{
+			name: "polymorphic mutator called on immutable record",
+			src: `
+type ReadOnly = { count: int }
+let bump c = c.count <- c.count + 1
+let r = { count = 0 }
+bump r
+`,
+		},
+		{
+			name: "type mismatch on mutable field assignment",
+			src: `
+type Counter = { mutable count: int }
+let c = { count = 0 }
+c.count <- "not-an-int"
+`,
+		},
+		{
+			name: "mutating field on sealed abstract type",
+			src: `
+module type COUNTER = sig
+    type t
+    val create : unit -> t
+end
+module Counter : COUNTER =
+    type t = { mutable count: int }
+    let create () = { count = 0 }
+let c = Counter.create ()
+c.count <- 10
+`,
+		},
+		{
+			name: "signature mismatch on field mutability",
+			src: `
+module type S = sig
+    type t = { mutable count: int }
+end
+module M : S =
+    type t = { count: int }
+`,
+		},
+	}
+
+	for _, tc := range badCases {
+		pBad, rBad, err := parser.ParseSource([]byte(tc.src), nil)
+		if err != nil {
+			t.Fatalf("%s: parse failed: %v", tc.name, err)
+		}
+		if _, err := NewChecker(pBad.Arena, nil).Infer(rBad); err == nil {
+			t.Fatalf("%s: expected type error, got nil", tc.name)
+		}
+	}
+}
