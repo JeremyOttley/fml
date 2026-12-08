@@ -5,6 +5,7 @@ import (
 
 	"fml/internal/ast"
 	"fml/internal/token"
+	"fml/internal/types"
 )
 
 // compileMatch compiles a KindMatch AST node into an IRSwitch decision tree.
@@ -154,7 +155,6 @@ func (l *Lowerer) buildDecisionTreeWithFallback(arms []uint32, scrutVar, dispatc
 func (l *Lowerer) compileRemainingArmWithFallback(arms []uint32, idx int, scrutVar, dispatchVal InstrID, tailPos bool, defaultFallback InstrID) InstrID {
 	arm := *l.AST.Get(ast.NodeID(arms[idx]))
 	patID := ast.NodeID(arm.Left)
-	pat := *l.AST.Get(patID)
 
 	nextFallback := func() InstrID {
 		if idx+1 < len(arms) {
@@ -167,7 +167,7 @@ func (l *Lowerer) compileRemainingArmWithFallback(arms []uint32, idx int, scrutV
 	}
 
 	// Build pattern condition check if not a wildcard/var
-	condInstr := l.emitPatternCondition(pat, dispatchVal)
+	condInstr := l.emitPatternCondition(patID, dispatchVal)
 
 	var bodyWithGuard InstrID
 	if arm.Data != 0 {
@@ -300,18 +300,70 @@ func (l *Lowerer) hasNestedPatternCondition(patID ast.NodeID) bool {
 	}
 }
 
-func (l *Lowerer) emitPatternCondition(pat ast.Node, scrutVar InstrID) InstrID {
+func (l *Lowerer) emitPatternCondition(patID ast.NodeID, scrutVar InstrID) InstrID {
+	if patID == ast.NoNode {
+		return NoInstr
+	}
+	pat := *l.AST.Get(patID)
 	switch pat.Kind {
 	case ast.KindPatWildcard, ast.KindPatVar:
 		return NoInstr
 
 	case ast.KindPatAs:
-		return l.emitPatternCondition(*l.AST.Get(ast.NodeID(pat.Left)), scrutVar)
+		return l.emitPatternCondition(ast.NodeID(pat.Left), scrutVar)
 
 	case ast.KindPatAnd:
-		c1 := l.emitPatternCondition(*l.AST.Get(ast.NodeID(pat.Left)), scrutVar)
-		c2 := l.emitPatternCondition(*l.AST.Get(ast.NodeID(pat.Right)), scrutVar)
+		c1 := l.emitPatternCondition(ast.NodeID(pat.Left), scrutVar)
+		c2 := l.emitPatternCondition(ast.NodeID(pat.Right), scrutVar)
 		return l.combineConditions(c1, c2)
+
+	case ast.KindPatTypeTest:
+		kind, known := l.Types.GetTypeTestKind(patID)
+		if !known {
+			typeName := l.AST.Strings.String(token.StringID(pat.Data))
+			switch typeName {
+			case "exn", "Exception", "System.Exception":
+				kind = types.TypeTestAnyExn
+			case "unit", "bool", "int", "float", "string":
+				kind = types.TypeTestStatic
+			default:
+				kind = types.TypeTestExnTag
+			}
+		}
+		switch kind {
+		case types.TypeTestStatic:
+			return NoInstr
+		case types.TypeTestAnyExn:
+			tagLoad := l.Prog.Emit(IRInstr{
+				Kind:  IRLoad,
+				SubOp: LoadADTTag,
+				Arg0:  uint32(scrutVar),
+			})
+			zero := l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: 0})
+			return l.Prog.Emit(IRInstr{
+				Kind:  IRPrim,
+				SubOp: PrimNeq,
+				Arg0:  uint32(tagLoad),
+				Arg1:  uint32(zero),
+			})
+		default:
+			tagLoad := l.Prog.Emit(IRInstr{
+				Kind:  IRLoad,
+				SubOp: LoadADTTag,
+				Arg0:  uint32(scrutVar),
+			})
+			expectedTag := l.Prog.Emit(IRInstr{
+				Kind:  IRConst,
+				SubOp: ConstInt,
+				Data:  pat.Data,
+			})
+			return l.Prog.Emit(IRInstr{
+				Kind:  IRPrim,
+				SubOp: PrimEq,
+				Arg0:  uint32(tagLoad),
+				Arg1:  uint32(expectedTag),
+			})
+		}
 
 	case ast.KindPatConst:
 		if pat.Left != 0 {
@@ -336,8 +388,7 @@ func (l *Lowerer) emitPatternCondition(pat ast.Node, scrutVar InstrID) InstrID {
 				return tagEq
 			}
 			payload := l.Prog.Emit(IRInstr{Kind: IRLoad, SubOp: LoadADTPayload, Arg0: uint32(appRes)})
-			subPat := *l.AST.Get(ast.NodeID(pat.Left))
-			subCond := l.emitPatternCondition(subPat, payload)
+			subCond := l.emitPatternCondition(ast.NodeID(pat.Left), payload)
 			return l.combineConditions(tagEq, subCond)
 		}
 		tagLoad := l.Prog.Emit(IRInstr{
@@ -364,8 +415,7 @@ func (l *Lowerer) emitPatternCondition(pat ast.Node, scrutVar InstrID) InstrID {
 			SubOp: LoadADTPayload,
 			Arg0:  uint32(scrutVar),
 		})
-		subPat := *l.AST.Get(ast.NodeID(pat.Left))
-		subCond := l.emitPatternCondition(subPat, payload)
+		subCond := l.emitPatternCondition(ast.NodeID(pat.Left), payload)
 		return l.combineConditions(tagEq, subCond)
 
 	case ast.KindPatTuple:
@@ -378,8 +428,7 @@ func (l *Lowerer) emitPatternCondition(pat ast.Node, scrutVar InstrID) InstrID {
 				Arg0:  uint32(scrutVar),
 				Arg1:  uint32(i),
 			})
-			subPat := *l.AST.Get(ast.NodeID(sub))
-			subCond := l.emitPatternCondition(subPat, elemLoad)
+			subCond := l.emitPatternCondition(ast.NodeID(sub), elemLoad)
 			cond = l.combineConditions(cond, subCond)
 		}
 		return cond
@@ -405,7 +454,7 @@ func (l *Lowerer) emitPatternCondition(pat ast.Node, scrutVar InstrID) InstrID {
 				SubOp: LoadListHead,
 				Arg0:  uint32(scrutVar),
 			})
-			cond = l.combineConditions(cond, l.emitPatternCondition(leftPat, headLoad))
+			cond = l.combineConditions(cond, l.emitPatternCondition(ast.NodeID(pat.Left), headLoad))
 		}
 		rightPat := *l.AST.Get(ast.NodeID(pat.Right))
 		if rightPat.Kind != ast.KindPatWildcard && rightPat.Kind != ast.KindPatVar {
@@ -414,7 +463,7 @@ func (l *Lowerer) emitPatternCondition(pat ast.Node, scrutVar InstrID) InstrID {
 				SubOp: LoadListTail,
 				Arg0:  uint32(scrutVar),
 			})
-			cond = l.combineConditions(cond, l.emitPatternCondition(rightPat, tailLoad))
+			cond = l.combineConditions(cond, l.emitPatternCondition(ast.NodeID(pat.Right), tailLoad))
 		}
 		return cond
 
@@ -431,7 +480,7 @@ func (l *Lowerer) emitPatternCondition(pat ast.Node, scrutVar InstrID) InstrID {
 			subPat := *l.AST.Get(ast.NodeID(sub))
 			if subPat.Kind != ast.KindPatWildcard && subPat.Kind != ast.KindPatVar {
 				head := l.Prog.Emit(IRInstr{Kind: IRLoad, SubOp: LoadListHead, Arg0: uint32(curr)})
-				subCond := l.emitPatternCondition(subPat, head)
+				subCond := l.emitPatternCondition(ast.NodeID(sub), head)
 				cond = l.combineConditions(cond, subCond)
 			}
 			curr = l.Prog.Emit(IRInstr{Kind: IRLoad, SubOp: LoadListTail, Arg0: uint32(curr)})
@@ -451,7 +500,7 @@ func (l *Lowerer) emitPatternCondition(pat ast.Node, scrutVar InstrID) InstrID {
 				Arg0:  uint32(scrutVar),
 				Data:  fn.Data,
 			})
-			subCond := l.emitPatternCondition(*l.AST.Get(ast.NodeID(fn.Left)), fLoad)
+			subCond := l.emitPatternCondition(ast.NodeID(fn.Left), fLoad)
 			cond = l.combineConditions(cond, subCond)
 		}
 		return cond

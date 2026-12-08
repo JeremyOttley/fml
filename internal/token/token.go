@@ -116,7 +116,6 @@ const (
 	TokenPipe          // |
 	TokenAmp           // &
 	TokenColon         // :
-	TokenColonColon    // ::
 	TokenColonQMark    // :?
 	TokenQMark         // ?
 	TokenUnderscore    // _
@@ -270,7 +269,6 @@ var kindNames = [...]string{
 	TokenPipe:         "|",
 	TokenAmp:          "&",
 	TokenColon:        ":",
-	TokenColonColon:   "::",
 	TokenColonQMark:   ":?",
 	TokenQMark:        "?",
 	TokenUnderscore:   "_",

@@ -1078,5 +1078,85 @@ printfn ($"{m1}|{m2}|{m3}")
 	}
 }
 
+func TestAOTP1Features(t *testing.T) {
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "p1_aot.fml")
+	binPath := filepath.Join(dir, "p1_aot_bin")
+
+	src := `
+namespace P1.AOT
+
+exception NotFound of string
+exception Timeout of int
+
+module type S = sig
+    type t
+end
+
+module IntMod = struct
+    type t = int
+end
+
+module MakeBox = functor (X: S) -> struct
+    type Alias = X.t
+    let wrap (v: Alias) : Alias = v
+end
+
+module IntBox = MakeBox(IntMod)
+
+let bump (?step: int) x =
+    match step with
+    | Some s -> x + s
+    | None -> x + 1
+
+type IRender =
+    abstract member Render : int -> string
+
+type Base(seed: int) =
+    member _.Seed = seed
+
+type Tally(init: int) =
+    inherit Base(init)
+    val mutable count : int
+    member this.Add n = this.count <- this.count + n
+    member this.Total () = this.Seed + this.count
+
+type System.Int32 with
+    member this.IsEven = this % 2 == 0
+
+let caught =
+    try
+        raise (Timeout 77)
+    with
+    | :? NotFound -> "nf"
+    | :? Timeout as ex ->
+        match ex with
+        | Timeout ms -> $"to={ms}"
+        | _ -> "bad"
+    | :? System.Exception -> "any"
+
+let v : IntBox.Alias = IntBox.wrap 10
+let optSum = (bump () v) + (bump 5 v) + (bump (Some 2) v) + (bump None v)
+let renderer = { new IRender with member _.Render n = $"r={n}" }
+let tally = Tally 3
+tally.Add 4
+tally.Add 5
+printfn ($"{caught}|{optSum}|{renderer.Render (tally.Total ())}|{(6).IsEven}")
+`
+	if err := os.WriteFile(srcPath, []byte(src), 0o644); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+	if err := BuildBinary(srcPath, binPath); err != nil {
+		t.Fatalf("BuildBinary failed: %v", err)
+	}
+	out, err := exec.Command(binPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("running compiled binary failed: %v\noutput: %s", err, string(out))
+	}
+	if got := strings.TrimSpace(string(out)); got != "to=77|49|r=12|true" {
+		t.Fatalf("expected 'to=77|49|r=12|true', got %q", got)
+	}
+}
+
 
 

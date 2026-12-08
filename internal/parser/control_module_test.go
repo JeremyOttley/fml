@@ -237,3 +237,35 @@ end
 		t.Fatalf("expected functor output signature node in paramNode.Right")
 	}
 }
+
+func TestParseFunctorExpressionSyntax(t *testing.T) {
+	src := []byte(`
+module MakeEq = functor (Ord: COMPARABLE) -> struct
+    let eq a b = (Ord.compare a b) == 0
+end
+
+module MakeSealed = functor (Ord: COMPARABLE) : EQ ->
+    let eq a b = (Ord.compare a b) == 0
+`)
+	p, root, err := ParseSource(src, nil)
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	prog := p.Arena.Get(root)
+	items := p.Arena.ExtraSlice(prog.Left, prog.Right)
+	if len(items) != 2 {
+		t.Fatalf("expected 2 functor declarations, got %d", len(items))
+	}
+	f1 := p.Arena.Get(ast.NodeID(items[0]))
+	if f1.Kind != ast.KindFunctor || p.Arena.Strings.String(token.StringID(f1.Data)) != "MakeEq" {
+		t.Fatalf("expected KindFunctor MakeEq, got kind=%v name=%q", f1.Kind, p.Arena.Strings.String(token.StringID(f1.Data)))
+	}
+	p1 := p.Arena.Get(ast.NodeID(f1.Left))
+	if p.Arena.Strings.String(token.StringID(p1.Data)) != "Ord" || p.Arena.Strings.String(token.StringID(p1.Left)) != "COMPARABLE" {
+		t.Fatalf("unexpected functor param metadata: name=%q sig=%q", p.Arena.Strings.String(token.StringID(p1.Data)), p.Arena.Strings.String(token.StringID(p1.Left)))
+	}
+	f2 := p.Arena.Get(ast.NodeID(items[1]))
+	if f2.Kind != ast.KindFunctor || p.Arena.Get(ast.NodeID(f2.Left)).Right == 0 {
+		t.Fatalf("expected sealed KindFunctor MakeSealed with output signature")
+	}
+}

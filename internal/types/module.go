@@ -300,15 +300,15 @@ func (c *Checker) validateAndSealModule(
 					var actualTy TypeID
 					if hasAlias {
 						alias := c.TypeAliases[tName]
-						aliasSubst := make(map[token.StringID]TypeID, len(alias.TypeParams))
-						for i, p := range alias.TypeParams {
+						argTys := make([]TypeID, len(alias.TypeParams))
+						for i := range alias.TypeParams {
 							if i < len(spec.TypeParams) {
-								aliasSubst[p] = skolemSubst[spec.TypeParams[i]]
+								argTys[i] = skolemSubst[spec.TypeParams[i]]
 							} else {
-								aliasSubst[p] = c.Types.FreshVar()
+								argTys[i] = c.Types.FreshVar()
 							}
 						}
-						actualTy = c.resolveTypeASTWithSubst(alias.TargetAST, aliasSubst, nil)
+						actualTy = c.expandAlias(alias, argTys, nil)
 					} else {
 						actualTy = namedTy
 					}
@@ -512,11 +512,13 @@ func (c *Checker) validateAndSealModule(
 					Name:       qualTypeName,
 					TypeParams: st.aliasInfo.TypeParams,
 					TargetAST:  st.aliasInfo.TargetAST,
+					EnvTypes:   st.aliasInfo.EnvTypes,
+					EnvAliases: st.aliasInfo.EnvAliases,
 				}
 				c.TypeAliases[qualTypeName] = qualAlias
 				exportedAliases[tName] = st.aliasInfo
 				if len(st.aliasInfo.TypeParams) == 0 {
-					resolved := c.resolveTypeAST(st.aliasInfo.TargetAST)
+					resolved := c.expandAlias(st.aliasInfo, nil, nil)
 					sealedTypeSubst[tName] = resolved
 					c.NamedTypes[qualTypeName] = resolved
 					exportedTypes[tName] = resolved
@@ -781,24 +783,44 @@ func (fr *FunctorResolver) InstantiateFunctorWithSig(targetModName, functorName,
 		qual := c.AST.Strings.InternString(paramPrefix + "." + c.AST.Strings.String(sym))
 		c.define(qual, scheme, false)
 	}
-	// Expose argument module types as `ParamName.t` during functor body type checking.
+	// Expose argument module types as `ParamName.t` during functor body type checking,
+	// and record them in functorEnvTypes/functorEnvAliases so aliases declared inside
+	// the functor body capture the instantiated argument types.
+	prevFunctorEnvTypes := c.functorEnvTypes
+	prevFunctorEnvAliases := c.functorEnvAliases
+	c.functorEnvTypes = make(map[token.StringID]TypeID, len(argMod.Types)+4)
+	c.functorEnvAliases = make(map[token.StringID]TypeAliasInfo, len(argMod.TypeAliases)+4)
+	for k, v := range prevFunctorEnvTypes {
+		c.functorEnvTypes[k] = v
+	}
+	for k, v := range prevFunctorEnvAliases {
+		c.functorEnvAliases[k] = v
+	}
+
 	var tempNamedKeys []token.StringID
 	var tempAliasKeys []token.StringID
 	for tName, ty := range argMod.Types {
 		qual := c.AST.Strings.InternString(paramPrefix + "." + c.AST.Strings.String(tName))
 		c.NamedTypes[qual] = ty
+		c.functorEnvTypes[qual] = ty
 		tempNamedKeys = append(tempNamedKeys, qual)
 	}
 	for tName, aInfo := range argMod.TypeAliases {
 		qual := c.AST.Strings.InternString(paramPrefix + "." + c.AST.Strings.String(tName))
-		c.TypeAliases[qual] = TypeAliasInfo{
+		copied := TypeAliasInfo{
 			Name:       qual,
 			TypeParams: aInfo.TypeParams,
 			TargetAST:  aInfo.TargetAST,
+			EnvTypes:   aInfo.EnvTypes,
+			EnvAliases: aInfo.EnvAliases,
 		}
+		c.TypeAliases[qual] = copied
+		c.functorEnvAliases[qual] = copied
 		tempAliasKeys = append(tempAliasKeys, qual)
 	}
 	cleanupParamTypes := func() {
+		c.functorEnvTypes = prevFunctorEnvTypes
+		c.functorEnvAliases = prevFunctorEnvAliases
 		for _, k := range tempNamedKeys {
 			delete(c.NamedTypes, k)
 		}
@@ -873,7 +895,7 @@ func (fr *FunctorResolver) verifyArgModuleSignature(argMod ModuleDef, sig Module
 		if ty, ok := argMod.Types[tName]; ok {
 			argTypeSubst[tName] = ty
 		} else if aInfo, ok := argMod.TypeAliases[tName]; ok && len(aInfo.TypeParams) == 0 {
-			argTypeSubst[tName] = c.resolveTypeAST(aInfo.TargetAST)
+			argTypeSubst[tName] = c.expandAlias(aInfo, nil, nil)
 		} else if _, ok := argMod.TypeAliases[tName]; !ok {
 			return fmt.Errorf("module %q does not implement required type %q of %s",
 				argModStr, c.AST.Strings.String(tName), sigLabel)

@@ -31,9 +31,11 @@ func (c *Checker) CheckExhaustive(matchNodeID ast.NodeID, scrutTy TypeID) error 
 		}
 		arm := c.AST.Get(ast.NodeID(armID))
 		isGuarded := arm.Data != 0
-		pat := c.AST.Get(ast.NodeID(arm.Left))
+		patID := ast.NodeID(arm.Left)
+		pat := c.AST.Get(patID)
 		for pat.Kind == ast.KindPatAs {
-			pat = c.AST.Get(ast.NodeID(pat.Left))
+			patID = ast.NodeID(pat.Left)
+			pat = c.AST.Get(patID)
 		}
 
 		switch pat.Kind {
@@ -72,6 +74,12 @@ func (c *Checker) CheckExhaustive(matchNodeID ast.NodeID, scrutTy TypeID) error 
 			}
 			if !isGuarded && pSubIsTotal(c.AST, ast.NodeID(pat.Left)) {
 				seenTags[tagName] = true
+			}
+		case ast.KindPatTypeTest:
+			if !isGuarded {
+				if kind, ok := c.Types.GetTypeTestKind(patID); ok && (kind == TypeTestAnyExn || kind == TypeTestStatic) {
+					hasCatchAll = true
+				}
 			}
 		}
 	}
@@ -245,6 +253,11 @@ func (c *Checker) isLetPatternTotal(patID ast.NodeID, targetTy TypeID) bool {
 				return false
 			}
 			return c.isLetPatternTotal(ast.NodeID(n.Left), ctor.Payload)
+		}
+		return false
+	case ast.KindPatTypeTest:
+		if kind, ok := c.Types.GetTypeTestKind(patID); ok && (kind == TypeTestAnyExn || kind == TypeTestStatic) {
+			return true
 		}
 		return false
 	default:

@@ -5,7 +5,10 @@
 // unification links indices directly without recursive pointer graphs.
 package types
 
-import "fml/internal/token"
+import (
+	"fml/internal/ast"
+	"fml/internal/token"
+)
 
 // TypeID is an index into TypeArena.Nodes.
 type TypeID uint32
@@ -50,6 +53,21 @@ const (
 const (
 	TypeFlagRigid uint8 = 1 << iota
 	TypeFlagErased
+	TypeFlagOptional // Marks a TyArrow whose parameter is an optional ?param ('a option)
+)
+
+// TypeTestKind classifies a KindPatTypeTest node for IR lowering.
+const (
+	TypeTestStatic uint8 = iota // Statically verified type match
+	TypeTestAnyExn              // Matches any runtime exception value (:? exn / :? System.Exception)
+	TypeTestExnTag              // Checks runtime exception tag equality (:? NotFound)
+)
+
+// OptionalCallKind classifies how an application to an optional ?param is lowered.
+const (
+	OptCallDirect      uint8 = iota // Argument already has option type (Some x / None)
+	OptCallWrapSome                 // Wrap argument expression in Some(arg)
+	OptCallDefaultNone              // Unit () argument omitted; substitute None
 )
 
 // TypeNode is a 20-byte flat struct in the Union-Find type forest.
@@ -85,10 +103,13 @@ type TypeArena struct {
 	Extra     []TypeID
 	Measures  []MeasureExpr
 	Strings    *token.StringTable
-	RowFields  map[TypeID]map[token.StringID]TypeID
-	RowMutable map[TypeID]map[token.StringID]bool
-	workPairs  [][2]TypeID
-	workStack []TypeID
+	RowFields      map[TypeID]map[token.StringID]TypeID
+	RowMutable     map[TypeID]map[token.StringID]bool
+	TypeTestKinds  map[ast.NodeID]uint8
+	OptionalCalls  map[ast.NodeID]uint8
+	ExtMethodCalls map[ast.NodeID]token.StringID
+	workPairs      [][2]TypeID
+	workStack      []TypeID
 }
 
 // NewTypeArena initializes a flat TypeArena with canonical primitive types at indices 1..5.
@@ -230,4 +251,54 @@ func (ta *TypeArena) Union(a, b TypeID) TypeID {
 		ta.Nodes[ra].Rank++
 	}
 	return ra
+}
+
+// SetTypeTestKind records the lowering mode for a KindPatTypeTest AST node.
+func (ta *TypeArena) SetTypeTestKind(id ast.NodeID, kind uint8) {
+	if ta.TypeTestKinds == nil {
+		ta.TypeTestKinds = make(map[ast.NodeID]uint8)
+	}
+	ta.TypeTestKinds[id] = kind
+}
+
+// GetTypeTestKind returns the recorded lowering mode for a KindPatTypeTest AST node.
+func (ta *TypeArena) GetTypeTestKind(id ast.NodeID) (uint8, bool) {
+	if ta == nil || ta.TypeTestKinds == nil {
+		return 0, false
+	}
+	k, ok := ta.TypeTestKinds[id]
+	return k, ok
+}
+
+// SetOptionalCall records whether an application node wraps its argument in Some or defaults to None.
+func (ta *TypeArena) SetOptionalCall(id ast.NodeID, kind uint8) {
+	if ta.OptionalCalls == nil {
+		ta.OptionalCalls = make(map[ast.NodeID]uint8)
+	}
+	ta.OptionalCalls[id] = kind
+}
+
+// GetOptionalCall returns the optional-parameter call lowering mode for an application node.
+func (ta *TypeArena) GetOptionalCall(id ast.NodeID) uint8 {
+	if ta == nil || ta.OptionalCalls == nil {
+		return OptCallDirect
+	}
+	return ta.OptionalCalls[id]
+}
+
+// SetExtMethodCall records the resolved extension function symbol for a KindFieldAccess node.
+func (ta *TypeArena) SetExtMethodCall(id ast.NodeID, sym token.StringID) {
+	if ta.ExtMethodCalls == nil {
+		ta.ExtMethodCalls = make(map[ast.NodeID]token.StringID)
+	}
+	ta.ExtMethodCalls[id] = sym
+}
+
+// GetExtMethodCall returns the extension function symbol for a KindFieldAccess node, if any.
+func (ta *TypeArena) GetExtMethodCall(id ast.NodeID) (token.StringID, bool) {
+	if ta == nil || ta.ExtMethodCalls == nil {
+		return token.NoString, false
+	}
+	sym, ok := ta.ExtMethodCalls[id]
+	return sym, ok
 }

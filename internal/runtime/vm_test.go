@@ -867,3 +867,220 @@ let caught =
 		t.Fatalf("expected (40, 999), got %v", val)
 	}
 }
+
+func TestTypeTestPatterns(t *testing.T) {
+	src := `
+exception NotFound of string
+exception Timeout of int
+
+let testOne flag =
+    try
+        if flag == 1 then raise (NotFound "missing")
+        elif flag == 2 then raise (Timeout 500)
+        else raise "plain failure"
+    with
+    | :? NotFound as e ->
+        match e with
+        | NotFound msg -> "nf:" ^ msg
+        | _ -> "unexpected"
+    | :? Timeout -> "timeout"
+    | :? Failure -> "failure"
+    | :? System.Exception -> "any"
+
+let r1 = testOne 1
+let r2 = testOne 2
+let r3 = testOne 3
+
+let r4 =
+    try
+        raise (Timeout 99)
+    with
+    | :? NotFound -> -1
+    | :? System.Exception as ex ->
+        match ex with
+        | Timeout ms -> ms
+        | _ -> 0
+
+let r5 =
+    match 42 with
+    | :? int as n -> n + 1
+
+(r1, r2, r3, r4, r5)
+`
+	val := evalSource(t, src)
+	tup, ok := val.(TupleVal)
+	if !ok || len(tup.Elems) != 5 {
+		t.Fatalf("expected 5-tuple, got %v", val)
+	}
+	if tup.Elems[0].(StringVal).V != "nf:missing" {
+		t.Fatalf("expected nf:missing, got %v", tup.Elems[0])
+	}
+	if tup.Elems[1].(StringVal).V != "timeout" {
+		t.Fatalf("expected timeout, got %v", tup.Elems[1])
+	}
+	if tup.Elems[2].(StringVal).V != "failure" {
+		t.Fatalf("expected failure, got %v", tup.Elems[2])
+	}
+	if tup.Elems[3].(IntVal).V != 99 {
+		t.Fatalf("expected 99, got %v", tup.Elems[3])
+	}
+	if tup.Elems[4].(IntVal).V != 43 {
+		t.Fatalf("expected 43, got %v", tup.Elems[4])
+	}
+
+	// Unknown type or mismatched static type must be rejected at compile time.
+	for _, bad := range []string{
+		`try 1 with | :? DoesNotExist -> 0`,
+		`match 42 with | :? string -> 0 | _ -> 1`,
+	} {
+		p, root, err := parser.ParseSource([]byte(bad), nil)
+		if err != nil {
+			t.Fatalf("parse failed unexpectedly for %q: %v", bad, err)
+		}
+		chk := types.NewChecker(p.Arena, nil)
+		if _, err := chk.Infer(root); err == nil {
+			t.Fatalf("expected type error for %q, got nil", bad)
+		}
+	}
+}
+
+func TestOptionalParameters(t *testing.T) {
+	src := `
+let greet ?name =
+    match name with
+    | Some n -> "hi " ^ n
+    | None -> "hi world"
+
+let bump (?step: int) x =
+    match step with
+    | Some s -> x + s
+    | None -> x + 1
+
+let r1 = greet ()
+let r2 = greet "alice"
+let r3 = greet (Some "bob")
+let r4 = greet None
+let r5 = "eve" |> greet
+let n1 = bump () 10
+let n2 = bump 5 10
+let n3 = bump (Some 7) 10
+let n4 = bump None 10
+(r1, r2, r3, r4, r5, n1 + n2 + n3 + n4)
+`
+	val := evalSource(t, src)
+	tup, ok := val.(TupleVal)
+	if !ok || len(tup.Elems) != 6 {
+		t.Fatalf("expected 6-tuple, got %v", val)
+	}
+	wantStrs := []string{"hi world", "hi alice", "hi bob", "hi world", "hi eve"}
+	for i, w := range wantStrs {
+		if got := tup.Elems[i].(StringVal).V; got != w {
+			t.Fatalf("elem %d: expected %q, got %q", i, w, got)
+		}
+	}
+	if got := tup.Elems[5].(IntVal).V; got != 11+15+17+11 {
+		t.Fatalf("expected 54, got %d", got)
+	}
+
+	// Wrong argument type must still fail type checking.
+	bad := `
+let bump (?step: int) x =
+    match step with
+    | Some s -> x + s
+    | None -> x + 1
+let bad = bump "nope" 10
+`
+	p, root, err := parser.ParseSource([]byte(bad), nil)
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	chk := types.NewChecker(p.Arena, nil)
+	if _, err := chk.Infer(root); err == nil {
+		t.Fatalf("expected type mismatch error for wrong optional parameter type")
+	}
+}
+
+func TestOOPNamespaceAndFunctorExpr(t *testing.T) {
+	src := `
+namespace Demo.OOP
+
+type IFormatter =
+    abstract member Format : int -> string
+
+type Base(seed: int) =
+    member _.Seed = seed
+
+type Acc(init: int) =
+    inherit Base(init)
+    val mutable count : int
+    member this.Add delta = this.count <- this.count + delta
+    member this.Total () = this.Seed + this.count
+
+type Point = { X: int; Y: int }
+type Num = int
+
+type System.Int32 with
+    member this.IsEven = this % 2 == 0
+
+type Num with
+    member this.Triple = this * 3
+
+type Point with
+    member this.Sum () = this.X + this.Y
+
+module type S = sig
+    type t
+end
+
+module IntMod = struct
+    type t = int
+end
+
+module MakeId = functor (X: S) -> struct
+    type Alias = X.t
+    let id (v: Alias) : Alias = v
+end
+
+module R = MakeId(IntMod)
+
+let fmt = { new IFormatter with member _.Format n = $"n={n}" }
+let acc = Acc 10
+acc.Add 5
+acc.Add 7
+let pt = { X = 3; Y = 4 }
+let v : R.Alias = R.id 42
+(fmt.Format v, acc.Total (), (4).IsEven, (5).IsEven, pt.Sum () + (5).Triple)
+`
+	val := evalSource(t, src)
+	tup, ok := val.(TupleVal)
+	if !ok || len(tup.Elems) != 5 {
+		t.Fatalf("expected 5-tuple, got %v", val)
+	}
+	if tup.Elems[0].(StringVal).V != "n=42" {
+		t.Fatalf("expected n=42, got %v", tup.Elems[0])
+	}
+	if tup.Elems[1].(IntVal).V != 22 {
+		t.Fatalf("expected 22, got %v", tup.Elems[1])
+	}
+	if !tup.Elems[2].(BoolVal).V || tup.Elems[3].(BoolVal).V {
+		t.Fatalf("expected (true, false) for IsEven, got (%v, %v)", tup.Elems[2], tup.Elems[3])
+	}
+	if tup.Elems[4].(IntVal).V != 22 {
+		t.Fatalf("expected 22 for pt.Sum() + (5).Triple, got %v", tup.Elems[4])
+	}
+
+	// Missing interface member in object expression must fail type checking.
+	missingMember := `
+type IPrintable =
+    abstract member Print : unit -> string
+let bad = { new IPrintable with member _.Other () = "x" }
+`
+	p, root, err := parser.ParseSource([]byte(missingMember), nil)
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	chk := types.NewChecker(p.Arena, nil)
+	if _, err := chk.Infer(root); err == nil {
+		t.Fatalf("expected compile error for missing interface member Print")
+	}
+}

@@ -111,11 +111,21 @@ let rec fact n =                  // Recursive function
 let use content = File.openReader "config.json" // Close the file at scope exit
 ```
 
-### 2. Lambdas (`fn`), Curried Functions, Pipelines, and Composition
+### 2. Lambdas (`fn`), Curried Functions, Optional Parameters, Pipelines, and Composition
 
 ```fsharp
 let add x y = x + y
 let double = fn x -> x * 2
+
+// Optional parameters (?param) default to None on `()` and auto-wrap values in Some
+let bump (?step: int) x =
+    match step with
+    | Some s -> x + s
+    | None -> x + 1
+
+let b1 = bump () 10                     // 11
+let b2 = bump 5 10                      // 15
+let b3 = bump (Some 7) 10               // 17
 
 let forward = 10 |> add 5 |> double     // 30
 let backward = double <| add 5 10       // 30
@@ -173,7 +183,7 @@ module Counter : COUNTER =
     let increment c step = { count = c.count + (validateStep step) }
     let read c = c.count
 
-// Standard ML functor checked against COMPARABLE
+// Standard ML functor checked against COMPARABLE (supports functor expression syntax)
 module type COMPARABLE = sig
     type t
     val eq : t -> t -> bool
@@ -184,14 +194,56 @@ module IntOrd = struct
     let eq a b = a == b
 end
 
-module MakeSetChecker (Ord: COMPARABLE) =
-    let isSame x y = Ord.eq x y
+module MakeSetChecker = functor (Ord: COMPARABLE) -> struct
+    type Item = Ord.t
+    let isSame (x: Item) (y: Item) = Ord.eq x y
+end
 
 module IntChecker = MakeSetChecker(IntOrd)
-let ok = IntChecker.isSame 42 42  // true
+let elem : IntChecker.Item = 42
+let ok = IntChecker.isSame elem 42  // true
 ```
 
-### 6. Computation Expressions (`option`, `result`, and Custom Monads)
+### 6. Typed Exceptions, Type-Test Patterns (`:?`), Classes, Interfaces, and Type Extensions
+
+```fsharp
+namespace Demo.Core
+
+exception NotFound of string
+
+let safeLookup id =
+    try
+        if id == 0 then raise (NotFound "missing") else "ok"
+    with
+    | :? NotFound as ex ->
+        match ex with
+        | NotFound msg -> msg
+        | _ -> "unknown"
+    | :? System.Exception -> "error"
+
+type IFormat =
+    abstract member Format : int -> string
+
+type Base(seed: int) =
+    member _.Seed = seed
+
+type Tally(init: int) =
+    inherit Base(init)
+    val mutable count : int
+    member this.Add n = this.count <- this.count + n
+    member this.Total () = this.Seed + this.count
+
+type System.Int32 with
+    member this.IsEven = this % 2 == 0
+
+let fmt = { new IFormat with member _.Format n = $"total={n}" }
+let t = Tally 10
+t.Add 5
+let label = fmt.Format (t.Total ())  // "total=15"
+let even = (4).IsEven                // true
+```
+
+### 7. Computation Expressions (`option`, `result`, and Custom Monads)
 
 ```fsharp
 let safeDiv a b = if b == 0 then Error "div_by_zero" else Ok (a / b)
@@ -203,7 +255,7 @@ let calc = result {
 }
 ```
 
-### 7. AST Quotations and Compile-Time Type Providers (`JsonProvider`, `CsvProvider`, `EnvProvider`)
+### 8. AST Quotations and Compile-Time Type Providers (`JsonProvider`, `CsvProvider`, `EnvProvider`)
 
 ```fsharp
 // Generate record fields and types from JSON, CSV, and .env files at compile time
@@ -221,7 +273,7 @@ let code = Quote.toString expr    // "(20 + 22)"
 let ans  = Quote.eval expr        // 42
 ```
 
-### 8. Ahead-of-Time Compilation, Formatter, LSP, Test Runner, and REPL
+### 9. Ahead-of-Time Compilation, Formatter, LSP, Test Runner, and REPL
 
 ```bash
 # Compile an FML program into a standalone native binary

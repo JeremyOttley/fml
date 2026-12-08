@@ -881,6 +881,48 @@ func TestRefutableLetWarningsSurfacedInCheckREPLAndLSP(t *testing.T) {
 	}
 }
 
+func TestFormatP1SyntaxRoundTrip(t *testing.T) {
+	src := `namespace Demo.Fmt
+
+let bump (?step: int) x =
+    match step with
+    | Some s -> x + s
+    | None -> x + 1
+
+let greet ?name =
+    match name with
+    | Some n -> n
+    | None -> "world"
+
+type IRender =
+    abstract member Render : int -> string
+
+type Acc(init: int) =
+    val mutable count : int
+    member _.Init = init
+    member this.Add n = this.count <- this.count + n
+
+type System.Int32 with
+    member this.IsEven = this % 2 == 0
+`
+	f1, err := FormatSource([]byte(src), 80)
+	if err != nil {
+		t.Fatalf("FormatSource pass 1 failed: %v", err)
+	}
+	f2, err := FormatSource([]byte(f1), 80)
+	if err != nil {
+		t.Fatalf("FormatSource pass 2 failed: %v\n--- f1 ---\n%s", err, f1)
+	}
+	if f1 != f2 {
+		t.Fatalf("FormatSource not idempotent:\n--- pass 1 ---\n%s\n--- pass 2 ---\n%s", f1, f2)
+	}
+	for _, want := range []string{"(?step: int)", "?name", "member _.Init", "member this.Add"} {
+		if !strings.Contains(f1, want) {
+			t.Fatalf("expected formatted output to preserve %q, got:\n%s", want, f1)
+		}
+	}
+}
+
 
 
 

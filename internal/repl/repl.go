@@ -532,8 +532,15 @@ func formatLambdaParam(arena *ast.Arena, rn ast.Node) (string, ast.NodeID) {
 			return "()", nextRHS
 		case ast.KindTypeAnnot:
 			pName := s.String(token.StringID(pn.Data))
+			if pn.Op == uint16(token.TokenQMark) {
+				pName = "?" + pName
+			}
 			tyStr := stdlib.Pretty(80, astToDoc(arena, ast.NodeID(pn.Right)))
 			return "(" + pName + ": " + tyStr + ")", nextRHS
+		case ast.KindIdent:
+			if pn.Op == uint16(token.TokenQMark) {
+				return "?" + paramName, nextRHS
+			}
 		}
 	}
 	if strings.HasPrefix(paramName, "__tup_arg_") && nextRHS != ast.NoNode {
@@ -1218,7 +1225,11 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 				break
 			}
 		}
-		header := prefix + "member this." + name
+		recv := "_"
+		if n.Right != 0 {
+			recv = s.String(token.StringID(n.Right))
+		}
+		header := prefix + "member " + recv + "." + name
 		if len(params) > 0 {
 			header += " " + strings.Join(params, " ")
 		}

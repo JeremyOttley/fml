@@ -228,3 +228,76 @@ let refutOptNone =
 Test.assertEq "refutable let list too long raises match failure" (-1) refutListTooLong
 Test.assertEq "refutable let list too short raises match failure" (-2) refutListTooShort
 Test.assertEq "refutable let Some against None raises match failure" (-3) refutOptNone
+
+// P1: Functor-scoped type alias substitution + functor expression syntax
+module type P1_ELEM = sig
+    type t
+end
+
+module P1IntElem = struct
+    type t = int
+end
+
+module P1MakeWrap = functor (X: P1_ELEM) -> struct
+    type Alias = X.t
+    type Pair<'a> = Alias * 'a
+    let mk (x: Alias) (y: 'a) : Pair<'a> = (x, y)
+end
+
+module P1IntWrap = P1MakeWrap(P1IntElem)
+let p1Val : P1IntWrap.Alias = 21
+let (p1A, p1B) : P1IntWrap.Pair<string> = P1IntWrap.mk p1Val "ok"
+Test.assertEq "functor-scoped type alias value" 21 p1A
+Test.assertEq "functor-scoped parameterized alias pair" "ok" p1B
+
+// P1: Type-test pattern (:? T as e)
+exception P1NotFound of string
+exception P1Timeout of int
+
+let p1TypeTest =
+    try
+        raise (P1Timeout 55)
+    with
+    | :? P1NotFound -> "nf"
+    | :? P1Timeout as ex ->
+        match ex with
+        | P1Timeout ms -> $"timeout:{ms}"
+        | _ -> "err"
+    | :? System.Exception -> "other"
+
+Test.assertEq "type-test pattern distinguishes exception tags" "timeout:55" p1TypeTest
+
+// P1: Optional parameters (?param)
+let p1Bump (?step: int) x =
+    match step with
+    | Some s -> x + s
+    | None -> x + 1
+
+Test.assertEq "optional param omitted via unit" 11 (p1Bump () 10)
+Test.assertEq "optional param auto-wrapped in Some" 15 (p1Bump 5 10)
+Test.assertEq "optional param explicit Some" 17 (p1Bump (Some 7) 10)
+Test.assertEq "optional param explicit None" 11 (p1Bump None 10)
+
+// P1: Interfaces, object expressions, classes with inherit/val, and type extensions
+type P1IFormat =
+    abstract member Fmt : int -> string
+
+type P1Base(seed: int) =
+    member _.Seed = seed
+
+type P1Acc(init: int) =
+    inherit P1Base(init)
+    val mutable delta : int
+    member this.Add n = this.delta <- this.delta + n
+    member this.Total () = this.Seed + this.delta
+
+type System.Int32 with
+    member this.IsEven = this % 2 == 0
+
+let p1Fmt = { new P1IFormat with member _.Fmt n = $"[{n}]" }
+let p1Acc = P1Acc 10
+p1Acc.Add 4
+p1Acc.Add 6
+Test.assertEq "object expression implements interface" "[20]" (p1Fmt.Fmt (p1Acc.Total ()))
+Test.assert "type extension IsEven true" ((8).IsEven)
+Test.assert "type extension IsEven false" (not ((7).IsEven))

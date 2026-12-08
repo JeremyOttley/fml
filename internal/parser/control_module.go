@@ -394,6 +394,45 @@ func (p *Parser) parseModuleOrFunctor() ast.NodeID {
 	}
 
 	if p.match(token.TokenAssign) {
+		// Support OCaml/SML functor expression: `module F = functor (X: Sig) [: OutSig] -> body`
+		indentedFunctor := false
+		if p.peek().Kind == token.TokenIndent && p.peekAt(1).Kind == token.TokenFunctor {
+			p.advance()
+			indentedFunctor = true
+		}
+		if p.match(token.TokenFunctor) {
+			p.expect(token.TokenLParen)
+			argTok := p.expect(token.TokenIdent)
+			argID := p.internTok(argTok)
+			var sigID token.StringID
+			if p.match(token.TokenColon) {
+				sigID = p.parseQualifiedIdent()
+			}
+			p.expect(token.TokenRParen)
+			outSigNode := sigNode
+			if p.match(token.TokenColon) {
+				outSigNode = p.parseSigConstraint()
+			}
+			p.expect(token.TokenArrow)
+			body := p.parseModuleBody()
+			if indentedFunctor {
+				p.skipSeparators()
+				p.match(token.TokenDedent)
+			}
+			paramNode := p.Arena.Add(ast.Node{
+				Kind:  ast.KindIdent,
+				Left:  uint32(sigID),
+				Right: uint32(outSigNode),
+				Data:  uint64(argID),
+			})
+			return p.Arena.Add(ast.Node{
+				Kind:     ast.KindFunctor,
+				TokenIdx: tokIdx,
+				Left:     uint32(paramNode),
+				Right:    uint32(body),
+				Data:     uint64(nameID),
+			})
+		}
 		body := p.parseModuleBody()
 		return p.Arena.Add(ast.Node{
 			Kind:     ast.KindModule,
@@ -687,10 +726,12 @@ func (p *Parser) parseSingleMember() ast.NodeID {
 
 	p.expect(token.TokenMember)
 	// Parse `this.Prop` or `_.Method()`
+	var selfID token.StringID
 	if p.peek().Kind == token.TokenUnderscore {
 		p.advance()
 	} else {
-		p.expect(token.TokenIdent)
+		selfTok := p.expect(token.TokenIdent)
+		selfID = p.internTok(selfTok)
 	}
 	p.expect(token.TokenDot)
 	memTok := p.expect(token.TokenIdent)
@@ -721,6 +762,7 @@ func (p *Parser) parseSingleMember() ast.NodeID {
 		Flags:    flags,
 		TokenIdx: tokIdx,
 		Left:     uint32(body),
+		Right:    uint32(selfID),
 		Data:     uint64(memID),
 	})
 }

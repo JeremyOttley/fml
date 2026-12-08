@@ -523,3 +523,109 @@ end
 		t.Fatalf("expected error for missing constructor Blue in transparent DU")
 	}
 }
+
+func TestFunctorScopedTypeAliasSubstitution(t *testing.T) {
+	// 1. Multiple instantiations, transitive aliases, parameterized aliases, and `open`.
+	src := `
+module type S = sig
+    type t
+end
+
+module IntMod = struct
+    type t = int
+end
+
+module StrMod = struct
+    type t = string
+end
+
+module F (X: S) = struct
+    type Alias = X.t
+    type AliasList = Alias list
+    type Pair<'a> = Alias * 'a
+    let id (x: Alias) : Alias = x
+    let mkPair (x: Alias) (y: 'a) : Pair<'a> = (x, y)
+end
+
+module R1 = F(IntMod)
+module R2 = F(StrMod)
+
+let v1 : R1.Alias = 42
+let v2 : R2.Alias = "hello"
+let xs1 : R1.AliasList = [1; 2; 3]
+let xs2 : R2.AliasList = ["a"; "b"]
+let p1 : R1.Pair<bool> = R1.mkPair v1 true
+let p2 : R2.Pair<int> = R2.mkPair v2 7
+let out1 : int = R1.id v1
+let out2 : string = R2.id v2
+
+open R1
+let opened : Alias = 99
+`
+	if _, err := checkSource(t, src); err != nil {
+		t.Fatalf("expected functor-scoped type alias substitution to pass, got: %v", err)
+	}
+
+	// 2. Type mismatch against instantiated alias must fail.
+	mismatchSrc := `
+module type S = sig
+    type t
+end
+module IntMod = struct
+    type t = int
+end
+module F (X: S) = struct
+    type Alias = X.t
+end
+module R = F(IntMod)
+let bad : R.Alias = "not-an-int"
+`
+	if _, err := checkSource(t, mismatchSrc); err == nil {
+		t.Fatalf("expected type mismatch when assigning string to R.Alias (int)")
+	}
+
+	// 3. Chained functors preserve captured alias environments.
+	chainedSrc := `
+module type S = sig
+    type t
+end
+module IntMod = struct
+    type t = int
+end
+module Wrap (X: S) = struct
+    type t = X.t list
+end
+module Wrap2 (Y: S) = struct
+    type item = Y.t
+end
+module M1 = Wrap(IntMod)
+module M2 = Wrap2(M1)
+let nums : M2.item = [10; 20]
+`
+	if _, err := checkSource(t, chainedSrc); err != nil {
+		t.Fatalf("expected chained functor type alias substitution to pass, got: %v", err)
+	}
+
+	// 4. Sealed functor exposing a transparent alias resolves cleanly outside.
+	sealedSrc := `
+module type S = sig
+    type t
+end
+module type OUT = sig
+    type Alias = int
+    val id : Alias -> Alias
+end
+module IntMod = struct
+    type t = int
+end
+module F (X: S) : OUT = struct
+    type Alias = X.t
+    let id (x: Alias) : Alias = x
+end
+module R = F(IntMod)
+let n : R.Alias = R.id 123
+`
+	if _, err := checkSource(t, sealedSrc); err != nil {
+		t.Fatalf("expected sealed functor transparent alias to pass, got: %v", err)
+	}
+}
