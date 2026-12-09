@@ -178,34 +178,39 @@ func main() {
 
 	case "build":
 		if len(os.Args) < 3 {
-			fmt.Fprintln(os.Stderr, "usage: fml build <file.fml> [-o <binary>]")
+			fmt.Fprintln(os.Stderr, "usage: fml build [--max-steps N] [--timeout 5s] <file.fml> [-o <binary>]")
 			os.Exit(1)
 		}
-		srcPath := os.Args[2]
-		outBin := strings.TrimSuffix(filepath.Base(srcPath), filepath.Ext(srcPath))
-		for i := 3; i < len(os.Args); i++ {
-			if os.Args[i] == "-o" && i+1 < len(os.Args) {
-				outBin = os.Args[i+1]
-				i++
-			}
+		srcPath, outBin, aotOpts, err := parseBuildArgs(os.Args[2:])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "fml build error: %v\n", err)
+			os.Exit(1)
 		}
-		if err := codegen.BuildBinary(srcPath, outBin); err != nil {
+		if err := codegen.BuildBinaryWithOptions(srcPath, outBin, aotOpts); err != nil {
 			fmt.Fprintf(os.Stderr, "fml build error: %v\n", err)
 			os.Exit(1)
 		}
 
 	case "emit-go":
 		if len(os.Args) < 3 {
-			fmt.Fprintln(os.Stderr, "usage: fml emit-go <file.fml>")
+			fmt.Fprintln(os.Stderr, "usage: fml emit-go [--max-steps N] [--timeout 5s] <file.fml>")
 			os.Exit(1)
 		}
-		prog, err := codegen.CompileFile(os.Args[2])
+		srcPath, opts, err := parseRunArgs(os.Args[2:])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "fml emit-go error: %v\n", err)
+			os.Exit(1)
+		}
+		prog, err := codegen.CompileFile(srcPath)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "fml error: %v\n", err)
 			os.Exit(1)
 		}
 		emitWarnings(os.Stderr, prog.Warnings)
-		goSrc, err := codegen.EmitGoSource(prog)
+		goSrc, err := codegen.EmitGoSourceWithOptions(prog, codegen.AOTOptions{
+			MaxSteps: opts.MaxSteps,
+			Timeout:  opts.Timeout,
+		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "fml emit-go error: %v\n", err)
 			os.Exit(1)
@@ -235,7 +240,10 @@ func parseRunArgs(args []string) (string, ExecOptions, error) {
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
-		case arg == "--max-steps" && i+1 < len(args):
+		case arg == "--max-steps":
+			if i+1 >= len(args) {
+				return "", opts, fmt.Errorf("missing value for --max-steps")
+			}
 			n, err := strconv.ParseInt(args[i+1], 10, 64)
 			if err != nil || n < 0 {
 				return "", opts, fmt.Errorf("invalid --max-steps value %q", args[i+1])
@@ -249,7 +257,10 @@ func parseRunArgs(args []string) (string, ExecOptions, error) {
 				return "", opts, fmt.Errorf("invalid --max-steps value %q", raw)
 			}
 			opts.MaxSteps = n
-		case arg == "--timeout" && i+1 < len(args):
+		case arg == "--timeout":
+			if i+1 >= len(args) {
+				return "", opts, fmt.Errorf("missing value for --timeout")
+			}
 			d, err := time.ParseDuration(args[i+1])
 			if err != nil || d < 0 {
 				return "", opts, fmt.Errorf("invalid --timeout value %q", args[i+1])
@@ -273,6 +284,33 @@ func parseRunArgs(args []string) (string, ExecOptions, error) {
 		return "", opts, fmt.Errorf("missing source file path")
 	}
 	return filePath, opts, nil
+}
+
+func parseBuildArgs(args []string) (string, string, codegen.AOTOptions, error) {
+	var outBin string
+	filtered := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		if args[i] == "-o" {
+			if i+1 >= len(args) {
+				return "", "", codegen.AOTOptions{}, fmt.Errorf("missing value for -o")
+			}
+			outBin = args[i+1]
+			i++
+			continue
+		}
+		filtered = append(filtered, args[i])
+	}
+	srcPath, execOpts, err := parseRunArgs(filtered)
+	if err != nil {
+		return "", "", codegen.AOTOptions{}, err
+	}
+	if outBin == "" {
+		outBin = strings.TrimSuffix(filepath.Base(srcPath), filepath.Ext(srcPath))
+	}
+	return srcPath, outBin, codegen.AOTOptions{
+		MaxSteps: execOpts.MaxSteps,
+		Timeout:  execOpts.Timeout,
+	}, nil
 }
 
 func runCLIFile(path string, opts ExecOptions) {

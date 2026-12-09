@@ -625,3 +625,36 @@ func TestCLIWarningsSurfacedForRefutableLet(t *testing.T) {
 	}
 }
 
+func TestBuildAndEmitGoArgParsing(t *testing.T) {
+	srcPath, outBin, aotOpts, err := parseBuildArgs([]string{"--max-steps", "5000", "--timeout=250ms", "app.fml", "-o", "out/app_bin"})
+	if err != nil {
+		t.Fatalf("parseBuildArgs failed: %v", err)
+	}
+	if srcPath != "app.fml" || outBin != "out/app_bin" || aotOpts.MaxSteps != 5000 || aotOpts.Timeout != 250*time.Millisecond {
+		t.Fatalf("unexpected parseBuildArgs result: src=%q out=%q opts=%+v", srcPath, outBin, aotOpts)
+	}
+
+	// Default output binary name when -o is omitted and flags follow the source path.
+	srcPath, outBin, aotOpts, err = parseBuildArgs([]string{"examples/demo.fml", "--max-steps=100"})
+	if err != nil {
+		t.Fatalf("parseBuildArgs default output failed: %v", err)
+	}
+	if srcPath != "examples/demo.fml" || outBin != "demo" || aotOpts.MaxSteps != 100 || aotOpts.Timeout != 0 {
+		t.Fatalf("unexpected default parseBuildArgs result: src=%q out=%q opts=%+v", srcPath, outBin, aotOpts)
+	}
+
+	// Missing flag values are rejected cleanly.
+	for _, bad := range [][]string{
+		{"app.fml", "-o"},
+		{"app.fml", "--max-steps"},
+		{"app.fml", "--timeout"},
+		{"--max-steps=-5", "app.fml"},
+		{"--timeout=bogus", "app.fml"},
+	} {
+		if _, _, _, err := parseBuildArgs(bad); err == nil {
+			t.Fatalf("expected parseBuildArgs(%v) to fail", bad)
+		}
+	}
+}
+
+

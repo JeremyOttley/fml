@@ -923,6 +923,227 @@ type System.Int32 with
 	}
 }
 
+func TestLSPPhase1To4AndP1Parity(t *testing.T) {
+	src := `namespace Demo.LSP
+
+type UserID = int
+
+exception NotFound of string
+
+module type SHOW = sig
+    type t
+    val show : t -> string
+end
+
+module IntShow = struct
+    type t = int
+    let show x = $"{x}"
+end
+
+module MakeFormatter = functor (S: SHOW) -> struct
+    let formatItem x = S.show x
+end
+
+type IRender =
+    abstract member Render : int -> string
+
+type Counter(init: int) =
+    val mutable count : int
+    member this.Add n = this.count <- this.count + n
+    member this.Read () = init + this.count
+
+type System.Int32 with
+    member this.IsEven = this % 2 == 0
+
+let helper n = n + 1
+
+let fmtHelper n = $"val={helper n:00}"
+
+let useFeatures (?step: int) (id: UserID) =
+    let s = fmtHelper id
+    let obj = { new IRender with
+    member _.Render n = $"n={n}"
+    }
+    let handled =
+        try
+            if id == 0 then raise (NotFound s) else obj.Render id
+        with
+        | NotFound msg -> msg
+        | _ -> "other"
+    let cleaned =
+        try
+            handled
+        finally
+            ()
+    cleaned
+`
+	uri := "file:///p2_lsp_parity.fml"
+	if _, err := FormatSource([]byte(src), 80); err != nil {
+		t.Fatalf("test fixture failed to parse/format: %v", err)
+	}
+	srv := NewLSPServer(&bytes.Buffer{})
+	srv.Docs[uri] = src
+
+	// 1. Document symbols cover namespace, type alias, exception, sig, functor, interface, class, type ext.
+	syms := srv.computeDocumentSymbols(uri)
+	symKinds := make(map[string]int, len(syms))
+	for _, sym := range syms {
+		symKinds[sym.Name] = sym.Kind
+	}
+	wantSyms := map[string]int{
+		"Demo.LSP":      3,  // Namespace
+		"UserID":        23, // Struct (type alias)
+		"NotFound":      22, // EnumMember (exception)
+		"SHOW":          11, // Interface (sig)
+		"MakeFormatter": 2,  // Module (functor)
+		"IRender":       11, // Interface
+		"Counter":       5,  // Class
+		"System.Int32":  5,  // Class (type extension)
+	}
+	for name, wantKind := range wantSyms {
+		gotKind, ok := symKinds[name]
+		if !ok {
+			t.Fatalf("expected document symbol %q in %v", name, symKinds)
+		}
+		if gotKind != wantKind {
+			t.Fatalf("document symbol %q: got kind %d, want %d", name, gotKind, wantKind)
+		}
+	}
+
+	// 2. Go-to-definition resolves exception, type alias, and interface references via isDeclarationNode.
+	lines := strings.Split(src, "\n")
+	findPos := func(needle string, occurrence int) lspPosition {
+		seen := 0
+		for lineIdx, line := range lines {
+			off := 0
+			for {
+				col := strings.Index(line[off:], needle)
+				if col < 0 {
+					break
+				}
+				seen++
+				if seen == occurrence {
+					return lspPosition{Line: lineIdx, Character: off + col}
+				}
+				off += col + len(needle)
+			}
+		}
+		t.Fatalf("could not find occurrence %d of %q", occurrence, needle)
+		return lspPosition{}
+	}
+
+	if def := srv.computeDefinition(uri, findPos("UserID", 2)); def == nil || def.Range.Start.Line != 2 {
+		t.Fatalf("expected UserID definition on line 2, got %+v", def)
+	}
+	if def := srv.computeDefinition(uri, findPos("NotFound", 2)); def == nil || def.Range.Start.Line != 4 {
+		t.Fatalf("expected NotFound definition on line 4, got %+v", def)
+	}
+	if def := srv.computeDefinition(uri, findPos("IRender", 2)); def == nil || def.Range.Start.Line != 20 {
+		t.Fatalf("expected IRender definition on line 20, got %+v", def)
+	}
+
+	// 3. Semantic tokens include interpolated string chunks, ? operator, and type/exception declarations.
+	sem := srv.computeSemanticTokens(uri)
+	if sem == nil || len(sem.Data) == 0 || len(sem.Data)%5 != 0 {
+		t.Fatalf("invalid semantic tokens payload: %+v", sem)
+	}
+	type decodedTok struct {
+		line, col, length, tokType, tokMod int
+	}
+	var decoded []decodedTok
+	curLine, curCol := 0, 0
+	for i := 0; i < len(sem.Data); i += 5 {
+		dLine, dCol, length, tt, tm := sem.Data[i], sem.Data[i+1], sem.Data[i+2], sem.Data[i+3], sem.Data[i+4]
+		curLine += dLine
+		if dLine == 0 {
+			curCol += dCol
+		} else {
+			curCol = dCol
+		}
+		decoded = append(decoded, decodedTok{curLine, curCol, length, tt, tm})
+	}
+	hasTok := func(line, tokType int, requireDecl bool) bool {
+		for _, dt := range decoded {
+			if dt.line == line && dt.tokType == tokType && (!requireDecl || dt.tokMod&1 != 0) {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasTok(2, 1, false) {
+		t.Fatalf("expected type semantic token for UserID on line 2")
+	}
+	if !hasTok(4, 2, false) {
+		t.Fatalf("expected enumMember semantic token for NotFound on line 4")
+	}
+	if !hasTok(6, 1, false) {
+		t.Fatalf("expected type semantic token for sig SHOW on line 6")
+	}
+	useLine := findPos("?step", 1).Line
+	if !hasTok(useLine, 8, false) {
+		t.Fatalf("expected operator semantic token for ?step on line %d", useLine)
+	}
+	interpLine := findPos(`$"val=`, 1).Line
+	if !hasTok(interpLine, 7, false) {
+		t.Fatalf("expected string semantic token for interpolated string on line %d", interpLine)
+	}
+
+	// 4. Folding ranges cover sig, functor, interface, class, type ext, obj expr, try..with, try..finally
+	//    with exact line bounds (verifying ExtraSlice / StringID traversal fixes).
+	folds := srv.computeFoldingRanges(uri)
+	hasFoldStartingAt := func(startLine, minEndLine int) bool {
+		for _, f := range folds {
+			if f.StartLine == startLine && f.EndLine >= minEndLine {
+				return true
+			}
+		}
+		return false
+	}
+	for label, spec := range map[string][2]int{
+		"sig SHOW":       {findPos("module type SHOW", 1).Line, findPos("val show", 1).Line},
+		"functor":        {findPos("module MakeFormatter", 1).Line, findPos("let formatItem", 1).Line},
+		"interface":      {findPos("type IRender", 1).Line, findPos("abstract member Render", 1).Line},
+		"class Counter":  {findPos("type Counter", 1).Line, findPos("member this.Read", 1).Line},
+		"type extension": {findPos("type System.Int32", 1).Line, findPos("member this.IsEven", 1).Line},
+		"object expr":    {findPos("{ new IRender", 1).Line, findPos("member _.Render", 1).Line},
+		"try...with":     {findPos("try", 1).Line, findPos("| _ ->", 1).Line},
+		"try...finally":  {findPos("try", 2).Line, findPos("finally", 1).Line + 1},
+	} {
+		if !hasFoldStartingAt(spec[0], spec[1]) {
+			t.Fatalf("expected folding range for %s starting at line %d ending >= %d; got %+v", label, spec[0], spec[1], folds)
+		}
+	}
+
+	// 5. Outgoing call hierarchy walks inside KindInterpolatedString holes without misinterpreting Extra offsets.
+	prepItems := srv.computePrepareCallHierarchy(uri, findPos("fmtHelper", 1))
+	if len(prepItems) == 0 {
+		t.Fatalf("expected call hierarchy item for fmtHelper")
+	}
+	outgoing := srv.computeOutgoingCalls(prepItems[0])
+	foundHelperCall := false
+	for _, call := range outgoing {
+		if call.To.Name == "helper" {
+			foundHelperCall = true
+		}
+	}
+	if !foundHelperCall {
+		t.Fatalf("expected outgoing call from fmtHelper to helper inside interpolated string, got %+v", outgoing)
+	}
+
+	// 6. Selection range works inside KindInterpolatedString and KindSig without crashing or corrupting spans.
+	selRanges := srv.computeSelectionRanges(uri, []lspPosition{
+		findPos("helper", 2),
+		findPos("show", 1),
+	})
+	if len(selRanges) != 2 {
+		t.Fatalf("expected 2 selection ranges, got %d", len(selRanges))
+	}
+	if selRanges[0].Range.Start.Line != interpLine {
+		t.Fatalf("expected selection range for interpolated hole call on line %d, got %+v", interpLine, selRanges[0].Range)
+	}
+}
+
+
 
 
 

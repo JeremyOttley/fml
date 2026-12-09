@@ -646,6 +646,37 @@ func (s *LSPServer) analyzeAndPublishDiagnostics(uri, text string) {
 	})
 }
 
+// tokenAtPosition resolves the token index and lexeme at pos, preferring
+// strict interior hits over end-of-token boundaries so punctuation like '('
+// does not shadow an immediately following identifier.
+func tokenAtPosition(p *parser.Parser, pos lspPosition) (int, string) {
+	targetLine := uint16(pos.Line + 1)
+	targetCol := uint16(pos.Character + 1)
+	tokIdx := -1
+	var symName string
+	fallbackIdent := false
+	for i, tk := range p.Tokens() {
+		if tk.Line != targetLine {
+			continue
+		}
+		spanLen := uint16(tk.End - tk.Start)
+		if spanLen == 0 {
+			spanLen = 1
+		}
+		if targetCol >= tk.Col && targetCol < tk.Col+spanLen {
+			return i, string(tk.Slice(p.Source()))
+		}
+		if targetCol == tk.Col+spanLen {
+			if tokIdx == -1 || (!fallbackIdent && tk.Kind == token.TokenIdent) {
+				tokIdx = i
+				symName = string(tk.Slice(p.Source()))
+				fallbackIdent = tk.Kind == token.TokenIdent
+			}
+		}
+	}
+	return tokIdx, symName
+}
+
 func (s *LSPServer) computeHover(uri string, pos lspPosition) string {
 	text, ok := s.Docs[uri]
 	if !ok {
@@ -661,25 +692,7 @@ func (s *LSPServer) computeHover(uri string, pos lspPosition) string {
 		return ""
 	}
 
-	targetLine := uint16(pos.Line + 1)
-	targetCol := uint16(pos.Character + 1)
-
-	// Find the token under (targetLine, targetCol)
-	tokIdx := -1
-	var symName string
-	for i, tk := range p.Tokens() {
-		if tk.Line == targetLine {
-			spanLen := uint16(tk.End - tk.Start)
-			if spanLen == 0 {
-				spanLen = 1
-			}
-			if targetCol >= tk.Col && targetCol <= tk.Col+spanLen {
-				tokIdx = i
-				symName = string(tk.Slice(p.Source()))
-				break
-			}
-		}
-	}
+	tokIdx, symName := tokenAtPosition(p, pos)
 
 	// 1. Check if an AST node directly references tokIdx and has an inferred type
 	if tokIdx >= 0 {
@@ -747,7 +760,10 @@ func isDeclarationNode(k ast.NodeKind) bool {
 	switch k {
 	case ast.KindLet, ast.KindLetRec, ast.KindLetMutable,
 		ast.KindRecordType, ast.KindDUType, ast.KindDUCase,
-		ast.KindActivePattern, ast.KindLambda, ast.KindModule, ast.KindSig:
+		ast.KindTypeAlias, ast.KindExceptionDecl, ast.KindValDecl,
+		ast.KindActivePattern, ast.KindLambda, ast.KindModule, ast.KindSig,
+		ast.KindFunctor, ast.KindClass, ast.KindInterface, ast.KindMember,
+		ast.KindTypeExt, ast.KindNamespace:
 		return true
 	default:
 		return false
@@ -764,24 +780,7 @@ func (s *LSPServer) computeDefinition(uri string, pos lspPosition) *lspLocation 
 		return nil
 	}
 
-	targetLine := uint16(pos.Line + 1)
-	targetCol := uint16(pos.Character + 1)
-
-	tokIdx := -1
-	var symName string
-	for i, tk := range p.Tokens() {
-		if tk.Line == targetLine {
-			spanLen := uint16(tk.End - tk.Start)
-			if spanLen == 0 {
-				spanLen = 1
-			}
-			if targetCol >= tk.Col && targetCol <= tk.Col+spanLen {
-				tokIdx = i
-				symName = string(tk.Slice(p.Source()))
-				break
-			}
-		}
-	}
+	tokIdx, symName := tokenAtPosition(p, pos)
 	if symName == "" {
 		return nil
 	}
@@ -848,20 +847,28 @@ func (s *LSPServer) computeDocumentSymbols(uri string) []lspDocumentSymbol {
 		switch n.Kind {
 		case ast.KindLet, ast.KindLetRec, ast.KindLetMutable:
 			symKind = 13 // Variable
-			if ast.NodeID(n.Left) != ast.NoNode && p.Arena.Get(ast.NodeID(n.Left)).Kind == ast.KindLambda {
+			if n.Op == 0 && ast.NodeID(n.Left) != ast.NoNode && p.Arena.Get(ast.NodeID(n.Left)).Kind == ast.KindLambda {
 				symKind = 12 // Function
 			}
-		case ast.KindRecordType:
+		case ast.KindRecordType, ast.KindTypeAlias:
 			symKind = 23 // Struct
 		case ast.KindDUType:
 			symKind = 10 // Enum
-		case ast.KindModule:
+		case ast.KindExceptionDecl:
+			symKind = 22 // EnumMember
+		case ast.KindModule, ast.KindFunctor:
 			symKind = 2 // Module
-		case ast.KindSig:
-			if n.Data == 0 {
-				continue
-			}
+		case ast.KindNamespace:
+			symKind = 3 // Namespace
+		case ast.KindClass, ast.KindTypeExt:
+			symKind = 5 // Class
+		case ast.KindSig, ast.KindInterface:
 			symKind = 11 // Interface
+		case ast.KindValDecl:
+			symKind = 13 // Variable
+			if ast.NodeID(n.Left) != ast.NoNode && p.Arena.Get(ast.NodeID(n.Left)).Kind == ast.KindTypeArrow {
+				symKind = 12 // Function
+			}
 		case ast.KindActivePattern:
 			symKind = 12 // Function
 		default:
@@ -1008,22 +1015,7 @@ func (s *LSPServer) computeReferences(uri string, pos lspPosition) []lspLocation
 		return nil
 	}
 
-	targetLine := uint16(pos.Line + 1)
-	targetCol := uint16(pos.Character + 1)
-
-	var symName string
-	for _, tk := range p.Tokens() {
-		if tk.Line == targetLine {
-			spanLen := uint16(tk.End - tk.Start)
-			if spanLen == 0 {
-				spanLen = 1
-			}
-			if targetCol >= tk.Col && targetCol <= tk.Col+spanLen {
-				symName = string(tk.Slice(p.Source()))
-				break
-			}
-		}
-	}
+	_, symName := tokenAtPosition(p, pos)
 	if symName == "" {
 		return nil
 	}
@@ -1861,29 +1853,56 @@ func (s *LSPServer) computeSemanticTokens(uri string) *lspSemanticTokens {
 	paramTokIdxs := make(map[int]bool)
 	declTokIdxs := make(map[int]bool)
 
+	markDecl := func(sym token.StringID, tokIdx uint32) {
+		if sym == token.NoString {
+			return
+		}
+		name := p.Arena.Strings.String(sym)
+		startIdx := int(tokIdx)
+		for i := startIdx; i < len(toks) && i <= startIdx+6; i++ {
+			if string(toks[i].Slice(src)) == name {
+				declTokIdxs[i] = true
+				break
+			}
+		}
+	}
+
 	for id := 1; id < len(p.Arena.Nodes); id++ {
 		n := p.Arena.Nodes[id]
 		sym := token.StringID(n.Data)
 		switch n.Kind {
-		case ast.KindRecordType, ast.KindDUType, ast.KindMeasure, ast.KindTypeIdent:
+		case ast.KindRecordType, ast.KindDUType, ast.KindMeasure, ast.KindTypeIdent,
+			ast.KindTypeAlias, ast.KindSig, ast.KindClass, ast.KindInterface, ast.KindTypeExt:
 			if sym != token.NoString {
 				typeSyms[sym] = true
 			}
-		case ast.KindDUCase:
+		case ast.KindDUCase, ast.KindExceptionDecl:
 			if sym != token.NoString {
 				ctorSyms[sym] = true
 			}
-		case ast.KindLet, ast.KindLetRec, ast.KindLetMutable, ast.KindUse:
+		case ast.KindModule, ast.KindFunctor, ast.KindNamespace:
+			markDecl(sym, n.TokenIdx)
+		case ast.KindValDecl:
 			if sym != token.NoString {
-				name := p.Arena.Strings.String(sym)
-				startIdx := int(n.TokenIdx)
-				for i := startIdx; i < len(toks) && i <= startIdx+5; i++ {
-					if string(toks[i].Slice(src)) == name {
-						declTokIdxs[i] = true
-						break
+				markDecl(sym, n.TokenIdx)
+				if ast.NodeID(n.Left) != ast.NoNode && p.Arena.Get(ast.NodeID(n.Left)).Kind == ast.KindTypeArrow {
+					funcSyms[sym] = true
+				}
+			}
+		case ast.KindMember:
+			if sym != token.NoString && token.TokenKind(n.Op) != token.TokenInherit {
+				markDecl(sym, n.TokenIdx)
+				if token.TokenKind(n.Op) != token.TokenVal && ast.NodeID(n.Left) != ast.NoNode {
+					lk := p.Arena.Get(ast.NodeID(n.Left)).Kind
+					if lk == ast.KindLambda || (n.Flags&ast.FlagAbstract != 0 && lk == ast.KindTypeArrow) {
+						funcSyms[sym] = true
 					}
 				}
-				if ast.NodeID(n.Left) != ast.NoNode && p.Arena.Get(ast.NodeID(n.Left)).Kind == ast.KindLambda {
+			}
+		case ast.KindLet, ast.KindLetRec, ast.KindLetMutable, ast.KindUse:
+			if sym != token.NoString {
+				markDecl(sym, n.TokenIdx)
+				if n.Op == 0 && ast.NodeID(n.Left) != ast.NoNode && p.Arena.Get(ast.NodeID(n.Left)).Kind == ast.KindLambda {
 					funcSyms[sym] = true
 				}
 			}
@@ -1917,13 +1936,16 @@ func (s *LSPServer) computeSemanticTokens(uri string) *lspSemanticTokens {
 		switch {
 		case tk.Kind == token.TokenInt || tk.Kind == token.TokenFloat:
 			tokType = 6
-		case tk.Kind == token.TokenString:
+		case tk.Kind == token.TokenString ||
+			tk.Kind == token.TokenInterpStart || tk.Kind == token.TokenInterpMid ||
+			tk.Kind == token.TokenInterpEnd || tk.Kind == token.TokenInterpLiteral ||
+			tk.Kind == token.TokenInterpFmt:
 			tokType = 7
 		case tk.Kind == token.TokenSome || tk.Kind == token.TokenNone || tk.Kind == token.TokenOk || tk.Kind == token.TokenError:
 			tokType = 2
 		case tk.Kind >= token.TokenTrue && tk.Kind <= token.TokenVal:
 			tokType = 0
-		case tk.Kind >= token.TokenAssign && tk.Kind <= token.TokenColonQMark:
+		case tk.Kind >= token.TokenAssign && tk.Kind <= token.TokenQMark:
 			tokType = 8
 		case tk.Kind == token.TokenIdent:
 			lexeme := string(tk.Slice(src))
@@ -2058,8 +2080,10 @@ func (s *LSPServer) computeFoldingRanges(uri string) []lspFoldingRange {
 		n := p.Arena.Nodes[id]
 		switch n.Kind {
 		case ast.KindLet, ast.KindLetRec, ast.KindLetMutable, ast.KindMatch,
-			ast.KindCompExpr, ast.KindSeq, ast.KindModule, ast.KindSig, ast.KindRecordType,
-			ast.KindDUType, ast.KindWhile, ast.KindForIn, ast.KindForTo:
+			ast.KindTryWith, ast.KindTryFinally, ast.KindCompExpr, ast.KindSeq,
+			ast.KindModule, ast.KindFunctor, ast.KindSig, ast.KindRecordType,
+			ast.KindDUType, ast.KindClass, ast.KindInterface, ast.KindObjExpr,
+			ast.KindTypeExt, ast.KindWhile, ast.KindForIn, ast.KindForTo:
 			minLine, maxLine := nodeLineBounds(p.Arena, toks, ast.NodeID(id), make(map[ast.NodeID]bool))
 			if maxLine > minLine && minLine >= 0 {
 				pair := linePair{start: minLine, end: maxLine}
@@ -2111,12 +2135,24 @@ func nodeLineBounds(arena *ast.Arena, toks []token.Token, id ast.NodeID, visited
 	}
 
 	switch n.Kind {
+	case ast.KindIdent:
+		// Leaf node (Left/Right may carry non-NodeID payloads on functor params).
 	case ast.KindProgram, ast.KindBlock, ast.KindTuple, ast.KindList, ast.KindArray,
 		ast.KindRecordLit, ast.KindRecordType, ast.KindDUType, ast.KindPatTuple,
-		ast.KindPatList, ast.KindPatRecord, ast.KindTypeTuple:
+		ast.KindPatList, ast.KindPatRecord, ast.KindTypeTuple,
+		ast.KindSig, ast.KindInterpolatedString, ast.KindActivePattern:
 		for _, ch := range arena.ExtraSlice(n.Left, n.Right) {
 			merge(ast.NodeID(ch))
 		}
+	case ast.KindMember:
+		// Right stores selfID (token.StringID), not a child NodeID.
+		merge(ast.NodeID(n.Left))
+	case ast.KindFunctor:
+		// Left is paramNode (KindIdent) whose Left is sigID (StringID) and Right is optional outSigNode.
+		if ast.NodeID(n.Left) != ast.NoNode {
+			merge(ast.NodeID(arena.Get(ast.NodeID(n.Left)).Right))
+		}
+		merge(ast.NodeID(n.Right))
 	case ast.KindLet, ast.KindLetMutable, ast.KindLetRec, ast.KindUse:
 		if n.Op == 1 {
 			for _, ch := range arena.ExtraSlice(n.Left, 3) {
@@ -2157,21 +2193,7 @@ func (s *LSPServer) computePrepareCallHierarchy(uri string, pos lspPosition) []l
 		return []lspCallHierarchyItem{}
 	}
 
-	targetLine := uint16(pos.Line + 1)
-	targetCol := uint16(pos.Character + 1)
-	var symName string
-	for _, tk := range p.Tokens() {
-		if tk.Line == targetLine {
-			spanLen := uint16(tk.End - tk.Start)
-			if spanLen == 0 {
-				spanLen = 1
-			}
-			if targetCol >= tk.Col && targetCol <= tk.Col+spanLen {
-				symName = string(tk.Slice(p.Source()))
-				break
-			}
-		}
-	}
+	_, symName := tokenAtPosition(p, pos)
 	if symName == "" {
 		return []lspCallHierarchyItem{}
 	}
@@ -2350,10 +2372,18 @@ func collectSubtreeIdentCalls(p *parser.Parser, id ast.NodeID, visited map[ast.N
 		}
 	case ast.KindProgram, ast.KindBlock, ast.KindTuple, ast.KindList, ast.KindArray,
 		ast.KindRecordLit, ast.KindRecordType, ast.KindDUType, ast.KindPatTuple,
-		ast.KindPatList, ast.KindPatRecord, ast.KindTypeTuple:
+		ast.KindPatList, ast.KindPatRecord, ast.KindTypeTuple,
+		ast.KindSig, ast.KindInterpolatedString, ast.KindActivePattern:
 		for _, ch := range p.Arena.ExtraSlice(n.Left, n.Right) {
 			collectSubtreeIdentCalls(p, ast.NodeID(ch), visited, decl)
 		}
+	case ast.KindMember:
+		collectSubtreeIdentCalls(p, ast.NodeID(n.Left), visited, decl)
+	case ast.KindFunctor:
+		if ast.NodeID(n.Left) != ast.NoNode {
+			collectSubtreeIdentCalls(p, ast.NodeID(p.Arena.Get(ast.NodeID(n.Left)).Right), visited, decl)
+		}
+		collectSubtreeIdentCalls(p, ast.NodeID(n.Right), visited, decl)
 	case ast.KindLet, ast.KindLetMutable, ast.KindLetRec, ast.KindUse:
 		if n.Op == 1 {
 			for _, ch := range p.Arena.ExtraSlice(n.Left, 3) {
@@ -2535,12 +2565,22 @@ func nodeTokenSpan(arena *ast.Arena, toks []token.Token, id ast.NodeID, visited 
 	}
 
 	switch n.Kind {
+	case ast.KindIdent:
+		// Leaf node (Left/Right may carry non-NodeID payloads on functor params).
 	case ast.KindProgram, ast.KindBlock, ast.KindTuple, ast.KindList, ast.KindArray,
 		ast.KindRecordLit, ast.KindRecordType, ast.KindDUType, ast.KindPatTuple,
-		ast.KindPatList, ast.KindPatRecord, ast.KindTypeTuple:
+		ast.KindPatList, ast.KindPatRecord, ast.KindTypeTuple,
+		ast.KindSig, ast.KindInterpolatedString, ast.KindActivePattern:
 		for _, ch := range arena.ExtraSlice(n.Left, n.Right) {
 			merge(ast.NodeID(ch))
 		}
+	case ast.KindMember:
+		merge(ast.NodeID(n.Left))
+	case ast.KindFunctor:
+		if ast.NodeID(n.Left) != ast.NoNode {
+			merge(ast.NodeID(arena.Get(ast.NodeID(n.Left)).Right))
+		}
+		merge(ast.NodeID(n.Right))
 	case ast.KindLet, ast.KindLetMutable, ast.KindLetRec, ast.KindUse:
 		if n.Op == 1 {
 			for _, ch := range arena.ExtraSlice(n.Left, 3) {

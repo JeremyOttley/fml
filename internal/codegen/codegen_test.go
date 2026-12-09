@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAOTBuildAndRunNativeBinary(t *testing.T) {
@@ -1155,6 +1156,109 @@ printfn ($"{caught}|{optSum}|{renderer.Render (tally.Total ())}|{(6).IsEven}")
 	}
 	if got := strings.TrimSpace(string(out)); got != "to=77|49|r=12|true" {
 		t.Fatalf("expected 'to=77|49|r=12|true', got %q", got)
+	}
+}
+
+func TestAOTExecutionGuardParity(t *testing.T) {
+	dir := t.TempDir()
+	spinPath := filepath.Join(dir, "spin.fml")
+	spinBin := filepath.Join(dir, "spin_bin")
+	spinBakedBin := filepath.Join(dir, "spin_baked_bin")
+
+	// Specialized unboxed tail-recursive infinite loop wrapped in try...with
+	// to verify both native aotFn_* guard enforcement and non-catchable fatal errors.
+	spinSrc := `
+let rec spin n = if n < 0 then n else spin (n + 1)
+
+let res =
+    try
+        spin 0
+    with
+    | _ -> 999
+printfn ($"{res}")
+`
+	if err := os.WriteFile(spinPath, []byte(spinSrc), 0o644); err != nil {
+		t.Fatalf("write spin.fml failed: %v", err)
+	}
+
+	// Verify emitted Go source wires aotCheckLimits into specialized native functions.
+	prog, err := CompileFile(spinPath)
+	if err != nil {
+		t.Fatalf("CompileFile failed: %v", err)
+	}
+	goSrc, err := EmitGoSourceWithOptions(prog, AOTOptions{MaxSteps: 250, Timeout: 50 * time.Millisecond})
+	if err != nil {
+		t.Fatalf("EmitGoSourceWithOptions failed: %v", err)
+	}
+	goText := string(goSrc)
+	for _, want := range []string{"aotCheckLimits()", "parseAOTGuardFlags", "vm.SetStepLimit", "vm.SetTimeout"} {
+		if !strings.Contains(goText, want) {
+			t.Fatalf("expected emitted Go source to contain %q", want)
+		}
+	}
+
+	// 1. Runtime CLI flags (--max-steps and --timeout) abort unboxed infinite loops
+	//    and propagate past user try...with handlers.
+	if err := BuildBinary(spinPath, spinBin); err != nil {
+		t.Fatalf("BuildBinary failed: %v", err)
+	}
+
+	out, err := exec.Command(spinBin, "--max-steps", "500").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected --max-steps abort, binary succeeded with output: %s", string(out))
+	}
+	if !strings.Contains(string(out), "vm instruction step limit exceeded") {
+		t.Fatalf("expected step limit error, got: %s", string(out))
+	}
+
+	start := time.Now()
+	out, err = exec.Command(spinBin, "--timeout=40ms").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected --timeout abort, binary succeeded with output: %s", string(out))
+	}
+	if !strings.Contains(string(out), "vm execution cancelled") {
+		t.Fatalf("expected cancellation/timeout error, got: %s", string(out))
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("AOT --timeout took too long to cancel: %v", elapsed)
+	}
+
+	// 2. Build-time baked defaults enforce guards without passing runtime flags,
+	//    and runtime flags can override baked defaults.
+	if err := BuildBinaryWithOptions(spinPath, spinBakedBin, AOTOptions{MaxSteps: 300}); err != nil {
+		t.Fatalf("BuildBinaryWithOptions failed: %v", err)
+	}
+	out, err = exec.Command(spinBakedBin).CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected baked --max-steps abort, binary succeeded with output: %s", string(out))
+	}
+	if !strings.Contains(string(out), "vm instruction step limit exceeded (limit: 300)") {
+		t.Fatalf("expected baked step limit 300 error, got: %s", string(out))
+	}
+
+	// 3. Finite native loop succeeds under a sufficient limit and can override a tight baked default.
+	sumPath := filepath.Join(dir, "sum.fml")
+	sumBin := filepath.Join(dir, "sum_bin")
+	sumSrc := `
+let rec sumTo n acc =
+    if n <= 0 then acc else sumTo (n - 1) (acc + n)
+printfn ($"{sumTo 200 0}")
+`
+	if err := os.WriteFile(sumPath, []byte(sumSrc), 0o644); err != nil {
+		t.Fatalf("write sum.fml failed: %v", err)
+	}
+	if err := BuildBinaryWithOptions(sumPath, sumBin, AOTOptions{MaxSteps: 20}); err != nil {
+		t.Fatalf("BuildBinaryWithOptions(sum) failed: %v", err)
+	}
+	if out, err := exec.Command(sumBin).CombinedOutput(); err == nil || !strings.Contains(string(out), "vm instruction step limit exceeded") {
+		t.Fatalf("expected tight baked limit to abort sum, err=%v out=%s", err, string(out))
+	}
+	out, err = exec.Command(sumBin, "--max-steps=10000").CombinedOutput()
+	if err != nil {
+		t.Fatalf("expected runtime --max-steps override to succeed, err=%v out=%s", err, string(out))
+	}
+	if got := strings.TrimSpace(string(out)); got != "20100" {
+		t.Fatalf("expected 20100, got %q", got)
 	}
 }
 

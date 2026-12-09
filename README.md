@@ -98,12 +98,21 @@ Force (N):
 
 ## Language Tour
 
-### 1. Bindings, Mutability, and Scoped Disposal (`use`)
+### 1. Bindings, Destructuring, Mutability, and Scoped Disposal (`use`)
 
 ```fsharp
 let x = 10                        // Immutable binding
 let mutable counter = 0           // Mutable binding (monomorphic by Value Restriction)
 counter <- counter + 1            // In-place mutation
+
+type Stats = { mutable hits: int; label: string }
+let stats = { hits = 0; label = "api" }
+stats.hits <- stats.hits + 1      // Thread-safe mutable record field update
+
+// Generalized let destructuring (tuples, records, lists, and constructors)
+let (lo, hi) = (1, 10)
+let { hits = h; label = lbl } = stats
+let first :: rest = [10; 20; 30]
 
 let rec fact n =                  // Recursive function
     if n <= 1 then 1 else n * fact (n - 1)
@@ -111,11 +120,23 @@ let rec fact n =                  // Recursive function
 let use content = File.openReader "config.json" // Close the file at scope exit
 ```
 
-### 2. Lambdas (`fn`), Curried Functions, Optional Parameters, Pipelines, and Composition
+### 2. Lambdas (`fn`), Shorthand, Optional Parameters, Interpolation, and Pipelines
 
 ```fsharp
 let add x y = x + y
 let double = fn x -> x * 2
+
+// Anonymous lambda shorthand (_.Field, _ * 2, _ > 0)
+let scores =
+    [1; 4; 7; 10]
+    |> List.filter (_ > 3)
+    |> List.map (_ * 2)                 // [8; 14; 20]
+
+let names = [{ hits = 1; label = "a" }; { hits = 2; label = "b" }] |> List.map _.label
+
+// String interpolation with optional format specifiers
+let avg = 98.456
+let report = $"count={List.length scores}, avg={avg:0.00}"
 
 // Optional parameters (?param) default to None on `()` and auto-wrap values in Some
 let bump (?step: int) x =
@@ -133,9 +154,11 @@ let transform = add 5 >> double         // Left-to-right composition
 let result = transform 10               // 30
 ```
 
-### 3. Algebraic Data Types, Records, and Options
+### 3. Algebraic Data Types, Type Aliases, Records, and Pattern Matching
 
 ```fsharp
+type UserID = int                       // Transparent type alias
+type Pair<'a> = 'a * 'a                 // Parameterized type alias
 type Person = { Name: string; Age: int }
 type Shape = Circle of float | Rect of float * float | Point
 
@@ -143,9 +166,16 @@ let describe s =
     match s with
     | Circle 0.0 -> "degenerate circle"
     | Circle r when r > 100.0 -> "large circle"
-    | Circle r -> "circle"
+    | Circle r as whole -> $"circle({r})"
     | Rect (w, h) -> "rectangle"
     | Point -> "point"
+
+// Negative number patterns, `as` aliases, and `&` conjunction patterns
+let classify n =
+    match n with
+    | -1 -> "minus one"
+    | x & y when x > 0 -> $"positive {y}"
+    | _ -> "other"
 ```
 
 ### 4. Units of Measure
@@ -243,7 +273,7 @@ let label = fmt.Format (t.Total ())  // "total=15"
 let even = (4).IsEven                // true
 ```
 
-### 7. Computation Expressions (`option`, `result`, and Custom Monads)
+### 7. Computation Expressions, Mutable Collections (`Dict`, `StringBuilder`), and CSP Channels (`Chan`)
 
 ```fsharp
 let safeDiv a b = if b == 0 then Error "div_by_zero" else Ok (a / b)
@@ -253,6 +283,24 @@ let calc = result {
     let! y = safeDiv x 2
     return y + 7
 }
+
+// Thread-safe O(1) mutable hash map and string builder
+let counts = Dict.create 16
+Dict.add counts "ok" 3
+let sb = StringBuilder.create ()
+StringBuilder.append sb ($"ok={Dict.get counts "ok"}")
+let text = StringBuilder.toString sb
+
+// Go-native CSP channel multiplexing with Chan.select
+let ch = Chan.create 1
+Async.Start (async {
+    Chan.send ch 21
+})
+let received =
+    Chan.select [
+        Chan.onReceive ch (fn v -> v * 2);
+        Chan.onTimeout 1000 (fn () -> -1)
+    ]
 ```
 
 ### 8. AST Quotations and Compile-Time Type Providers (`JsonProvider`, `CsvProvider`, `EnvProvider`)
@@ -273,12 +321,21 @@ let code = Quote.toString expr    // "(20 + 22)"
 let ans  = Quote.eval expr        // 42
 ```
 
-### 9. Ahead-of-Time Compilation, Formatter, LSP, Test Runner, and REPL
+### 9. Ahead-of-Time Compilation, Execution Guards, Formatter, LSP, Test Runner, and REPL
 
 ```bash
-# Compile an FML program into a standalone native binary
-./fml build program.fml -o program_bin
+# Run a program on the VM with optional step-limit and timeout guards
+./fml run --max-steps 100000 --timeout 5s program.fml
+
+# Compile an FML program into a standalone native binary (with optional baked guard defaults)
+./fml build --max-steps 100000 --timeout 5s program.fml -o program_bin
 ./program_bin
+
+# Override execution guards at runtime on any AOT-compiled binary
+./program_bin --max-steps 50000 --timeout 2s
+
+# Emit standalone Go source without building a binary
+./fml emit-go --max-steps 100000 program.fml
 
 # Type-check a program and print inferred top-level signatures
 ./fml check program.fml
