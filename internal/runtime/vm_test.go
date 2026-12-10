@@ -3,8 +3,10 @@ package runtime
 import (
 	"context"
 	"errors"
+	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -429,18 +431,40 @@ func TestConcurrentRefCellAndArraySafety(t *testing.T) {
 			defer wg.Done()
 			for i := 0; i < 200; i++ {
 				cell.Set(IntVal{V: int64(id*1000 + i)})
-				_ = Deref(cell)
-				_ = cell.String()
+				if v, ok := Deref(cell).(IntVal); !ok || v.V < 0 {
+					t.Errorf("unexpected cell value: %v", v)
+				}
+				if cell.String() == "" {
+					t.Errorf("expected non-empty RefCell.String()")
+				}
 
-				arr.Set(i%4, IntVal{V: int64(id*100 + i)})
-				_, _ = arr.Get(i % 4)
-				_ = arr.Len()
-				_ = arr.Snapshot()
-				_ = arr.String()
+				if !arr.Set(i%4, IntVal{V: int64(id*100 + i)}) {
+					t.Errorf("arr.Set(%d) returned false", i%4)
+				}
+				if got, ok := arr.Get(i % 4); !ok {
+					t.Errorf("arr.Get(%d) returned ok=false", i%4)
+				} else if _, isInt := got.(IntVal); !isInt {
+					t.Errorf("expected IntVal at arr[%d], got %T", i%4, got)
+				}
+				if arr.Len() != 4 {
+					t.Errorf("expected arr.Len()==4, got %d", arr.Len())
+				}
+				if len(arr.Snapshot()) != 4 {
+					t.Errorf("expected snapshot len 4")
+				}
+				if arr.String() == "" {
+					t.Errorf("expected non-empty ArrayVal.String()")
+				}
 			}
 		}(g)
 	}
 	wg.Wait()
+	if _, ok := arr.Get(-1); ok {
+		t.Fatalf("expected OOB arr.Get(-1) to return ok=false")
+	}
+	if arr.Set(99, IntVal{V: 1}) {
+		t.Fatalf("expected OOB arr.Set(99) to return false")
+	}
 }
 
 func TestDictStringBuilderAndChanRuntimeSafety(t *testing.T) {
@@ -1083,4 +1107,349 @@ let bad = { new IPrintable with member _.Other () = "x" }
 	if _, err := chk.Infer(root); err == nil {
 		t.Fatalf("expected compile error for missing interface member Print")
 	}
+}
+
+func TestValueEqualityHashCompareAndString(t *testing.T) {
+	st := token.NewStringTable(256, 32)
+	tagSome := st.InternString("Some")
+	tagNone := st.InternString("None")
+	fX := st.InternString("x")
+	fY := st.InternString("y")
+
+	negZero := math.Copysign(0, -1)
+	recA := &RecordVal{
+		Fields: map[token.StringID]Value{fX: IntVal{V: 1}, fY: StringVal{V: "a"}},
+		ByName: map[string]Value{"x": IntVal{V: 1}, "y": StringVal{V: "a"}},
+	}
+	recB := &RecordVal{
+		Fields: map[token.StringID]Value{fX: IntVal{V: 1}, fY: StringVal{V: "a"}},
+		ByName: map[string]Value{"x": IntVal{V: 1}, "y": StringVal{V: "a"}},
+	}
+	recDiff := &RecordVal{
+		Fields: map[token.StringID]Value{fX: IntVal{V: 2}, fY: StringVal{V: "a"}},
+		ByName: map[string]Value{"x": IntVal{V: 2}, "y": StringVal{V: "a"}},
+	}
+	recShort := &RecordVal{
+		Fields: map[token.StringID]Value{fX: IntVal{V: 1}},
+		ByName: map[string]Value{"x": IntVal{V: 1}},
+	}
+
+	list12 := SliceToList([]Value{IntVal{V: 1}, IntVal{V: 2}})
+	list12Copy := SliceToList([]Value{IntVal{V: 1}, IntVal{V: 2}})
+	list1 := SliceToList([]Value{IntVal{V: 1}})
+	list13 := SliceToList([]Value{IntVal{V: 1}, IntVal{V: 3}})
+
+	adtSome1 := ADTVal{Tag: tagSome, TagName: "Some", Payload: IntVal{V: 7}}
+	adtSome1Copy := ADTVal{Tag: tagSome, TagName: "Some", Payload: IntVal{V: 7}}
+	adtSome2 := ADTVal{Tag: tagSome, TagName: "Some", Payload: IntVal{V: 8}}
+	adtNone := ADTVal{Tag: tagNone, TagName: "None"}
+	adtNoneCopy := ADTVal{Tag: tagNone, TagName: "None"}
+
+	t.Run("EqualPairsShareIdenticalHash", func(t *testing.T) {
+		equalPairs := [][2]Value{
+			{Unit, UnitVal{}},
+			{BoolVal{V: true}, BoolVal{V: true}},
+			{BoolVal{V: false}, BoolVal{V: false}},
+			{IntVal{V: 42}, IntVal{V: 42}},
+			{FloatVal{V: 3.5}, FloatVal{V: 3.5}},
+			{FloatVal{V: 0.0}, FloatVal{V: negZero}},
+			{StringVal{V: "fml"}, StringVal{V: "fml"}},
+			{TupleVal{Elems: []Value{IntVal{V: 1}, BoolVal{V: true}}}, TupleVal{Elems: []Value{IntVal{V: 1}, BoolVal{V: true}}}},
+			{EmptyList, EmptyList},
+			{list12, list12Copy},
+			{adtSome1, adtSome1Copy},
+			{adtNone, adtNoneCopy},
+			{recA, recA},
+			{recA, recB},
+			{&RefCell{Val: IntVal{V: 9}}, IntVal{V: 9}},
+		}
+		for i, pair := range equalPairs {
+			a, b := pair[0], pair[1]
+			if !ValuesEqual(a, b) || !ValuesEqual(b, a) {
+				t.Fatalf("pair %d: expected ValuesEqual(%v, %v) == true", i, a, b)
+			}
+			ha, hb := hashValue(a), hashValue(b)
+			if ha != hb {
+				t.Fatalf("pair %d: hash invariant violated for equal values (%v, %v): %d != %d", i, a, b, ha, hb)
+			}
+			if CompareValues(a, b) != 0 || CompareValues(b, a) != 0 {
+				t.Fatalf("pair %d: expected CompareValues == 0 for (%v, %v)", i, a, b)
+			}
+		}
+	})
+
+	t.Run("UnequalPairsAndOrdering", func(t *testing.T) {
+		unequalPairs := [][2]Value{
+			{Unit, IntVal{V: 0}},
+			{BoolVal{V: false}, BoolVal{V: true}},
+			{BoolVal{V: true}, IntVal{V: 1}},
+			{IntVal{V: 1}, IntVal{V: 2}},
+			{FloatVal{V: 1.5}, FloatVal{V: 2.5}},
+			{FloatVal{V: math.NaN()}, FloatVal{V: math.NaN()}},
+			{StringVal{V: "a"}, StringVal{V: "b"}},
+			{TupleVal{Elems: []Value{IntVal{V: 1}}}, TupleVal{Elems: []Value{IntVal{V: 1}, IntVal{V: 2}}}},
+			{TupleVal{Elems: []Value{IntVal{V: 1}}}, TupleVal{Elems: []Value{IntVal{V: 2}}}},
+			{list12, list1},
+			{list12, list13},
+			{list12, IntVal{V: 1}},
+			{adtSome1, adtSome2},
+			{adtSome1, adtNone},
+			{adtSome1, ADTVal{Tag: tagSome, TagName: "Some", Payload: nil}},
+			{recA, recDiff},
+			{recA, recShort},
+			{recA, IntVal{V: 1}},
+		}
+		for i, pair := range unequalPairs {
+			a, b := pair[0], pair[1]
+			if ValuesEqual(a, b) {
+				t.Fatalf("pair %d: expected ValuesEqual(%v, %v) == false", i, a, b)
+			}
+		}
+
+		orderedPairs := [][2]Value{
+			{IntVal{V: -5}, IntVal{V: 10}},
+			{FloatVal{V: -1.5}, FloatVal{V: 2.5}},
+			{StringVal{V: "alpha"}, StringVal{V: "beta"}},
+			{BoolVal{V: false}, BoolVal{V: true}},
+			{TupleVal{Elems: []Value{IntVal{V: 1}}}, TupleVal{Elems: []Value{IntVal{V: 2}}}},
+		}
+		for _, pair := range orderedPairs {
+			a, b := pair[0], pair[1]
+			if got := CompareValues(a, b); got >= 0 {
+				t.Fatalf("expected CompareValues(%v, %v) < 0, got %d", a, b, got)
+			}
+			if got := CompareValues(b, a); got <= 0 {
+				t.Fatalf("expected CompareValues(%v, %v) > 0, got %d", b, a, got)
+			}
+		}
+	})
+
+	t.Run("DictComplexKeyHashingAndAllValueStrings", func(t *testing.T) {
+		d := NewDictVal(4)
+		d.Set(list12, StringVal{V: "list_ok"})
+		d.Set(adtSome1, StringVal{V: "adt_ok"})
+		d.Set(recA, StringVal{V: "rec_ok"})
+		if v, ok := d.Get(list12Copy); !ok || v.(StringVal).V != "list_ok" {
+			t.Fatalf("Dict.Get(list12Copy): got (%v, %v)", v, ok)
+		}
+		if v, ok := d.Get(adtSome1Copy); !ok || v.(StringVal).V != "adt_ok" {
+			t.Fatalf("Dict.Get(adtSome1Copy): got (%v, %v)", v, ok)
+		}
+		if v, ok := d.Get(recB); !ok || v.(StringVal).V != "rec_ok" {
+			t.Fatalf("Dict.Get(recB): got (%v, %v)", v, ok)
+		}
+		// Default hashValue branch (reference type such as *ChanVal)
+		ch := NewChanVal(2)
+		d.Set(ch, IntVal{V: 55})
+		if v, ok := d.Get(ch); !ok || v.(IntVal).V != 55 {
+			t.Fatalf("Dict.Get(ch): got (%v, %v)", v, ok)
+		}
+
+		// Exercise String() on every Value type (including open & closed ChanVal, NativeVal, BuiltinVal, DisposableVal).
+		openChanStr := ch.String()
+		ch.Close()
+		closedChanStr := ch.String()
+		if !strings.Contains(openChanStr, "len=") || !strings.Contains(closedChanStr, "closed") {
+			t.Fatalf("unexpected ChanVal.String(): open=%q closed=%q", openChanStr, closedChanStr)
+		}
+
+		builtin := &BuiltinVal{Name: "demo", Arity: 1}
+		clos := &ClosureVal{}
+		disp := &DisposableVal{Inner: StringVal{V: "handle"}}
+		natDefault := &NativeVal{Kind: "myNative", Payload: 1}
+		natCustom := &NativeVal{Kind: "custom", Format: func() string { return "formatted_native" }}
+		sb := NewStringBuilderVal(8)
+		sb.Append("hi")
+
+		for _, v := range []Value{
+			Unit, BoolVal{V: true}, BoolVal{V: false}, IntVal{V: 1}, FloatVal{V: 1.5},
+			StringVal{V: "s"}, TupleVal{Elems: []Value{IntVal{V: 1}, IntVal{V: 2}}},
+			EmptyList, list12, &ArrayVal{Elems: []Value{IntVal{V: 1}}}, recA,
+			adtSome1, adtNone, &RefCell{Val: IntVal{V: 3}}, clos, builtin, disp,
+			natDefault, natCustom, d, sb, ch,
+		} {
+			if v.String() == "" {
+				t.Fatalf("empty String() for %T", v)
+			}
+		}
+		if natCustom.String() != "formatted_native" || !strings.Contains(builtin.String(), "demo") {
+			t.Fatalf("unexpected String(): native=%q builtin=%q", natCustom.String(), builtin.String())
+		}
+		var nilExn *RaisedException
+		if nilExn.Error() != "exception" {
+			t.Fatalf("expected 'exception' for nil RaisedException, got %q", nilExn.Error())
+		}
+		if err := NewRaisedException(StringVal{V: "oops"}); !strings.Contains(err.Error(), "oops") {
+			t.Fatalf("unexpected RaisedException error: %v", err)
+		}
+	})
+}
+
+func TestVMLifecycleSetContextDisposeSwitchTagAndArrayStore(t *testing.T) {
+	t.Run("SetContextPreCancelledAndLiveCancel", func(t *testing.T) {
+		p, root, err := parser.ParseSource([]byte(`let rec spin n = spin (n + 1)`+"\n"+`spin 0`), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		chk := types.NewChecker(p.Arena, nil)
+		if _, err := chk.Infer(root); err != nil {
+			t.Fatalf("type error: %v", err)
+		}
+		prog := ir.Lower(p.Arena, chk.Types, root)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		vm := NewVM(prog)
+		vm.SetContext(ctx)
+		if _, err := vm.Run(); !errors.Is(err, ErrExecutionCancelled) {
+			t.Fatalf("expected ErrExecutionCancelled for pre-cancelled SetContext, got %v", err)
+		}
+
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 25*time.Millisecond)
+		defer cancel2()
+		vm2 := NewVM(prog)
+		vm2.SetContext(ctx2)
+		if _, err := vm2.Run(); !errors.Is(err, ErrExecutionCancelled) {
+			t.Fatalf("expected ErrExecutionCancelled for SetContext timeout, got %v", err)
+		}
+	})
+
+	t.Run("DisposeValueDirectAndNestedRefCellAndUseUnwind", func(t *testing.T) {
+		var count atomic.Int32
+		dv := &DisposableVal{
+			Inner:     StringVal{V: "res"},
+			OnDispose: func() { count.Add(1) },
+		}
+		DisposeValue(dv)
+		DisposeValue(dv) // idempotent
+		if count.Load() != 1 {
+			t.Fatalf("expected OnDispose called once, got %d", count.Load())
+		}
+
+		var cellCount atomic.Int32
+		cell := &RefCell{Val: &DisposableVal{
+			Inner:     IntVal{V: 7},
+			OnDispose: func() { cellCount.Add(1) },
+		}}
+		DisposeValue(cell)
+		DisposeValue(IntVal{V: 1}) // no-op on non-disposable
+		if cellCount.Load() != 1 {
+			t.Fatalf("expected nested RefCell DisposableVal disposed once, got %d", cellCount.Load())
+		}
+
+		// Verify `let use` disposes resource even when body raises an exception.
+		var unwindDisposed atomic.Int32
+		src := `
+exception Fail of string
+let res =
+    try
+        let use h = makeHandle ()
+        raise (Fail "boom")
+    with
+    | Fail m -> m
+res
+`
+		p, root, err := parser.ParseSource([]byte(src), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		chk := types.NewChecker(p.Arena, nil)
+		makeHandleSym := p.Arena.Strings.InternString("makeHandle")
+		chk.Scopes[0][makeHandleSym] = types.Binding{
+			Scheme: types.TypeScheme{
+				Body: chk.Types.Add(types.TypeNode{
+					Kind:  types.TyArrow,
+					Left:  uint32(types.TypeUnit),
+					Right: uint32(types.TypeString),
+				}),
+			},
+		}
+		if _, err := chk.Infer(root); err != nil {
+			t.Fatalf("type error: %v", err)
+		}
+		prog := ir.Lower(p.Arena, chk.Types, root)
+		vm := NewVM(prog)
+		vm.DefineGlobal("makeHandle", &BuiltinVal{
+			Name:  "makeHandle",
+			Arity: 1,
+			Fn: func(_ *VM, _ []Value) (Value, error) {
+				return &DisposableVal{
+					Inner:     StringVal{V: "opened"},
+					OnDispose: func() { unwindDisposed.Add(1) },
+				}, nil
+			},
+		})
+		val, err := vm.Run()
+		if err != nil {
+			t.Fatalf("runtime error: %v", err)
+		}
+		if sv, ok := val.(StringVal); !ok || sv.V != "boom" {
+			t.Fatalf("expected 'boom', got %v", val)
+		}
+		if unwindDisposed.Load() != 1 {
+			t.Fatalf("expected let use to dispose on exception unwind, count=%d", unwindDisposed.Load())
+		}
+	})
+
+	t.Run("ExtractSwitchTagAllBranches", func(t *testing.T) {
+		st := token.NewStringTable(128, 16)
+		helloID := st.InternString("hello")
+		ctorID := st.InternString("MyTag")
+
+		if got := ExtractSwitchTag(BoolVal{V: true}, st); got != 1 {
+			t.Fatalf("BoolVal(true): got %d want 1", got)
+		}
+		if got := ExtractSwitchTag(BoolVal{V: false}, st); got != 0 {
+			t.Fatalf("BoolVal(false): got %d want 0", got)
+		}
+		if got := ExtractSwitchTag(IntVal{V: 123}, st); got != 123 {
+			t.Fatalf("IntVal(123): got %d want 123", got)
+		}
+		if got := ExtractSwitchTag(StringVal{V: "hello"}, st); got != uint32(helloID) {
+			t.Fatalf("StringVal(hello): got %d want %d", got, helloID)
+		}
+		if got := ExtractSwitchTag(ADTVal{Tag: ctorID, TagName: "MyTag"}, st); got != uint32(ctorID) {
+			t.Fatalf("ADTVal: got %d want %d", got, ctorID)
+		}
+		if got := ExtractSwitchTag(Unit, st); got != 0 {
+			t.Fatalf("Unit default: got %d want 0", got)
+		}
+	})
+
+	t.Run("VMStoreArrayElemInBoundsOOBAndTypeError", func(t *testing.T) {
+		runArrayStore := func(arrVal Value, idx int64) (*ArrayVal, error) {
+			st := token.NewStringTable(128, 16)
+			prog := ir.NewProgram(16, st)
+			arrSym := st.InternString("arr")
+			arrVar := prog.Emit(ir.IRInstr{Kind: ir.IRVar, Data: uint64(arrSym)})
+			idxIns := prog.Emit(ir.IRInstr{Kind: ir.IRConst, SubOp: ir.ConstInt, Data: uint64(idx)})
+			valIns := prog.Emit(ir.IRInstr{Kind: ir.IRConst, SubOp: ir.ConstInt, Data: 77})
+			prog.Root = prog.Emit(ir.IRInstr{
+				Kind:  ir.IRStore,
+				SubOp: ir.StoreArrayElem,
+				Arg0:  uint32(arrVar),
+				Arg1:  uint32(valIns),
+				Aux:   uint32(idxIns),
+			})
+			vm := NewVM(prog)
+			vm.DefineGlobal("arr", arrVal)
+			_, err := vm.Run()
+			av, _ := arrVal.(*ArrayVal)
+			return av, err
+		}
+
+		arr := &ArrayVal{Elems: []Value{IntVal{V: 1}, IntVal{V: 2}}}
+		if _, err := runArrayStore(arr, 1); err != nil {
+			t.Fatalf("in-bounds VM StoreArrayElem failed: %v", err)
+		}
+		if got, ok := arr.Get(1); !ok || got.(IntVal).V != 77 {
+			t.Fatalf("expected arr[1]==77, got (%v, %v)", got, ok)
+		}
+		if _, err := runArrayStore(arr, 5); err == nil || !strings.Contains(err.Error(), "out of bounds") {
+			t.Fatalf("expected OOB error, got %v", err)
+		}
+		if _, err := runArrayStore(IntVal{V: 0}, 0); err == nil {
+			t.Fatalf("expected type error storing into non-array")
+		}
+	})
 }

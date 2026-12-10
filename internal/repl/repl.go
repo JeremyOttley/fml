@@ -496,6 +496,30 @@ func needsApplyFnParens(fnNode *ast.Node) bool {
 	}
 }
 
+func escapeFMLString(str string) string {
+	var b strings.Builder
+	b.Grow(len(str) + 2)
+	b.WriteByte('"')
+	for i := 0; i < len(str); i++ {
+		switch str[i] {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			b.WriteByte(str[i])
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
 func escapeInterpLiteral(str string) string {
 	var b strings.Builder
 	for i := 0; i < len(str); i++ {
@@ -578,7 +602,7 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 		}
 		return dText(str)
 	case ast.KindString:
-		return dText(fmt.Sprintf("%q", s.String(token.StringID(n.Data))))
+		return dText(escapeFMLString(s.String(token.StringID(n.Data))))
 	case ast.KindIdent, ast.KindTypeIdent:
 		return dText(s.String(token.StringID(n.Data)))
 
@@ -668,7 +692,11 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 	case ast.KindInfix:
 		lDoc := astToDoc(arena, ast.NodeID(n.Left))
 		rDoc := astToDoc(arena, ast.NodeID(n.Right))
-		opStr := token.TokenKind(n.Op).String()
+		opKind := token.TokenKind(n.Op)
+		opStr := opKind.String()
+		if opKind == token.TokenAssign {
+			return dGroup(dSeq(lDoc, dText(" "+opStr+" "), rDoc))
+		}
 		return dGroup(dSeq(lDoc, dText(" "+opStr), dNest(4, dSeq(dLine(), rDoc))))
 
 	case ast.KindPrefix:
@@ -883,6 +911,9 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 				parts = append(parts, dText(", "))
 			}
 			parts = append(parts, astToDoc(arena, ast.NodeID(c)))
+		}
+		if len(ch) == 1 {
+			parts = append(parts, dText(","))
 		}
 		return dSeq(dText("("), dSeq(parts...), dText(")"))
 

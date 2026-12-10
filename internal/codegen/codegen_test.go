@@ -8,6 +8,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"fml/internal/ir"
+	"fml/internal/token"
 )
 
 func TestAOTBuildAndRunNativeBinary(t *testing.T) {
@@ -1259,6 +1262,248 @@ printfn ($"{sumTo 200 0}")
 	}
 	if got := strings.TrimSpace(string(out)); got != "20100" {
 		t.Fatalf("expected 20100, got %q", got)
+	}
+}
+
+func buildAndRunEmittedIR(t *testing.T, prog *ir.Program) ([]byte, error) {
+	t.Helper()
+	goSrc, err := EmitGoSource(prog)
+	if err != nil {
+		t.Fatalf("EmitGoSource failed: %v", err)
+	}
+	modRoot := findModuleRoot()
+	dir, err := os.MkdirTemp(modRoot, ".fml-aot-irtest-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp failed: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	mainPath := filepath.Join(dir, "main.go")
+	binPath := filepath.Join(dir, "ir_bin")
+	if err := os.WriteFile(mainPath, goSrc, 0o600); err != nil {
+		t.Fatalf("write main.go failed: %v", err)
+	}
+	cmd := exec.Command("go", "build", "-o", binPath, mainPath)
+	cmd.Dir = modRoot
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, string(out))
+	}
+	return exec.Command(binPath).CombinedOutput()
+}
+
+func TestAOTStoreArrayElemBoxedFallbacksAndSprintf(t *testing.T) {
+	t.Run("StoreArrayElemInBoundsAndOutOfBounds", func(t *testing.T) {
+		buildArrayStoreProg := func(storeIdx int64) *ir.Program {
+			st := token.NewStringTable(256, 32)
+			prog := ir.NewProgram(64, st)
+			arrSym := st.InternString("arr")
+			printfnSym := st.InternString("printfn")
+
+			c10 := prog.Emit(ir.IRInstr{Kind: ir.IRConst, SubOp: ir.ConstInt, Data: 10})
+			c20 := prog.Emit(ir.IRInstr{Kind: ir.IRConst, SubOp: ir.ConstInt, Data: 20})
+			eStart, eCount := prog.AddExtra([]ir.InstrID{c10, c20})
+			allocArr := prog.Emit(ir.IRInstr{Kind: ir.IRAlloc, SubOp: ir.AllocArray, Arg0: eStart, Arg1: eCount})
+			letArr := prog.Emit(ir.IRInstr{Kind: ir.IRLet, Arg0: uint32(allocArr), Arg1: uint32(ir.NoInstr), Data: uint64(arrSym)})
+
+			arrVar1 := prog.Emit(ir.IRInstr{Kind: ir.IRVar, Data: uint64(arrSym)})
+			idxConst := prog.Emit(ir.IRInstr{Kind: ir.IRConst, SubOp: ir.ConstInt, Data: uint64(storeIdx)})
+			val99 := prog.Emit(ir.IRInstr{Kind: ir.IRConst, SubOp: ir.ConstInt, Data: 99})
+			storeIns := prog.Emit(ir.IRInstr{
+				Kind:  ir.IRStore,
+				SubOp: ir.StoreArrayElem,
+				Arg0:  uint32(arrVar1),
+				Arg1:  uint32(val99),
+				Aux:   uint32(idxConst),
+			})
+
+			arrVar2 := prog.Emit(ir.IRInstr{Kind: ir.IRVar, Data: uint64(arrSym)})
+			printVar := prog.Emit(ir.IRInstr{Kind: ir.IRVar, Data: uint64(printfnSym)})
+			printApp := prog.Emit(ir.IRInstr{Kind: ir.IRApp, Arg0: uint32(printVar), Arg1: uint32(arrVar2)})
+
+			bStart, bCount := prog.AddExtra([]ir.InstrID{letArr, storeIns, printApp})
+			prog.Root = prog.Emit(ir.IRInstr{Kind: ir.IRPrim, SubOp: ir.PrimSeqBlock, Arg0: bStart, Arg1: bCount})
+			return prog
+		}
+
+		// In-bounds array element store succeeds and mutates element 1 -> 99.
+		out, err := buildAndRunEmittedIR(t, buildArrayStoreProg(1))
+		if err != nil {
+			t.Fatalf("in-bounds StoreArrayElem failed: %v\n%s", err, string(out))
+		}
+		if got := strings.TrimSpace(string(out)); got != "[|10; 99|]" {
+			t.Fatalf("expected [|10; 99|], got %q", got)
+		}
+
+		// Out-of-bounds array element store aborts with descriptive error.
+		out, err = buildAndRunEmittedIR(t, buildArrayStoreProg(5))
+		if err == nil {
+			t.Fatalf("expected OOB StoreArrayElem error, binary succeeded: %s", string(out))
+		}
+		if !strings.Contains(string(out), "out of bounds") {
+			t.Fatalf("expected 'out of bounds' error, got: %s", string(out))
+		}
+	})
+
+	t.Run("BoxedFallbacksCompositeAssignAndAllSprintfSpecifiers", func(t *testing.T) {
+		dir := t.TempDir()
+		srcPath := filepath.Join(dir, "fallbacks.fml")
+		binPath := filepath.Join(dir, "fallbacks_bin")
+
+		src := `
+// Native composite-assign with nested if / let / seq-block branches
+let choosePair (flag: bool) (base: int) =
+    let pair =
+        if flag then
+            let a = base + 1
+            let b = base + 2
+            (a, b)
+        else
+            (base * 2, base * 3)
+    fst pair + snd pair
+
+// Boxed fallbacks for PrimWhile, PrimNeg, PrimNot via dynamic/higher-order values
+let idBox x = x
+let mutable steps = 0
+let mutable keep = [true]
+while List.head keep do
+    steps <- steps + 1
+    keep <- [steps < 3]
+
+let boxedNeg = -(idBox 7)
+let boxedNegF = -(idBox 2.5)
+let boxedNot = not (idBox false)
+
+// Comprehensive AOT sprintf format specifiers across int, float, bool, string
+let fmtAll (n: int) (f: float) (b: bool) (s: string) =
+    $"{n:0.0}|{f:0.00}|{n:0000}|{n:.1f}|{f:.3f}|{n:f1}|{f:F2}|{n:P0}|{f:P1}|{n:d}|{n:D4}|{n:x}|{n:x4}|{n:X}|{n:X4}|{b}|{s}"
+
+let pairSum = choosePair true 10 + choosePair false 10
+let formatted = fmtAll 15 0.5 true "ok"
+printfn ($"{pairSum}|{steps}|{boxedNeg}|{boxedNegF:0.0}|{boxedNot}|{formatted}")
+`
+		if err := os.WriteFile(srcPath, []byte(src), 0o600); err != nil {
+			t.Fatalf("write failed: %v", err)
+		}
+		if err := BuildBinary(srcPath, binPath); err != nil {
+			t.Fatalf("BuildBinary failed: %v", err)
+		}
+		out, err := exec.Command(binPath).CombinedOutput()
+		if err != nil {
+			t.Fatalf("run failed: %v\n%s", err, string(out))
+		}
+		// choosePair true 10 = 11+12=23; choosePair false 10 = 20+30=50 => pairSum=73
+		want := "73|3|-7|-2.5|true|15.0|0.50|0015|15.0|0.500|15.0|0.50|1500%|50.0%|15|0015|f|000f|F|000F|true|ok"
+		if got := strings.TrimSpace(string(out)); got != want {
+			t.Fatalf("got  %q\nwant %q", got, want)
+		}
+	})
+}
+
+func TestAOTRuntimeAndCompileErrorParity(t *testing.T) {
+	t.Run("RuntimeErrors", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			src     string
+			wantErr string
+		}{
+			{
+				name:    "DivisionByZero",
+				src:     "let f x = 10 / x\nprintfn (f 0)\n",
+				wantErr: "division by zero",
+			},
+			{
+				name:    "ModuloByZero",
+				src:     "let f x = 10 % x\nprintfn (f 0)\n",
+				wantErr: "division by zero",
+			},
+			{
+				name:    "UnhandledCustomException",
+				src:     "exception Boom of string\nraise (Boom \"kapow\")\n",
+				wantErr: "kapow",
+			},
+			{
+				name:    "RefutableLetMismatch",
+				src:     "let opt : int option = None\nlet Some x = opt\nprintfn x\n",
+				wantErr: "match failure in let binding",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dir := t.TempDir()
+				srcPath := filepath.Join(dir, tc.name+".fml")
+				binPath := filepath.Join(dir, tc.name+"_bin")
+				if err := os.WriteFile(srcPath, []byte(tc.src), 0o600); err != nil {
+					t.Fatalf("write failed: %v", err)
+				}
+				if err := BuildBinary(srcPath, binPath); err != nil {
+					t.Fatalf("BuildBinary failed: %v", err)
+				}
+				out, err := exec.Command(binPath).CombinedOutput()
+				if err == nil {
+					t.Fatalf("expected non-zero exit for %s, got success: %s", tc.name, string(out))
+				}
+				if !strings.Contains(strings.ToLower(string(out)), tc.wantErr) {
+					t.Fatalf("expected stderr containing %q, got: %s", tc.wantErr, string(out))
+				}
+			})
+		}
+	})
+
+	t.Run("CompileAndBuildErrors", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := BuildBinary(filepath.Join(dir, "does_not_exist.fml"), filepath.Join(dir, "out")); err == nil {
+			t.Fatalf("expected error for missing source file")
+		}
+		synPath := filepath.Join(dir, "bad_syntax.fml")
+		if err := os.WriteFile(synPath, []byte("let = 123\n"), 0o600); err != nil {
+			t.Fatalf("write failed: %v", err)
+		}
+		if err := BuildBinary(synPath, filepath.Join(dir, "syn_out")); err == nil {
+			t.Fatalf("expected parse error from BuildBinary")
+		}
+		tyPath := filepath.Join(dir, "bad_type.fml")
+		if err := os.WriteFile(tyPath, []byte("let x : int = \"not_an_int\"\n"), 0o600); err != nil {
+			t.Fatalf("write failed: %v", err)
+		}
+		if err := BuildBinary(tyPath, filepath.Join(dir, "ty_out")); err == nil {
+			t.Fatalf("expected type error from BuildBinary")
+		}
+	})
+}
+
+func TestAOTHelpersUnitCoverage(t *testing.T) {
+	// Exercise zeroLiteralForScalar, zeroLiteralForCompositeComponent, boxScalarExpr.
+	for _, k := range []scalarKind{scalarInt, scalarFloat, scalarBool, scalarString, scalarUnknown} {
+		if zeroLiteralForScalar(k) == "" {
+			t.Fatalf("empty zero literal for %v", k)
+		}
+		if boxScalarExpr(k, "x") == "" {
+			t.Fatalf("empty boxed expr for %v", k)
+		}
+	}
+	listSh := &aotCompositeShape{kind: compList, components: []scalarKind{scalarInt}}
+	if got := zeroLiteralForCompositeComponent(listSh, 0); got != "[]int64(nil)" {
+		t.Fatalf("got %q, want []int64(nil)", got)
+	}
+	tupSh := &aotCompositeShape{kind: compTuple, components: []scalarKind{scalarInt, scalarString}}
+	if got := zeroLiteralForCompositeComponent(tupSh, 1); got != "\"\"" {
+		t.Fatalf("got %q, want empty string literal", got)
+	}
+
+	// Exercise aotGoSprintfVerb edge/invalid cases.
+	if _, _, ok := aotGoSprintfVerb("", scalarUnknown, "x"); ok {
+		t.Fatalf("expected ok=false for scalarUnknown")
+	}
+	if _, _, ok := aotGoSprintfVerb("fbad", scalarFloat, "x"); ok {
+		t.Fatalf("expected ok=false for invalid precision")
+	}
+	if _, _, ok := aotGoSprintfVerb("z", scalarInt, "x"); ok {
+		t.Fatalf("expected ok=false for unsupported specifier")
+	}
+	if _, _, ok := aotGoSprintfVerb("0.0a", scalarFloat, "x"); ok {
+		t.Fatalf("expected ok=false for non-zero decimal spec")
+	}
+	if _, _, ok := aotGoSprintfVerb("00a", scalarInt, "x"); ok {
+		t.Fatalf("expected ok=false for non-zero padded spec")
 	}
 }
 

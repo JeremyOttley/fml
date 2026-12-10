@@ -281,13 +281,17 @@ func EmitGoSourceWithOptions(prog *ir.Program, opts AOTOptions) ([]byte, error) 
 	buf.WriteString("\t\t\tpanic(r)\n")
 	buf.WriteString("\t\t}\n")
 	buf.WriteString("\t}()\n")
-	buf.WriteString("tcoLoop:\n")
+	var switchBuf bytes.Buffer
+	for i, ins := range prog.Instrs {
+		emitCompiledCase(&switchBuf, prog, ir.InstrID(i), ins, selfTailCalls, scalars)
+	}
+	if bytes.Contains(switchBuf.Bytes(), []byte("continue tcoLoop")) {
+		buf.WriteString("tcoLoop:\n")
+	}
 	buf.WriteString("\tfor {\n")
 	buf.WriteString("\t\tif err := vm.CheckLimits(); err != nil {\n\t\t\treturn nil, err\n\t\t}\n")
 	buf.WriteString("\t\tswitch id {\n")
-	for i, ins := range prog.Instrs {
-		emitCompiledCase(&buf, prog, ir.InstrID(i), ins, selfTailCalls, scalars)
-	}
+	buf.Write(switchBuf.Bytes())
 	buf.WriteString("\t\tdefault:\n")
 	buf.WriteString("\t\t\treturn runtime.Unit, nil\n")
 	buf.WriteString("\t\t}\n")

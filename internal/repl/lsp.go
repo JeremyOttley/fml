@@ -199,6 +199,8 @@ func RunLSP(in io.Reader, out io.Writer) error {
 	}
 }
 
+const maxLSPPayloadBytes = 16 << 20
+
 func readLSPPayload(r *bufio.Reader) ([]byte, error) {
 	contentLen := -1
 	for {
@@ -225,9 +227,14 @@ func readLSPPayload(r *bufio.Reader) ([]byte, error) {
 		}
 		if strings.HasPrefix(strings.ToLower(trimmed), "content-length:") {
 			valStr := strings.TrimSpace(trimmed[len("content-length:"):])
-			if n, err := strconv.Atoi(valStr); err == nil {
-				contentLen = n
+			n, err := strconv.Atoi(valStr)
+			if err != nil || n < 0 {
+				return nil, fmt.Errorf("invalid Content-Length header: %q", valStr)
 			}
+			if n > maxLSPPayloadBytes {
+				return nil, fmt.Errorf("Content-Length %d exceeds limit %d", n, maxLSPPayloadBytes)
+			}
+			contentLen = n
 		}
 	}
 	buf := make([]byte, contentLen)

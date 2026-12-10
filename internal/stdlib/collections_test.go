@@ -1,6 +1,9 @@
 package stdlib
 
 import (
+	"math/rand"
+	"strings"
+	"sync"
 	"testing"
 
 	"fml/internal/ir"
@@ -257,6 +260,192 @@ if lenAfter == 0 && lenBefore == String.length report then report else "FAIL"
 	if sv, ok := res.(runtime.StringVal); !ok || sv.V != want {
 		t.Fatalf("expected %q, got %v", want, res)
 	}
+}
+
+func verifyAVLInvariants(t *testing.T, root *AVLNode) (int8, int64) {
+	t.Helper()
+	var walk func(n *AVLNode, minKey, maxKey *int64) (int8, int64)
+	walk = func(n *AVLNode, minKey, maxKey *int64) (int8, int64) {
+		if n == nil {
+			return 0, 0
+		}
+		k, ok := n.Key.(runtime.IntVal)
+		if !ok {
+			t.Fatalf("expected IntVal key, got %T", n.Key)
+		}
+		if minKey != nil && k.V <= *minKey {
+			t.Fatalf("BST violation: key %d <= lower bound %d", k.V, *minKey)
+		}
+		if maxKey != nil && k.V >= *maxKey {
+			t.Fatalf("BST violation: key %d >= upper bound %d", k.V, *maxKey)
+		}
+		lh, lc := walk(n.Left, minKey, &k.V)
+		rh, rc := walk(n.Right, &k.V, maxKey)
+		wantH := 1 + maxHeight(lh, rh)
+		if n.Height != wantH {
+			t.Fatalf("height mismatch at key %d: stored=%d want=%d", k.V, n.Height, wantH)
+		}
+		bf := lh - rh
+		if bf < -1 || bf > 1 {
+			t.Fatalf("AVL balance violation at key %d: bf=%d (lh=%d rh=%d)", k.V, bf, lh, rh)
+		}
+		return wantH, 1 + lc + rc
+	}
+	h, cnt := walk(root, nil, nil)
+	if got := AVLCount(root); got != cnt {
+		t.Fatalf("AVLCount mismatch: got %d want %d", got, cnt)
+	}
+	return h, cnt
+}
+
+func TestAVLDoubleRotationsAndPropertyInvariants(t *testing.T) {
+	// Exercise nil guards directly.
+	if bf := balanceFactor(nil); bf != 0 {
+		t.Fatalf("expected balanceFactor(nil) == 0, got %d", bf)
+	}
+	ReleaseAVLNode(nil)
+
+	t.Run("AllFourRotationsInsertAndDelete", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			inserts []int64
+			deletes []int64
+		}{
+			{"LL_single_right", []int64{30, 20, 10}, nil},
+			{"RR_single_left", []int64{10, 20, 30}, nil},
+			{"LR_double_rotation", []int64{30, 10, 20}, nil},
+			{"RL_double_rotation", []int64{10, 30, 20}, nil},
+			{"LR_delete_triggered", []int64{50, 20, 70, 10, 30, 80, 25, 35}, []int64{80, 70}},
+			{"RL_delete_triggered", []int64{50, 20, 80, 10, 70, 90, 65, 75}, []int64{10, 20}},
+			{"Delete_two_child_root", []int64{20, 10, 30, 5, 15, 25, 35}, []int64{20, 25, 10}},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var root *AVLNode
+				expected := make(map[int64]int64)
+				for _, k := range tc.inserts {
+					root = AVLInsert(root, runtime.IntVal{V: k}, runtime.IntVal{V: k * 10})
+					expected[k] = k * 10
+					verifyAVLInvariants(t, root)
+				}
+				for _, k := range tc.deletes {
+					root = AVLDelete(root, runtime.IntVal{V: k})
+					delete(expected, k)
+					verifyAVLInvariants(t, root)
+				}
+				if got := AVLCount(root); got != int64(len(expected)) {
+					t.Fatalf("count mismatch: got %d want %d", got, len(expected))
+				}
+				for k, wantV := range expected {
+					v, ok := AVLFind(root, runtime.IntVal{V: k})
+					if !ok || v.(runtime.IntVal).V != wantV {
+						t.Fatalf("AVLFind(%d): got (%v, %v), want (%d, true)", k, v, ok, wantV)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("RandomizedPersistenceAndPoolSafety", func(t *testing.T) {
+		rng := rand.New(rand.NewSource(42))
+		var root *AVLNode
+		ref := make(map[int64]int64)
+
+		type snapshot struct {
+			tree *AVLNode
+			ref  map[int64]int64
+		}
+		var snapshots []snapshot
+
+		for step := 0; step < 600; step++ {
+			k := int64(rng.Intn(80))
+			if rng.Intn(3) == 0 && len(ref) > 0 {
+				root = AVLDelete(root, runtime.IntVal{V: k})
+				delete(ref, k)
+			} else {
+				v := int64(step*100 + int(k))
+				root = AVLInsert(root, runtime.IntVal{V: k}, runtime.IntVal{V: v})
+				ref[k] = v
+			}
+			verifyAVLInvariants(t, root)
+			if step%50 == 0 {
+				cp := make(map[int64]int64, len(ref))
+				for rk, rv := range ref {
+					cp[rk] = rv
+				}
+				snapshots = append(snapshots, snapshot{tree: root, ref: cp})
+			}
+		}
+
+		// Verify every historical snapshot remained completely intact despite ReleaseAVLNode calls.
+		for idx, snap := range snapshots {
+			verifyAVLInvariants(t, snap.tree)
+			if got := AVLCount(snap.tree); got != int64(len(snap.ref)) {
+				t.Fatalf("snapshot %d count corrupted: got %d want %d", idx, got, len(snap.ref))
+			}
+			for k, wantV := range snap.ref {
+				gotV, ok := AVLFind(snap.tree, runtime.IntVal{V: k})
+				if !ok || gotV.(runtime.IntVal).V != wantV {
+					t.Fatalf("snapshot %d key %d corrupted: got (%v, %v), want (%d, true)", idx, k, gotV, ok, wantV)
+				}
+			}
+		}
+
+		// Verify concurrent persistent branching & reads are race-free.
+		var wg sync.WaitGroup
+		for g := 0; g < 8; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				local := root
+				for i := 0; i < 60; i++ {
+					key := int64(id*1000 + (i*37)%50)
+					local = AVLInsert(local, runtime.IntVal{V: key}, runtime.IntVal{V: key})
+					if i%3 == 0 {
+						local = AVLDelete(local, runtime.IntVal{V: key - 1})
+					}
+					_, _ = AVLFind(root, runtime.IntVal{V: int64(i % 80)})
+				}
+				if AVLCount(local) == 0 {
+					t.Errorf("goroutine %d produced unexpected empty tree", id)
+				}
+			}(g)
+		}
+		wg.Wait()
+	})
+
+	t.Run("MapAndSetNegativeErrorPaths", func(t *testing.T) {
+		errCases := []struct {
+			name    string
+			src     string
+			wantErr string
+		}{
+			{"Map.find_missing", `Map.find "missing" Map.empty`, "not found"},
+			{"Map.findKey_missing", `Map.findKey (fn _ v -> v > 100) (Map.ofList [("a", 1)])`, "no matching key"},
+			{"Set.minElement_empty", `Set.minElement Set.empty`, "empty"},
+			{"Set.maxElement_empty", `Set.maxElement Set.empty`, "empty"},
+		}
+		for _, tc := range errCases {
+			t.Run(tc.name, func(t *testing.T) {
+				p, root, err := parser.ParseSource([]byte(tc.src), nil)
+				if err != nil {
+					t.Fatalf("parse error: %v", err)
+				}
+				chk := types.NewChecker(p.Arena, nil)
+				if _, err := chk.Infer(root); err != nil {
+					t.Fatalf("type error: %v", err)
+				}
+				prog := ir.Lower(p.Arena, chk.Types, root)
+				vm := runtime.NewVM(prog)
+				RegisterAll(vm)
+				if val, err := vm.Run(); err == nil {
+					t.Fatalf("expected runtime error containing %q, got value %v", tc.wantErr, val)
+				} else if !strings.Contains(strings.ToLower(err.Error()), tc.wantErr) {
+					t.Fatalf("expected error containing %q, got %q", tc.wantErr, err.Error())
+				}
+			})
+		}
+	})
 }
 
 func BenchmarkDictInsertLookup(b *testing.B) {
