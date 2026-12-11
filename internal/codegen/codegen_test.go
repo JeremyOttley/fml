@@ -14,6 +14,7 @@ import (
 )
 
 func TestAOTBuildAndRunNativeBinary(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	srcPath := filepath.Join(tmpDir, "aot_app.fml")
 	binPath := filepath.Join(tmpDir, "aot_app_bin")
@@ -66,6 +67,7 @@ match calc with
 }
 
 func TestAOTZeroVMEvalFallbackAndFullOpcodeCoverage(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	srcPath := filepath.Join(tmpDir, "full_aot.fml")
 	binPath := filepath.Join(tmpDir, "full_aot_bin")
@@ -190,6 +192,7 @@ func TestIncrementalCompilationQueryCache(t *testing.T) {
 }
 
 func TestAOTSelfRecursiveMultiArgTailCallLoopLowering(t *testing.T) {
+	t.Parallel()
 	src := `
 let rec sumRange (lo: int) (hi: int) (acc: int) =
     if lo > hi then acc
@@ -238,6 +241,7 @@ s + g
 }
 
 func TestAOTUnboxedScalarTypeSpecialization(t *testing.T) {
+	t.Parallel()
 	src := `
 [<Measure>] type kg
 [<Measure>] type m
@@ -313,6 +317,7 @@ printfn (fib10 + accum)
 }
 
 func TestAOTNativeGoFunctionSynthesis(t *testing.T) {
+	t.Parallel()
 	src := `
 let rec fib (n: int) =
     if n <= 1 then n
@@ -370,6 +375,7 @@ printfn f20
 }
 
 func TestAOTNativeTailCallLoopLowering(t *testing.T) {
+	t.Parallel()
 	src := `
 let rec gcd (a: int) (b: int) =
     if b == 0 then a
@@ -427,6 +433,7 @@ printfn (sumTo 1000000 0)
 }
 
 func TestAOTNativeFloat64BoolAndMathSpecialization(t *testing.T) {
+	t.Parallel()
 	src := `
 let isClose (a: float) (b: float) (eps: float) =
     Math.abs (a - b) < eps
@@ -491,6 +498,7 @@ printfn (s144 + h34)
 }
 
 func TestAOTNativeStringAndComparisonSpecialization(t *testing.T) {
+	t.Parallel()
 	src := `
 let normalizeSlug (raw: string) (prefix: string) =
     let cleaned = String.toLower (String.trim raw)
@@ -560,6 +568,7 @@ else
 }
 
 func TestAOTTupleRecordOptionAndResultUnboxing(t *testing.T) {
+	t.Parallel()
 	src := `
 type Vec2 = { X: int; Y: int }
 
@@ -655,6 +664,7 @@ printfn (computeComposite 23 5)
 }
 
 func TestAOTNativeListAndArraySliceAndLoopSpecialization(t *testing.T) {
+	t.Parallel()
 	src := `
 let buildScaledList (n: int) (scale: int) =
     let raw = List.init n (fn i -> i + 1)
@@ -727,6 +737,7 @@ printfn (computeSlicePipeline 5 10)
 }
 
 func TestAOTTypedExceptionsAndTryWith(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	srcPath := filepath.Join(tmpDir, "exn_aot.fml")
 	binPath := filepath.Join(tmpDir, "exn_aot_bin")
@@ -767,6 +778,7 @@ printfn (safeCall 1 ^ "|" ^ safeCall 2 ^ "|" ^ safeCall 3 ^ "|" ^ safeCall 0)
 }
 
 func TestAOTStringInterpolationSprintfSpecialization(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	srcPath := filepath.Join(tmpDir, "interp_aot.fml")
 	binPath := filepath.Join(tmpDir, "interp_aot_bin")
@@ -809,6 +821,7 @@ printfn ($"{formatReceipt 42 "Alice" 19.5 true} | {jsonMsg}")
 }
 
 func TestAOTNegativeAsAndPatternsAndStructModule(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	srcPath := filepath.Join(tmpDir, "patterns_struct_aot.fml")
 	binPath := filepath.Join(tmpDir, "patterns_struct_aot_bin")
@@ -852,6 +865,7 @@ printfn ($"{tag}={total}")
 }
 
 func TestAOTPhase3DictStringBuilderAndChannels(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	srcPath := filepath.Join(tmpDir, "phase3_aot.fml")
 	binPath := filepath.Join(tmpDir, "phase3_aot_bin")
@@ -897,6 +911,7 @@ printfn (StringBuilder.toString sb)
 }
 
 func TestAOTPhase4ModuleSignaturesAndEncapsulation(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	srcPath := filepath.Join(tmpDir, "phase4_sig_aot.fml")
 	binPath := filepath.Join(tmpDir, "phase4_sig_aot_bin")
@@ -975,6 +990,7 @@ printfn ($"counter={Counter.read c},accum={Accum.total ()},eq={same}")
 }
 
 func TestAOTMutableRecordFields(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	srcPath := filepath.Join(dir, "mut_record.fml")
 	binPath := filepath.Join(dir, "mut_record_bin")
@@ -1027,6 +1043,7 @@ printfn ($"c={c.count},snap={snap.count},ec={EncapCounter.read ec}")
 }
 
 func TestAOTRefutableLetDestructuringAndWarnings(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	srcPath := filepath.Join(dir, "refutable_let.fml")
 	binPath := filepath.Join(dir, "refutable_let_bin")
@@ -1054,12 +1071,8 @@ printfn ($"{m1}|{m2}|{m3}")
 	}
 
 	var warnBuf bytes.Buffer
-	origWarn := WarningWriter
-	WarningWriter = &warnBuf
-	defer func() { WarningWriter = origWarn }()
-
-	if err := BuildBinary(srcPath, binPath); err != nil {
-		t.Fatalf("BuildBinary failed: %v", err)
+	if err := BuildBinaryWithOptions(srcPath, binPath, AOTOptions{WarningWriter: &warnBuf}); err != nil {
+		t.Fatalf("BuildBinaryWithOptions failed: %v", err)
 	}
 	warnStr := warnBuf.String()
 	if !strings.Contains(warnStr, "warning: refutable pattern in let binding") || !strings.Contains(warnStr, "line 10") {
@@ -1083,6 +1096,7 @@ printfn ($"{m1}|{m2}|{m3}")
 }
 
 func TestAOTP1Features(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	srcPath := filepath.Join(dir, "p1_aot.fml")
 	binPath := filepath.Join(dir, "p1_aot_bin")
@@ -1163,6 +1177,7 @@ printfn ($"{caught}|{optSum}|{renderer.Render (tally.Total ())}|{(6).IsEven}")
 }
 
 func TestAOTExecutionGuardParity(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	spinPath := filepath.Join(dir, "spin.fml")
 	spinBin := filepath.Join(dir, "spin_bin")
@@ -1184,85 +1199,86 @@ printfn ($"{res}")
 		t.Fatalf("write spin.fml failed: %v", err)
 	}
 
-	// Verify emitted Go source wires aotCheckLimits into specialized native functions.
-	prog, err := CompileFile(spinPath)
-	if err != nil {
-		t.Fatalf("CompileFile failed: %v", err)
-	}
-	goSrc, err := EmitGoSourceWithOptions(prog, AOTOptions{MaxSteps: 250, Timeout: 50 * time.Millisecond})
-	if err != nil {
-		t.Fatalf("EmitGoSourceWithOptions failed: %v", err)
-	}
-	goText := string(goSrc)
-	for _, want := range []string{"aotCheckLimits()", "parseAOTGuardFlags", "vm.SetStepLimit", "vm.SetTimeout"} {
-		if !strings.Contains(goText, want) {
-			t.Fatalf("expected emitted Go source to contain %q", want)
+	t.Run("emit_wires_aotCheckLimits", func(t *testing.T) {
+		prog, err := CompileFile(spinPath)
+		if err != nil {
+			t.Fatalf("CompileFile failed: %v", err)
 		}
-	}
+		goSrc, err := EmitGoSourceWithOptions(prog, AOTOptions{MaxSteps: 250, Timeout: 50 * time.Millisecond})
+		if err != nil {
+			t.Fatalf("EmitGoSourceWithOptions failed: %v", err)
+		}
+		goText := string(goSrc)
+		for _, want := range []string{"aotCheckLimits()", "parseAOTGuardFlags", "vm.SetStepLimit", "vm.SetTimeout"} {
+			if !strings.Contains(goText, want) {
+				t.Fatalf("expected emitted Go source to contain %q", want)
+			}
+		}
+	})
 
-	// 1. Runtime CLI flags (--max-steps and --timeout) abort unboxed infinite loops
-	//    and propagate past user try...with handlers.
-	if err := BuildBinary(spinPath, spinBin); err != nil {
-		t.Fatalf("BuildBinary failed: %v", err)
-	}
+	t.Run("runtime_flags_abort_and_bypass_try_with", func(t *testing.T) {
+		if err := BuildBinary(spinPath, spinBin); err != nil {
+			t.Fatalf("BuildBinary failed: %v", err)
+		}
+		out, err := exec.Command(spinBin, "--max-steps", "500").CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected --max-steps abort, binary succeeded with output: %s", string(out))
+		}
+		if !strings.Contains(string(out), "vm instruction step limit exceeded") {
+			t.Fatalf("expected step limit error, got: %s", string(out))
+		}
 
-	out, err := exec.Command(spinBin, "--max-steps", "500").CombinedOutput()
-	if err == nil {
-		t.Fatalf("expected --max-steps abort, binary succeeded with output: %s", string(out))
-	}
-	if !strings.Contains(string(out), "vm instruction step limit exceeded") {
-		t.Fatalf("expected step limit error, got: %s", string(out))
-	}
+		start := time.Now()
+		out, err = exec.Command(spinBin, "--timeout=40ms").CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected --timeout abort, binary succeeded with output: %s", string(out))
+		}
+		if !strings.Contains(string(out), "vm execution cancelled") {
+			t.Fatalf("expected cancellation/timeout error, got: %s", string(out))
+		}
+		if elapsed := time.Since(start); elapsed > 3*time.Second {
+			t.Fatalf("AOT --timeout took too long to cancel: %v", elapsed)
+		}
+	})
 
-	start := time.Now()
-	out, err = exec.Command(spinBin, "--timeout=40ms").CombinedOutput()
-	if err == nil {
-		t.Fatalf("expected --timeout abort, binary succeeded with output: %s", string(out))
-	}
-	if !strings.Contains(string(out), "vm execution cancelled") {
-		t.Fatalf("expected cancellation/timeout error, got: %s", string(out))
-	}
-	if elapsed := time.Since(start); elapsed > 3*time.Second {
-		t.Fatalf("AOT --timeout took too long to cancel: %v", elapsed)
-	}
+	t.Run("baked_defaults_enforce_limits", func(t *testing.T) {
+		if err := BuildBinaryWithOptions(spinPath, spinBakedBin, AOTOptions{MaxSteps: 300}); err != nil {
+			t.Fatalf("BuildBinaryWithOptions failed: %v", err)
+		}
+		out, err := exec.Command(spinBakedBin).CombinedOutput()
+		if err == nil {
+			t.Fatalf("expected baked --max-steps abort, binary succeeded with output: %s", string(out))
+		}
+		if !strings.Contains(string(out), "vm instruction step limit exceeded (limit: 300)") {
+			t.Fatalf("expected baked step limit 300 error, got: %s", string(out))
+		}
+	})
 
-	// 2. Build-time baked defaults enforce guards without passing runtime flags,
-	//    and runtime flags can override baked defaults.
-	if err := BuildBinaryWithOptions(spinPath, spinBakedBin, AOTOptions{MaxSteps: 300}); err != nil {
-		t.Fatalf("BuildBinaryWithOptions failed: %v", err)
-	}
-	out, err = exec.Command(spinBakedBin).CombinedOutput()
-	if err == nil {
-		t.Fatalf("expected baked --max-steps abort, binary succeeded with output: %s", string(out))
-	}
-	if !strings.Contains(string(out), "vm instruction step limit exceeded (limit: 300)") {
-		t.Fatalf("expected baked step limit 300 error, got: %s", string(out))
-	}
-
-	// 3. Finite native loop succeeds under a sufficient limit and can override a tight baked default.
-	sumPath := filepath.Join(dir, "sum.fml")
-	sumBin := filepath.Join(dir, "sum_bin")
-	sumSrc := `
+	t.Run("runtime_override_of_tight_baked_limit", func(t *testing.T) {
+		sumPath := filepath.Join(dir, "sum.fml")
+		sumBin := filepath.Join(dir, "sum_bin")
+		sumSrc := `
 let rec sumTo n acc =
     if n <= 0 then acc else sumTo (n - 1) (acc + n)
 printfn ($"{sumTo 200 0}")
 `
-	if err := os.WriteFile(sumPath, []byte(sumSrc), 0o644); err != nil {
-		t.Fatalf("write sum.fml failed: %v", err)
-	}
-	if err := BuildBinaryWithOptions(sumPath, sumBin, AOTOptions{MaxSteps: 20}); err != nil {
-		t.Fatalf("BuildBinaryWithOptions(sum) failed: %v", err)
-	}
-	if out, err := exec.Command(sumBin).CombinedOutput(); err == nil || !strings.Contains(string(out), "vm instruction step limit exceeded") {
-		t.Fatalf("expected tight baked limit to abort sum, err=%v out=%s", err, string(out))
-	}
-	out, err = exec.Command(sumBin, "--max-steps=10000").CombinedOutput()
-	if err != nil {
-		t.Fatalf("expected runtime --max-steps override to succeed, err=%v out=%s", err, string(out))
-	}
-	if got := strings.TrimSpace(string(out)); got != "20100" {
-		t.Fatalf("expected 20100, got %q", got)
-	}
+		if err := os.WriteFile(sumPath, []byte(sumSrc), 0o644); err != nil {
+			t.Fatalf("write sum.fml failed: %v", err)
+		}
+		if err := BuildBinaryWithOptions(sumPath, sumBin, AOTOptions{MaxSteps: 20}); err != nil {
+			t.Fatalf("BuildBinaryWithOptions(sum) failed: %v", err)
+		}
+		if out, err := exec.Command(sumBin).CombinedOutput(); err == nil || !strings.Contains(string(out), "vm instruction step limit exceeded") {
+			t.Fatalf("expected tight baked limit to abort sum, err=%v out=%s", err, string(out))
+		}
+		out, err := exec.Command(sumBin, "--max-steps=10000").CombinedOutput()
+		if err != nil {
+			t.Fatalf("expected runtime --max-steps override to succeed, err=%v out=%s", err, string(out))
+		}
+		if got := strings.TrimSpace(string(out)); got != "20100" {
+			t.Fatalf("expected 20100, got %q", got)
+		}
+	})
 }
 
 func buildAndRunEmittedIR(t *testing.T, prog *ir.Program) ([]byte, error) {
@@ -1291,6 +1307,7 @@ func buildAndRunEmittedIR(t *testing.T, prog *ir.Program) ([]byte, error) {
 }
 
 func TestAOTStoreArrayElemBoxedFallbacksAndSprintf(t *testing.T) {
+	t.Parallel()
 	t.Run("StoreArrayElemInBoundsAndOutOfBounds", func(t *testing.T) {
 		buildArrayStoreProg := func(storeIdx int64) *ir.Program {
 			st := token.NewStringTable(256, 32)
@@ -1399,6 +1416,7 @@ printfn ($"{pairSum}|{steps}|{boxedNeg}|{boxedNegF:0.0}|{boxedNot}|{formatted}")
 }
 
 func TestAOTRuntimeAndCompileErrorParity(t *testing.T) {
+	t.Parallel()
 	t.Run("RuntimeErrors", func(t *testing.T) {
 		cases := []struct {
 			name    string
@@ -1471,6 +1489,7 @@ func TestAOTRuntimeAndCompileErrorParity(t *testing.T) {
 }
 
 func TestAOTHelpersUnitCoverage(t *testing.T) {
+	t.Parallel()
 	// Exercise zeroLiteralForScalar, zeroLiteralForCompositeComponent, boxScalarExpr.
 	for _, k := range []scalarKind{scalarInt, scalarFloat, scalarBool, scalarString, scalarUnknown} {
 		if zeroLiteralForScalar(k) == "" {

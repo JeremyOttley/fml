@@ -18,6 +18,7 @@ import (
 )
 
 func TestFileJSONAndHTTP(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	filePath := filepath.Join(tmpDir, "sample.json")
 
@@ -72,6 +73,7 @@ if exists && getObj.ok then port + postObj.code else 0
 }
 
 func TestHttpServeOnceGetResultAndJsonTryDecode(t *testing.T) {
+	t.Parallel()
 	src := `
 let baseUrl = Http.serveOnce "127.0.0.1:0" (fn req ->
     let payload = Json.encode { Method = req.Method; Path = req.Path; Value = 321 }
@@ -115,6 +117,7 @@ else
 }
 
 func TestJSONConversionAllTypesAndCSVEnvErrors(t *testing.T) {
+	t.Parallel()
 	t.Run("fmlValueToGoJSON_and_goJSONToFMLValue_all_variants", func(t *testing.T) {
 		st := token.NewStringTable(32, 32)
 		dict := runtime.NewDictVal(4)

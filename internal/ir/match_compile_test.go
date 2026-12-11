@@ -8,6 +8,7 @@ import (
 )
 
 func TestMatchDecisionTree(t *testing.T) {
+	t.Parallel()
 	src := []byte(`
 type Shape = Circle of float | Rect of float * float | Point
 let classify s =
@@ -43,6 +44,7 @@ let classify s =
 }
 
 func TestMatchCompileAllPatternForms(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name      string
 		src       string

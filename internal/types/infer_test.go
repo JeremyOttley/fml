@@ -1,12 +1,15 @@
 package types
 
 import (
+	"encoding/json"
 	"testing"
 
+	"fml/internal/ast"
 	"fml/internal/parser"
 )
 
 func TestAlgorithmW(t *testing.T) {
+	t.Parallel()
 	// 1. Polymorphic let, recursive let rec, curried pipelines
 	src := []byte(`
 let identity x = x
@@ -60,6 +63,7 @@ x <- 20
 }
 
 func TestTransparentTypeAliases(t *testing.T) {
+	t.Parallel()
 	// 1. Simple, tuple, function, parameterized, and nested type aliases + module-qualified aliases
 	src := []byte(`
 type UserID = string
@@ -124,6 +128,7 @@ type B = A
 }
 
 func TestGeneralizedPatternDestructuringInferenceAndRefutability(t *testing.T) {
+	t.Parallel()
 	// 1. Irrefutable patterns (record, nested record, tuple, single-case DU) produce 0 warnings
 	irrefutableSrc := []byte(`
 type CityInfo = { City: string }
@@ -180,6 +185,7 @@ head + first + second + third + score
 }
 
 func TestTypedExceptionsInference(t *testing.T) {
+	t.Parallel()
 	src := []byte(`
 exception EmptyStack
 exception NotFound of string
@@ -253,6 +259,7 @@ with
 }
 
 func TestInterpolatedStringInference(t *testing.T) {
+	t.Parallel()
 	src := []byte(`
 type Order = { Id: int; Customer: string; TotalAmount: float; IsPaid: bool }
 let renderOrder (order: Order) =
@@ -287,6 +294,7 @@ $"Bad: {name:0.00}"
 }
 
 func TestPhase3DictStringBuilderAndChanInference(t *testing.T) {
+	t.Parallel()
 	src := []byte(`
 let d: Dict<string, int> = Dict.create 16
 Dict.add d "hits" 1
@@ -367,6 +375,7 @@ Chan.select [
 }
 
 func TestMutableRecordFieldTypeChecking(t *testing.T) {
+	t.Parallel()
 	// 1. Valid direct, polymorphic, and sealed-module mutable record field updates
 	goodSrc := []byte(`
 type Counter = { mutable count: int; label: string }
@@ -478,12 +487,54 @@ module M : S =
 	}
 
 	for _, tc := range badCases {
-		pBad, rBad, err := parser.ParseSource([]byte(tc.src), nil)
-		if err != nil {
-			t.Fatalf("%s: parse failed: %v", tc.name, err)
-		}
-		if _, err := NewChecker(pBad.Arena, nil).Infer(rBad); err == nil {
-			t.Fatalf("%s: expected type error, got nil", tc.name)
-		}
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			pBad, rBad, err := parser.ParseSource([]byte(tc.src), nil)
+			if err != nil {
+				t.Fatalf("%s: parse failed: %v", tc.name, err)
+			}
+			if _, err := NewChecker(pBad.Arena, nil).Infer(rBad); err == nil {
+				t.Fatalf("%s: expected type error, got nil", tc.name)
+			}
+		})
+	}
+}
+
+func TestInferJSONValueTypeAllVariants(t *testing.T) {
+	t.Parallel()
+	arena := ast.NewArena(32, 32, nil)
+	chk := NewChecker(arena, nil)
+
+	if got := chk.inferJSONValueType("n", json.Number("42")); got != TypeInt {
+		t.Fatalf("json.Number int -> %s", chk.Types.Format(got))
+	}
+	if got := chk.inferJSONValueType("f", json.Number("3.14")); got != TypeFloat {
+		t.Fatalf("json.Number float -> %s", chk.Types.Format(got))
+	}
+	if got := chk.inferJSONValueType("f64", float64(2.5)); got != TypeFloat {
+		t.Fatalf("float64 -> %s", chk.Types.Format(got))
+	}
+	if got := chk.inferJSONValueType("s", "hello"); got != TypeString {
+		t.Fatalf("string -> %s", chk.Types.Format(got))
+	}
+	if got := chk.inferJSONValueType("b", true); got != TypeBool {
+		t.Fatalf("bool -> %s", chk.Types.Format(got))
+	}
+	nonEmptyList := chk.inferJSONValueType("arr", []any{json.Number("1")})
+	if chk.Types.Nodes[chk.Types.Find(nonEmptyList)].Kind != TyList {
+		t.Fatalf("expected TyList for non-empty array, got %s", chk.Types.Format(nonEmptyList))
+	}
+	emptyList := chk.inferJSONValueType("empty", []any{})
+	if chk.Types.Nodes[chk.Types.Find(emptyList)].Kind != TyList {
+		t.Fatalf("expected TyList for empty array, got %s", chk.Types.Format(emptyList))
+	}
+	objTy := chk.inferJSONValueType("obj", map[string]any{"k": "v"})
+	if chk.Types.Nodes[chk.Types.Find(objTy)].Kind != TyRecord {
+		t.Fatalf("expected TyRecord for object, got %s", chk.Types.Format(objTy))
+	}
+	nullTy := chk.inferJSONValueType("null", nil)
+	if chk.Types.Nodes[chk.Types.Find(nullTy)].Kind != TyVar {
+		t.Fatalf("expected TyVar for nil/default JSON value, got %s", chk.Types.Format(nullTy))
 	}
 }

@@ -190,6 +190,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "fml build error: %v\n", err)
 			return 1
 		}
+		aotOpts.WarningWriter = stderr
 		if err := codegen.BuildBinaryWithOptions(srcPath, outBin, aotOpts); err != nil {
 			fmt.Fprintf(stderr, "fml build error: %v\n", err)
 			return 1

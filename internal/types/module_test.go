@@ -19,8 +19,16 @@ func checkSource(t *testing.T, src string) (*Checker, error) {
 }
 
 func TestModuleSignaturesValidAndEncapsulation(t *testing.T) {
-	// 1. Valid signature-constrained module with abstract type and private helper.
-	validSrc := `
+	t.Parallel()
+	cases := []struct {
+		name        string
+		src         string
+		wantErr     bool
+		errContains string
+	}{
+		{
+			name: "valid_constrained_module_with_abstract_type",
+			src: `
 module type COUNTER = sig
     type t
     val create : unit -> t
@@ -39,13 +47,13 @@ let c0 = Counter.create ()
 let c1 = Counter.increment c0 5
 let n : int = Counter.read c1
 let useTyped (c: Counter.t) = Counter.read c
-`
-	if _, err := checkSource(t, validSrc); err != nil {
-		t.Fatalf("expected valid constrained module to type-check, got: %v", err)
-	}
-
-	// 2. Private helper must be masked outside Counter.
-	privateLeakSrc := `
+`,
+		},
+		{
+			name:        "private_helper_masked_outside_module",
+			wantErr:     true,
+			errContains: "validateStep",
+			src: `
 module type COUNTER = sig
     type t
     val create : unit -> t
@@ -60,15 +68,13 @@ module Counter : COUNTER = struct
 end
 
 let x = Counter.validateStep 5
-`
-	if _, err := checkSource(t, privateLeakSrc); err == nil {
-		t.Fatalf("expected compile error accessing private member Counter.validateStep")
-	} else if !strings.Contains(err.Error(), "validateStep") {
-		t.Fatalf("expected error mentioning validateStep, got: %v", err)
-	}
-
-	// 3. Abstract type opacity: direct field access must fail.
-	fieldAccessSrc := `
+`,
+		},
+		{
+			name:        "abstract_type_direct_field_access_fails",
+			wantErr:     true,
+			errContains: "abstract type",
+			src: `
 module type COUNTER = sig
     type t
     val create : unit -> t
@@ -83,15 +89,12 @@ end
 
 let c = Counter.create ()
 let leaked = c.count
-`
-	if _, err := checkSource(t, fieldAccessSrc); err == nil {
-		t.Fatalf("expected compile error accessing field on abstract type Counter.t")
-	} else if !strings.Contains(err.Error(), "abstract type") {
-		t.Fatalf("expected error mentioning abstract type, got: %v", err)
-	}
-
-	// 4. Abstract type opacity: field mutation must fail.
-	fieldMutateSrc := `
+`,
+		},
+		{
+			name:    "abstract_type_field_mutation_fails",
+			wantErr: true,
+			src: `
 module type COUNTER = sig
     type t
     val create : unit -> t
@@ -104,13 +107,12 @@ end
 
 let c = Counter.create ()
 c.count <- 10
-`
-	if _, err := checkSource(t, fieldMutateSrc); err == nil {
-		t.Fatalf("expected compile error mutating field on abstract type Counter.t")
-	}
-
-	// 5. Abstract type opacity: record copy-update must fail.
-	recordUpdateSrc := `
+`,
+		},
+		{
+			name:    "abstract_type_record_copy_update_fails",
+			wantErr: true,
+			src: `
 module type COUNTER = sig
     type t
     val create : unit -> t
@@ -123,13 +125,12 @@ end
 
 let c = Counter.create ()
 let bad = { c with count = 99 }
-`
-	if _, err := checkSource(t, recordUpdateSrc); err == nil {
-		t.Fatalf("expected compile error updating fields on abstract type Counter.t")
-	}
-
-	// 6. Abstract type opacity: passing underlying representation must fail.
-	forgedRepSrc := `
+`,
+		},
+		{
+			name:    "abstract_type_forged_representation_fails",
+			wantErr: true,
+			src: `
 module type COUNTER = sig
     type t
     val read : t -> int
@@ -141,13 +142,12 @@ module Counter : COUNTER = struct
 end
 
 let bad = Counter.read { count = 0 }
-`
-	if _, err := checkSource(t, forgedRepSrc); err == nil {
-		t.Fatalf("expected compile error passing raw record literal as abstract type Counter.t")
-	}
-
-	// 7. Generative abstract types: CounterA.t and CounterB.t are distinct.
-	distinctModulesSrc := `
+`,
+		},
+		{
+			name:    "generative_abstract_types_are_distinct",
+			wantErr: true,
+			src: `
 module type COUNTER = sig
     type t
     val create : unit -> t
@@ -168,13 +168,33 @@ end
 
 let a = CounterA.create ()
 let bad = CounterB.read a
-`
-	if _, err := checkSource(t, distinctModulesSrc); err == nil {
-		t.Fatalf("expected compile error mixing distinct abstract types CounterA.t and CounterB.t")
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := checkSource(t, tc.src)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("%s: expected compile error, got nil", tc.name)
+				}
+				if tc.errContains != "" && !strings.Contains(err.Error(), tc.errContains) {
+					t.Fatalf("%s: expected error containing %q, got: %v", tc.name, tc.errContains, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("%s: expected checkSource to succeed, got: %v", tc.name, err)
+			}
+		})
 	}
 }
 
 func TestModuleSignatureValidationAndSubtyping(t *testing.T) {
+	t.Parallel()
 	// 1. Missing required member.
 	missingMemberSrc := `
 module type MATH = sig
@@ -275,6 +295,7 @@ let b : string = PolyImpl.id "hello"
 }
 
 func TestModuleSignatureParameterizedAbstractAndTransparentTypes(t *testing.T) {
+	t.Parallel()
 	// 1. Parameterized abstract type Stack.t<'a>
 	stackValidSrc := `
 module type STACK = sig
@@ -384,6 +405,7 @@ let res : int = verify tok
 }
 
 func TestModuleSignatureWithFunctors(t *testing.T) {
+	t.Parallel()
 	// 1. Valid functor parameter and output signature checking declared in FML.
 	validFunctorSrc := `
 module type COMPARABLE = sig
@@ -465,6 +487,7 @@ let bad = IntCheck.helper 1 2
 }
 
 func TestModuleSignatureTransparentRecordAndDU(t *testing.T) {
+	t.Parallel()
 	// Valid transparent record and DU in signature
 	okSrc := `
 module type GEOM = sig
@@ -525,6 +548,7 @@ end
 }
 
 func TestFunctorScopedTypeAliasSubstitution(t *testing.T) {
+	t.Parallel()
 	// 1. Multiple instantiations, transitive aliases, parameterized aliases, and `open`.
 	src := `
 module type S = sig
@@ -627,5 +651,33 @@ let n : R.Alias = R.id 123
 `
 	if _, err := checkSource(t, sealedSrc); err != nil {
 		t.Fatalf("expected sealed functor transparent alias to pass, got: %v", err)
+	}
+}
+
+func TestInstantiateFunctorDirect(t *testing.T) {
+	t.Parallel()
+	src := `
+module type NUM = sig
+    val value : int
+end
+module Ten = struct
+    let value = 10
+end
+module Double (X: NUM) = struct
+    let doubled = X.value * 2
+end
+`
+	chk, err := checkSource(t, src)
+	if err != nil {
+		t.Fatalf("setup check failed: %v", err)
+	}
+	target := chk.AST.Strings.InternString("DirectInst")
+	functorName := chk.AST.Strings.InternString("Double")
+	argName := chk.AST.Strings.InternString("Ten")
+	if err := chk.Functors.InstantiateFunctor(target, functorName, argName); err != nil {
+		t.Fatalf("InstantiateFunctor failed: %v", err)
+	}
+	if _, ok := chk.Functors.Modules[target]; !ok {
+		t.Fatalf("expected DirectInst module to be registered after InstantiateFunctor")
 	}
 }

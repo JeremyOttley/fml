@@ -7,6 +7,7 @@ import (
 )
 
 func TestMailboxProcessor(t *testing.T) {
+	t.Parallel()
 	// Spawn a stateful accumulator actor that processes 3 Post messages
 	// and replies to a final PostAndAsyncReply request.
 	src := `
@@ -32,6 +33,7 @@ finalTotal
 }
 
 func TestMailboxStopDisposalAndErrors(t *testing.T) {
+	t.Parallel()
 	t.Run("stop_unblocks_receive_and_post", func(t *testing.T) {
 		vm := newMinimalStdlibVM()
 		RegisterMailbox(vm)

@@ -1,6 +1,11 @@
 package types
 
-import "testing"
+import (
+	"strings"
+	"testing"
+
+	"fml/internal/token"
+)
 
 func TestUnify(t *testing.T) {
 	ta := NewTypeArena(512, nil)
@@ -32,4 +37,48 @@ func TestUnify(t *testing.T) {
 	if err := ta.Unify(TypeInt, TypeString); err == nil {
 		t.Fatalf("expected error unifying int with string")
 	}
+}
+
+func TestUnifyRowRecords(t *testing.T) {
+	st := token.NewStringTable(32, 32)
+	ta := NewTypeArena(128, st)
+	fA := st.InternString("a")
+	fB := st.InternString("b")
+	fC := st.InternString("c")
+
+	makeClosedRow := func(fields map[token.StringID]TypeID) TypeID {
+		id := ta.Add(TypeNode{Kind: TyRecord})
+		ta.RowFields[id] = fields
+		return id
+	}
+
+	t.Run("matching_closed_rows_unify_field_types", func(t *testing.T) {
+		v := ta.FreshVar()
+		r1 := makeClosedRow(map[token.StringID]TypeID{fA: TypeInt, fB: v})
+		r2 := makeClosedRow(map[token.StringID]TypeID{fA: TypeInt, fB: TypeString})
+		if err := ta.Unify(r1, r2); err != nil {
+			t.Fatalf("expected matching closed row records to unify, got: %v", err)
+		}
+		if ta.Find(v) != TypeString {
+			t.Fatalf("expected field b var to unify to string, got %s", ta.Format(v))
+		}
+	})
+
+	t.Run("missing_field_in_rhs_fails", func(t *testing.T) {
+		r1 := makeClosedRow(map[token.StringID]TypeID{fA: TypeInt, fB: TypeBool})
+		r2 := makeClosedRow(map[token.StringID]TypeID{fA: TypeInt})
+		err := ta.Unify(r1, r2)
+		if err == nil || !strings.Contains(err.Error(), "missing field 'b'") {
+			t.Fatalf("expected missing field 'b' error, got: %v", err)
+		}
+	})
+
+	t.Run("unexpected_extra_field_in_rhs_fails", func(t *testing.T) {
+		r1 := makeClosedRow(map[token.StringID]TypeID{fA: TypeInt})
+		r2 := makeClosedRow(map[token.StringID]TypeID{fA: TypeInt, fC: TypeFloat})
+		err := ta.Unify(r1, r2)
+		if err == nil || !strings.Contains(err.Error(), "unexpected field 'c'") {
+			t.Fatalf("expected unexpected field 'c' error, got: %v", err)
+		}
+	})
 }

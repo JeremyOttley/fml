@@ -36,6 +36,7 @@ func evalSource(t *testing.T, src string) Value {
 }
 
 func TestVMEvaluatorAndClosures(t *testing.T) {
+	t.Parallel()
 	// 1. Recursive factorial, curried closures, pipelines, composition
 	src1 := `
 let rec fact n = if n <= 1 then 1 else n * fact (n - 1)
@@ -92,6 +93,7 @@ r1 + classify r2
 }
 
 func TestVMModulesFunctorsClassesAndNestedPatterns(t *testing.T) {
+	t.Parallel()
 	src := `
 type Shape = Circle of int | Rect of int * int
 
@@ -132,6 +134,7 @@ n1 + n2 + n3 + n4 + fRes + c.Get + obj.Val
 }
 
 func TestVMPhaseIFeaturesAndRefutableMatchFailure(t *testing.T) {
+	t.Parallel()
 	// 1. Generalized destructuring (records, lists, options, active patterns), type aliases, and lambda shorthands
 	src := `
 type Score = int
@@ -176,6 +179,7 @@ x
 }
 
 func TestVMTypedExceptionsAndTryWithMatching(t *testing.T) {
+	t.Parallel()
 	src := `
 exception EmptyStack
 exception NotFound of string
@@ -252,6 +256,7 @@ with
 }
 
 func TestVMStringInterpolationAndFormatSpecifiers(t *testing.T) {
+	t.Parallel()
 	src := `
 type Order = { Id: int; Customer: string; Total: float; Paid: bool }
 let order = { Id = 42; Customer = "Alice"; Total = 19.5; Paid = true }
@@ -325,6 +330,7 @@ let ts = "2026-11-22T09:00:00Z"
 }
 
 func TestNegativeAsAndPatternsAndStructModules(t *testing.T) {
+	t.Parallel()
 	src := `
 module Calc = struct
     let classify n =
@@ -365,6 +371,7 @@ Calc.classify (-1) + Calc.classify (-42) + Calc.classifyFloat (-3.5) + Calc.head
 }
 
 func TestVMStepLimitsAndTimeouts(t *testing.T) {
+	t.Parallel()
 	compile := func(src string) *ir.Program {
 		p, root, err := parser.ParseSource([]byte(src), nil)
 		if err != nil {
@@ -421,6 +428,7 @@ with
 }
 
 func TestConcurrentRefCellAndArraySafety(t *testing.T) {
+	t.Parallel()
 	cell := &RefCell{Val: IntVal{V: 0}}
 	arr := &ArrayVal{Elems: []Value{IntVal{V: 0}, IntVal{V: 1}, IntVal{V: 2}, IntVal{V: 3}}}
 
@@ -468,6 +476,7 @@ func TestConcurrentRefCellAndArraySafety(t *testing.T) {
 }
 
 func TestDictStringBuilderAndChanRuntimeSafety(t *testing.T) {
+	t.Parallel()
 	// 1. DictVal scalar & compound (non-Go-comparable) keys + structural equality
 	d := NewDictVal(8)
 	d.Set(StringVal{V: "alpha"}, IntVal{V: 1})
@@ -571,6 +580,7 @@ func TestDictStringBuilderAndChanRuntimeSafety(t *testing.T) {
 }
 
 func TestVMModuleSignaturesEncapsulationAndIsolation(t *testing.T) {
+	t.Parallel()
 	src := `
 module type COUNTER = sig
     type t
@@ -694,6 +704,7 @@ CounterA.read a2 + CounterB.read b1 + Accum.get () + topVal
 }
 
 func TestMutableRecordFieldsVMAndConcurrency(t *testing.T) {
+	t.Parallel()
 	src := `
 type Counter = { mutable count: int; name: string }
 type Wrapper = { inner: Counter }
@@ -790,6 +801,7 @@ EncapCounter.increment ec 9
 }
 
 func TestRefutableLetDestructuringVM(t *testing.T) {
+	t.Parallel()
 	failCases := []struct {
 		name     string
 		src      string
@@ -893,6 +905,7 @@ let caught =
 }
 
 func TestTypeTestPatterns(t *testing.T) {
+	t.Parallel()
 	src := `
 exception NotFound of string
 exception Timeout of int
@@ -969,6 +982,7 @@ let r5 =
 }
 
 func TestOptionalParameters(t *testing.T) {
+	t.Parallel()
 	src := `
 let greet ?name =
     match name with
@@ -1025,6 +1039,7 @@ let bad = bump "nope" 10
 }
 
 func TestOOPNamespaceAndFunctorExpr(t *testing.T) {
+	t.Parallel()
 	src := `
 namespace Demo.OOP
 
@@ -1110,6 +1125,7 @@ let bad = { new IPrintable with member _.Other () = "x" }
 }
 
 func TestValueEqualityHashCompareAndString(t *testing.T) {
+	t.Parallel()
 	st := token.NewStringTable(256, 32)
 	tagSome := st.InternString("Some")
 	tagNone := st.InternString("None")
@@ -1286,6 +1302,7 @@ func TestValueEqualityHashCompareAndString(t *testing.T) {
 }
 
 func TestVMLifecycleSetContextDisposeSwitchTagAndArrayStore(t *testing.T) {
+	t.Parallel()
 	t.Run("SetContextPreCancelledAndLiveCancel", func(t *testing.T) {
 		p, root, err := parser.ParseSource([]byte(`let rec spin n = spin (n + 1)`+"\n"+`spin 0`), nil)
 		if err != nil {

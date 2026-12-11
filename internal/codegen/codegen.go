@@ -35,8 +35,9 @@ var WarningWriter io.Writer = os.Stderr
 // executables (which may also be overridden at runtime via --max-steps and
 // --timeout flags).
 type AOTOptions struct {
-	MaxSteps int64
-	Timeout  time.Duration
+	MaxSteps      int64
+	Timeout       time.Duration
+	WarningWriter io.Writer
 }
 
 type cacheEntry struct {
@@ -4307,9 +4308,13 @@ func BuildBinaryWithOptions(srcPath, outBinPath string, opts AOTOptions) error {
 	if err != nil {
 		return err
 	}
-	if WarningWriter != nil {
+	warnOut := opts.WarningWriter
+	if warnOut == nil {
+		warnOut = WarningWriter
+	}
+	if warnOut != nil {
 		for _, w := range prog.Warnings {
-			fmt.Fprintln(WarningWriter, w)
+			fmt.Fprintln(warnOut, w)
 		}
 	}
 	goSrc, err := EmitGoSourceWithOptions(prog, opts)

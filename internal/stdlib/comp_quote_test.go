@@ -23,6 +23,7 @@ func makeQADT(tag string, payload runtime.Value) runtime.ADTVal {
 }
 
 func TestCompExpressionsOptionAndResult(t *testing.T) {
+	t.Parallel()
 	t.Run("option_builder_end_to_end", func(t *testing.T) {
 		src := `
 let someVal = option {
@@ -93,6 +94,7 @@ a + b + c + d
 }
 
 func TestQuotationFormattingAndEval(t *testing.T) {
+	t.Parallel()
 	t.Run("formatQuotedExpr_all_forms_and_malformed", func(t *testing.T) {
 		cases := []struct {
 			name string

@@ -35,3 +35,15 @@ func TestTypeArenaUnionFind(t *testing.T) {
 		t.Fatalf("expected 0 allocs/op in Find and Union, got %v", allocs)
 	}
 }
+
+func TestTypeArenaExtraSlice(t *testing.T) {
+	ta := NewTypeArena(64, nil)
+	if got := ta.ExtraSlice(0, 0); got != nil {
+		t.Fatalf("expected nil for zero count, got %v", got)
+	}
+	start, count := ta.AddExtra([]TypeID{TypeInt, TypeString, TypeBool})
+	got := ta.ExtraSlice(start, count)
+	if len(got) != 3 || got[0] != TypeInt || got[1] != TypeString || got[2] != TypeBool {
+		t.Fatalf("unexpected ExtraSlice result: %v", got)
+	}
+}

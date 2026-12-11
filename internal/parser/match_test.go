@@ -7,6 +7,7 @@ import (
 )
 
 func TestParsePatternMatching(t *testing.T) {
+	t.Parallel()
 	src := []byte(`
 let (|Even|Odd|) n = if n % 2 == 0 then Even else Odd
 let classify x =
@@ -46,6 +47,7 @@ let classify x =
 }
 
 func TestParseNegativeAsAndPatterns(t *testing.T) {
+	t.Parallel()
 	src := []byte(`
 let describe x =
     match x with
@@ -114,6 +116,7 @@ let both p =
 }
 
 func TestParseFunctionMatchLambdaAndMalformedPatterns(t *testing.T) {
+	t.Parallel()
 	t.Run("function_match_lambda_valid", func(t *testing.T) {
 		src := []byte(`
 let describe = function

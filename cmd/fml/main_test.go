@@ -15,6 +15,7 @@ import (
 )
 
 func TestEndToEndFMLProgram(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	scriptPath := filepath.Join(tmpDir, "integration.fml")
 
@@ -82,6 +83,7 @@ finalScore
 }
 
 func TestCustomComputationExpressions(t *testing.T) {
+	t.Parallel()
 	src := []byte(`
 let findPositive x = if x > 0 then Some x else None
 
@@ -129,6 +131,7 @@ base + sc + customVal
 }
 
 func TestMultiFileOpenModules(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	libPath := filepath.Join(tmpDir, "math_utils.fml")
 	mainPath := filepath.Join(tmpDir, "main.fml")
@@ -161,6 +164,7 @@ res
 }
 
 func TestASTQuotationsAndJsonTypeProvider(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	schemaPath := filepath.Join(tmpDir, "service.json")
 	mainPath := filepath.Join(tmpDir, "provider_quote.fml")
@@ -220,6 +224,7 @@ let bad = cfg.host + 10
 }
 
 func TestRecordsRowPolyMutualRecAndPatterns(t *testing.T) {
+	t.Parallel()
 	src := []byte(`
 type Account = { Name: string; Balance: int }
 
@@ -276,6 +281,7 @@ let bad = getBal { Name = "NoBalance"; Age = 42 }
 }
 
 func TestRecordPatternsPartialActivePatternsAndSafePrim(t *testing.T) {
+	t.Parallel()
 	src := []byte(`
 type User = { Name: string; Score: int }
 
@@ -325,6 +331,7 @@ evalUser u1 + evalUser u2 + evalUser u3 + recovered + pureFn 0
 }
 
 func TestCsvProviderEnvProviderAndTestRunner(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	csvPath := filepath.Join(tmpDir, "metrics.csv")
 	envPath := filepath.Join(tmpDir, ".env")
@@ -372,6 +379,7 @@ Test.forall "all latencies positive" rows (fn r -> r.latency > 0)
 }
 
 func TestExamplesSuiteAndRunner(t *testing.T) {
+	t.Parallel()
 	examplesDir := filepath.Join("..", "..", "examples")
 	cases := []struct {
 		file string
@@ -417,6 +425,7 @@ func BenchmarkExecutePhysicsUnitsExample(b *testing.B) {
 }
 
 func TestCLIFmtWriteRecursiveTestAndDoc(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	nestedDir := filepath.Join(tmpDir, "sub", "pkg")
 	if err := os.MkdirAll(nestedDir, 0755); err != nil {
@@ -461,6 +470,7 @@ func TestCLIFmtWriteRecursiveTestAndDoc(t *testing.T) {
 }
 
 func TestBenchSuiteAndREPLBenchMetaCommand(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 	benchPath := filepath.Join(tmpDir, "list_bench.fml")
 	benchSrc := strings.Join([]string{
@@ -500,6 +510,7 @@ func TestBenchSuiteAndREPLBenchMetaCommand(t *testing.T) {
 }
 
 func TestExecOptionsStepLimitTimeoutAndConcurrentMutableSafety(t *testing.T) {
+	t.Parallel()
 	// 1. CLI run flag parsing
 	path, opts, err := parseRunArgs([]string{"--max-steps", "1000", "--timeout=50ms", "prog.fml"})
 	if err != nil {
@@ -551,6 +562,7 @@ List.sum results
 }
 
 func TestPhase3EndToEndDictStringBuilderAndChannels(t *testing.T) {
+	t.Parallel()
 	src := []byte(`
 let counts = Dict.create 16
 for k in ["x"; "y"; "x"; "z"; "x"] do
@@ -584,6 +596,7 @@ StringBuilder.toString sb
 }
 
 func TestCLIWarningsSurfacedForRefutableLet(t *testing.T) {
+	t.Parallel()
 	// 1. Refutable let pattern surfaces compile warning to Stderr via ExecuteSourceWithOptions
 	var errBuf bytes.Buffer
 	val, err := ExecuteSourceWithOptions([]byte("let Some x = Some 42\nx\n"), nil, ExecOptions{Stderr: &errBuf})
@@ -627,6 +640,7 @@ func TestCLIWarningsSurfacedForRefutableLet(t *testing.T) {
 }
 
 func TestBuildAndEmitGoArgParsing(t *testing.T) {
+	t.Parallel()
 	srcPath, outBin, aotOpts, err := parseBuildArgs([]string{"--max-steps", "5000", "--timeout=250ms", "app.fml", "-o", "out/app_bin"})
 	if err != nil {
 		t.Fatalf("parseBuildArgs failed: %v", err)
@@ -662,6 +676,7 @@ func TestBuildAndEmitGoArgParsing(t *testing.T) {
 }
 
 func TestCLIDispatchAndSubcommands(t *testing.T) {
+	t.Parallel()
 	tmpDir := t.TempDir()
 
 	// Create fixture files: valid script, unit script, broken script, warning script, test & bench files, hidden dir.

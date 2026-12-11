@@ -13,6 +13,7 @@ import (
 )
 
 func TestLowerDesugar(t *testing.T) {
+	t.Parallel()
 	src := []byte(`
 let nested =
     let a = 1 in
@@ -58,6 +59,7 @@ let wf = async {
 }
 
 func TestLowerModuleSignatureFiltersPrivateExports(t *testing.T) {
+	t.Parallel()
 	src := []byte(`
 module type COUNTER = sig
     type t
@@ -136,6 +138,7 @@ func lowerChecked(t *testing.T, src string, baseDir string) *Program {
 }
 
 func TestLowerAllLanguageConstructs(t *testing.T) {
+	t.Parallel()
 	t.Run("open_modules_functors_and_aliases", func(t *testing.T) {
 		src := `
 module type ADDABLE = sig

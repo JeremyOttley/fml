@@ -104,6 +104,11 @@ func RegisterMailbox(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
+			select {
+			case <-actor.stopCh:
+				return runtime.Unit, nil
+			default:
+			}
 			env := envelopePool.Get().(*mailboxEnvelope)
 			env.msg = runtime.Deref(args[1])
 			env.replyCh = nil
@@ -122,6 +127,11 @@ func RegisterMailbox(vm *runtime.VM) {
 			actor, err := unwrapActor(args[0])
 			if err != nil {
 				return nil, err
+			}
+			select {
+			case <-actor.stopCh:
+				return runtime.Unit, nil
+			default:
 			}
 			select {
 			case env := <-actor.ch:
@@ -155,6 +165,11 @@ func RegisterMailbox(vm *runtime.VM) {
 			actor, err := unwrapActor(args[0])
 			if err != nil {
 				return nil, err
+			}
+			select {
+			case <-actor.stopCh:
+				return runtime.Unit, nil
+			default:
 			}
 			msgVal := runtime.Deref(args[1])
 			replyCh := make(chan runtime.Value, 1)

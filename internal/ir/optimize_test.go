@@ -4,10 +4,12 @@ import (
 	"testing"
 
 	"fml/internal/parser"
+	"fml/internal/token"
 	"fml/internal/types"
 )
 
 func TestPeepholeConstantFoldingAndDeadBranchElimination(t *testing.T) {
+	t.Parallel()
 	src := []byte(`
 if (10 + 32) == 42 && not false then
     (20 * 2) + (10 / 5)
@@ -32,6 +34,7 @@ else
 }
 
 func TestCopyPropagationInliningAndDCE(t *testing.T) {
+	t.Parallel()
 	src := []byte(`
 let a = 10
 let b = a
@@ -60,6 +63,7 @@ res
 }
 
 func TestAlgebraicIdentitiesAndCSE(t *testing.T) {
+	t.Parallel()
 	// Even with unknown function parameters x and y, CSE canonicalizes (x + y) and (y + x)
 	// into the same value number, algebraic simplification folds (s1 - s2) -> 0,
 	// (x * 0) -> 0, (y * 1 - y) -> 0, and (s1 == s2) -> true, collapsing the function body to 42.
@@ -101,6 +105,7 @@ fn (x: int) (y: int) ->
 }
 
 func TestContainerProjectionFoldingAndADTMatchElimination(t *testing.T) {
+	t.Parallel()
 	src := []byte(`
 type Endpoint = { Host: string; Port: int }
 let ep = { Host = "127.0.0.1"; Port = 8000 }
@@ -137,6 +142,7 @@ ep.Port + extracted + tupVal + (fst pair) + (snd pair) + (id 16)
 }
 
 func TestMultiArgInliningAndPipelineFusion(t *testing.T) {
+	t.Parallel()
 	src := []byte(`
 let add a b = a + b
 let mul a b = a * b
@@ -197,6 +203,7 @@ fn x -> x |> add 5 |> mul 2
 }
 
 func TestDeadBindingEliminationBooleanBranchFoldingAndMatchFusion(t *testing.T) {
+	t.Parallel()
 	// 1. Verify Option/Result/List combinator fusion, boolean short-circuiting,
 	// and dead-binding elimination of complex pure expressions (if/else, match, blocks).
 	src := []byte(`
@@ -304,6 +311,7 @@ fn (x: int) ->
 }
 
 func TestCombinatorChainFusionAndRecordUpdateProjection(t *testing.T) {
+	t.Parallel()
 	// 1. Verify record copy-and-update (`{ r with ... }`) field projection forwarding
 	// (both overridden and inherited fields across chains) and length/isEmpty/rev
 	// combinator elimination over List.map, List.rev, Array.map, and Array.rev.
@@ -392,6 +400,7 @@ fn xs ->
 }
 
 func TestOptimizeAlgebraicIdentitiesFoldingAndPuritySafety(t *testing.T) {
+	t.Parallel()
 	optFromSrc := func(t *testing.T, src string) *Program {
 		t.Helper()
 		p, root, err := parser.ParseSource([]byte(src), nil)
@@ -507,6 +516,62 @@ x + c.N
 		}
 		if !hasStore {
 			t.Fatalf("expected IRStore to be preserved for mutable bindings/fields")
+		}
+	})
+
+	t.Run("evalInlineConstExpr_deep_const_fallback", func(t *testing.T) {
+		// Depth-4 arithmetic & unary expressions called with constant arguments trigger evalInlineConstExpr.
+		srcDeep := `
+let deepArith x = ((((x + 1) * 2) - 3) + 4) in
+let deepUnary b = not (not (not (not b))) in
+if deepUnary true then deepArith 10 else 0
+`
+		prog := optFromSrc(t, srcDeep)
+		// ((((10 + 1) * 2) - 3) + 4) = ((11*2)-3)+4 = 23
+		root := prog.Instrs[prog.Root]
+		if root.Kind != IRConst || root.SubOp != ConstInt || int64(root.Data) != 23 {
+			t.Fatalf("expected deep inline const fold to IRConst(23), got %+v", root)
+		}
+
+		// Direct boundary checks: depth > 4, invalid InstrID, non-const arg, PrimSeqBlock bailout
+		st := token.NewStringTable(16, 16)
+		p := NewProgram(16, st)
+		xSym := st.InternString("x")
+		varX := p.Emit(IRInstr{Kind: IRVar, Data: uint64(xSym)})
+		c1 := p.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: 1})
+		seqIns := p.Emit(IRInstr{Kind: IRPrim, SubOp: PrimSeqBlock})
+		if _, ok := evalInlineConstExpr(p, c1, nil, 5); ok {
+			t.Fatalf("expected depth > 4 to bail out")
+		}
+		if _, ok := evalInlineConstExpr(p, NoInstr, nil, 0); ok {
+			t.Fatalf("expected NoInstr to bail out")
+		}
+		if _, ok := evalInlineConstExpr(p, varX, map[token.StringID]InstrID{xSym: varX}, 0); ok {
+			t.Fatalf("expected non-const arg to bail out")
+		}
+		if _, ok := evalInlineConstExpr(p, seqIns, nil, 0); ok {
+			t.Fatalf("expected PrimSeqBlock to bail out")
+		}
+		// Direct binary + unary const evaluation through evalInlineConstExpr: -(x + 1) with x = 5 => -6
+		c5 := p.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: 5})
+		addIns := p.Emit(IRInstr{Kind: IRPrim, SubOp: PrimAdd, Arg0: uint32(varX), Arg1: uint32(c1)})
+		negIns := p.Emit(IRInstr{Kind: IRPrim, SubOp: PrimNeg, Arg0: uint32(addIns), Arg1: uint32(NoInstr)})
+		got, ok := evalInlineConstExpr(p, negIns, map[token.StringID]InstrID{xSym: c5}, 0)
+		if !ok || got.Kind != IRConst || got.SubOp != ConstInt || int64(got.Data) != -6 {
+			t.Fatalf("expected evalInlineConstExpr(-(5+1)) == -6, got ok=%v ins=%+v", ok, got)
+		}
+		// Missing rhs / invalid rhs bailouts
+		badBin := p.Emit(IRInstr{Kind: IRPrim, SubOp: PrimAdd, Arg0: uint32(c1), Arg1: uint32(NoInstr)})
+		if _, ok := evalInlineConstExpr(p, badBin, nil, 0); ok {
+			t.Fatalf("expected missing rhs to bail out")
+		}
+		badRhs := p.Emit(IRInstr{Kind: IRPrim, SubOp: PrimAdd, Arg0: uint32(c1), Arg1: uint32(seqIns)})
+		if _, ok := evalInlineConstExpr(p, badRhs, nil, 0); ok {
+			t.Fatalf("expected non-const rhs to bail out")
+		}
+		badLhs := p.Emit(IRInstr{Kind: IRPrim, SubOp: PrimAdd, Arg0: uint32(seqIns), Arg1: uint32(c1)})
+		if _, ok := evalInlineConstExpr(p, badLhs, nil, 0); ok {
+			t.Fatalf("expected non-const lhs to bail out")
 		}
 	})
 }
