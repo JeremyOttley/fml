@@ -162,3 +162,98 @@ func TestFnKeywordAndFunIdent(t *testing.T) {
 		t.Fatalf("expected TokenFn.String() == %q, got %q", "fn", token.TokenFn.String())
 	}
 }
+
+func TestLexerEdgeCasesErrorsAndKeywords(t *testing.T) {
+	t.Run("scientific_notation_and_numbers", func(t *testing.T) {
+		src := []byte("0 42 3.14 1.5e-3 2.0E+5 7.5e2 10.0<kg>")
+		l := New(src, nil) // also covers nil buf allocation
+		toks := l.ScanRaw()
+		want := []token.TokenKind{
+			token.TokenInt, token.TokenInt, token.TokenFloat,
+			token.TokenFloat, token.TokenFloat, token.TokenFloat,
+			token.TokenFloat, token.TokenLt, token.TokenIdent, token.TokenGt,
+			token.TokenEOF,
+		}
+		if len(toks) != len(want) {
+			t.Fatalf("expected %d tokens, got %d: %v", len(want), len(toks), toks)
+		}
+		for i, k := range want {
+			if toks[i].Kind != k {
+				t.Fatalf("tok[%d] = %v (%q), want %v", i, toks[i].Kind, toks[i].Slice(src), k)
+			}
+		}
+	})
+
+	t.Run("negative_unterminated_strings_comments_and_utf8", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			src     []byte
+			wantHas token.TokenKind
+		}{
+			{"unterminated_string", []byte(`let s = "unterminated`), token.TokenString},
+			{"unterminated_string_escape", []byte(`"abc\`), token.TokenString},
+			{"escaped_string_and_newline", []byte("\"a\\nb\\\"c\\\\d\"\n"), token.TokenString},
+			{"unterminated_interp", []byte(`$"hello {x`), token.TokenEOF},
+			{"unterminated_interp_text", []byte(`$"hello`), token.TokenEOF},
+			{"interp_with_escapes", []byte(`$"a\"b\nc {x} d"`), token.TokenInterpEnd},
+			{"unclosed_block_comment", []byte("let x = 1 (* unclosed (* nested *)"), token.TokenEOF},
+			{"line_comment_at_eof", []byte("let x = 1 // trailing"), token.TokenEOF},
+			{"malformed_utf8_and_illegal", []byte{0xff, 0xfe, '`', '~', '\\', '\x00'}, token.TokenEOF},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				l := New(tc.src, nil)
+				toks := l.ScanAll()
+				if len(toks) == 0 || toks[len(toks)-1].Kind != token.TokenEOF {
+					t.Fatalf("%s: expected TokenEOF terminator, got %v", tc.name, toks)
+				}
+				found := false
+				for _, tk := range toks {
+					if tk.Kind == tc.wantHas {
+						found = true
+						break
+					}
+				}
+				if !found {
+					t.Fatalf("%s: expected token %v in %v", tc.name, tc.wantHas, toks)
+				}
+			})
+		}
+	})
+
+	t.Run("all_keywords_and_operators", func(t *testing.T) {
+		src := []byte(`
+module sig struct end open functor interface member new static override inherit
+type of and as when with match function try finally raise exception
+let rec mutable use in if then else elif
+for to downto while do done
+fun fn true false not lazy seq async yield yield! return return! do! let! use!
+'a _
++ - * / % = == <> != < <= > >= && || :: := <- -> |> <| >> << .. ; : , . ?
+( ) [ ] { } [| |] [< >] <@ @> (| |) :? & | !
+`)
+		l := New(src, nil)
+		toks := l.ScanRaw()
+		if len(toks) < 60 || toks[len(toks)-1].Kind != token.TokenEOF {
+			t.Fatalf("unexpected token count %d", len(toks))
+		}
+	})
+
+	t.Run("offside_brackets_tabs_and_continuations", func(t *testing.T) {
+		src := []byte("let f x =\n\tlet y =\n\t\t(\n\t\t\tx +\n\t\t\t1\n\t\t)\n\tlet z = [\n\t\t1;\n\t\t2\n\t]\n\tlet a = [|\n\t\t3;\n\t\t4\n\t|]\n\tlet r = {\n\t\tk = 5\n\t}\n\tif y > 0\n\tthen\n\t\ty\n\t\t|> g\n\t\t+ 1\n\telse\n\t\t0")
+		l := New(src, nil)
+		toks := l.ScanAll()
+		hasIndent, hasDedent := false, false
+		for _, tk := range toks {
+			if tk.Kind == token.TokenIndent {
+				hasIndent = true
+			}
+			if tk.Kind == token.TokenDedent {
+				hasDedent = true
+			}
+		}
+		if !hasIndent || !hasDedent {
+			t.Fatalf("expected INDENT and DEDENT tokens, got hasIndent=%v hasDedent=%v", hasIndent, hasDedent)
+		}
+	})
+}

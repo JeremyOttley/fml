@@ -1143,6 +1143,104 @@ let useFeatures (?step: int) (id: UserID) =
 	}
 }
 
+func TestLSPAndREPLNegativeAndEdgeCases(t *testing.T) {
+	t.Run("computeCompletion_edges_and_ident_prefix", func(t *testing.T) {
+		srv := NewLSPServer(&bytes.Buffer{})
+		// Missing URI returns nil
+		if items := srv.computeCompletion("file:///missing.fml", lspPosition{Line: 0, Character: 0}); items != nil {
+			t.Fatalf("expected nil completion for unknown URI, got %+v", items)
+		}
+
+		uri := "file:///comp.fml"
+		srv.Docs[uri] = "let myCustomVal = 42\nlet x = myC\nlet y = List.m\n"
+
+		// Identifier prefix completion includes local declarations + stdlib modules/functions
+		items := srv.computeCompletion(uri, lspPosition{Line: 1, Character: 11})
+		foundLocal := false
+		for _, it := range items {
+			if it.Label == "myCustomVal" {
+				foundLocal = true
+			}
+		}
+		if !foundLocal {
+			t.Fatalf("expected local declaration myCustomVal in completion, got %+v", items)
+		}
+
+		// Out-of-range character clamps to full line (`let y = List.m`) -> dot completion
+		dotItems := srv.computeCompletion(uri, lspPosition{Line: 2, Character: 999})
+		foundMap := false
+		for _, it := range dotItems {
+			if it.Label == "map" {
+				foundMap = true
+			}
+		}
+		if !foundMap {
+			t.Fatalf("expected List.map in dot completion with clamped char, got %+v", dotItems)
+		}
+
+		// Out-of-range line returns stdlib modules/globals without panic
+		allItems := srv.computeCompletion(uri, lspPosition{Line: 99, Character: 0})
+		if len(allItems) == 0 {
+			t.Fatalf("expected non-empty global completions on out-of-range line")
+		}
+	})
+
+	t.Run("computePrepareCallHierarchy_edges_and_cross_file", func(t *testing.T) {
+		srv := NewLSPServer(&bytes.Buffer{})
+		if got := srv.computePrepareCallHierarchy("file:///none.fml", lspPosition{}); len(got) != 0 {
+			t.Fatalf("expected empty for missing URI, got %+v", got)
+		}
+
+		srv.Docs["file:///broken.fml"] = "let = ???"
+		if got := srv.computePrepareCallHierarchy("file:///broken.fml", lspPosition{Line: 0, Character: 0}); len(got) != 0 {
+			t.Fatalf("expected empty for syntax error doc, got %+v", got)
+		}
+
+		srv.Docs["file:///lib.fml"] = "let remoteHelper x = x + 1\n"
+		srv.Docs["file:///caller.fml"] = "let run y = remoteHelper y\nlet z = unknownSym 1\n"
+
+		// Out-of-range cursor -> empty
+		if got := srv.computePrepareCallHierarchy("file:///caller.fml", lspPosition{Line: 50, Character: 0}); len(got) != 0 {
+			t.Fatalf("expected empty for out-of-range cursor, got %+v", got)
+		}
+		// Cross-file lookup finds remoteHelper in file:///lib.fml
+		got := srv.computePrepareCallHierarchy("file:///caller.fml", lspPosition{Line: 0, Character: 14})
+		if len(got) != 1 || got[0].Name != "remoteHelper" || got[0].URI != "file:///lib.fml" {
+			t.Fatalf("expected cross-file call hierarchy item for remoteHelper, got %+v", got)
+		}
+		// Unknown symbol -> empty
+		if got := srv.computePrepareCallHierarchy("file:///caller.fml", lspPosition{Line: 1, Character: 10}); len(got) != 0 {
+			t.Fatalf("expected empty for unknown symbol, got %+v", got)
+		}
+		// Empty target/source guards on incoming/outgoing calls
+		if in := srv.computeIncomingCalls(lspCallHierarchyItem{}); len(in) != 0 {
+			t.Fatalf("expected empty incoming calls for empty target, got %+v", in)
+		}
+		if out := srv.computeOutgoingCalls(lspCallHierarchyItem{}); len(out) != 0 {
+			t.Fatalf("expected empty outgoing calls for empty source, got %+v", out)
+		}
+		if out := srv.computeOutgoingCalls(lspCallHierarchyItem{Name: "noSuchDecl"}); len(out) != 0 {
+			t.Fatalf("expected empty outgoing calls for missing decl, got %+v", out)
+		}
+	})
+
+	t.Run("format_and_repl_error_recovery", func(t *testing.T) {
+		if _, err := FormatSource([]byte("let = ("), 80); err == nil {
+			t.Fatalf("expected FormatSource error on invalid syntax")
+		}
+		var out bytes.Buffer
+		// Feed syntax error, type error, runtime error, then valid expression; REPL must recover cleanly.
+		input := "let = (\n1 + \"bad\"\n1 / 0\nlet ok = 40 + 2\nok\n:quit\n"
+		if err := RunInteractive(strings.NewReader(input), &out); err != nil {
+			t.Fatalf("RunInteractive failed: %v", err)
+		}
+		text := out.String()
+		if !strings.Contains(text, "42") {
+			t.Fatalf("expected REPL to recover and evaluate 42, got:\n%s", text)
+		}
+	})
+}
+
 
 
 

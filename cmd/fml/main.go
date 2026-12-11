@@ -106,132 +106,137 @@ func ExecuteFileWithOptions(path string, stdout io.Writer, opts ExecOptions) (ru
 }
 
 func main() {
-	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: fml [run|build|emit-go|check|fmt|doc|lsp|test|bench|repl] [file.fml] [-o <binary>]")
-		os.Exit(1)
+	os.Exit(run(os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
+}
+
+func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) < 1 {
+		fmt.Fprintln(stderr, "usage: fml [run|build|emit-go|check|fmt|doc|lsp|test|bench|repl] [file.fml] [-o <binary>]")
+		return 1
 	}
 
-	switch os.Args[1] {
+	switch args[0] {
 	case "test":
 		target := "."
-		if len(os.Args) >= 3 {
-			target = os.Args[2]
+		if len(args) >= 2 {
+			target = args[1]
 		}
-		if err := runTestSuite(target, os.Stdout); err != nil {
-			fmt.Fprintf(os.Stderr, "fml test failed: %v\n", err)
-			os.Exit(1)
+		if err := runTestSuite(target, stdout); err != nil {
+			fmt.Fprintf(stderr, "fml test failed: %v\n", err)
+			return 1
 		}
 
 	case "bench":
 		target := "."
-		if len(os.Args) >= 3 {
-			target = os.Args[2]
+		if len(args) >= 2 {
+			target = args[1]
 		}
-		if err := runBenchSuite(target, os.Stdout); err != nil {
-			fmt.Fprintf(os.Stderr, "fml bench failed: %v\n", err)
-			os.Exit(1)
+		if err := runBenchSuite(target, stdout); err != nil {
+			fmt.Fprintf(stderr, "fml bench failed: %v\n", err)
+			return 1
 		}
 
 	case "lsp":
-		if err := repl.RunLSP(os.Stdin, os.Stdout); err != nil {
-			fmt.Fprintf(os.Stderr, "fml lsp error: %v\n", err)
-			os.Exit(1)
+		if err := repl.RunLSP(stdin, stdout); err != nil {
+			fmt.Fprintf(stderr, "fml lsp error: %v\n", err)
+			return 1
 		}
 
 	case "repl":
-		if err := repl.RunInteractive(os.Stdin, os.Stdout); err != nil {
-			fmt.Fprintf(os.Stderr, "fml repl error: %v\n", err)
-			os.Exit(1)
+		if err := repl.RunInteractive(stdin, stdout); err != nil {
+			fmt.Fprintf(stderr, "fml repl error: %v\n", err)
+			return 1
 		}
 
 	case "fmt":
-		if len(os.Args) < 3 {
-			fmt.Fprintln(os.Stderr, "usage: fml fmt [-w] <file_or_dir>")
-			os.Exit(1)
+		if len(args) < 2 {
+			fmt.Fprintln(stderr, "usage: fml fmt [-w] <file_or_dir>")
+			return 1
 		}
-		if err := runFmt(os.Args[2:], os.Stdout); err != nil {
-			fmt.Fprintf(os.Stderr, "fml fmt error: %v\n", err)
-			os.Exit(1)
+		if err := runFmt(args[1:], stdout); err != nil {
+			fmt.Fprintf(stderr, "fml fmt error: %v\n", err)
+			return 1
 		}
 
 	case "doc":
 		query := ""
-		if len(os.Args) >= 3 {
-			query = os.Args[2]
+		if len(args) >= 2 {
+			query = args[1]
 		}
-		if err := runDoc(query, os.Stdout); err != nil {
-			fmt.Fprintf(os.Stderr, "fml doc error: %v\n", err)
-			os.Exit(1)
+		if err := runDoc(query, stdout); err != nil {
+			fmt.Fprintf(stderr, "fml doc error: %v\n", err)
+			return 1
 		}
 
 	case "check":
-		if len(os.Args) < 3 {
-			fmt.Fprintln(os.Stderr, "usage: fml check <file.fml>")
-			os.Exit(1)
+		if len(args) < 2 {
+			fmt.Fprintln(stderr, "usage: fml check <file.fml>")
+			return 1
 		}
-		summary, err := repl.CheckFile(os.Args[2])
+		summary, err := repl.CheckFile(args[1])
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "fml check error: %v\n", err)
-			os.Exit(1)
+			fmt.Fprintf(stderr, "fml check error: %v\n", err)
+			return 1
 		}
-		fmt.Fprint(os.Stdout, summary)
+		fmt.Fprint(stdout, summary)
 
 	case "build":
-		if len(os.Args) < 3 {
-			fmt.Fprintln(os.Stderr, "usage: fml build [--max-steps N] [--timeout 5s] <file.fml> [-o <binary>]")
-			os.Exit(1)
+		if len(args) < 2 {
+			fmt.Fprintln(stderr, "usage: fml build [--max-steps N] [--timeout 5s] <file.fml> [-o <binary>]")
+			return 1
 		}
-		srcPath, outBin, aotOpts, err := parseBuildArgs(os.Args[2:])
+		srcPath, outBin, aotOpts, err := parseBuildArgs(args[1:])
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "fml build error: %v\n", err)
-			os.Exit(1)
+			fmt.Fprintf(stderr, "fml build error: %v\n", err)
+			return 1
 		}
 		if err := codegen.BuildBinaryWithOptions(srcPath, outBin, aotOpts); err != nil {
-			fmt.Fprintf(os.Stderr, "fml build error: %v\n", err)
-			os.Exit(1)
+			fmt.Fprintf(stderr, "fml build error: %v\n", err)
+			return 1
 		}
 
 	case "emit-go":
-		if len(os.Args) < 3 {
-			fmt.Fprintln(os.Stderr, "usage: fml emit-go [--max-steps N] [--timeout 5s] <file.fml>")
-			os.Exit(1)
+		if len(args) < 2 {
+			fmt.Fprintln(stderr, "usage: fml emit-go [--max-steps N] [--timeout 5s] <file.fml>")
+			return 1
 		}
-		srcPath, opts, err := parseRunArgs(os.Args[2:])
+		srcPath, opts, err := parseRunArgs(args[1:])
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "fml emit-go error: %v\n", err)
-			os.Exit(1)
+			fmt.Fprintf(stderr, "fml emit-go error: %v\n", err)
+			return 1
 		}
 		prog, err := codegen.CompileFile(srcPath)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "fml error: %v\n", err)
-			os.Exit(1)
+			fmt.Fprintf(stderr, "fml error: %v\n", err)
+			return 1
 		}
-		emitWarnings(os.Stderr, prog.Warnings)
+		emitWarnings(stderr, prog.Warnings)
 		goSrc, err := codegen.EmitGoSourceWithOptions(prog, codegen.AOTOptions{
 			MaxSteps: opts.MaxSteps,
 			Timeout:  opts.Timeout,
 		})
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "fml emit-go error: %v\n", err)
-			os.Exit(1)
+			fmt.Fprintf(stderr, "fml emit-go error: %v\n", err)
+			return 1
 		}
-		os.Stdout.Write(goSrc)
+		_, _ = stdout.Write(goSrc)
 
 	case "run":
-		if len(os.Args) < 3 {
-			fmt.Fprintln(os.Stderr, "usage: fml run [--max-steps N] [--timeout 5s] <file.fml>")
-			os.Exit(1)
+		if len(args) < 2 {
+			fmt.Fprintln(stderr, "usage: fml run [--max-steps N] [--timeout 5s] <file.fml>")
+			return 1
 		}
-		path, opts, err := parseRunArgs(os.Args[2:])
+		path, opts, err := parseRunArgs(args[1:])
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "fml run error: %v\n", err)
-			os.Exit(1)
+			fmt.Fprintf(stderr, "fml run error: %v\n", err)
+			return 1
 		}
-		runCLIFile(path, opts)
+		return runCLIFile(path, stdout, stderr, opts)
 
 	default:
-		runCLIFile(os.Args[1], ExecOptions{})
+		return runCLIFile(args[0], stdout, stderr, ExecOptions{})
 	}
+	return 0
 }
 
 func parseRunArgs(args []string) (string, ExecOptions, error) {
@@ -313,18 +318,19 @@ func parseBuildArgs(args []string) (string, string, codegen.AOTOptions, error) {
 	}, nil
 }
 
-func runCLIFile(path string, opts ExecOptions) {
+func runCLIFile(path string, stdout, stderr io.Writer, opts ExecOptions) int {
 	if opts.Stderr == nil {
-		opts.Stderr = os.Stderr
+		opts.Stderr = stderr
 	}
-	val, err := ExecuteFileWithOptions(path, os.Stdout, opts)
+	val, err := ExecuteFileWithOptions(path, stdout, opts)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "fml error: %v\n", err)
-		os.Exit(1)
+		fmt.Fprintf(stderr, "fml error: %v\n", err)
+		return 1
 	}
 	if val != nil && val != runtime.Unit {
-		fmt.Fprintln(os.Stdout, val.String())
+		fmt.Fprintln(stdout, val.String())
 	}
+	return 0
 }
 
 func runTestSuite(target string, out io.Writer) error {

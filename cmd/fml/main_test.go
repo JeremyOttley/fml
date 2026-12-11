@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -650,11 +651,342 @@ func TestBuildAndEmitGoArgParsing(t *testing.T) {
 		{"app.fml", "--timeout"},
 		{"--max-steps=-5", "app.fml"},
 		{"--timeout=bogus", "app.fml"},
+		{"--max-steps", "abc", "app.fml"},
+		{"--timeout", "-1s", "app.fml"},
+		{"--max-steps=10"},
 	} {
 		if _, _, _, err := parseBuildArgs(bad); err == nil {
 			t.Fatalf("expected parseBuildArgs(%v) to fail", bad)
 		}
 	}
+}
+
+func TestCLIDispatchAndSubcommands(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// Create fixture files: valid script, unit script, broken script, warning script, test & bench files, hidden dir.
+	okFile := filepath.Join(tmpDir, "ok.fml")
+	if err := os.WriteFile(okFile, []byte("let x = 20 + 22\nx\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	unitFile := filepath.Join(tmpDir, "unit.fml")
+	if err := os.WriteFile(unitFile, []byte("printfn \"hello-cli\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badFile := filepath.Join(tmpDir, "bad.fml")
+	if err := os.WriteFile(badFile, []byte("let x = 1 + \"nope\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	warnFile := filepath.Join(tmpDir, "warn.fml")
+	if err := os.WriteFile(warnFile, []byte("let Some x = Some 9\nx\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	subDir := filepath.Join(tmpDir, "sub")
+	hiddenDir := filepath.Join(tmpDir, ".hidden")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(hiddenDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	testOKFile := filepath.Join(subDir, "math_test.fml")
+	if err := os.WriteFile(testOKFile, []byte("let ok = 2 + 2 = 4\nif not ok then failwith \"boom\" else ()\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	testFailFile := filepath.Join(tmpDir, "fail_test.fml")
+	if err := os.WriteFile(testFailFile, []byte("failwith \"intentional\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Put an invalid file inside .hidden to verify recursive walkers skip hidden dirs.
+	if err := os.WriteFile(filepath.Join(hiddenDir, "skip_test.fml"), []byte("let = broken\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	benchDir := filepath.Join(tmpDir, "benches")
+	benchSub := filepath.Join(benchDir, "nested")
+	benchHidden := filepath.Join(benchDir, ".skip")
+	for _, d := range []string{benchDir, benchSub, benchHidden} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	benchFile := filepath.Join(benchSub, "add.fml")
+	if err := os.WriteFile(benchFile, []byte("let bench_add () = 1 + 2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badBenchFile := filepath.Join(tmpDir, "bad_bench.fml")
+	if err := os.WriteFile(badBenchFile, []byte("let bench_bad () = 1 + \"nope\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(benchHidden, "broken.fml"), []byte("let = broken\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	runCLI := func(stdin string, args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		code := run(args, strings.NewReader(stdin), &out, &errBuf)
+		return code, out.String(), errBuf.String()
+	}
+
+	t.Run("no_args_usage", func(t *testing.T) {
+		code, _, stderr := runCLI("")
+		if code != 1 || !strings.Contains(stderr, "usage: fml") {
+			t.Fatalf("expected exit 1 + usage, got code=%d stderr=%q", code, stderr)
+		}
+	})
+
+	t.Run("run_and_default_direct_file", func(t *testing.T) {
+		code, stdout, stderr := runCLI("", "run", okFile)
+		if code != 0 || strings.TrimSpace(stdout) != "42" || stderr != "" {
+			t.Fatalf("run okFile: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		code, stdout, stderr = runCLI("", "run", unitFile)
+		if code != 0 || strings.TrimSpace(stdout) != "hello-cli" || stderr != "" {
+			t.Fatalf("run unitFile: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		code, stdout, stderr = runCLI("", okFile)
+		if code != 0 || strings.TrimSpace(stdout) != "42" || stderr != "" {
+			t.Fatalf("default direct file: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		code, _, stderr = runCLI("", "run")
+		if code != 1 || !strings.Contains(stderr, "usage: fml run") {
+			t.Fatalf("run missing arg: code=%d stderr=%q", code, stderr)
+		}
+		code, _, stderr = runCLI("", "run", "--max-steps=bad", okFile)
+		if code != 1 || !strings.Contains(stderr, "fml run error") {
+			t.Fatalf("run bad flag: code=%d stderr=%q", code, stderr)
+		}
+		code, _, stderr = runCLI("", "run", badFile)
+		if code != 1 || !strings.Contains(stderr, "fml error") {
+			t.Fatalf("run badFile: code=%d stderr=%q", code, stderr)
+		}
+		code, _, stderr = runCLI("", filepath.Join(tmpDir, "missing.fml"))
+		if code != 1 || !strings.Contains(stderr, "fml error") {
+			t.Fatalf("default missing file: code=%d stderr=%q", code, stderr)
+		}
+	})
+
+	t.Run("check_subcommand", func(t *testing.T) {
+		code, stdout, stderr := runCLI("", "check", okFile)
+		if code != 0 || !strings.Contains(stdout, "val x : int") || stderr != "" {
+			t.Fatalf("check okFile: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		code, _, stderr = runCLI("", "check")
+		if code != 1 || !strings.Contains(stderr, "usage: fml check") {
+			t.Fatalf("check missing arg: code=%d stderr=%q", code, stderr)
+		}
+		code, _, stderr = runCLI("", "check", badFile)
+		if code != 1 || !strings.Contains(stderr, "fml check error") {
+			t.Fatalf("check badFile: code=%d stderr=%q", code, stderr)
+		}
+	})
+
+	t.Run("emit_go_subcommand", func(t *testing.T) {
+		code, stdout, stderr := runCLI("", "emit-go", "--max-steps=1000", warnFile)
+		if code != 0 || !strings.Contains(stdout, "package main") {
+			t.Fatalf("emit-go warnFile: code=%d stderr=%q", code, stderr)
+		}
+		if !strings.Contains(stderr, "warning: refutable pattern") {
+			t.Fatalf("expected refutable warning on stderr, got %q", stderr)
+		}
+		code, _, stderr = runCLI("", "emit-go")
+		if code != 1 || !strings.Contains(stderr, "usage: fml emit-go") {
+			t.Fatalf("emit-go missing arg: code=%d stderr=%q", code, stderr)
+		}
+		code, _, stderr = runCLI("", "emit-go", "--timeout=bogus", okFile)
+		if code != 1 || !strings.Contains(stderr, "fml emit-go error") {
+			t.Fatalf("emit-go bad flag: code=%d stderr=%q", code, stderr)
+		}
+		code, _, stderr = runCLI("", "emit-go", badFile)
+		if code != 1 || !strings.Contains(stderr, "fml error") {
+			t.Fatalf("emit-go badFile: code=%d stderr=%q", code, stderr)
+		}
+	})
+
+	t.Run("build_subcommand", func(t *testing.T) {
+		outBin := filepath.Join(tmpDir, "ok_bin")
+		code, _, stderr := runCLI("", "build", unitFile, "-o", outBin)
+		if code != 0 || stderr != "" {
+			t.Fatalf("build unitFile: code=%d stderr=%q", code, stderr)
+		}
+		out, err := exec.Command(outBin).CombinedOutput()
+		if err != nil || strings.TrimSpace(string(out)) != "hello-cli" {
+			t.Fatalf("built binary output mismatch: err=%v out=%q", err, string(out))
+		}
+		code, _, stderr = runCLI("", "build")
+		if code != 1 || !strings.Contains(stderr, "usage: fml build") {
+			t.Fatalf("build missing arg: code=%d stderr=%q", code, stderr)
+		}
+		code, _, stderr = runCLI("", "build", okFile, "-o")
+		if code != 1 || !strings.Contains(stderr, "fml build error") {
+			t.Fatalf("build bad flag: code=%d stderr=%q", code, stderr)
+		}
+		code, _, stderr = runCLI("", "build", badFile, "-o", filepath.Join(tmpDir, "bad_bin"))
+		if code != 1 || !strings.Contains(stderr, "fml build error") {
+			t.Fatalf("build badFile: code=%d stderr=%q", code, stderr)
+		}
+	})
+
+	t.Run("test_subcommand", func(t *testing.T) {
+		// Single test file
+		code, stdout, stderr := runCLI("", "test", testOKFile)
+		if code != 0 || !strings.Contains(stdout, "PASS") || !strings.Contains(stdout, "1 test file(s) passed") {
+			t.Fatalf("test single file: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		// Recursive dir/... (skips .hidden)
+		code, stdout, stderr = runCLI("", "test", subDir+"/...")
+		if code != 0 || !strings.Contains(stdout, "math_test.fml") {
+			t.Fatalf("test recursive: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		// Failing test file
+		code, stdout, stderr = runCLI("", "test", testFailFile)
+		if code != 1 || !strings.Contains(stdout, "FAIL") || !strings.Contains(stderr, "fml test failed") {
+			t.Fatalf("test fail file: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		// Missing target
+		code, _, stderr = runCLI("", "test", filepath.Join(tmpDir, "nope"))
+		if code != 1 || !strings.Contains(stderr, "fml test failed") {
+			t.Fatalf("test missing: code=%d stderr=%q", code, stderr)
+		}
+	})
+
+	t.Run("bench_subcommand", func(t *testing.T) {
+		code, stdout, stderr := runCLI("", "bench", benchFile)
+		if code != 0 || !strings.Contains(stdout, "1 benchmark(s) completed") {
+			t.Fatalf("bench single file: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		code, stdout, stderr = runCLI("", "bench", benchSub)
+		if code != 0 || !strings.Contains(stdout, "1 benchmark(s) completed") {
+			t.Fatalf("bench dir: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		code, stdout, stderr = runCLI("", "bench", benchDir+"/...")
+		if code != 0 || !strings.Contains(stdout, "1 benchmark(s) completed") {
+			t.Fatalf("bench recursive: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		code, _, stderr = runCLI("", "bench", filepath.Join(tmpDir, "missing_bench"))
+		if code != 1 || !strings.Contains(stderr, "fml bench failed") {
+			t.Fatalf("bench missing: code=%d stderr=%q", code, stderr)
+		}
+		code, _, stderr = runCLI("", "bench", badBenchFile)
+		if code != 1 || !strings.Contains(stderr, "fml bench failed") {
+			t.Fatalf("bench bad file: code=%d stderr=%q", code, stderr)
+		}
+	})
+
+	t.Run("fmt_subcommand", func(t *testing.T) {
+		fmtDir := filepath.Join(tmpDir, "fmt_dir")
+		fmtHidden := filepath.Join(fmtDir, ".skip")
+		if err := os.MkdirAll(fmtHidden, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fmtFile := filepath.Join(fmtDir, "messy.fml")
+		if err := os.WriteFile(fmtFile, []byte("let   a=1+2\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(fmtHidden, "bad.fml"), []byte("let = ??\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Stdout mode on file
+		code, stdout, stderr := runCLI("", "fmt", fmtFile)
+		if code != 0 || !strings.Contains(stdout, "let a = 1 + 2") || stderr != "" {
+			t.Fatalf("fmt stdout: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		// Write-in-place mode on directory/... (skips .skip)
+		code, _, stderr = runCLI("", "fmt", "-w", fmtDir+"/...")
+		if code != 0 || stderr != "" {
+			t.Fatalf("fmt -w dir: code=%d stderr=%q", code, stderr)
+		}
+		data, err := os.ReadFile(fmtFile)
+		if err != nil || !strings.Contains(string(data), "let a = 1 + 2") {
+			t.Fatalf("fmt -w did not rewrite file: err=%v data=%q", err, string(data))
+		}
+		// Error paths
+		code, _, stderr = runCLI("", "fmt")
+		if code != 1 || !strings.Contains(stderr, "usage: fml fmt") {
+			t.Fatalf("fmt missing arg: code=%d stderr=%q", code, stderr)
+		}
+		code, _, stderr = runCLI("", "fmt", "-w")
+		if code != 1 || !strings.Contains(stderr, "missing file or directory path") {
+			t.Fatalf("fmt -w no target: code=%d stderr=%q", code, stderr)
+		}
+		code, _, stderr = runCLI("", "fmt", filepath.Join(tmpDir, "no_such.fml"))
+		if code != 1 || !strings.Contains(stderr, "fml fmt error") {
+			t.Fatalf("fmt missing file: code=%d stderr=%q", code, stderr)
+		}
+		badSyntax := filepath.Join(tmpDir, "bad_syntax.fml")
+		if err := os.WriteFile(badSyntax, []byte("let = \n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code, _, stderr = runCLI("", "fmt", badSyntax)
+		if code != 1 || !strings.Contains(stderr, "fml fmt error") {
+			t.Fatalf("fmt syntax error: code=%d stderr=%q", code, stderr)
+		}
+	})
+
+	t.Run("doc_subcommand", func(t *testing.T) {
+		// All docs (empty query)
+		code, stdout, stderr := runCLI("", "doc")
+		if code != 0 || !strings.Contains(stdout, "val List.map") || stderr != "" {
+			t.Fatalf("doc all: code=%d stderr=%q", code, stderr)
+		}
+		// Module prefix query
+		code, stdout, stderr = runCLI("", "doc", "List")
+		if code != 0 || !strings.Contains(stdout, "val List.map") || stderr != "" {
+			t.Fatalf("doc List: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		// Exact symbol
+		code, stdout, stderr = runCLI("", "doc", "List.map")
+		if code != 0 || !strings.Contains(stdout, "val List.map") {
+			t.Fatalf("doc List.map: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		// Existing .fml file
+		code, stdout, stderr = runCLI("", "doc", okFile)
+		if code != 0 || !strings.Contains(stdout, "val x : int") {
+			t.Fatalf("doc file: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		// Broken .fml file
+		code, _, stderr = runCLI("", "doc", badFile)
+		if code != 1 || !strings.Contains(stderr, "fml doc error") {
+			t.Fatalf("doc badFile: code=%d stderr=%q", code, stderr)
+		}
+		// Unknown symbol
+		code, _, stderr = runCLI("", "doc", "DoesNotExistSymbol")
+		if code != 1 || !strings.Contains(stderr, "no documentation found") {
+			t.Fatalf("doc unknown: code=%d stderr=%q", code, stderr)
+		}
+	})
+
+	t.Run("repl_and_lsp_subcommands", func(t *testing.T) {
+		code, stdout, stderr := runCLI("1 + 2\n:quit\n", "repl")
+		if code != 0 || !strings.Contains(stdout, "3") || stderr != "" {
+			t.Fatalf("repl subcommand: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		// LSP exits cleanly on EOF
+		code, _, stderr = runCLI("", "lsp")
+		if code != 0 || stderr != "" {
+			t.Fatalf("lsp EOF: code=%d stderr=%q", code, stderr)
+		}
+	})
+
+	t.Run("function_match_lambda_end_to_end", func(t *testing.T) {
+		src := []byte(`
+let score = function
+    | 0 -> 100
+    | n when n > 0 -> n * 10
+    | _ -> -1
+
+let unwrapOrZero = function | Some x -> x | None -> 0
+score 0 + score 3 + score (-5) + unwrapOrZero (Some 13) + unwrapOrZero None
+`)
+		val, err := ExecuteSource(src, nil)
+		if err != nil {
+			t.Fatalf("function match lambda execution failed: %v", err)
+		}
+		// 100 + 30 + (-1) + 13 + 0 = 142
+		if iv, ok := val.(runtime.IntVal); !ok || iv.V != 142 {
+			t.Fatalf("expected 142, got %v", val)
+		}
+	})
 }
 
 

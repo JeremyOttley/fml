@@ -349,6 +349,44 @@ else
 	}
 }
 
+func TestStdlibNegativeErrorPaths(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{"dict_get_missing_key", `let d = Dict.create 4` + "\n" + `Dict.get d "absent"`},
+		{"list_head_empty", `List.head []`},
+		{"list_tail_empty", `List.tail []`},
+		{"list_reduce_empty", `List.reduce (fn a b -> a + b) []`},
+		{"array_get_oob_high", `let a = [| 1; 2 |]` + "\n" + `Array.get a 5`},
+		{"array_get_oob_neg", `let a = [| 1; 2 |]` + "\n" + `Array.get a (-1)`},
+		{"array_set_oob", `let a = [| 1; 2 |]` + "\n" + `Array.set a 5 99`},
+		{"option_get_none", `Option.get None`},
+		{"chan_send_closed", `let c = Chan.create 1` + "\n" + `Chan.close c` + "\n" + `Chan.send c 42`},
+		{"chan_recv_closed_empty", `let c = Chan.create 1` + "\n" + `Chan.close c` + "\n" + `Chan.receive c`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, root, err := parser.ParseSource([]byte(tc.src), nil)
+			if err != nil {
+				t.Fatalf("parse error: %v", err)
+			}
+			chk := types.NewChecker(p.Arena, nil)
+			if _, err := chk.Infer(root); err != nil {
+				t.Fatalf("type error: %v", err)
+			}
+			prog := ir.Lower(p.Arena, chk.Types, root)
+			vm := runtime.NewVM(prog)
+			RegisterAll(vm)
+			if _, err := vm.Run(); err == nil {
+				t.Fatalf("expected runtime error for %s, got nil", tc.name)
+			}
+		})
+	}
+}
+
+
 
 
 

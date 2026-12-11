@@ -51,18 +51,37 @@ func (p *Parser) parseFunctionMatchLambda() ast.NodeID {
 	})
 }
 
+func (p *Parser) peekAfterSeparators() token.Token {
+	i := p.pos
+	for i < len(p.tokens) && (p.tokens[i].Kind == token.TokenSemi || p.tokens[i].Kind == token.TokenSemicolon) {
+		i++
+	}
+	if i >= len(p.tokens) {
+		return token.Token{Kind: token.TokenEOF}
+	}
+	return p.tokens[i]
+}
+
 func (p *Parser) parseMatchArms() ast.NodeID {
 	indented := p.match(token.TokenIndent)
-	p.skipSeparators()
 	var arms []ast.NodeID
 
 	for !p.isEOF() {
-		p.skipSeparators()
-		if indented && p.peek().Kind == token.TokenDedent {
-			break
-		}
-		if p.peek().Kind != token.TokenPipe && len(arms) > 0 {
-			break
+		if len(arms) == 0 {
+			p.skipSeparators()
+			if p.isEOF() || (indented && p.peek().Kind == token.TokenDedent) {
+				break
+			}
+		} else {
+			next := p.peekAfterSeparators()
+			if indented && next.Kind == token.TokenDedent {
+				p.skipSeparators()
+				break
+			}
+			if next.Kind != token.TokenPipe {
+				break
+			}
+			p.skipSeparators()
 		}
 		p.match(token.TokenPipe)
 
@@ -88,7 +107,10 @@ func (p *Parser) parseMatchArms() ast.NodeID {
 				Data:  uint64(guard),
 			}))
 		}
-		p.skipSeparators()
+	}
+
+	if len(arms) == 0 {
+		p.errorf(p.peek(), "expected at least one match arm")
 	}
 
 	if indented {

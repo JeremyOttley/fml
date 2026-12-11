@@ -112,3 +112,60 @@ let both p =
 		t.Fatalf("expected KindPatAnd, got %v", patAnd.Kind)
 	}
 }
+
+func TestParseFunctionMatchLambdaAndMalformedPatterns(t *testing.T) {
+	t.Run("function_match_lambda_valid", func(t *testing.T) {
+		src := []byte(`
+let describe = function
+    | 0 -> "zero"
+    | n when n > 0 -> "pos"
+    | _ -> "neg"
+
+let inlineFn = function | Some x -> x | None -> 0
+`)
+		p, root, err := ParseSource(src, nil)
+		if err != nil {
+			t.Fatalf("unexpected parse error: %v", err)
+		}
+		prog := p.Arena.Get(root)
+		items := p.Arena.ExtraSlice(prog.Left, prog.Right)
+		if len(items) != 2 {
+			t.Fatalf("expected 2 items, got %d", len(items))
+		}
+		for i, itemID := range items {
+			letNode := p.Arena.Get(ast.NodeID(itemID))
+			lam := p.Arena.Get(ast.NodeID(letNode.Left))
+			if lam.Kind != ast.KindLambda {
+				t.Fatalf("item[%d]: expected KindLambda from function match, got %v", i, lam.Kind)
+			}
+			body := p.Arena.Get(ast.NodeID(lam.Right))
+			if body.Kind != ast.KindMatch {
+				t.Fatalf("item[%d]: expected KindMatch inside function lambda, got %v", i, body.Kind)
+			}
+		}
+	})
+
+	t.Run("malformed_match_and_function_errors", func(t *testing.T) {
+		badCases := []struct {
+			name string
+			src  string
+		}{
+			{"match_missing_with", "match x\n| 1 -> 2"},
+			{"match_missing_arrow", "match x with | 1 2"},
+			{"function_no_arms", "let f = function"},
+			{"function_missing_arrow", "let f = function | 1 2"},
+			{"unclosed_tuple_pattern", "match x with | (a, b -> a"},
+			{"unclosed_list_pattern", "match x with | [a; b -> a"},
+			{"unclosed_record_pattern", "match x with | { x = 1 -> 1"},
+			{"bad_as_pattern_rhs", "match x with | a as 123 -> a"},
+			{"bad_negative_pattern", "match x with | -\"abc\" -> 0"},
+		}
+		for _, tc := range badCases {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, _, err := ParseSource([]byte(tc.src), nil); err == nil {
+					t.Fatalf("expected parse error for %s (%q)", tc.name, tc.src)
+				}
+			})
+		}
+	})
+}

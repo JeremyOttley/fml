@@ -391,6 +391,126 @@ fn xs ->
 	}
 }
 
+func TestOptimizeAlgebraicIdentitiesFoldingAndPuritySafety(t *testing.T) {
+	optFromSrc := func(t *testing.T, src string) *Program {
+		t.Helper()
+		p, root, err := parser.ParseSource([]byte(src), nil)
+		if err != nil {
+			t.Fatalf("parse failed: %v", err)
+		}
+		chk := types.NewChecker(p.Arena, nil)
+		if _, err := chk.Infer(root); err != nil {
+			t.Fatalf("infer failed: %v", err)
+		}
+		prog := Lower(p.Arena, chk.Types, root)
+		Optimize(prog)
+		return prog
+	}
+
+	t.Run("algebraic_identities_and_constant_folding", func(t *testing.T) {
+		srcAlg := `
+let algInt x =
+    (x + 0) + (0 + x) + (x - 0) + (x - x) + (x * 1) + (1 * x) + (x * 0) + (0 * x) + (x / 1)
+let algBool b =
+    (b && true) || (true && b) || (b && false) || (false && b) || (b || false) || (false || b) || (b || true) || (true || b) || (not (not b))
+let algEq x = (x = x) && (not (x <> x))
+let algFloat f = (f + 0.0) + (0.0 + f) + (f - 0.0) + (f * 1.0) + (1.0 * f) + (f * 0.0) + (f / 1.0)
+let algStr s = ("" + s) + (s + "")
+(algInt 3, algBool true, algEq 5, algFloat 1.5, algStr "ok")
+`
+		_ = optFromSrc(t, srcAlg)
+
+		srcFold := `
+let cInt = ((10 + 20) * 3 - 6) / 4 % 10 + (-5) in
+let cFloat = (1.5 + 2.5) * 2.0 - 1.0 / 2.0 in
+let cCmp = (1 < 2) && (2 <= 2) && (3 > 1) && (3 >= 3) && (1.5 < 2.5) && ("a" = "a") && ("a" <> "b") && (not false) in
+let cSwInt = match 2 with | 1 -> 10 | 2 -> 20 | _ -> 30 in
+let cSwBool = match true with | true -> 1 | false -> 0 in
+if cCmp && cFloat > 0.0 then cInt + cSwInt + cSwBool else 0
+`
+		prog := optFromSrc(t, srcFold)
+		// cInt = ((30*3 - 6)/4)%10 + (-5) = (84/4)%10 - 5 = 21%10 - 5 = 1 - 5 = -4
+		// cSwInt = 20, cSwBool = 1 => total = 17
+		root := prog.Instrs[prog.Root]
+		if root.Kind != IRConst || root.SubOp != ConstInt || int64(root.Data) != 17 {
+			t.Fatalf("expected folded final expression IRConst(17), got %+v", root)
+		}
+
+		// ADT constant switch folding
+		progADTSw := optFromSrc(t, `match Some 7 with | Some v -> v | None -> 0`)
+		adtRoot := progADTSw.Instrs[progADTSw.Root]
+		if adtRoot.Kind != IRConst || adtRoot.SubOp != ConstInt || int64(adtRoot.Data) != 7 {
+			t.Fatalf("expected folded ADT switch IRConst(7), got %+v", adtRoot)
+		}
+	})
+
+	t.Run("div_and_mod_by_zero_not_folded_into_crash", func(t *testing.T) {
+		prog := optFromSrc(t, `fn b -> if b then 1 / 0 else 1 % 0`)
+		hasDiv, hasMod := false, false
+		for _, ins := range prog.Instrs {
+			if ins.Kind == IRPrim && ins.SubOp == PrimDiv {
+				hasDiv = true
+			}
+			if ins.Kind == IRPrim && ins.SubOp == PrimMod {
+				hasMod = true
+			}
+		}
+		if !hasDiv || !hasMod {
+			t.Fatalf("expected div/mod by zero primitives to remain unfolded; hasDiv=%v hasMod=%v", hasDiv, hasMod)
+		}
+	})
+
+	t.Run("impure_callbacks_and_mutables_not_misoptimized", func(t *testing.T) {
+		// 1. Impure List.map callback mutating a RefCell must NOT fuse with a second map or be DCE'd
+		srcImpure := `
+fn xs ->
+    let mutable hits = 0
+    let ys = xs |> List.map (fn x ->
+        hits <- hits + 1
+        x + 1)
+    let zs = ys |> List.map (fn y -> y * 2)
+    (hits, zs)
+`
+		prog := optFromSrc(t, srcImpure)
+		mapCalls := 0
+		for _, ins := range prog.Instrs {
+			if ins.Kind == IRApp {
+				if q, _, _, ok := unwindStdlibApp(prog, ins, nil, nil); ok && q == "List.map" {
+					mapCalls++
+				}
+			}
+		}
+		if mapCalls < 2 {
+			t.Fatalf("impure List.map pipeline must not be fused; found %d List.map calls", mapCalls)
+		}
+
+		// 2. Mutable variable and mutated record field must retain IRStore and not fold to initial constant
+		srcMut := `
+type Counter = { mutable N: int }
+let mutable x = 1
+x <- 99
+let c = { N = 1 }
+c.N <- 55
+x + c.N
+`
+		progMut := optFromSrc(t, srcMut)
+		root := progMut.Instrs[progMut.Root]
+		if root.Kind == IRConst && int64(root.Data) == 2 {
+			t.Fatalf("optimizer wrongly folded mutated variables to initial sum 2")
+		}
+		hasStore := false
+		for _, ins := range progMut.Instrs {
+			if ins.Kind == IRStore {
+				hasStore = true
+				break
+			}
+		}
+		if !hasStore {
+			t.Fatalf("expected IRStore to be preserved for mutable bindings/fields")
+		}
+	})
+}
+
 
 
 
