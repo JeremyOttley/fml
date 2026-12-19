@@ -7,6 +7,17 @@ import (
 	"fml/internal/token"
 )
 
+const (
+	seenBitTrue uint8 = 1 << iota
+	seenBitFalse
+	seenBitNil
+	seenBitCons
+	seenBitSome
+	seenBitNone
+	seenBitOk
+	seenBitError
+)
+
 // CheckExhaustive checks pattern match exhaustiveness and redundancy for a
 // KindMatch AST node against the inferred scrutinee type.
 // It validates the constructor matrix at compile time to catch missing cases.
@@ -22,7 +33,8 @@ func (c *Checker) CheckExhaustive(matchNodeID ast.NodeID, scrutTy TypeID) error 
 	scrutNode := c.Types.Nodes[scrutTy]
 
 	hasCatchAll := false
-	seenTags := make(map[string]bool)
+	var seenBuiltins uint8
+	var seenDU map[token.StringID]struct{}
 	var activeGroup []token.StringID
 
 	for i, armID := range arms {
@@ -52,28 +64,41 @@ func (c *Checker) CheckExhaustive(matchNodeID ast.NodeID, scrutTy TypeID) error 
 				lit := c.AST.Get(ast.NodeID(pat.Left))
 				if lit.Kind == ast.KindBool {
 					if lit.Data == 1 {
-						seenTags["true"] = true
+						seenBuiltins |= seenBitTrue
 					} else {
-						seenTags["false"] = true
+						seenBuiltins |= seenBitFalse
 					}
 				}
 			}
 		case ast.KindPatList:
 			if !isGuarded && pat.Right == 0 {
-				seenTags["[]"] = true
+				seenBuiltins |= seenBitNil
 			}
 		case ast.KindPatCons:
 			if !isGuarded {
-				seenTags["::"] = true
+				seenBuiltins |= seenBitCons
 			}
 		case ast.KindPatDU:
 			tagID := token.StringID(pat.Data)
-			tagName := c.AST.Strings.String(tagID)
 			if group, ok := c.ActivePats[tagID]; ok {
 				activeGroup = group
 			}
 			if !isGuarded && pSubIsTotal(c.AST, ast.NodeID(pat.Left)) {
-				seenTags[tagName] = true
+				switch tagID {
+				case c.symSome:
+					seenBuiltins |= seenBitSome
+				case c.symNone:
+					seenBuiltins |= seenBitNone
+				case c.symOk:
+					seenBuiltins |= seenBitOk
+				case c.symError:
+					seenBuiltins |= seenBitError
+				default:
+					if seenDU == nil {
+						seenDU = make(map[token.StringID]struct{}, 4)
+					}
+					seenDU[tagID] = struct{}{}
+				}
 			}
 		case ast.KindPatTypeTest:
 			if !isGuarded {
@@ -91,9 +116,8 @@ func (c *Checker) CheckExhaustive(matchNodeID ast.NodeID, scrutTy TypeID) error 
 	// Check complete active pattern coverage if matched via active patterns
 	if len(activeGroup) > 0 {
 		for _, tagID := range activeGroup {
-			tName := c.AST.Strings.String(tagID)
-			if !seenTags[tName] {
-				return fmt.Errorf("non-exhaustive active pattern match: missing case %s", tName)
+			if _, ok := seenDU[tagID]; !ok {
+				return fmt.Errorf("non-exhaustive active pattern match: missing case %s", c.AST.Strings.String(tagID))
 			}
 		}
 		return nil
@@ -101,33 +125,30 @@ func (c *Checker) CheckExhaustive(matchNodeID ast.NodeID, scrutTy TypeID) error 
 
 	switch scrutNode.Kind {
 	case TyBool:
-		if !seenTags["true"] || !seenTags["false"] {
+		if (seenBuiltins & (seenBitTrue | seenBitFalse)) != (seenBitTrue | seenBitFalse) {
 			return fmt.Errorf("non-exhaustive boolean match: must cover both true and false")
 		}
 		return nil
 	case TyOption:
-		if !seenTags["Some"] || !seenTags["None"] {
+		if (seenBuiltins & (seenBitSome | seenBitNone)) != (seenBitSome | seenBitNone) {
 			return fmt.Errorf("non-exhaustive option match: missing Some or None case")
 		}
 		return nil
 	case TyResult:
-		if !seenTags["Ok"] || !seenTags["Error"] {
+		if (seenBuiltins & (seenBitOk | seenBitError)) != (seenBitOk | seenBitError) {
 			return fmt.Errorf("non-exhaustive Result match: missing Ok or Error case")
 		}
 		return nil
 	case TyList:
-		if !seenTags["[]"] || !seenTags["::"] {
+		if (seenBuiltins & (seenBitNil | seenBitCons)) != (seenBitNil | seenBitCons) {
 			return fmt.Errorf("non-exhaustive list match: missing [] or h :: t case")
 		}
 		return nil
 	case TyADT:
 		var missing []string
-		for ctorID, info := range c.Constructors {
-			if c.Types.Find(info.ADTType) == scrutTy {
-				name := c.AST.Strings.String(ctorID)
-				if !seenTags[name] {
-					missing = append(missing, name)
-				}
+		for _, ctorID := range c.ADTConstructors[scrutTy] {
+			if _, ok := seenDU[ctorID]; !ok {
+				missing = append(missing, c.AST.Strings.String(ctorID))
 			}
 		}
 		if len(missing) > 0 {
@@ -231,8 +252,7 @@ func (c *Checker) isLetPatternTotal(patID ast.NodeID, targetTy TypeID) bool {
 		return true
 	case ast.KindPatDU:
 		tagID := token.StringID(n.Data)
-		tagName := c.AST.Strings.String(tagID)
-		if tagName == "Some" || tagName == "None" || tagName == "Ok" || tagName == "Error" {
+		if tagID == c.symSome || tagID == c.symNone || tagID == c.symOk || tagID == c.symError {
 			return false
 		}
 		if group, isActive := c.ActivePats[tagID]; isActive {
@@ -243,13 +263,7 @@ func (c *Checker) isLetPatternTotal(patID ast.NodeID, targetTy TypeID) bool {
 		}
 		if ctor, ok := c.Constructors[tagID]; ok {
 			adtRoot := c.Types.Find(ctor.ADTType)
-			count := 0
-			for _, info := range c.Constructors {
-				if c.Types.Find(info.ADTType) == adtRoot {
-					count++
-				}
-			}
-			if count > 1 {
+			if len(c.ADTConstructors[adtRoot]) > 1 {
 				return false
 			}
 			return c.isLetPatternTotal(ast.NodeID(n.Left), ctor.Payload)

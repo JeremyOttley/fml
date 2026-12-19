@@ -23,7 +23,7 @@ func (ta *TypeArena) Unify(a, b TypeID) error {
 		nb := ta.Nodes[rb]
 
 		if na.Kind == TyVar {
-			if ta.OccursIn(ra, rb) {
+			if ta.occursAndAdjustLevel(ra, rb, na.Left) {
 				return fmt.Errorf("occurs check failed: infinite type %s in %s", ta.Format(ra), ta.Format(rb))
 			}
 			if err := ta.unifyRowVar(ra, rb); err != nil {
@@ -33,7 +33,7 @@ func (ta *TypeArena) Unify(a, b TypeID) error {
 			continue
 		}
 		if nb.Kind == TyVar {
-			if ta.OccursIn(rb, ra) {
+			if ta.occursAndAdjustLevel(rb, ra, nb.Left) {
 				return fmt.Errorf("occurs check failed: infinite type %s in %s", ta.Format(rb), ta.Format(ra))
 			}
 			if err := ta.unifyRowVar(rb, ra); err != nil {
@@ -115,10 +115,18 @@ func (ta *TypeArena) unifyRowVar(varID, targetID TypeID) error {
 	}
 	nt := ta.Nodes[targetID]
 	if nt.Kind == TyVar {
+		minLevel := ta.Nodes[varID].Left
+		if nt.Left < minLevel {
+			minLevel = nt.Left
+		}
+		needsClamp := minLevel < ta.Nodes[varID].Left
 		for fName, fTyA := range rowA {
 			if fTyB, ok := ta.RowFields[targetID][fName]; ok {
 				ta.workPairs = append(ta.workPairs, [2]TypeID{fTyA, fTyB})
 			} else {
+				if needsClamp {
+					ta.ClampLevel(fTyA, minLevel)
+				}
 				ta.SetRowField(targetID, fName, fTyA)
 			}
 		}
@@ -175,9 +183,16 @@ func (ta *TypeArena) unifyRowRecords(ra, rb TypeID) error {
 // OccursIn checks whether type variable varID appears anywhere inside targetID
 // using an explicit iterative stack.
 func (ta *TypeArena) OccursIn(varID, targetID TypeID) bool {
+	return ta.occursAndAdjustLevel(varID, targetID, ^uint32(0))
+}
+
+// occursAndAdjustLevel checks whether varID occurs in targetID while clamping
+// the Rémy generalization level of every visited unbound TyVar to <= maxLevel.
+func (ta *TypeArena) occursAndAdjustLevel(varID, targetID TypeID, maxLevel uint32) bool {
 	varID = ta.Find(varID)
 	ta.workStack = ta.workStack[:0]
 	ta.workStack = append(ta.workStack, targetID)
+	hasRows := len(ta.RowFields) > 0
 
 	for len(ta.workStack) > 0 {
 		curr := ta.Find(ta.workStack[len(ta.workStack)-1])
@@ -186,8 +201,22 @@ func (ta *TypeArena) OccursIn(varID, targetID TypeID) bool {
 		if curr == varID {
 			return true
 		}
-		n := ta.Nodes[curr]
+		if curr == NoType {
+			continue
+		}
+		n := &ta.Nodes[curr]
 		switch n.Kind {
+		case TyVar:
+			if n.Left > maxLevel {
+				n.Left = maxLevel
+			}
+			if hasRows {
+				if row := ta.RowFields[curr]; len(row) > 0 {
+					for _, fTy := range row {
+						ta.workStack = append(ta.workStack, fTy)
+					}
+				}
+			}
 		case TyArrow, TyResult:
 			ta.workStack = append(ta.workStack, TypeID(n.Left), TypeID(n.Right))
 		case TyList, TyArray, TySeq, TyOption, TyMeasure:
@@ -196,9 +225,11 @@ func (ta *TypeArena) OccursIn(varID, targetID TypeID) bool {
 			for i := uint32(0); i < n.Right; i++ {
 				ta.workStack = append(ta.workStack, ta.Extra[n.Left+i])
 			}
-			if n.Kind == TyRecord {
-				for _, fTy := range ta.RowFields[curr] {
-					ta.workStack = append(ta.workStack, fTy)
+			if n.Kind == TyRecord && hasRows {
+				if row := ta.RowFields[curr]; len(row) > 0 {
+					for _, fTy := range row {
+						ta.workStack = append(ta.workStack, fTy)
+					}
 				}
 			}
 		}

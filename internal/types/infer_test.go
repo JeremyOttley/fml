@@ -538,3 +538,65 @@ func TestInferJSONValueTypeAllVariants(t *testing.T) {
 		t.Fatalf("expected TyVar for nil/default JSON value, got %s", chk.Types.Format(nullTy))
 	}
 }
+
+func TestSemanticsOptimizationsInvariants(t *testing.T) {
+	// 1. Rémy level soundness: outer lambda param x must NOT generalize inside inner let y = x
+	badOuterGen := `
+let f x =
+    let y = x
+    (y + 1, String.length y)
+`
+	p, root, err := parser.ParseSource([]byte(badOuterGen), nil)
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	chk := NewChecker(p.Arena, nil)
+	if _, err := chk.Infer(root); err == nil {
+		t.Fatalf("expected type error: outer lambda param x must not generalize inside inner let")
+	}
+
+	// 2. Polymorphic inner let DOES generalize its own fresh vars
+	goodInnerGen := `
+let f x =
+    let id2 a = a
+    (id2 x, id2 42, id2 "ok")
+`
+	p2, root2, err := parser.ParseSource([]byte(goodInnerGen), nil)
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	chk2 := NewChecker(p2.Arena, nil)
+	if _, err := chk2.Infer(root2); err != nil {
+		t.Fatalf("expected valid polymorphic inner let, got: %v", err)
+	}
+
+	// 3. Record field access does not pollute StringTable with "p.x"
+	recSrc := `
+type Point = { x: float; y: float }
+let dist a b = (a.x - b.x) + (a.y - b.y)
+`
+	p3, root3, err := parser.ParseSource([]byte(recSrc), nil)
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	chk3 := NewChecker(p3.Arena, nil)
+	if _, err := chk3.Infer(root3); err != nil {
+		t.Fatalf("infer error: %v", err)
+	}
+	if _, leaked := p3.Arena.Strings.Lookup([]byte("a.x")); leaked {
+		t.Fatalf("record field access a.x should not intern into StringTable")
+	}
+
+	// 4. Measure cancellation fast path returns 0 with 0 allocs
+	ta := NewTypeArena(64, nil)
+	m := ta.AddMeasure([]MeasureTerm{{Unit: ta.Strings.InternString("m"), Exp: 1}})
+	if got := ta.MultiplyMeasures(m, m, true); got != 0 {
+		t.Fatalf("expected m / m = 0, got %d", got)
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		_ = ta.MultiplyMeasures(m, m, false)
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs on cached MultiplyMeasures hit, got %v", allocs)
+	}
+}

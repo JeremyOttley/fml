@@ -1,29 +1,67 @@
 package types
 
 import (
+	"cmp"
 	"fmt"
-	"sort"
+	"slices"
 
 	"fml/internal/ast"
 	"fml/internal/token"
 )
 
-// AddMeasure registers a normalized MeasureExpr in TypeArena.Measures and returns its index.
-// Base unit exponents normalize into a sorted array of (StringID, int8) pairs
-// for O(k) comparison. The compiler erases them before code generation.
-func (ta *TypeArena) AddMeasure(terms []MeasureTerm) uint32 {
-	norm := normalizeMeasureTerms(terms)
+func hashMeasureTerms(terms []MeasureTerm) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for _, t := range terms {
+		v := (uint64(t.Unit) << 8) | uint64(uint8(t.Exp))
+		h ^= v
+		h *= prime64
+	}
+	return h
+}
+
+func (ta *TypeArena) internNormalizedMeasure(norm []MeasureTerm) uint32 {
 	if len(norm) == 0 {
 		return 0 // Index 0 is dimensionless "1"
 	}
-	for i := 1; i < len(ta.Measures); i++ {
-		if measureTermsEqual(ta.Measures[i].Terms, norm) && ta.Measures[i].VarID == NoType {
-			return uint32(i)
+	h := hashMeasureTerms(norm)
+	if ta.measureIndex != nil {
+		for _, id := range ta.measureIndex[h] {
+			if ta.Measures[id].VarID == NoType && measureTermsEqual(ta.Measures[id].Terms, norm) {
+				return id
+			}
 		}
+	} else {
+		ta.measureIndex = make(map[uint64][]uint32, 32)
 	}
+	stored := make([]MeasureTerm, len(norm))
+	copy(stored, norm)
 	id := uint32(len(ta.Measures))
-	ta.Measures = append(ta.Measures, MeasureExpr{Terms: norm})
+	ta.Measures = append(ta.Measures, MeasureExpr{Terms: stored})
+	ta.measureIndex[h] = append(ta.measureIndex[h], id)
 	return id
+}
+
+// AddMeasure registers a normalized MeasureExpr in TypeArena.Measures and returns its index.
+// Base unit exponents normalize into a sorted array of (StringID, int8) pairs
+// for O(k) comparison and O(1) hash-consed lookup. The compiler erases them before code generation.
+func (ta *TypeArena) AddMeasure(terms []MeasureTerm) uint32 {
+	if len(terms) == 0 {
+		return 0
+	}
+	var stackBuf [16]MeasureTerm
+	var buf []MeasureTerm
+	if len(terms) <= len(stackBuf) {
+		buf = stackBuf[:len(terms)]
+	} else {
+		buf = make([]MeasureTerm, len(terms))
+	}
+	copy(buf, terms)
+	norm := normalizeMeasureTermsInPlace(buf)
+	return ta.internNormalizedMeasure(norm)
 }
 
 // MakeMeasureType wraps a numeric TypeID (TyFloat or TyInt) with a MeasureID.
@@ -40,22 +78,76 @@ func (ta *TypeArena) MakeMeasureType(baseType TypeID, measureID uint32) TypeID {
 	})
 }
 
-// MultiplyMeasures computes m1 * m2 (or m1 / m2 when invertRight is true).
+// MultiplyMeasures computes m1 * m2 (or m1 / m2 when invertRight is true)
+// using O(1) identity/cancellation fast paths and an O(k1+k2) two-pointer sorted merge.
 func (ta *TypeArena) MultiplyMeasures(m1, m2 uint32, invertRight bool) uint32 {
-	var combined []MeasureTerm
+	if m2 == 0 {
+		return m1
+	}
+	if m1 == 0 && !invertRight {
+		return m2
+	}
+	if m1 == m2 && invertRight && int(m1) < len(ta.Measures) && ta.Measures[m1].VarID == NoType {
+		return 0
+	}
+	var t1, t2 []MeasureTerm
 	if int(m1) < len(ta.Measures) {
-		combined = append(combined, ta.Measures[m1].Terms...)
+		t1 = ta.Measures[m1].Terms
 	}
 	if int(m2) < len(ta.Measures) {
-		for _, t := range ta.Measures[m2].Terms {
-			if invertRight {
-				combined = append(combined, MeasureTerm{Unit: t.Unit, Exp: -t.Exp})
-			} else {
-				combined = append(combined, t)
+		t2 = ta.Measures[m2].Terms
+	}
+	var stackBuf [16]MeasureTerm
+	out := mergeSortedMeasures(t1, t2, invertRight, stackBuf[:0])
+	return ta.internNormalizedMeasure(out)
+}
+
+func mergeSortedMeasures(t1, t2 []MeasureTerm, invertRight bool, dst []MeasureTerm) []MeasureTerm {
+	i, j := 0, 0
+	for i < len(t1) && j < len(t2) {
+		u1, u2 := t1[i].Unit, t2[j].Unit
+		if u1 < u2 {
+			if u1 != token.NoString && t1[i].Exp != 0 {
+				dst = append(dst, t1[i])
 			}
+			i++
+		} else if u2 < u1 {
+			exp2 := t2[j].Exp
+			if invertRight {
+				exp2 = -exp2
+			}
+			if u2 != token.NoString && exp2 != 0 {
+				dst = append(dst, MeasureTerm{Unit: u2, Exp: exp2})
+			}
+			j++
+		} else {
+			exp2 := t2[j].Exp
+			if invertRight {
+				exp2 = -exp2
+			}
+			sum := t1[i].Exp + exp2
+			if u1 != token.NoString && sum != 0 {
+				dst = append(dst, MeasureTerm{Unit: u1, Exp: sum})
+			}
+			i++
+			j++
 		}
 	}
-	return ta.AddMeasure(combined)
+	for ; i < len(t1); i++ {
+		if t1[i].Unit != token.NoString && t1[i].Exp != 0 {
+			dst = append(dst, t1[i])
+		}
+	}
+	for ; j < len(t2); j++ {
+		exp2 := t2[j].Exp
+		if invertRight {
+			exp2 = -exp2
+		}
+		if t2[j].Unit != token.NoString && exp2 != 0 {
+			dst = append(dst, MeasureTerm{Unit: t2[j].Unit, Exp: exp2})
+		}
+	}
+	return dst
 }
 
 func (ta *TypeArena) unifyMeasures(m1, m2 uint32) error {
@@ -80,43 +172,46 @@ func (ta *TypeArena) BuildMeasureFromAST(arena *ast.Arena, nodeID ast.NodeID) ui
 	if nodeID == ast.NoNode {
 		return 0
 	}
-	terms := extractASTMeasureTerms(arena, nodeID, 1)
-	return ta.AddMeasure(terms)
+	var stackBuf [16]MeasureTerm
+	terms := extractASTMeasureTerms(arena, nodeID, 1, stackBuf[:0])
+	norm := normalizeMeasureTermsInPlace(terms)
+	return ta.internNormalizedMeasure(norm)
 }
 
-func extractASTMeasureTerms(arena *ast.Arena, nodeID ast.NodeID, scale int8) []MeasureTerm {
+func extractASTMeasureTerms(arena *ast.Arena, nodeID ast.NodeID, scale int8, dst []MeasureTerm) []MeasureTerm {
 	if nodeID == ast.NoNode {
-		return nil
+		return dst
 	}
 	n := arena.Get(nodeID)
 	if n.Kind != ast.KindMeasureUnit {
-		return nil
+		return dst
 	}
 	if n.Op == 0 {
 		unitID := token.StringID(n.Data)
-		if unitID == token.NoString || arena.Strings.String(unitID) == "1" {
-			return nil
+		if unitID == token.NoString {
+			return dst
 		}
-		return []MeasureTerm{{Unit: unitID, Exp: scale}}
+		if b := arena.Strings.Bytes(unitID); len(b) == 1 && b[0] == '1' {
+			return dst
+		}
+		return append(dst, MeasureTerm{Unit: unitID, Exp: scale})
 	}
 	switch token.TokenKind(n.Op) {
 	case token.TokenStar:
-		lhs := extractASTMeasureTerms(arena, ast.NodeID(n.Left), scale)
-		rhs := extractASTMeasureTerms(arena, ast.NodeID(n.Right), scale)
-		return append(lhs, rhs...)
+		dst = extractASTMeasureTerms(arena, ast.NodeID(n.Left), scale, dst)
+		return extractASTMeasureTerms(arena, ast.NodeID(n.Right), scale, dst)
 	case token.TokenSlash:
-		lhs := extractASTMeasureTerms(arena, ast.NodeID(n.Left), scale)
-		rhs := extractASTMeasureTerms(arena, ast.NodeID(n.Right), -scale)
-		return append(lhs, rhs...)
+		dst = extractASTMeasureTerms(arena, ast.NodeID(n.Left), scale, dst)
+		return extractASTMeasureTerms(arena, ast.NodeID(n.Right), -scale, dst)
 	case token.TokenCaret:
 		expNode := arena.Get(ast.NodeID(n.Right))
 		exp := int8(1)
 		if expNode.Kind == ast.KindInt {
 			exp = int8(expNode.Data)
 		}
-		return extractASTMeasureTerms(arena, ast.NodeID(n.Left), scale*exp)
+		return extractASTMeasureTerms(arena, ast.NodeID(n.Left), scale*exp, dst)
 	default:
-		return nil
+		return dst
 	}
 }
 
@@ -153,15 +248,26 @@ func (ta *TypeArena) FormatMeasure(mID uint32) string {
 	return out
 }
 
-func normalizeMeasureTerms(terms []MeasureTerm) []MeasureTerm {
-	if len(terms) == 0 {
+func normalizeMeasureTermsInPlace(merged []MeasureTerm) []MeasureTerm {
+	if len(merged) == 0 {
 		return nil
 	}
-	merged := make([]MeasureTerm, len(terms))
-	copy(merged, terms)
-	sort.Slice(merged, func(i, j int) bool {
-		return merged[i].Unit < merged[j].Unit
-	})
+	if len(merged) <= 16 {
+		// In-place insertion sort for small measure vectors (0 allocs)
+		for i := 1; i < len(merged); i++ {
+			cur := merged[i]
+			j := i - 1
+			for j >= 0 && merged[j].Unit > cur.Unit {
+				merged[j+1] = merged[j]
+				j--
+			}
+			merged[j+1] = cur
+		}
+	} else {
+		slices.SortFunc(merged, func(a, b MeasureTerm) int {
+			return cmp.Compare(a.Unit, b.Unit)
+		})
+	}
 	out := merged[:0]
 	for _, t := range merged {
 		if t.Unit == token.NoString || t.Exp == 0 {

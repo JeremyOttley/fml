@@ -75,46 +75,126 @@ func (fr *FunctorResolver) RegisterSignature(sig ModuleSig) {
 	fr.Signatures[sig.Name] = sig
 }
 
-type typeEnvSnapshot struct {
-	namedTypes   map[token.StringID]TypeID
-	typeAliases  map[token.StringID]TypeAliasInfo
-	records      map[token.StringID]RecordInfo
-	fieldToRec   map[token.StringID]token.StringID
-	constructors map[token.StringID]ConstructorInfo
+type undoNamedTypeEntry struct {
+	key     token.StringID
+	prev    TypeID
+	existed bool
 }
 
-func (c *Checker) snapshotTypeEnv() typeEnvSnapshot {
-	snap := typeEnvSnapshot{
-		namedTypes:   make(map[token.StringID]TypeID, len(c.NamedTypes)),
-		typeAliases:  make(map[token.StringID]TypeAliasInfo, len(c.TypeAliases)),
-		records:      make(map[token.StringID]RecordInfo, len(c.Records)),
-		fieldToRec:   make(map[token.StringID]token.StringID, len(c.FieldToRec)),
-		constructors: make(map[token.StringID]ConstructorInfo, len(c.Constructors)),
-	}
-	for k, v := range c.NamedTypes {
-		snap.namedTypes[k] = v
-	}
-	for k, v := range c.TypeAliases {
-		snap.typeAliases[k] = v
-	}
-	for k, v := range c.Records {
-		snap.records[k] = v
-	}
-	for k, v := range c.FieldToRec {
-		snap.fieldToRec[k] = v
-	}
-	for k, v := range c.Constructors {
-		snap.constructors[k] = v
-	}
-	return snap
+type undoTypeAliasEntry struct {
+	key     token.StringID
+	prev    TypeAliasInfo
+	existed bool
 }
 
-func (c *Checker) restoreTypeEnv(snap typeEnvSnapshot) {
-	c.NamedTypes = snap.namedTypes
-	c.TypeAliases = snap.typeAliases
-	c.Records = snap.records
-	c.FieldToRec = snap.fieldToRec
-	c.Constructors = snap.constructors
+type undoRecordEntry struct {
+	key     token.StringID
+	prev    RecordInfo
+	existed bool
+}
+
+type undoFieldToRecEntry struct {
+	key     token.StringID
+	prev    token.StringID
+	existed bool
+}
+
+type undoConstructorEntry struct {
+	key     token.StringID
+	prev    ConstructorInfo
+	existed bool
+}
+
+type undoADTCtorEntry struct {
+	adtType TypeID
+	prevLen int
+}
+
+type typeEnvMark struct {
+	namedLogLen   int
+	aliasLogLen   int
+	recLogLen     int
+	fieldLogLen   int
+	ctorLogLen    int
+	adtCtorLogLen int
+}
+
+func (c *Checker) snapshotTypeEnv() typeEnvMark {
+	c.typeEnvUndoDepth++
+	return typeEnvMark{
+		namedLogLen:   len(c.undoNamedTypes),
+		aliasLogLen:   len(c.undoTypeAliases),
+		recLogLen:     len(c.undoRecords),
+		fieldLogLen:   len(c.undoFieldToRec),
+		ctorLogLen:    len(c.undoConstructors),
+		adtCtorLogLen: len(c.undoADTConstructors),
+	}
+}
+
+func (c *Checker) restoreTypeEnv(mark typeEnvMark) {
+	for i := len(c.undoNamedTypes) - 1; i >= mark.namedLogLen; i-- {
+		e := c.undoNamedTypes[i]
+		if e.existed {
+			c.NamedTypes[e.key] = e.prev
+		} else {
+			delete(c.NamedTypes, e.key)
+		}
+	}
+	c.undoNamedTypes = c.undoNamedTypes[:mark.namedLogLen]
+
+	for i := len(c.undoTypeAliases) - 1; i >= mark.aliasLogLen; i-- {
+		e := c.undoTypeAliases[i]
+		if e.existed {
+			c.TypeAliases[e.key] = e.prev
+		} else {
+			delete(c.TypeAliases, e.key)
+		}
+	}
+	c.undoTypeAliases = c.undoTypeAliases[:mark.aliasLogLen]
+
+	for i := len(c.undoRecords) - 1; i >= mark.recLogLen; i-- {
+		e := c.undoRecords[i]
+		if e.existed {
+			c.Records[e.key] = e.prev
+		} else {
+			delete(c.Records, e.key)
+		}
+	}
+	c.undoRecords = c.undoRecords[:mark.recLogLen]
+
+	for i := len(c.undoFieldToRec) - 1; i >= mark.fieldLogLen; i-- {
+		e := c.undoFieldToRec[i]
+		if e.existed {
+			c.FieldToRec[e.key] = e.prev
+		} else {
+			delete(c.FieldToRec, e.key)
+		}
+	}
+	c.undoFieldToRec = c.undoFieldToRec[:mark.fieldLogLen]
+
+	for i := len(c.undoConstructors) - 1; i >= mark.ctorLogLen; i-- {
+		e := c.undoConstructors[i]
+		if e.existed {
+			c.Constructors[e.key] = e.prev
+		} else {
+			delete(c.Constructors, e.key)
+		}
+	}
+	c.undoConstructors = c.undoConstructors[:mark.ctorLogLen]
+
+	for i := len(c.undoADTConstructors) - 1; i >= mark.adtCtorLogLen; i-- {
+		e := c.undoADTConstructors[i]
+		if e.prevLen == 0 {
+			delete(c.ADTConstructors, e.adtType)
+		} else {
+			c.ADTConstructors[e.adtType] = c.ADTConstructors[e.adtType][:e.prevLen]
+		}
+	}
+	c.undoADTConstructors = c.undoADTConstructors[:mark.adtCtorLogLen]
+
+	if c.typeEnvUndoDepth > 0 {
+		c.typeEnvUndoDepth--
+	}
 }
 
 func (c *Checker) buildModuleSig(n ast.Node) ModuleSig {
@@ -250,7 +330,7 @@ func (c *Checker) validateAndSealModule(
 	sig ModuleSig,
 	localBindings map[token.StringID]Binding,
 	declaredTypes map[token.StringID]bool,
-	preSnap typeEnvSnapshot,
+	preSnap typeEnvMark,
 ) (ModuleDef, error) {
 	modStr := c.AST.Strings.String(modName)
 	sigLabel := c.sigDisplayName(sig)
@@ -312,9 +392,9 @@ func (c *Checker) validateAndSealModule(
 					} else {
 						actualTy = namedTy
 					}
-					expStr := c.Types.Format(expectedTy)
-					actStr := c.Types.Format(actualTy)
 					if err := c.Types.Unify(actualTy, expectedTy); err != nil {
+						expStr := c.Types.Format(expectedTy)
+						actStr := c.Types.Format(actualTy)
 						c.restoreTypeEnv(preSnap)
 						return ModuleDef{}, fmt.Errorf("signature mismatch in module %q for type %q (%s): expected %s, got %s (%w)",
 							modStr, tStr, sigLabel, expStr, actStr, err)
@@ -357,9 +437,9 @@ func (c *Checker) validateAndSealModule(
 							modStr, tStr, c.AST.Strings.String(fName), sigLabel)
 					}
 					expFTy := c.resolveTypeAST(ast.NodeID(sfn.Left))
-					expStr := c.Types.Format(expFTy)
-					actStr := c.Types.Format(implFTy)
 					if err := c.Types.Unify(implFTy, expFTy); err != nil {
+						expStr := c.Types.Format(expFTy)
+						actStr := c.Types.Format(implFTy)
 						c.restoreTypeEnv(preSnap)
 						return ModuleDef{}, fmt.Errorf("signature mismatch in module %q for record field %s.%s (%s): expected %s, got %s (%w)",
 							modStr, tStr, c.AST.Strings.String(fName), sigLabel, expStr, actStr, err)
@@ -388,9 +468,9 @@ func (c *Checker) validateAndSealModule(
 								modStr, c.AST.Strings.String(caseName), sigLabel)
 						}
 						expPay := c.resolveTypeAST(ast.NodeID(scn.Left))
-						expStr := c.Types.Format(expPay)
-						actStr := c.Types.Format(ctor.Payload)
 						if err := c.Types.Unify(ctor.Payload, expPay); err != nil {
+							expStr := c.Types.Format(expPay)
+							actStr := c.Types.Format(ctor.Payload)
 							c.restoreTypeEnv(preSnap)
 							return ModuleDef{}, fmt.Errorf("signature mismatch in module %q for constructor %q (%s): expected %s, got %s (%w)",
 								modStr, c.AST.Strings.String(caseName), sigLabel, expStr, actStr, err)
@@ -418,8 +498,9 @@ func (c *Checker) validateAndSealModule(
 				st.hasRec = true
 			}
 			if hasNamed {
-				for ctorName, ctorInfo := range c.Constructors {
-					if c.Types.Find(ctorInfo.ADTType) == c.Types.Find(namedTy) {
+				adtRoot := c.Types.Find(namedTy)
+				for _, ctorName := range c.ADTConstructors[adtRoot] {
+					if ctorInfo, ok := c.Constructors[ctorName]; ok {
 						if st.ctors == nil {
 							st.ctors = make(map[token.StringID]ConstructorInfo)
 						}
@@ -449,9 +530,9 @@ func (c *Checker) validateAndSealModule(
 		}
 		expectedTy := c.resolveTypeASTWithSubst(valAST, skolemSubst, nil)
 		actualTy := c.Instantiate(b.Scheme)
-		expStr := c.Types.Format(expectedTy)
-		actStr := c.Types.Format(actualTy)
 		if err := c.Types.Unify(actualTy, expectedTy); err != nil {
+			expStr := c.Types.Format(expectedTy)
+			actStr := c.Types.Format(actualTy)
 			c.restoreTypeEnv(preSnap)
 			return ModuleDef{}, fmt.Errorf("signature mismatch in module %q for member %q (%s): expected %s, got %s (%w)",
 				modStr, vStr, sigLabel, expStr, actStr, err)
@@ -470,10 +551,10 @@ func (c *Checker) validateAndSealModule(
 				modStr, c.AST.Strings.String(reqSym), sigLabel)
 		}
 		actualTy := c.Instantiate(b.Scheme)
-		reqCopy := c.Instantiate(c.Generalize(reqType))
-		expStr := c.Types.Format(reqCopy)
-		actStr := c.Types.Format(actualTy)
+		reqCopy := c.Instantiate(c.GeneralizeAtLevel(reqType, 0))
 		if err := c.Types.Unify(actualTy, reqCopy); err != nil {
+			expStr := c.Types.Format(reqCopy)
+			actStr := c.Types.Format(actualTy)
 			c.restoreTypeEnv(preSnap)
 			return ModuleDef{}, fmt.Errorf("signature mismatch in module %q for member %q (%s): expected %s, got %s (%w)",
 				modStr, c.AST.Strings.String(reqSym), sigLabel, expStr, actStr, err)
@@ -502,7 +583,7 @@ func (c *Checker) validateAndSealModule(
 				Name:  qualTypeName,
 			})
 			sealedTypeSubst[tName] = opaqueTy
-			c.NamedTypes[qualTypeName] = opaqueTy
+			c.setNamedType(qualTypeName, opaqueTy)
 			exportedTypes[tName] = opaqueTy
 			continue
 		}
@@ -515,27 +596,27 @@ func (c *Checker) validateAndSealModule(
 					EnvTypes:   st.aliasInfo.EnvTypes,
 					EnvAliases: st.aliasInfo.EnvAliases,
 				}
-				c.TypeAliases[qualTypeName] = qualAlias
+				c.setTypeAlias(qualTypeName, qualAlias)
 				exportedAliases[tName] = st.aliasInfo
 				if len(st.aliasInfo.TypeParams) == 0 {
 					resolved := c.expandAlias(st.aliasInfo, nil, nil)
 					sealedTypeSubst[tName] = resolved
-					c.NamedTypes[qualTypeName] = resolved
+					c.setNamedType(qualTypeName, resolved)
 					exportedTypes[tName] = resolved
 				}
 			} else if st.hasNamed {
 				sealedTypeSubst[tName] = st.namedTy
-				c.NamedTypes[qualTypeName] = st.namedTy
+				c.setNamedType(qualTypeName, st.namedTy)
 				exportedTypes[tName] = st.namedTy
 			}
 			if st.hasRec {
-				c.Records[qualTypeName] = st.recInfo
+				c.setRecord(qualTypeName, st.recInfo)
 				for _, fn := range st.recInfo.FieldNames {
-					c.FieldToRec[fn] = qualTypeName
+					c.setFieldToRec(fn, qualTypeName)
 				}
 			}
 			for ctorName, ctorInfo := range st.ctors {
-				c.Constructors[ctorName] = ctorInfo
+				c.setConstructor(ctorName, ctorInfo)
 			}
 		}
 	}
@@ -574,7 +655,7 @@ func (c *Checker) validateAndSealModule(
 		sealedScheme := TypeScheme{Vars: polyVars, Body: sealedTy}
 		exports[vName] = sealedScheme
 		qualVal := c.AST.Strings.InternString(modStr + "." + c.AST.Strings.String(vName))
-		c.Scopes[0][qualVal] = Binding{Scheme: sealedScheme, Mutable: false}
+		c.defineGlobal(qualVal, Binding{Scheme: sealedScheme, Mutable: false})
 	}
 	for reqSym := range sig.Values {
 		if _, already := exports[reqSym]; already {
@@ -583,7 +664,7 @@ func (c *Checker) validateAndSealModule(
 		b := localBindings[reqSym]
 		exports[reqSym] = b.Scheme
 		qualVal := c.AST.Strings.InternString(modStr + "." + c.AST.Strings.String(reqSym))
-		c.Scopes[0][qualVal] = b
+		c.defineGlobal(qualVal, b)
 	}
 
 	for tName := range exportedAliases {
@@ -670,7 +751,7 @@ func (c *Checker) inferModuleOrFunctor(id ast.NodeID, n ast.Node) (TypeID, error
 		return c.recordNodeType(id, TypeUnit), nil
 	}
 
-	var preSnap typeEnvSnapshot
+	var preSnap typeEnvMark
 	if hasSig {
 		preSnap = c.snapshotTypeEnv()
 	}
@@ -687,7 +768,7 @@ func (c *Checker) inferModuleOrFunctor(id ast.NodeID, n ast.Node) (TypeID, error
 		return NoType, err
 	}
 	c.CurrentModule = prevMod
-	topScope := c.Scopes[len(c.Scopes)-1]
+	topScope := c.collectCurrentScopeBindings()
 	c.popScope()
 
 	declaredTypes := c.collectModuleDeclaredTypes(ast.NodeID(n.Left))
@@ -697,17 +778,19 @@ func (c *Checker) inferModuleOrFunctor(id ast.NodeID, n ast.Node) (TypeID, error
 		if err != nil {
 			return NoType, err
 		}
+		c.qualPrefixes[modName] = true
 		c.Functors.Modules[modName] = modDef
 		return c.recordNodeType(id, TypeUnit), nil
 	}
 
 	exports := make(map[token.StringID]TypeScheme, len(topScope))
 	modStr := c.AST.Strings.String(modName)
+	c.qualPrefixes[modName] = true
 	for k, v := range topScope {
 		exports[k] = v.Scheme
 		// Also bind `Module.member` in outer scope
 		qual := c.AST.Strings.InternString(modStr + "." + c.AST.Strings.String(k))
-		c.Scopes[0][qual] = v
+		c.defineGlobal(qual, v)
 	}
 	modTypes := make(map[token.StringID]TypeID)
 	modAliases := make(map[token.StringID]TypeAliasInfo)
@@ -772,12 +855,13 @@ func (fr *FunctorResolver) InstantiateFunctorWithSig(targetModName, functorName,
 		}
 	}
 
-	var preSnap typeEnvSnapshot
+	var preSnap typeEnvMark
 	if hasOutSig {
 		preSnap = c.snapshotTypeEnv()
 	}
 
 	c.pushScope()
+	c.qualPrefixes[fDef.ParamName] = true
 	paramPrefix := c.AST.Strings.String(fDef.ParamName)
 	for sym, scheme := range argMod.Exports {
 		qual := c.AST.Strings.InternString(paramPrefix + "." + c.AST.Strings.String(sym))
@@ -801,7 +885,7 @@ func (fr *FunctorResolver) InstantiateFunctorWithSig(targetModName, functorName,
 	var tempAliasKeys []token.StringID
 	for tName, ty := range argMod.Types {
 		qual := c.AST.Strings.InternString(paramPrefix + "." + c.AST.Strings.String(tName))
-		c.NamedTypes[qual] = ty
+		c.setNamedType(qual, ty)
 		c.functorEnvTypes[qual] = ty
 		tempNamedKeys = append(tempNamedKeys, qual)
 	}
@@ -814,7 +898,7 @@ func (fr *FunctorResolver) InstantiateFunctorWithSig(targetModName, functorName,
 			EnvTypes:   aInfo.EnvTypes,
 			EnvAliases: aInfo.EnvAliases,
 		}
-		c.TypeAliases[qual] = copied
+		c.setTypeAlias(qual, copied)
 		c.functorEnvAliases[qual] = copied
 		tempAliasKeys = append(tempAliasKeys, qual)
 	}
@@ -822,10 +906,10 @@ func (fr *FunctorResolver) InstantiateFunctorWithSig(targetModName, functorName,
 		c.functorEnvTypes = prevFunctorEnvTypes
 		c.functorEnvAliases = prevFunctorEnvAliases
 		for _, k := range tempNamedKeys {
-			delete(c.NamedTypes, k)
+			c.delNamedType(k)
 		}
 		for _, k := range tempAliasKeys {
-			delete(c.TypeAliases, k)
+			c.delTypeAlias(k)
 		}
 	}
 
@@ -841,7 +925,7 @@ func (fr *FunctorResolver) InstantiateFunctorWithSig(targetModName, functorName,
 		return err
 	}
 	c.CurrentModule = prevMod
-	topScope := c.Scopes[len(c.Scopes)-1]
+	topScope := c.collectCurrentScopeBindings()
 	c.popScope()
 
 	declaredTypes := c.collectModuleDeclaredTypes(fDef.BodyNode)
@@ -852,6 +936,7 @@ func (fr *FunctorResolver) InstantiateFunctorWithSig(targetModName, functorName,
 		if err != nil {
 			return err
 		}
+		c.qualPrefixes[targetModName] = true
 		fr.Modules[targetModName] = modDef
 		return nil
 	}
@@ -859,10 +944,11 @@ func (fr *FunctorResolver) InstantiateFunctorWithSig(targetModName, functorName,
 
 	exports := make(map[token.StringID]TypeScheme, len(topScope))
 	targetPrefix := c.AST.Strings.String(targetModName)
+	c.qualPrefixes[targetModName] = true
 	for sym, b := range topScope {
 		exports[sym] = b.Scheme
 		qual := c.AST.Strings.InternString(targetPrefix + "." + c.AST.Strings.String(sym))
-		c.Scopes[0][qual] = b
+		c.defineGlobal(qual, b)
 	}
 	modTypes := make(map[token.StringID]TypeID)
 	modAliases := make(map[token.StringID]TypeAliasInfo)
@@ -922,9 +1008,9 @@ func (fr *FunctorResolver) verifyArgModuleSignature(argMod ModuleDef, sig Module
 		}
 		reqTy := c.resolveTypeASTWithSubst(valAST, subst, nil)
 		instTy := c.Instantiate(expScheme)
-		expStr := c.Types.Format(reqTy)
-		actStr := c.Types.Format(instTy)
 		if err := c.Types.Unify(instTy, reqTy); err != nil {
+			expStr := c.Types.Format(reqTy)
+			actStr := c.Types.Format(instTy)
 			return fmt.Errorf("signature mismatch on %s.%s (%s): expected %s, got %s (%w)",
 				argModStr, c.AST.Strings.String(reqSym), sigLabel, expStr, actStr, err)
 		}
@@ -943,7 +1029,7 @@ func (fr *FunctorResolver) verifyArgModuleSignature(argMod ModuleDef, sig Module
 				c.AST.Strings.String(sig.Name))
 		}
 		instTy := c.Instantiate(expScheme)
-		reqCopy := c.Instantiate(c.Generalize(reqType))
+		reqCopy := c.Instantiate(c.GeneralizeAtLevel(reqType, 0))
 		if err := c.Types.Unify(instTy, reqCopy); err != nil {
 			return fmt.Errorf("signature mismatch on %s.%s: %w",
 				argModStr,

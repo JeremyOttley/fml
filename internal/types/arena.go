@@ -28,25 +28,25 @@ const (
 type TypeKind uint8
 
 const (
-	TyInvalid TypeKind = iota
-	TyVar              // Unbound or linked type variable in Union-Find forest
-	TyUnit             // unit
-	TyBool             // bool
-	TyInt              // int
-	TyFloat            // float
-	TyString           // string
-	TyExn              // exn (open extensible exception sum type)
-	TyArrow            // Left -> Right
-	TyTuple            // Extra[Left : Left+Right]
-	TyList             // Left = element TypeID
-	TyArray            // Left = element TypeID
-	TySeq              // Left = element TypeID
-	TyOption           // Left = element TypeID
-	TyResult           // Left = Ok TypeID, Right = Error TypeID
-	TyRecord           // Name = record name, Extra[Left : Left+Right] = field TypeIDs
-	TyADT              // Name = DU type name, Extra[Left : Left+Right] = type arg TypeIDs
-	TyMeasure          // Left = underlying numeric TypeID (TyFloat/TyInt), Right = MeasureID
-	TyMeasureUnit      // Right = MeasureID (pure unit of measure in TypeArena.Measures)
+	TyInvalid     TypeKind = iota
+	TyVar                  // Unbound or linked type variable in Union-Find forest
+	TyUnit                 // unit
+	TyBool                 // bool
+	TyInt                  // int
+	TyFloat                // float
+	TyString               // string
+	TyExn                  // exn (open extensible exception sum type)
+	TyArrow                // Left -> Right
+	TyTuple                // Extra[Left : Left+Right]
+	TyList                 // Left = element TypeID
+	TyArray                // Left = element TypeID
+	TySeq                  // Left = element TypeID
+	TyOption               // Left = element TypeID
+	TyResult               // Left = Ok TypeID, Right = Error TypeID
+	TyRecord               // Name = record name, Extra[Left : Left+Right] = field TypeIDs
+	TyADT                  // Name = DU type name, Extra[Left : Left+Right] = type arg TypeIDs
+	TyMeasure              // Left = underlying numeric TypeID (TyFloat/TyInt), Right = MeasureID
+	TyMeasureUnit          // Right = MeasureID (pure unit of measure in TypeArena.Measures)
 )
 
 // TypeFlags stores metadata on TypeNode.Flags.
@@ -72,13 +72,15 @@ const (
 
 // TypeNode is a 20-byte flat struct in the Union-Find type forest.
 // Three nodes fit inside one 64-byte cache line, and Parent is a 32-bit index.
+// For Kind == TyVar, Left stores the Rémy generalization level (uint32) and
+// Right stores the zero-allocation Generalize visit epoch stamp (uint32).
 type TypeNode struct {
 	Kind   TypeKind
 	Flags  uint8
 	Rank   uint16
 	Parent TypeID         // For TyVar: self if root, or unified target TypeID
-	Left   uint32         // First child TypeID or start offset in Extra
-	Right  uint32         // Second child TypeID, MeasureID, or count in Extra
+	Left   uint32         // First child TypeID, start offset in Extra, or TyVar level
+	Right  uint32         // Second child TypeID, MeasureID, Extra count, or TyVar genEpoch
 	Name   token.StringID // Symbol name for Record/ADT/TypeVar
 }
 
@@ -99,15 +101,18 @@ type MeasureExpr struct {
 // TypeArena manages the contiguous slice of TypeNodes, auxiliary child lists,
 // and reusable worklists for zero-allocation unification.
 type TypeArena struct {
-	Nodes     []TypeNode
-	Extra     []TypeID
-	Measures  []MeasureExpr
-	Strings    *token.StringTable
+	Nodes          []TypeNode
+	Extra          []TypeID
+	Measures       []MeasureExpr
+	measureIndex   map[uint64][]uint32
+	Strings        *token.StringTable
 	RowFields      map[TypeID]map[token.StringID]TypeID
 	RowMutable     map[TypeID]map[token.StringID]bool
 	TypeTestKinds  map[ast.NodeID]uint8
 	OptionalCalls  map[ast.NodeID]uint8
 	ExtMethodCalls map[ast.NodeID]token.StringID
+	Level          uint32
+	genEpoch       uint32
 	workPairs      [][2]TypeID
 	workStack      []TypeID
 }
@@ -121,14 +126,16 @@ func NewTypeArena(nodeCap int, strings *token.StringTable) *TypeArena {
 		strings = token.NewStringTable(4096, 512)
 	}
 	ta := &TypeArena{
-		Nodes:     make([]TypeNode, 7, nodeCap),
-		Extra:     make([]TypeID, 0, nodeCap),
-		Measures:  make([]MeasureExpr, 1, 64), // Index 0 is dimensionless (1)
-		Strings:    strings,
-		RowFields:  make(map[TypeID]map[token.StringID]TypeID),
-		RowMutable: make(map[TypeID]map[token.StringID]bool),
-		workPairs:  make([][2]TypeID, 0, 64),
-		workStack: make([]TypeID, 0, 64),
+		Nodes:        make([]TypeNode, 7, nodeCap),
+		Extra:        make([]TypeID, 0, nodeCap),
+		Measures:     make([]MeasureExpr, 1, 64), // Index 0 is dimensionless (1)
+		measureIndex: make(map[uint64][]uint32, 32),
+		Strings:      strings,
+		RowFields:    make(map[TypeID]map[token.StringID]TypeID),
+		RowMutable:   make(map[TypeID]map[token.StringID]bool),
+		Level:        1,
+		workPairs:    make([][2]TypeID, 0, 64),
+		workStack:    make([]TypeID, 0, 64),
 	}
 	ta.Nodes[TypeUnit] = TypeNode{Kind: TyUnit, Parent: TypeUnit}
 	ta.Nodes[TypeBool] = TypeNode{Kind: TyBool, Parent: TypeBool}
@@ -170,14 +177,75 @@ func (ta *TypeArena) IsRowMutable(id TypeID, field token.StringID) bool {
 	return false
 }
 
-// FreshVar allocates a new unbound type variable in the Union-Find forest.
+// FreshVar allocates a new unbound type variable at the current Rémy level.
 func (ta *TypeArena) FreshVar() TypeID {
 	id := TypeID(len(ta.Nodes))
+	lvl := ta.Level
+	if lvl == 0 {
+		lvl = 1
+	}
 	ta.Nodes = append(ta.Nodes, TypeNode{
 		Kind:   TyVar,
 		Parent: id,
+		Left:   lvl,
 	})
 	return id
+}
+
+func (ta *TypeArena) nextGenEpoch() uint32 {
+	ta.genEpoch++
+	if ta.genEpoch == 0 {
+		for i := range ta.Nodes {
+			if ta.Nodes[i].Kind == TyVar {
+				ta.Nodes[i].Right = 0
+			}
+		}
+		ta.genEpoch = 1
+	}
+	return ta.genEpoch
+}
+
+// ClampLevel lowers the Rémy level of every unbound TyVar reachable from ty
+// to at most maxLevel.
+func (ta *TypeArena) ClampLevel(ty TypeID, maxLevel uint32) {
+	ta.workStack = append(ta.workStack[:0], ty)
+	hasRows := len(ta.RowFields) > 0
+	for len(ta.workStack) > 0 {
+		curr := ta.Find(ta.workStack[len(ta.workStack)-1])
+		ta.workStack = ta.workStack[:len(ta.workStack)-1]
+		if curr == NoType {
+			continue
+		}
+		n := &ta.Nodes[curr]
+		switch n.Kind {
+		case TyVar:
+			if n.Left > maxLevel {
+				n.Left = maxLevel
+			}
+			if hasRows {
+				if row := ta.RowFields[curr]; len(row) > 0 {
+					for _, fTy := range row {
+						ta.workStack = append(ta.workStack, fTy)
+					}
+				}
+			}
+		case TyArrow, TyResult:
+			ta.workStack = append(ta.workStack, TypeID(n.Left), TypeID(n.Right))
+		case TyList, TyArray, TySeq, TyOption, TyMeasure:
+			ta.workStack = append(ta.workStack, TypeID(n.Left))
+		case TyTuple, TyRecord, TyADT:
+			for i := uint32(0); i < n.Right; i++ {
+				ta.workStack = append(ta.workStack, ta.Extra[n.Left+i])
+			}
+			if n.Kind == TyRecord && hasRows {
+				if row := ta.RowFields[curr]; len(row) > 0 {
+					for _, fTy := range row {
+						ta.workStack = append(ta.workStack, fTy)
+					}
+				}
+			}
+		}
+	}
 }
 
 // Add appends a composite TypeNode to the arena and sets its initial Parent to self.
@@ -241,12 +309,18 @@ func (ta *TypeArena) Union(a, b TypeID) TypeID {
 		ta.Nodes[rb].Parent = ra
 		return ra
 	}
-	// Both are TyVars: union by rank
+	// Both are TyVars: union by rank, preserving the minimum Rémy level
+	minLevel := ta.Nodes[ra].Left
+	if ta.Nodes[rb].Left < minLevel {
+		minLevel = ta.Nodes[rb].Left
+	}
 	if ta.Nodes[ra].Rank < ta.Nodes[rb].Rank {
 		ta.Nodes[ra].Parent = rb
+		ta.Nodes[rb].Left = minLevel
 		return rb
 	}
 	ta.Nodes[rb].Parent = ra
+	ta.Nodes[ra].Left = minLevel
 	if ta.Nodes[ra].Rank == ta.Nodes[rb].Rank {
 		ta.Nodes[ra].Rank++
 	}
