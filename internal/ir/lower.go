@@ -15,9 +15,9 @@ import (
 // It lowers pipelines into direct calls, composition into lambdas, and nested
 // `let` bindings into linear sequences. It also erases units of measure.
 type Lowerer struct {
-	AST            *ast.Arena
-	Types          *types.TypeArena
-	Prog           *Program
+	AST               *ast.Arena
+	Types             *types.TypeArena
+	Prog              *Program
 	DUConstructors    map[token.StringID]bool // true if constructor takes a payload
 	ActivePatFns      map[token.StringID]token.StringID
 	PartialActivePats map[token.StringID]token.StringID
@@ -26,6 +26,7 @@ type Lowerer struct {
 	Signatures        map[token.StringID]map[token.StringID]bool
 	BaseDir           string
 	tempCounter       int
+	inSeqGen          bool
 }
 
 // Lower lowers the AST rooted at root into a flat ir.Program.
@@ -158,7 +159,10 @@ func (l *Lowerer) lowerNode(id ast.NodeID, tailPos bool) InstrID {
 
 	case ast.KindLambda:
 		paramName := token.StringID(n.Data)
+		prevSeq := l.inSeqGen
+		l.inSeqGen = false
 		bodyID := l.lowerNode(ast.NodeID(n.Right), true)
+		l.inSeqGen = prevSeq
 		return l.Prog.Emit(IRInstr{
 			Kind: IRFn,
 			Arg0: uint32(bodyID),
@@ -522,7 +526,11 @@ func (l *Lowerer) lowerNode(id ast.NodeID, tailPos bool) InstrID {
 		})
 
 	case ast.KindSeq:
-		bodyID := l.lowerNode(ast.NodeID(n.Left), false)
+		bodyAstID := ast.NodeID(n.Left)
+		if l.containsSeqYield(bodyAstID) {
+			return l.lowerSeqDelay(l.lowerSeqNode(bodyAstID))
+		}
+		bodyID := l.lowerNode(bodyAstID, false)
 		return l.Prog.Emit(IRInstr{
 			Kind:  IRPrim,
 			SubOp: PrimSeqGen,
@@ -605,6 +613,256 @@ func (l *Lowerer) lowerCallArg(callID ast.NodeID, argNodeID ast.NodeID) InstrID 
 		})
 	default:
 		return l.lowerNode(argNodeID, false)
+	}
+}
+
+func (l *Lowerer) containsSeqYield(id ast.NodeID) bool {
+	if id == ast.NoNode {
+		return false
+	}
+	n := l.AST.Get(id)
+	switch n.Kind {
+	case ast.KindReturn:
+		op := token.TokenKind(n.Op)
+		return op == token.TokenYield || op == token.TokenYieldBang
+	case ast.KindBlock:
+		for _, ch := range l.AST.ExtraSlice(n.Left, n.Right) {
+			if l.containsSeqYield(ast.NodeID(ch)) {
+				return true
+			}
+		}
+		return false
+	case ast.KindForIn, ast.KindForTo, ast.KindWhile:
+		return l.containsSeqYield(ast.NodeID(n.Right))
+	case ast.KindIf:
+		return l.containsSeqYield(ast.NodeID(n.Right)) || l.containsSeqYield(ast.NodeID(n.Data))
+	case ast.KindMatch:
+		armsNode := l.AST.Get(ast.NodeID(n.Right))
+		if armsNode.Kind == ast.KindBlock {
+			for _, armID := range l.AST.ExtraSlice(armsNode.Left, armsNode.Right) {
+				arm := l.AST.Get(ast.NodeID(armID))
+				if l.containsSeqYield(ast.NodeID(arm.Right)) {
+					return true
+				}
+			}
+		}
+		return false
+	case ast.KindLet, ast.KindLetMutable, ast.KindLetRec, ast.KindUse:
+		if n.Op == 1 {
+			extra := l.AST.ExtraSlice(n.Left, 3)
+			return l.containsSeqYield(ast.NodeID(extra[2]))
+		}
+		return l.containsSeqYield(ast.NodeID(n.Right))
+	case ast.KindTryFinally:
+		return l.containsSeqYield(ast.NodeID(n.Left))
+	case ast.KindTryWith:
+		if l.containsSeqYield(ast.NodeID(n.Left)) {
+			return true
+		}
+		armsNode := l.AST.Get(ast.NodeID(n.Right))
+		if armsNode.Kind == ast.KindBlock {
+			for _, armID := range l.AST.ExtraSlice(armsNode.Left, armsNode.Right) {
+				arm := l.AST.Get(ast.NodeID(armID))
+				if l.containsSeqYield(ast.NodeID(arm.Right)) {
+					return true
+				}
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func (l *Lowerer) emitSeqHelper(name string) InstrID {
+	sym := l.AST.Strings.InternString("Seq." + name)
+	return l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(sym)})
+}
+
+func (l *Lowerer) emitSeqApp1(name string, arg0 InstrID) InstrID {
+	fn := l.emitSeqHelper(name)
+	return l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(fn), Arg1: uint32(arg0)})
+}
+
+func (l *Lowerer) emitSeqApp2(name string, arg0, arg1 InstrID) InstrID {
+	app1 := l.emitSeqApp1(name, arg0)
+	return l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(app1), Arg1: uint32(arg1)})
+}
+
+func (l *Lowerer) lowerSeqDelay(bodyInstr InstrID) InstrID {
+	param := l.freshTemp("seq_delay")
+	thunk := l.Prog.Emit(IRInstr{
+		Kind: IRFn,
+		Arg0: uint32(bodyInstr),
+		Arg1: uint32(NoInstr),
+		Data: uint64(param),
+	})
+	return l.emitSeqApp1("delay", thunk)
+}
+
+func (l *Lowerer) lowerSeqStmts(stmts []uint32) InstrID {
+	if len(stmts) == 0 {
+		return l.emitSeqHelper("empty")
+	}
+	firstID := ast.NodeID(stmts[0])
+	rest := stmts[1:]
+	if !l.containsSeqYield(firstID) {
+		prevSeq := l.inSeqGen
+		l.inSeqGen = false
+		firstInstr := l.lowerNode(firstID, false)
+		l.inSeqGen = prevSeq
+		var restInstr InstrID
+		if len(rest) == 0 {
+			restInstr = l.emitSeqHelper("empty")
+		} else {
+			restInstr = l.lowerSeqStmts(rest)
+		}
+		start, count := l.Prog.AddExtra([]InstrID{firstInstr, restInstr})
+		return l.Prog.Emit(IRInstr{
+			Kind:  IRPrim,
+			SubOp: PrimSeqBlock,
+			Arg0:  start,
+			Arg1:  count,
+		})
+	}
+	firstSeq := l.lowerSeqNode(firstID)
+	if len(rest) == 0 {
+		return firstSeq
+	}
+	restSeq := l.lowerSeqDelay(l.lowerSeqStmts(rest))
+	return l.emitSeqApp2("append", firstSeq, restSeq)
+}
+
+func (l *Lowerer) lowerSeqNode(id ast.NodeID) InstrID {
+	if id == ast.NoNode {
+		return l.emitSeqHelper("empty")
+	}
+	n := *l.AST.Get(id)
+	switch n.Kind {
+	case ast.KindBlock:
+		orig := l.AST.ExtraSlice(n.Left, n.Right)
+		stmts := make([]uint32, len(orig))
+		copy(stmts, orig)
+		return l.lowerSeqStmts(stmts)
+
+	case ast.KindReturn:
+		prevSeq := l.inSeqGen
+		l.inSeqGen = false
+		valID := l.lowerNode(ast.NodeID(n.Left), false)
+		l.inSeqGen = prevSeq
+		if token.TokenKind(n.Op) == token.TokenYieldBang {
+			return l.emitSeqApp1("ofSeq", valID)
+		}
+		return l.emitSeqApp1("singleton", valID)
+
+	case ast.KindIf:
+		prevSeq := l.inSeqGen
+		l.inSeqGen = false
+		condID := l.lowerNode(ast.NodeID(n.Left), false)
+		l.inSeqGen = prevSeq
+		thenSeq := l.lowerSeqNode(ast.NodeID(n.Right))
+		var elseSeq InstrID
+		if n.Data != 0 {
+			elseSeq = l.lowerSeqNode(ast.NodeID(n.Data))
+		} else {
+			elseSeq = l.emitSeqHelper("empty")
+		}
+		start, count := l.Prog.AddSwitchCases([]SwitchCase{{Tag: 1, Target: thenSeq}})
+		return l.Prog.Emit(IRInstr{
+			Kind: IRSwitch,
+			Arg0: uint32(condID),
+			Arg1: start,
+			Aux:  uint32(elseSeq),
+			Data: uint64(count),
+		})
+
+	case ast.KindForIn:
+		prevSeq := l.inSeqGen
+		l.inSeqGen = false
+		collID := l.lowerNode(ast.NodeID(n.Left), false)
+		l.inSeqGen = prevSeq
+		bodySeq := l.lowerSeqNode(ast.NodeID(n.Right))
+		fn := l.Prog.Emit(IRInstr{
+			Kind: IRFn,
+			Arg0: uint32(bodySeq),
+			Arg1: uint32(NoInstr),
+			Data: n.Data,
+		})
+		seqColl := l.emitSeqApp1("ofSeq", collID)
+		return l.emitSeqApp2("collect", fn, seqColl)
+
+	case ast.KindForTo:
+		rangeNode := *l.AST.Get(ast.NodeID(n.Left))
+		prevSeq := l.inSeqGen
+		l.inSeqGen = false
+		startID := l.lowerNode(ast.NodeID(rangeNode.Left), false)
+		endID := l.lowerNode(ast.NodeID(rangeNode.Right), false)
+		l.inSeqGen = prevSeq
+		stepVal := int64(1)
+		if n.Flags&ast.FlagBackward != 0 {
+			stepVal = -1
+		}
+		stepID := l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: uint64(stepVal)})
+		bodySeq := l.lowerSeqNode(ast.NodeID(n.Right))
+		fn := l.Prog.Emit(IRInstr{
+			Kind: IRFn,
+			Arg0: uint32(bodySeq),
+			Arg1: uint32(NoInstr),
+			Data: n.Data,
+		})
+		app1 := l.emitSeqApp1("forTo", startID)
+		app2 := l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(app1), Arg1: uint32(endID)})
+		app3 := l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(app2), Arg1: uint32(stepID)})
+		return l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(app3), Arg1: uint32(fn)})
+
+	case ast.KindWhile:
+		prevSeq := l.inSeqGen
+		l.inSeqGen = false
+		condID := l.lowerNode(ast.NodeID(n.Left), false)
+		l.inSeqGen = prevSeq
+		condParam := l.freshTemp("wcond")
+		condFn := l.Prog.Emit(IRInstr{
+			Kind: IRFn,
+			Arg0: uint32(condID),
+			Arg1: uint32(NoInstr),
+			Data: uint64(condParam),
+		})
+		bodySeq := l.lowerSeqNode(ast.NodeID(n.Right))
+		bodyParam := l.freshTemp("wbody")
+		bodyFn := l.Prog.Emit(IRInstr{
+			Kind: IRFn,
+			Arg0: uint32(bodySeq),
+			Arg1: uint32(NoInstr),
+			Data: uint64(bodyParam),
+		})
+		return l.emitSeqApp2("whileLoop", condFn, bodyFn)
+
+	case ast.KindMatch:
+		prevSeq := l.inSeqGen
+		l.inSeqGen = true
+		res := l.compileMatch(n, false)
+		l.inSeqGen = prevSeq
+		return res
+
+	case ast.KindLet, ast.KindLetMutable, ast.KindLetRec, ast.KindUse:
+		prevSeq := l.inSeqGen
+		l.inSeqGen = true
+		res := l.lowerLet(n, false)
+		l.inSeqGen = prevSeq
+		return res
+
+	default:
+		prevSeq := l.inSeqGen
+		l.inSeqGen = false
+		valID := l.lowerNode(id, false)
+		l.inSeqGen = prevSeq
+		start, count := l.Prog.AddExtra([]InstrID{valID, l.emitSeqHelper("empty")})
+		return l.Prog.Emit(IRInstr{
+			Kind:  IRPrim,
+			SubOp: PrimSeqBlock,
+			Arg0:  start,
+			Arg1:  count,
+		})
 	}
 }
 
@@ -1519,7 +1777,10 @@ func (l *Lowerer) lowerLet(n ast.Node, tailPos bool) InstrID {
 		patID := ast.NodeID(extra[0])
 		rhsID := ast.NodeID(extra[1])
 		inID := ast.NodeID(extra[2])
+		prevSeq := l.inSeqGen
+		l.inSeqGen = false
 		valInstr := l.lowerNode(rhsID, false)
+		l.inSeqGen = prevSeq
 		tmpSym := l.freshTemp("tup")
 		var seq []InstrID
 		seq = append(seq, l.Prog.Emit(IRInstr{
@@ -1539,15 +1800,24 @@ func (l *Lowerer) lowerLet(n ast.Node, tailPos bool) InstrID {
 			if aFnSym, isActive := l.ActivePatFns[token.StringID(innerPat.Data)]; isActive {
 				if _, isPartial := l.PartialActivePats[token.StringID(innerPat.Data)]; !isPartial {
 					fnVar := l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(aFnSym)})
-					dispatchVar = l.Prog.Emit(IRInstr{
+					apCall := l.Prog.Emit(IRInstr{
 						Kind: IRApp,
 						Arg0: uint32(fnVar),
 						Arg1: uint32(tmpVar),
 					})
+					apSym := l.freshTemp("ap_res")
+					seq = append(seq, l.Prog.Emit(IRInstr{
+						Kind: IRLet,
+						Arg0: uint32(apCall),
+						Arg1: uint32(NoInstr),
+						Data: uint64(apSym),
+					}))
+					dispatchVar = l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(apSym)})
 				}
 			}
 		}
-		if condInstr := l.emitPatternCondition(patID, dispatchVar); condInstr != NoInstr {
+		partialCache := make(map[ast.NodeID]InstrID)
+		if condInstr := l.emitPatternConditionWithCache(patID, dispatchVar, &seq, partialCache, true); condInstr != NoInstr {
 			okConst := l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstUnit})
 			failMsg := l.formatLetMatchFailure(patID, n.TokenIdx)
 			failStr := l.Prog.Emit(IRInstr{
@@ -1570,9 +1840,13 @@ func (l *Lowerer) lowerLet(n ast.Node, tailPos bool) InstrID {
 			})
 			seq = append(seq, checkSwitch)
 		}
-		seq = append(seq, l.emitPatternBindings(patID, tmpVar)...)
+		seq = append(seq, l.emitPatternBindingsWithCache(patID, tmpVar, dispatchVar, partialCache)...)
 		if inID != ast.NoNode {
-			seq = append(seq, l.lowerNode(inID, tailPos))
+			if l.inSeqGen {
+				seq = append(seq, l.lowerSeqNode(inID))
+			} else {
+				seq = append(seq, l.lowerNode(inID, tailPos))
+			}
 		}
 		start, count := l.Prog.AddExtra(seq)
 		return l.Prog.Emit(IRInstr{
@@ -1607,10 +1881,17 @@ func (l *Lowerer) lowerLet(n ast.Node, tailPos bool) InstrID {
 		break
 	}
 
+	prevSeq := l.inSeqGen
+	l.inSeqGen = false
 	valID := l.lowerNode(rhsAstID, false)
+	l.inSeqGen = prevSeq
 	var inID InstrID = NoInstr
 	if n.Right != 0 {
-		inID = l.lowerNode(ast.NodeID(n.Right), tailPos)
+		if l.inSeqGen {
+			inID = l.lowerSeqNode(ast.NodeID(n.Right))
+		} else {
+			inID = l.lowerNode(ast.NodeID(n.Right), tailPos)
+		}
 	}
 	mainLet := l.Prog.Emit(IRInstr{
 		Kind:  IRLet,

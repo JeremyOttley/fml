@@ -2,157 +2,405 @@ package ir
 
 import "fml/internal/token"
 
-// ConvertClosures analyzes free variables across all IRFn instructions in prog.
-// It writes the exact captured StringIDs into Program.Extra (IRFn.Arg1 = start,
-// IRFn.Aux = count) so each closure captures only its free variables.
+type closureConverter struct {
+	prog         *Program
+	lexBound     []bool
+	recSelfOwner []token.StringID
+	boundCount   []uint32
+	trail        []token.StringID
+	trailBase    int
+	freeStamp    []uint32
+	visitedStamp []uint32
+	fnComputed   []bool
+	fnFree       [][]token.StringID
+	epoch        uint32
+}
+
+// ConvertClosures analyzes free variables across all reachable IRFn instructions in prog
+// in linear O(N) time with zero per-scope map clones. It writes the exact captured
+// StringIDs into Program.Extra (IRFn.Arg1 = start, IRFn.Aux = count) while omitting
+// non-lexical stdlib/global symbols, stdlib module receivers, and direct self-rec bindings.
 func ConvertClosures(prog *Program) {
-	for i := 0; i < len(prog.Instrs); i++ {
-		if prog.Instrs[i].Kind != IRFn {
-			continue
-		}
-		paramSym := token.StringID(prog.Instrs[i].Data)
-		bodyID := InstrID(prog.Instrs[i].Arg0)
+	n := len(prog.Instrs)
+	if n == 0 {
+		return
+	}
 
-		bound := make(map[token.StringID]bool)
-		if paramSym != token.NoString {
-			bound[paramSym] = true
+	maxSym := 1
+	if prog.Strings != nil {
+		if sLen := prog.Strings.Len() + 1; sLen > maxSym {
+			maxSym = sLen
 		}
-		freeMap := make(map[token.StringID]bool)
-		var freeList []InstrID
+	}
+	for i := 0; i < n; i++ {
+		ins := prog.Instrs[i]
+		switch ins.Kind {
+		case IRVar, IRLet, IRFn:
+			if s := int(token.StringID(ins.Data)); s >= maxSym {
+				maxSym = s + 1
+			}
+		case IRPrim:
+			if ins.SubOp == PrimForIn || ins.SubOp == PrimForTo || ins.SubOp == PrimTryWith {
+				if s := int(token.StringID(ins.Data)); s >= maxSym {
+					maxSym = s + 1
+				}
+			}
+		case IRStore:
+			if ins.SubOp == StoreVar || ins.SubOp == StoreRef {
+				if s := int(token.StringID(ins.Data)); s >= maxSym {
+					maxSym = s + 1
+				}
+			}
+		}
+	}
 
-		collectFreeIR(prog, bodyID, bound, freeMap, &freeList)
-		prog.Instrs[i].Flags |= IRFlagClosed
-		if len(freeList) > 0 {
-			start, count := prog.AddExtra(freeList)
-			prog.Instrs[i].Arg1 = start
-			prog.Instrs[i].Aux = count
-		} else {
+	cc := closureConverter{
+		prog:         prog,
+		lexBound:     make([]bool, maxSym),
+		recSelfOwner: make([]token.StringID, n),
+		boundCount:   make([]uint32, maxSym),
+		trail:        make([]token.StringID, 0, 64),
+		freeStamp:    make([]uint32, maxSym),
+		visitedStamp: make([]uint32, n),
+		fnComputed:   make([]bool, n),
+		fnFree:       make([][]token.StringID, n),
+	}
+
+	// Pre-pass: record every lexically bound symbol and direct self-recursive IRFn owners.
+	for i := 0; i < n; i++ {
+		ins := prog.Instrs[i]
+		switch ins.Kind {
+		case IRLet:
+			sym := token.StringID(ins.Data)
+			if sym != token.NoString {
+				cc.lexBound[sym] = true
+				if ins.Flags&IRFlagRec != 0 {
+					rhsID := InstrID(ins.Arg0)
+					if rhsID != NoInstr && int(rhsID) < n && prog.Instrs[rhsID].Kind == IRFn {
+						cc.recSelfOwner[rhsID] = sym
+					}
+				}
+			}
+		case IRFn:
+			if sym := token.StringID(ins.Data); sym != token.NoString {
+				cc.lexBound[sym] = true
+			}
+		case IRPrim:
+			if ins.SubOp == PrimForIn || ins.SubOp == PrimForTo || ins.SubOp == PrimTryWith {
+				if sym := token.StringID(ins.Data); sym != token.NoString {
+					cc.lexBound[sym] = true
+				}
+			}
+		}
+	}
+
+	if prog.Root != NoInstr && int(prog.Root) < n {
+		topEpoch := cc.nextEpoch()
+		cc.walkReachable(prog.Root, topEpoch)
+	} else {
+		for i := 0; i < n; i++ {
+			if prog.Instrs[i].Kind == IRFn && !cc.fnComputed[i] {
+				cc.computeFn(InstrID(i))
+			}
+		}
+	}
+
+	// Mark any unreachable dead IRFn instructions as closed with zero captures.
+	for i := 0; i < n; i++ {
+		if prog.Instrs[i].Kind == IRFn && !cc.fnComputed[i] {
+			prog.Instrs[i].Flags |= IRFlagClosed
 			prog.Instrs[i].Arg1 = 0
 			prog.Instrs[i].Aux = 0
 		}
 	}
 }
 
-func collectFreeIR(prog *Program, id InstrID, bound map[token.StringID]bool, freeMap map[token.StringID]bool, freeList *[]InstrID) {
-	if id == NoInstr || int(id) >= len(prog.Instrs) {
+func (cc *closureConverter) nextEpoch() uint32 {
+	cc.epoch++
+	return cc.epoch
+}
+
+func (cc *closureConverter) pushBound(sym token.StringID) {
+	if sym == token.NoString || int(sym) >= len(cc.boundCount) {
 		return
 	}
-	ins := prog.Instrs[id]
+	cc.boundCount[sym]++
+	cc.trail = append(cc.trail, sym)
+}
 
-	switch ins.Kind {
-	case IRConst:
+func (cc *closureConverter) unwindBound(mark int) {
+	for i := len(cc.trail) - 1; i >= mark; i-- {
+		cc.boundCount[cc.trail[i]]--
+	}
+	cc.trail = cc.trail[:mark]
+}
+
+func (cc *closureConverter) isLexBound(sym token.StringID) bool {
+	return sym != token.NoString && int(sym) < len(cc.lexBound) && cc.lexBound[sym]
+}
+
+func (cc *closureConverter) recordFree(sym token.StringID, epoch uint32, selfSym token.StringID, out *[]token.StringID) {
+	if sym == token.NoString || int(sym) >= len(cc.lexBound) {
 		return
-	case IRVar:
-		sym := token.StringID(ins.Data)
-		if sym != token.NoString && !bound[sym] && !freeMap[sym] {
-			freeMap[sym] = true
-			*freeList = append(*freeList, InstrID(sym))
-		}
+	}
+	if !cc.lexBound[sym] || sym == selfSym {
+		return
+	}
+	if cc.boundCount[sym] > 0 || cc.freeStamp[sym] == epoch {
+		return
+	}
+	cc.freeStamp[sym] = epoch
+	*out = append(*out, sym)
+}
+
+func (cc *closureConverter) walkReachable(id InstrID, epoch uint32) {
+	if id == NoInstr || int(id) >= len(cc.prog.Instrs) {
+		return
+	}
+	if cc.visitedStamp[id] == epoch {
+		return
+	}
+	cc.visitedStamp[id] = epoch
+
+	ins := cc.prog.Instrs[id]
+	switch ins.Kind {
+	case IRConst, IRVar:
+		return
 	case IRLet:
-		sym := token.StringID(ins.Data)
-		if ins.Flags&IRFlagRec != 0 && sym != token.NoString {
-			bound[sym] = true
-		}
-		collectFreeIR(prog, InstrID(ins.Arg0), bound, freeMap, freeList)
-		if sym != token.NoString {
-			bound[sym] = true
-		}
-		if InstrID(ins.Arg1) != NoInstr {
-			subBound := cloneBoundMap(bound)
-			collectFreeIR(prog, InstrID(ins.Arg1), subBound, freeMap, freeList)
-		}
+		cc.walkReachable(InstrID(ins.Arg0), epoch)
+		cc.walkReachable(InstrID(ins.Arg1), epoch)
 	case IRFn:
-		subBound := cloneBoundMap(bound)
-		if p := token.StringID(ins.Data); p != token.NoString {
-			subBound[p] = true
+		if !cc.fnComputed[id] {
+			cc.computeFn(id)
 		}
-		collectFreeIR(prog, InstrID(ins.Arg0), subBound, freeMap, freeList)
 	case IRApp:
-		collectFreeIR(prog, InstrID(ins.Arg0), bound, freeMap, freeList)
-		collectFreeIR(prog, InstrID(ins.Arg1), bound, freeMap, freeList)
+		cc.walkReachable(InstrID(ins.Arg0), epoch)
+		cc.walkReachable(InstrID(ins.Arg1), epoch)
 	case IRSwitch:
-		collectFreeIR(prog, InstrID(ins.Arg0), bound, freeMap, freeList)
+		cc.walkReachable(InstrID(ins.Arg0), epoch)
+		cc.walkReachable(InstrID(ins.Aux), epoch)
 		count := uint32(ins.Data)
 		for i := uint32(0); i < count; i++ {
-			target := InstrID(prog.Extra[ins.Arg1+i*2+1])
-			collectFreeIR(prog, target, cloneBoundMap(bound), freeMap, freeList)
+			cc.walkReachable(InstrID(cc.prog.Extra[ins.Arg1+i*2+1]), epoch)
 		}
-		collectFreeIR(prog, InstrID(ins.Aux), cloneBoundMap(bound), freeMap, freeList)
 	case IRPrim:
 		if ins.SubOp == PrimSeqBlock {
 			for i := uint32(0); i < ins.Arg1; i++ {
-				ch := InstrID(prog.Extra[ins.Arg0+i])
-				collectFreeIR(prog, ch, bound, freeMap, freeList)
+				cc.walkReachable(InstrID(cc.prog.Extra[ins.Arg0+i]), epoch)
 			}
 			return
 		}
 		if ins.SubOp == PrimSprintf {
 			for i := uint32(0); i < ins.Arg1; i += 2 {
-				ch := InstrID(prog.Extra[ins.Arg0+i])
-				collectFreeIR(prog, ch, bound, freeMap, freeList)
+				cc.walkReachable(InstrID(cc.prog.Extra[ins.Arg0+i]), epoch)
 			}
 			return
 		}
-		if ins.SubOp == PrimForIn || ins.SubOp == PrimForTo {
-			collectFreeIR(prog, InstrID(ins.Arg0), bound, freeMap, freeList)
-			if sym := token.StringID(ins.Data); sym != token.NoString {
-				bound[sym] = true
-			}
-			collectFreeIR(prog, InstrID(ins.Arg1), bound, freeMap, freeList)
-			return
-		}
-		if ins.SubOp == PrimTryWith {
-			collectFreeIR(prog, InstrID(ins.Arg0), bound, freeMap, freeList)
-			subBound := cloneBoundMap(bound)
-			if sym := token.StringID(ins.Data); sym != token.NoString {
-				subBound[sym] = true
-			}
-			collectFreeIR(prog, InstrID(ins.Arg1), subBound, freeMap, freeList)
-			return
-		}
-		collectFreeIR(prog, InstrID(ins.Arg0), bound, freeMap, freeList)
-		collectFreeIR(prog, InstrID(ins.Arg1), bound, freeMap, freeList)
+		cc.walkReachable(InstrID(ins.Arg0), epoch)
+		cc.walkReachable(InstrID(ins.Arg1), epoch)
 	case IRAlloc:
 		if ins.SubOp == AllocADT {
-			collectFreeIR(prog, InstrID(ins.Arg0), bound, freeMap, freeList)
+			cc.walkReachable(InstrID(ins.Arg0), epoch)
 			return
 		}
 		if ins.SubOp == AllocRecord {
 			if ins.Flags != 0 {
-				collectFreeIR(prog, InstrID(ins.Aux), bound, freeMap, freeList)
+				cc.walkReachable(InstrID(ins.Aux), epoch)
 			}
 			for i := uint32(0); i < ins.Arg1; i += 2 {
-				valID := InstrID(prog.Extra[ins.Arg0+i+1])
-				collectFreeIR(prog, valID, bound, freeMap, freeList)
+				cc.walkReachable(InstrID(cc.prog.Extra[ins.Arg0+i+1]), epoch)
 			}
 			return
 		}
 		for i := uint32(0); i < ins.Arg1; i++ {
-			ch := InstrID(prog.Extra[ins.Arg0+i])
-			collectFreeIR(prog, ch, bound, freeMap, freeList)
+			cc.walkReachable(InstrID(cc.prog.Extra[ins.Arg0+i]), epoch)
 		}
 	case IRLoad:
-		collectFreeIR(prog, InstrID(ins.Arg0), bound, freeMap, freeList)
+		cc.walkReachable(InstrID(ins.Arg0), epoch)
 	case IRStore:
-		if ins.SubOp == StoreVar || ins.SubOp == StoreRef {
-			sym := token.StringID(ins.Data)
-			if sym != token.NoString && !bound[sym] && !freeMap[sym] {
-				freeMap[sym] = true
-				*freeList = append(*freeList, InstrID(sym))
-			}
-		}
-		collectFreeIR(prog, InstrID(ins.Arg0), bound, freeMap, freeList)
-		collectFreeIR(prog, InstrID(ins.Arg1), bound, freeMap, freeList)
+		cc.walkReachable(InstrID(ins.Arg0), epoch)
+		cc.walkReachable(InstrID(ins.Arg1), epoch)
 		if ins.SubOp == StoreArrayElem {
-			collectFreeIR(prog, InstrID(ins.Aux), bound, freeMap, freeList)
+			cc.walkReachable(InstrID(ins.Aux), epoch)
 		}
 	}
 }
 
-func cloneBoundMap(src map[token.StringID]bool) map[token.StringID]bool {
-	dst := make(map[token.StringID]bool, len(src)+2)
-	for k, v := range src {
-		dst[k] = v
+func (cc *closureConverter) computeFn(fnID InstrID) {
+	if cc.fnComputed[fnID] {
+		return
 	}
-	return dst
+	cc.fnComputed[fnID] = true
+
+	ins := cc.prog.Instrs[fnID]
+	paramSym := token.StringID(ins.Data)
+	bodyID := InstrID(ins.Arg0)
+	selfSym := cc.recSelfOwner[fnID]
+
+	// Temporarily hide enclosing function's active bindings so nested computeFn
+	// runs with a clean boundCount state (only touching [prevBase:prevLen]).
+	prevBase := cc.trailBase
+	prevLen := len(cc.trail)
+	for i := prevBase; i < prevLen; i++ {
+		cc.boundCount[cc.trail[i]]--
+	}
+	cc.trailBase = prevLen
+
+	epoch := cc.nextEpoch()
+	cc.pushBound(paramSym)
+
+	var freeSyms []token.StringID
+	cc.collectFree(bodyID, epoch, selfSym, &freeSyms)
+	cc.unwindBound(prevLen)
+
+	// Restore enclosing function's active bound counts.
+	cc.trailBase = prevBase
+	for i := prevBase; i < prevLen; i++ {
+		cc.boundCount[cc.trail[i]]++
+	}
+
+	cc.fnFree[fnID] = freeSyms
+	cc.prog.Instrs[fnID].Flags |= IRFlagClosed
+	if len(freeSyms) > 0 {
+		start := uint32(len(cc.prog.Extra))
+		for _, sym := range freeSyms {
+			cc.prog.Extra = append(cc.prog.Extra, uint32(sym))
+		}
+		cc.prog.Instrs[fnID].Arg1 = start
+		cc.prog.Instrs[fnID].Aux = uint32(len(freeSyms))
+	} else {
+		cc.prog.Instrs[fnID].Arg1 = 0
+		cc.prog.Instrs[fnID].Aux = 0
+	}
+}
+
+func (cc *closureConverter) collectFree(id InstrID, epoch uint32, selfSym token.StringID, out *[]token.StringID) {
+	if id == NoInstr || int(id) >= len(cc.prog.Instrs) {
+		return
+	}
+	if cc.visitedStamp[id] == epoch {
+		return
+	}
+	cc.visitedStamp[id] = epoch
+
+	ins := cc.prog.Instrs[id]
+	switch ins.Kind {
+	case IRConst:
+		return
+	case IRVar:
+		cc.recordFree(token.StringID(ins.Data), epoch, selfSym, out)
+	case IRLet:
+		sym := token.StringID(ins.Data)
+		if ins.Flags&IRFlagRec != 0 {
+			cc.pushBound(sym)
+			cc.collectFree(InstrID(ins.Arg0), epoch, selfSym, out)
+		} else {
+			cc.collectFree(InstrID(ins.Arg0), epoch, selfSym, out)
+			cc.pushBound(sym)
+		}
+		if InstrID(ins.Arg1) != NoInstr {
+			mark := len(cc.trail)
+			cc.collectFree(InstrID(ins.Arg1), epoch, selfSym, out)
+			cc.unwindBound(mark)
+		}
+	case IRFn:
+		if !cc.fnComputed[id] {
+			cc.computeFn(id)
+		}
+		for _, sym := range cc.fnFree[id] {
+			cc.recordFree(sym, epoch, selfSym, out)
+		}
+		if innerSelf := cc.recSelfOwner[id]; innerSelf != token.NoString {
+			cc.recordFree(innerSelf, epoch, selfSym, out)
+		}
+	case IRApp:
+		cc.collectFree(InstrID(ins.Arg0), epoch, selfSym, out)
+		cc.collectFree(InstrID(ins.Arg1), epoch, selfSym, out)
+	case IRSwitch:
+		cc.collectFree(InstrID(ins.Arg0), epoch, selfSym, out)
+		// Visit Aux (fallback) first so DAG-shared fallbacks are visited at the
+		// shallowest lexical scope before any arm-local bindings.
+		auxMark := len(cc.trail)
+		cc.collectFree(InstrID(ins.Aux), epoch, selfSym, out)
+		cc.unwindBound(auxMark)
+		count := uint32(ins.Data)
+		for i := uint32(0); i < count; i++ {
+			caseMark := len(cc.trail)
+			target := InstrID(cc.prog.Extra[ins.Arg1+i*2+1])
+			cc.collectFree(target, epoch, selfSym, out)
+			cc.unwindBound(caseMark)
+		}
+	case IRPrim:
+		if ins.SubOp == PrimSeqBlock {
+			for i := uint32(0); i < ins.Arg1; i++ {
+				ch := InstrID(cc.prog.Extra[ins.Arg0+i])
+				cc.collectFree(ch, epoch, selfSym, out)
+			}
+			return
+		}
+		if ins.SubOp == PrimSprintf {
+			for i := uint32(0); i < ins.Arg1; i += 2 {
+				ch := InstrID(cc.prog.Extra[ins.Arg0+i])
+				cc.collectFree(ch, epoch, selfSym, out)
+			}
+			return
+		}
+		if ins.SubOp == PrimForIn || ins.SubOp == PrimForTo {
+			cc.collectFree(InstrID(ins.Arg0), epoch, selfSym, out)
+			mark := len(cc.trail)
+			cc.pushBound(token.StringID(ins.Data))
+			cc.collectFree(InstrID(ins.Arg1), epoch, selfSym, out)
+			cc.unwindBound(mark)
+			return
+		}
+		if ins.SubOp == PrimTryWith {
+			cc.collectFree(InstrID(ins.Arg0), epoch, selfSym, out)
+			mark := len(cc.trail)
+			cc.pushBound(token.StringID(ins.Data))
+			cc.collectFree(InstrID(ins.Arg1), epoch, selfSym, out)
+			cc.unwindBound(mark)
+			return
+		}
+		cc.collectFree(InstrID(ins.Arg0), epoch, selfSym, out)
+		cc.collectFree(InstrID(ins.Arg1), epoch, selfSym, out)
+	case IRAlloc:
+		if ins.SubOp == AllocADT {
+			cc.collectFree(InstrID(ins.Arg0), epoch, selfSym, out)
+			return
+		}
+		if ins.SubOp == AllocRecord {
+			if ins.Flags != 0 {
+				cc.collectFree(InstrID(ins.Aux), epoch, selfSym, out)
+			}
+			for i := uint32(0); i < ins.Arg1; i += 2 {
+				valID := InstrID(cc.prog.Extra[ins.Arg0+i+1])
+				cc.collectFree(valID, epoch, selfSym, out)
+			}
+			return
+		}
+		for i := uint32(0); i < ins.Arg1; i++ {
+			ch := InstrID(cc.prog.Extra[ins.Arg0+i])
+			cc.collectFree(ch, epoch, selfSym, out)
+		}
+	case IRLoad:
+		if ins.SubOp == LoadRecordField && ins.Aux != 0 {
+			arg0 := InstrID(ins.Arg0)
+			if arg0 != NoInstr && int(arg0) < len(cc.prog.Instrs) {
+				recv := cc.prog.Instrs[arg0]
+				if recv.Kind == IRVar && !cc.isLexBound(token.StringID(recv.Data)) {
+					return
+				}
+			}
+		}
+		cc.collectFree(InstrID(ins.Arg0), epoch, selfSym, out)
+	case IRStore:
+		if ins.SubOp == StoreVar || ins.SubOp == StoreRef {
+			cc.recordFree(token.StringID(ins.Data), epoch, selfSym, out)
+		}
+		cc.collectFree(InstrID(ins.Arg0), epoch, selfSym, out)
+		cc.collectFree(InstrID(ins.Arg1), epoch, selfSym, out)
+		if ins.SubOp == StoreArrayElem {
+			cc.collectFree(InstrID(ins.Aux), epoch, selfSym, out)
+		}
+	}
 }

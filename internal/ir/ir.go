@@ -160,6 +160,24 @@ func NewProgram(instrCap int, strings *token.StringTable) *Program {
 	}
 }
 
+// ComputeMutatedFields returns the set of record field StringIDs targeted by
+// any IRStore(StoreRecordField) instruction in p, or nil if none exist.
+func (p *Program) ComputeMutatedFields() map[token.StringID]bool {
+	if p == nil {
+		return nil
+	}
+	var mutated map[token.StringID]bool
+	for _, ins := range p.Instrs {
+		if ins.Kind == IRStore && ins.SubOp == StoreRecordField && ins.Data != 0 {
+			if mutated == nil {
+				mutated = make(map[token.StringID]bool, 4)
+			}
+			mutated[token.StringID(ins.Data)] = true
+		}
+	}
+	return mutated
+}
+
 // Emit appends an IRInstr to Program.Instrs and returns its InstrID.
 func (p *Program) Emit(ins IRInstr) InstrID {
 	id := InstrID(len(p.Instrs))

@@ -576,8 +576,181 @@ if deepUnary true then deepArith 10 else 0
 	})
 }
 
+func TestIROptimizationsInvariants(t *testing.T) {
+	lowerFromSrc := func(t *testing.T, src string) *Program {
+		t.Helper()
+		p, root, err := parser.ParseSource([]byte(src), nil)
+		if err != nil {
+			t.Fatalf("parse failed: %v", err)
+		}
+		chk := types.NewChecker(p.Arena, nil)
+		if _, err := chk.Infer(root); err != nil {
+			t.Fatalf("infer failed: %v", err)
+		}
+		return Lower(p.Arena, chk.Types, root)
+	}
+	optFromSrc := func(t *testing.T, src string) *Program {
+		t.Helper()
+		prog := lowerFromSrc(t, src)
+		Optimize(prog)
+		return prog
+	}
 
+	t.Run("OPT-IR-01_alpha_renaming_unlocks_SROA_and_folding", func(t *testing.T) {
+		src := `
+type Pt = { X: int; Y: int }
+let f (x: int) = x + 1
+let g (x: int) = x * 2
+let h (x: int) =
+    let r = { X = x; Y = 10 }
+    r.X + r.Y
+let k =
+    let r = { X = 3; Y = 4 }
+    let r2 = { r with X = 30 }
+    r2.X + r2.Y
+let res = f 5 + g 6 + h 7 + k
+res
+`
+		prog := optFromSrc(t, src)
+		root := prog.Instrs[prog.Root]
+		// f 5 = 6, g 6 = 12, h 7 = 17, k = 34 -> 6 + 12 + 17 + 34 = 69
+		if root.Kind != IRConst || root.SubOp != ConstInt || int64(root.Data) != 69 {
+			t.Fatalf("expected alpha-renamed SROA + folding to produce IRConst(69), got %+v", root)
+		}
+	})
 
+	t.Run("OPT-IR-01_unknown_base_record_update_forwarding", func(t *testing.T) {
+		src := `
+type Pt = { X: int; Y: int }
+fn (p: Pt) ->
+    let q = { p with X = 99 }
+    q.Y
+`
+		prog := optFromSrc(t, src)
+		_, live := computeLiveSymbolUsesAndReachable(prog)
+		hasLiveUpdate := false
+		for i, ins := range prog.Instrs {
+			if live[i] && ins.Kind == IRAlloc && ins.SubOp == AllocRecord && ins.Arg1 != uint32(NoInstr) {
+				hasLiveUpdate = true
+			}
+		}
+		if hasLiveUpdate {
+			t.Fatalf("expected dead record update AllocRecord to be eliminated after forwarding q.Y -> p.Y")
+		}
+	})
 
+	t.Run("OPT-IR-02_guarded_match_linear_IR_size", func(t *testing.T) {
+		src := `
+fn (x: int) ->
+    match x with
+    | n when n == 1 -> 1
+    | n when n == 2 -> 2
+    | n when n == 3 -> 3
+    | n when n == 4 -> 4
+    | n when n == 5 -> 5
+    | n when n == 6 -> 6
+    | n when n == 7 -> 7
+    | n when n == 8 -> 8
+    | n when n == 9 -> 9
+    | n when n == 10 -> 10
+    | n when n == 11 -> 11
+    | n when n == 12 -> 12
+    | n when n == 13 -> 13
+    | n when n == 14 -> 14
+    | n when n == 15 -> 15
+    | n when n == 16 -> 16
+    | _ -> 0
+`
+		prog := lowerFromSrc(t, src)
+		if len(prog.Instrs) > 400 {
+			t.Fatalf("expected linear IR size for 16 guarded arms, got %d instructions (possible O(2^k) blowup)", len(prog.Instrs))
+		}
+	})
 
+	t.Run("OPT-IR-03_closure_omits_globals_and_self_rec", func(t *testing.T) {
+		src := `
+let rec fact (n: int) =
+    if n <= 1 then 1 else n * fact (n - 1)
+let useOpt (x: int) =
+    Option.defaultValue 0 (Some x)
+(fact 5, useOpt 7)
+`
+		prog := lowerFromSrc(t, src)
+		for i, ins := range prog.Instrs {
+			if ins.Kind != IRFn {
+				continue
+			}
+			if ins.Flags&IRFlagClosed == 0 {
+				t.Fatalf("expected IRFn[%d] to have IRFlagClosed set", i)
+			}
+			if ins.Aux != 0 {
+				nCaps := int(prog.Extra[ins.Aux])
+				for k := 0; k < nCaps; k++ {
+					sym := prog.Strings.String(token.StringID(prog.Extra[ins.Aux+1+uint32(k)]))
+					if sym == "Option" || sym == "fact" {
+						t.Fatalf("IRFn[%d] unexpectedly captured global/self symbol %q", i, sym)
+					}
+				}
+			}
+		}
+	})
 
+	t.Run("OPT-IR-04_general_inlining_and_const_fold", func(t *testing.T) {
+		src := `
+let max2 a b = if a > b then a else b
+let inc x = x + 1
+let dbl x = x * 2
+let composed = inc >> dbl
+max2 (composed 5) (composed 3)
+`
+		prog := optFromSrc(t, src)
+		root := prog.Instrs[prog.Root]
+		// inc 5 = 6, dbl 6 = 12; inc 3 = 4, dbl 4 = 8; max2 12 8 = 12
+		if root.Kind != IRConst || root.SubOp != ConstInt || int64(root.Data) != 12 {
+			t.Fatalf("expected general inlining + const folding to yield IRConst(12), got %+v", root)
+		}
+	})
+
+	t.Run("OPT-IR-05_combinator_fusion_filter_filter_and_fold_map", func(t *testing.T) {
+		srcFilter := `
+fn (xs: int list) ->
+    xs |> List.filter (fn x -> x > 0) |> List.filter (fn x -> (x * 2) < 100)
+`
+		progF := optFromSrc(t, srcFilter)
+		_, liveF := computeLiveSymbolUsesAndReachable(progF)
+		filterCalls := 0
+		for i, ins := range progF.Instrs {
+			if liveF[i] && ins.Kind == IRApp {
+				if q, _, revArgs, ok := unwindStdlibApp(progF, ins, nil, nil); ok && q == "List.filter" && len(revArgs) == 2 {
+					filterCalls++
+				}
+			}
+		}
+		if filterCalls != 1 {
+			t.Fatalf("expected filter-filter to fuse into 1 List.filter call, found %d", filterCalls)
+		}
+
+		srcFoldMap := `
+fn (xs: int list) ->
+    xs |> List.map (fn x -> x * 2) |> List.fold (fn acc x -> acc + x) 0
+`
+		progFM := optFromSrc(t, srcFoldMap)
+		_, liveFM := computeLiveSymbolUsesAndReachable(progFM)
+		mapCalls := 0
+		foldCalls := 0
+		for i, ins := range progFM.Instrs {
+			if liveFM[i] && ins.Kind == IRApp {
+				if q, _, revArgs, ok := unwindStdlibApp(progFM, ins, nil, nil); ok {
+					if q == "List.map" && len(revArgs) == 2 {
+						mapCalls++
+					} else if q == "List.fold" && len(revArgs) == 3 {
+						foldCalls++
+					}
+				}
+			}
+		}
+		if mapCalls != 0 || foldCalls != 1 {
+			t.Fatalf("expected fold-map fusion (0 map, 1 fold), got map=%d fold=%d", mapCalls, foldCalls)
+		}
+	})
+}
