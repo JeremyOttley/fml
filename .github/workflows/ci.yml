@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Format, Vet, Test & Examples
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Verify go.mod has zero third-party dependencies
+        run: |
+          if grep -q '^require' go.mod; then
+            echo "error: go.mod must not contain external require directives"
+            exit 1
+          fi
+
+      - name: Check gofmt
+        run: |
+          unformatted=$(gofmt -l cmd/ internal/)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run full test suite with race detector
+        run: go test -race -shuffle=on ./...
+
+      - name: Run fuzz smoke tests
+        run: |
+          go test -run=^$ -fuzz=FuzzLexerAndParser -fuzztime=3s ./internal/parser
+          go test -run=^$ -fuzz=FuzzFormatterIdempotency -fuzztime=3s ./internal/repl
+          go test -run=^$ -fuzz=FuzzLSPReadPayload -fuzztime=3s ./internal/repl
+
+      - name: Build CLI and verify examples (VM + AOT)
+        run: |
+          go build -o /tmp/fml ./cmd/fml
+          /tmp/fml test examples/core_suite_test.fml
+          for f in examples/actor_pipeline.fml examples/exception_test.fml examples/physics_units.fml examples/type_providers_and_quotations.fml; do
+            /tmp/fml run "$f"
+            /tmp/fml build -o /tmp/fml-example-bin "$f"
+            /tmp/fml-example-bin
+          done
