@@ -4,11 +4,28 @@
 // instead of allocating strings for each identifier.
 package lexer
 
-import (
-	"bytes"
+import "fml/internal/token"
 
-	"fml/internal/token"
+const (
+	clsIdentStart uint8 = 1 << 0
+	clsIdentCont  uint8 = 1 << 1
+	clsDigit      uint8 = 1 << 2
 )
+
+var charClass [256]uint8
+
+func init() {
+	for c := 'a'; c <= 'z'; c++ {
+		charClass[c] = clsIdentStart | clsIdentCont
+	}
+	for c := 'A'; c <= 'Z'; c++ {
+		charClass[c] = clsIdentStart | clsIdentCont
+	}
+	charClass['_'] = clsIdentStart | clsIdentCont
+	for c := '0'; c <= '9'; c++ {
+		charClass[c] = clsDigit | clsIdentCont
+	}
+}
 
 // Lexer scans a raw []byte source buffer into a flat slice of token.Token.
 // It walks forward through contiguous bytes and writes 16-byte structs into
@@ -16,16 +33,15 @@ import (
 type Lexer struct {
 	src           []byte
 	pos           int
-	line          uint16
-	col           uint16
 	Tokens        []token.Token
 	indentStack   [64]uint16
+	delimStack    [64]uint8
+	interpStack   [16]uint16
 	indentDepth   int
-	delimStack    [64]int
 	delimDepth    int
-	interpStack   [16]int
 	interpDepth   int
-	atLineStart   bool
+	line          uint16
+	col           uint16
 	enableOffside bool
 	lastKind      token.TokenKind
 }
@@ -43,7 +59,6 @@ func New(src []byte, buf []token.Token) *Lexer {
 		line:          1,
 		col:           1,
 		Tokens:        buf,
-		atLineStart:   false,
 		enableOffside: true,
 		lastKind:      token.TokenEOF,
 	}
@@ -59,7 +74,6 @@ func (l *Lexer) Reset(src []byte, enableOffside bool) {
 	l.indentDepth = 0
 	l.delimDepth = 0
 	l.interpDepth = 0
-	l.atLineStart = false
 	l.enableOffside = enableOffside
 	l.lastKind = token.TokenEOF
 }
@@ -77,39 +91,43 @@ func (l *Lexer) ScanAll() []token.Token {
 }
 
 func (l *Lexer) scanLoop() []token.Token {
-	n := len(l.src)
+	src := l.src
+	n := len(src)
 	for l.pos < n {
 		crossedNewline := l.skipWhitespaceAndComments()
 		if l.pos >= n {
 			break
 		}
-		if l.enableOffside && crossedNewline {
-			l.handleOffsideNewline()
-		}
 
 		startPos := l.pos
 		startLine := l.line
 		startCol := l.col
-		ch := l.src[l.pos]
+		ch := src[startPos]
 
 		// Interpolated string closing brace or format specifier at depth 0
 		if l.interpDepth > 0 && l.interpStack[l.interpDepth-1] == 0 {
 			if ch == '}' {
+				if l.enableOffside && crossedNewline {
+					l.handleOffsideNewlineAt(startPos, startLine, startCol, token.TokenRBrace)
+				}
 				l.pos++
 				l.col++
 				l.scanInterpChunk(startLine, startCol, false)
 				continue
 			}
-			if ch == ':' && (l.pos+1 >= n || (l.src[l.pos+1] != ':' && l.src[l.pos+1] != '?')) {
+			if ch == ':' && (l.pos+1 >= n || (src[l.pos+1] != ':' && src[l.pos+1] != '?')) {
+				if l.enableOffside && crossedNewline {
+					l.handleOffsideNewlineAt(startPos, startLine, startCol, token.TokenInterpFmt)
+				}
 				l.pos++
 				l.col++
 				fmtStart := l.pos
-				for l.pos < n && l.src[l.pos] != '}' && l.src[l.pos] != '\n' {
+				for l.pos < n && src[l.pos] != '}' && src[l.pos] != '\n' {
 					l.pos++
 					l.col++
 				}
 				l.emitToken(makeTok(token.TokenInterpFmt, startLine, startCol, fmtStart, l.pos))
-				if l.pos < n && l.src[l.pos] == '}' {
+				if l.pos < n && src[l.pos] == '}' {
 					endLine, endCol := l.line, l.col
 					l.pos++
 					l.col++
@@ -120,36 +138,31 @@ func (l *Lexer) scanLoop() []token.Token {
 		}
 
 		// Interpolated string literal ($"...")
-		if ch == '$' && l.pos+1 < n && l.src[l.pos+1] == '"' {
+		if ch == '$' && startPos+1 < n && src[startPos+1] == '"' {
+			if l.enableOffside && crossedNewline {
+				l.handleOffsideNewlineAt(startPos, startLine, startCol, token.TokenInterpStart)
+			}
 			l.pos += 2
 			l.col += 2
 			l.scanInterpChunk(startLine, startCol, true)
 			continue
 		}
 
-		// Identifiers and keywords
-		if isAlpha(ch) || ch == '_' {
-			tok := l.scanIdentOrKeyword(startPos, startLine, startCol)
-			l.emitToken(tok)
-			continue
+		var tok token.Token
+		cc := charClass[ch]
+		if (cc & clsIdentStart) != 0 {
+			tok = l.scanIdentOrKeyword(startPos, startLine, startCol)
+		} else if (cc & clsDigit) != 0 {
+			tok = l.scanNumber(startPos, startLine, startCol)
+		} else if ch == '"' {
+			tok = l.scanString(startPos, startLine, startCol)
+		} else {
+			tok = l.scanOperatorOrDelim(startPos, startLine, startCol)
 		}
 
-		// Numbers (Int or Float)
-		if isDigit(ch) {
-			tok := l.scanNumber(startPos, startLine, startCol)
-			l.emitToken(tok)
-			continue
+		if l.enableOffside && crossedNewline {
+			l.handleOffsideNewlineAt(startPos, startLine, startCol, tok.Kind)
 		}
-
-		// String literal
-		if ch == '"' {
-			tok := l.scanString(startPos, startLine, startCol)
-			l.emitToken(tok)
-			continue
-		}
-
-		// Operators and delimiters
-		tok := l.scanOperatorOrDelim(startPos, startLine, startCol)
 		l.emitToken(tok)
 	}
 
@@ -169,10 +182,10 @@ func (l *Lexer) scanLoop() []token.Token {
 
 func (l *Lexer) emitToken(tok token.Token) {
 	if l.interpDepth > 0 {
-		switch tok.Kind {
-		case token.TokenLParen, token.TokenLBrack, token.TokenLArray, token.TokenLBrace, token.TokenLAttr, token.TokenLQuote, token.TokenLActive:
+		flags := tokFlags[tok.Kind]
+		if (flags & tfInterpOpen) != 0 {
 			l.interpStack[l.interpDepth-1]++
-		case token.TokenRParen, token.TokenRBrack, token.TokenRArray, token.TokenRBrace, token.TokenRAttr, token.TokenRQuote, token.TokenRActive:
+		} else if (flags & tfInterpClose) != 0 {
 			if l.interpStack[l.interpDepth-1] > 0 {
 				l.interpStack[l.interpDepth-1]--
 			}
@@ -187,176 +200,203 @@ func (l *Lexer) emitToken(tok token.Token) {
 
 func (l *Lexer) skipWhitespaceAndComments() bool {
 	crossedNewline := false
-	n := len(l.src)
-	for l.pos < n {
-		ch := l.src[l.pos]
-		if ch == ' ' || ch == '\t' || ch == '\r' {
-			l.pos++
-			if ch == '\t' {
-				l.col += 4
-			} else if ch == ' ' {
-				l.col++
-			}
+	src := l.src
+	n := len(src)
+	pos := l.pos
+	line := l.line
+	col := l.col
+	for pos < n {
+		ch := src[pos]
+		if ch == ' ' {
+			pos++
+			col++
 			continue
 		}
 		if ch == '\n' {
-			l.pos++
-			l.line++
-			l.col = 1
+			pos++
+			line++
+			col = 1
 			crossedNewline = true
 			continue
 		}
+		if ch == '\t' {
+			pos++
+			col += 4
+			continue
+		}
+		if ch == '\r' {
+			pos++
+			continue
+		}
 		// Line comment //
-		if ch == '/' && l.pos+1 < n && l.src[l.pos+1] == '/' {
-			l.pos += 2
-			l.col += 2
-			for l.pos < n && l.src[l.pos] != '\n' {
-				l.pos++
-				l.col++
+		if ch == '/' && pos+1 < n && src[pos+1] == '/' {
+			pos += 2
+			col += 2
+			for pos < n && src[pos] != '\n' {
+				pos++
+				col++
 			}
 			continue
 		}
 		// Block comment (* ... *)
-		if ch == '(' && l.pos+1 < n && l.src[l.pos+1] == '*' {
-			l.pos += 2
-			l.col += 2
+		if ch == '(' && pos+1 < n && src[pos+1] == '*' {
+			pos += 2
+			col += 2
 			depth := 1
-			for l.pos < n && depth > 0 {
-				if l.src[l.pos] == '(' && l.pos+1 < n && l.src[l.pos+1] == '*' {
+			for pos < n && depth > 0 {
+				c := src[pos]
+				if c == '(' && pos+1 < n && src[pos+1] == '*' {
 					depth++
-					l.pos += 2
-					l.col += 2
+					pos += 2
+					col += 2
 					continue
 				}
-				if l.src[l.pos] == '*' && l.pos+1 < n && l.src[l.pos+1] == ')' {
+				if c == '*' && pos+1 < n && src[pos+1] == ')' {
 					depth--
-					l.pos += 2
-					l.col += 2
+					pos += 2
+					col += 2
 					continue
 				}
-				if l.src[l.pos] == '\n' {
-					l.line++
-					l.col = 1
+				if c == '\n' {
+					line++
+					col = 1
 					crossedNewline = true
 				} else {
-					l.col++
+					col++
 				}
-				l.pos++
+				pos++
 			}
 			continue
 		}
 		break
 	}
+	l.pos = pos
+	l.line = line
+	l.col = col
 	return crossedNewline
 }
 
 func (l *Lexer) scanIdentOrKeyword(startPos int, startLine, startCol uint16) token.Token {
-	n := len(l.src)
-	for l.pos < n && (isAlphaNum(l.src[l.pos]) || l.src[l.pos] == '_') {
-		l.pos++
-		l.col++
+	src := l.src
+	n := len(src)
+	pos := startPos + 1
+	for pos < n && (charClass[src[pos]]&clsIdentCont) != 0 {
+		pos++
 	}
-	word := l.src[startPos:l.pos]
+	word := src[startPos:pos]
 
-	// Check for monadic bang suffix (let!, do!, use!, return!)
-	if l.pos < n && l.src[l.pos] == '!' {
-		if bytes.Equal(word, kwLet) {
-			l.pos++
-			l.col++
-			return makeTok(token.TokenLetBang, startLine, startCol, startPos, l.pos)
-		}
-		if bytes.Equal(word, kwDo) {
-			l.pos++
-			l.col++
-			return makeTok(token.TokenDoBang, startLine, startCol, startPos, l.pos)
-		}
-		if bytes.Equal(word, kwUse) {
-			l.pos++
-			l.col++
-			return makeTok(token.TokenUseBang, startLine, startCol, startPos, l.pos)
-		}
-		if bytes.Equal(word, kwReturn) {
-			l.pos++
-			l.col++
-			return makeTok(token.TokenReturnBang, startLine, startCol, startPos, l.pos)
+	// Check for monadic bang suffix (let!, do!, use!, return!, yield!)
+	if pos < n && src[pos] == '!' {
+		switch string(word) {
+		case "let":
+			pos++
+			l.pos = pos
+			l.col = startCol + uint16(pos-startPos)
+			return makeTok(token.TokenLetBang, startLine, startCol, startPos, pos)
+		case "do":
+			pos++
+			l.pos = pos
+			l.col = startCol + uint16(pos-startPos)
+			return makeTok(token.TokenDoBang, startLine, startCol, startPos, pos)
+		case "use":
+			pos++
+			l.pos = pos
+			l.col = startCol + uint16(pos-startPos)
+			return makeTok(token.TokenUseBang, startLine, startCol, startPos, pos)
+		case "return":
+			pos++
+			l.pos = pos
+			l.col = startCol + uint16(pos-startPos)
+			return makeTok(token.TokenReturnBang, startLine, startCol, startPos, pos)
+		case "yield":
+			pos++
+			l.pos = pos
+			l.col = startCol + uint16(pos-startPos)
+			return makeTok(token.TokenYieldBang, startLine, startCol, startPos, pos)
 		}
 	}
 
+	l.pos = pos
+	l.col = startCol + uint16(pos-startPos)
 	kind := classifyKeyword(word)
-	return makeTok(kind, startLine, startCol, startPos, l.pos)
+	return makeTok(kind, startLine, startCol, startPos, pos)
 }
 
 func (l *Lexer) scanNumber(startPos int, startLine, startCol uint16) token.Token {
-	n := len(l.src)
+	src := l.src
+	n := len(src)
+	pos := startPos + 1
 	kind := token.TokenInt
-	for l.pos < n && isDigit(l.src[l.pos]) {
-		l.pos++
-		l.col++
+	for pos < n && (charClass[src[pos]]&clsDigit) != 0 {
+		pos++
 	}
 	// Check for a fractional part and make sure it is not the '..' range operator.
-	if l.pos+1 < n && l.src[l.pos] == '.' && isDigit(l.src[l.pos+1]) {
+	if pos+1 < n && src[pos] == '.' && (charClass[src[pos+1]]&clsDigit) != 0 {
 		kind = token.TokenFloat
-		l.pos++
-		l.col++
-		for l.pos < n && isDigit(l.src[l.pos]) {
-			l.pos++
-			l.col++
+		pos += 2
+		for pos < n && (charClass[src[pos]]&clsDigit) != 0 {
+			pos++
 		}
-		if l.pos < n && (l.src[l.pos] == 'e' || l.src[l.pos] == 'E') {
-			l.pos++
-			l.col++
-			if l.pos < n && (l.src[l.pos] == '+' || l.src[l.pos] == '-') {
-				l.pos++
-				l.col++
+		if pos < n && (src[pos] == 'e' || src[pos] == 'E') {
+			pos++
+			if pos < n && (src[pos] == '+' || src[pos] == '-') {
+				pos++
 			}
-			for l.pos < n && isDigit(l.src[l.pos]) {
-				l.pos++
-				l.col++
+			for pos < n && (charClass[src[pos]]&clsDigit) != 0 {
+				pos++
 			}
 		}
 	}
-	return makeTok(kind, startLine, startCol, startPos, l.pos)
+	l.pos = pos
+	l.col = startCol + uint16(pos-startPos)
+	return makeTok(kind, startLine, startCol, startPos, pos)
 }
 
 func (l *Lexer) scanString(startPos int, startLine, startCol uint16) token.Token {
-	n := len(l.src)
-	l.pos++ // skip opening '"'
-	l.col++
-	for l.pos < n {
-		ch := l.src[l.pos]
-		if ch == '\\' && l.pos+1 < n {
-			l.pos += 2
-			l.col += 2
+	src := l.src
+	n := len(src)
+	pos := startPos + 1 // skip opening '"'
+	line := startLine
+	col := startCol + 1
+	for pos < n {
+		ch := src[pos]
+		if ch == '\\' && pos+1 < n {
+			pos += 2
+			col += 2
 			continue
 		}
 		if ch == '"' {
-			l.pos++
-			l.col++
+			pos++
+			col++
 			break
 		}
 		if ch == '\n' {
-			l.line++
-			l.col = 1
+			line++
+			col = 1
 		} else {
-			l.col++
+			col++
 		}
-		l.pos++
+		pos++
 	}
-	return makeTok(token.TokenString, startLine, startCol, startPos, l.pos)
+	l.pos = pos
+	l.line = line
+	l.col = col
+	return makeTok(token.TokenString, startLine, startCol, startPos, pos)
 }
 
 func (l *Lexer) scanInterpChunk(startLine, startCol uint16, isStart bool) {
-	n := len(l.src)
+	src := l.src
+	n := len(src)
 	chunkStart := l.pos
 	for l.pos < n {
-		ch := l.src[l.pos]
+		ch := src[l.pos]
 		if ch == '\\' && l.pos+1 < n {
 			l.pos += 2
 			l.col += 2
 			continue
 		}
 		if ch == '{' {
-			if l.pos+1 < n && l.src[l.pos+1] == '{' {
+			if l.pos+1 < n && src[l.pos+1] == '{' {
 				l.pos += 2
 				l.col += 2
 				continue
@@ -379,7 +419,7 @@ func (l *Lexer) scanInterpChunk(startLine, startCol uint16, isStart bool) {
 			return
 		}
 		if ch == '}' {
-			if l.pos+1 < n && l.src[l.pos+1] == '}' {
+			if l.pos+1 < n && src[l.pos+1] == '}' {
 				l.pos += 2
 				l.col += 2
 				continue
@@ -418,148 +458,152 @@ func (l *Lexer) scanInterpChunk(startLine, startCol uint16, isStart bool) {
 }
 
 func (l *Lexer) scanOperatorOrDelim(startPos int, startLine, startCol uint16) token.Token {
-	n := len(l.src)
-	ch := l.src[l.pos]
+	src := l.src
+	n := len(src)
+	ch := src[startPos]
 	var next byte
-	if l.pos+1 < n {
-		next = l.src[l.pos+1]
+	if startPos+1 < n {
+		next = src[startPos+1]
 	}
 
-	advance := func(count int, kind token.TokenKind) token.Token {
-		l.pos += count
-		l.col += uint16(count)
-		return makeTok(kind, startLine, startCol, startPos, l.pos)
-	}
-
+	count := 1
+	var kind token.TokenKind
 	switch ch {
 	case '(':
 		if next == ')' {
-			return advance(2, token.TokenUnit)
+			count, kind = 2, token.TokenUnit
+		} else if next == '|' {
+			count, kind = 2, token.TokenLActive
+		} else {
+			kind = token.TokenLParen
 		}
-		if next == '|' {
-			return advance(2, token.TokenLActive)
-		}
-		return advance(1, token.TokenLParen)
 	case ')':
-		return advance(1, token.TokenRParen)
+		kind = token.TokenRParen
 	case '[':
 		if next == '|' {
-			return advance(2, token.TokenLArray)
+			count, kind = 2, token.TokenLArray
+		} else if next == '<' {
+			count, kind = 2, token.TokenLAttr
+		} else {
+			kind = token.TokenLBrack
 		}
-		if next == '<' {
-			return advance(2, token.TokenLAttr)
-		}
-		return advance(1, token.TokenLBrack)
 	case ']':
-		return advance(1, token.TokenRBrack)
+		kind = token.TokenRBrack
 	case '{':
-		return advance(1, token.TokenLBrace)
+		kind = token.TokenLBrace
 	case '}':
-		return advance(1, token.TokenRBrace)
+		kind = token.TokenRBrace
 	case '|':
-		if next == '>' {
-			return advance(2, token.TokenPipeRight)
+		switch next {
+		case '>':
+			count, kind = 2, token.TokenPipeRight
+		case ']':
+			count, kind = 2, token.TokenRArray
+		case ')':
+			count, kind = 2, token.TokenRActive
+		case '|':
+			count, kind = 2, token.TokenOrOr
+		default:
+			kind = token.TokenPipe
 		}
-		if next == ']' {
-			return advance(2, token.TokenRArray)
-		}
-		if next == ')' {
-			return advance(2, token.TokenRActive)
-		}
-		if next == '|' {
-			return advance(2, token.TokenOrOr)
-		}
-		return advance(1, token.TokenPipe)
 	case '<':
-		if next == '-' {
-			return advance(2, token.TokenMutate)
+		switch next {
+		case '-':
+			count, kind = 2, token.TokenMutate
+		case '|':
+			count, kind = 2, token.TokenPipeLeft
+		case '<':
+			count, kind = 2, token.TokenComposeLeft
+		case '@':
+			count, kind = 2, token.TokenLQuote
+		case '=':
+			count, kind = 2, token.TokenLe
+		case '>':
+			count, kind = 2, token.TokenNeq
+		default:
+			kind = token.TokenLt
 		}
-		if next == '|' {
-			return advance(2, token.TokenPipeLeft)
-		}
-		if next == '<' {
-			return advance(2, token.TokenComposeLeft)
-		}
-		if next == '@' {
-			return advance(2, token.TokenLQuote)
-		}
-		if next == '=' {
-			return advance(2, token.TokenLe)
-		}
-		if next == '>' {
-			return advance(2, token.TokenNeq)
-		}
-		return advance(1, token.TokenLt)
 	case '>':
-		if next == '>' {
-			return advance(2, token.TokenComposeRight)
+		switch next {
+		case '>':
+			count, kind = 2, token.TokenComposeRight
+		case ']':
+			count, kind = 2, token.TokenRAttr
+		case '=':
+			count, kind = 2, token.TokenGe
+		default:
+			kind = token.TokenGt
 		}
-		if next == ']' {
-			return advance(2, token.TokenRAttr)
-		}
-		if next == '=' {
-			return advance(2, token.TokenGe)
-		}
-		return advance(1, token.TokenGt)
 	case '-':
 		if next == '>' {
-			return advance(2, token.TokenArrow)
+			count, kind = 2, token.TokenArrow
+		} else {
+			kind = token.TokenMinus
 		}
-		return advance(1, token.TokenMinus)
 	case '=':
 		if next == '=' {
-			return advance(2, token.TokenEq)
+			count, kind = 2, token.TokenEq
+		} else {
+			kind = token.TokenAssign
 		}
-		return advance(1, token.TokenAssign)
 	case '!':
 		if next == '=' {
-			return advance(2, token.TokenNeq)
+			count, kind = 2, token.TokenNeq
+		} else {
+			kind = token.TokenNot
 		}
-		return advance(1, token.TokenNot)
 	case ':':
 		if next == ':' {
-			return advance(2, token.TokenCons)
+			count, kind = 2, token.TokenCons
+		} else if next == '?' {
+			count, kind = 2, token.TokenColonQMark
+		} else {
+			kind = token.TokenColon
 		}
-		if next == '?' {
-			return advance(2, token.TokenColonQMark)
-		}
-		return advance(1, token.TokenColon)
 	case '.':
 		if next == '.' {
-			return advance(2, token.TokenRange)
+			count, kind = 2, token.TokenRange
+		} else {
+			kind = token.TokenDot
 		}
-		return advance(1, token.TokenDot)
 	case '@':
 		if next == '>' {
-			return advance(2, token.TokenRQuote)
+			count, kind = 2, token.TokenRQuote
+		} else {
+			kind = token.TokenAppend
 		}
-		return advance(1, token.TokenAppend)
 	case '&':
 		if next == '&' {
-			return advance(2, token.TokenAndAnd)
+			count, kind = 2, token.TokenAndAnd
+		} else {
+			kind = token.TokenAmp
 		}
-		return advance(1, token.TokenAmp)
 	case '+':
-		return advance(1, token.TokenPlus)
+		kind = token.TokenPlus
 	case '*':
-		return advance(1, token.TokenStar)
+		kind = token.TokenStar
 	case '/':
-		return advance(1, token.TokenSlash)
+		kind = token.TokenSlash
 	case '%':
-		return advance(1, token.TokenPercent)
+		kind = token.TokenPercent
 	case '^':
-		return advance(1, token.TokenCaret)
+		kind = token.TokenCaret
 	case '?':
-		return advance(1, token.TokenQMark)
+		kind = token.TokenQMark
 	case ',':
-		return advance(1, token.TokenComma)
+		kind = token.TokenComma
 	case ';':
-		return advance(1, token.TokenSemicolon)
+		kind = token.TokenSemicolon
 	case '\'':
-		return advance(1, token.TokenApostrophe)
+		kind = token.TokenApostrophe
 	default:
-		return advance(1, token.TokenIllegal)
+		kind = token.TokenIllegal
 	}
+
+	endPos := startPos + count
+	l.pos = endPos
+	l.col = startCol + uint16(count)
+	return makeTok(kind, startLine, startCol, startPos, endPos)
 }
 
 func makeTok(kind token.TokenKind, line, col uint16, start, end int) token.Token {
@@ -572,76 +616,6 @@ func makeTok(kind token.TokenKind, line, col uint16, start, end int) token.Token
 	}
 }
 
-func isAlpha(ch byte) bool {
-	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
-}
-
-func isDigit(ch byte) bool {
-	return ch >= '0' && ch <= '9'
-}
-
-func isAlphaNum(ch byte) bool {
-	return isAlpha(ch) || isDigit(ch)
-}
-
-var (
-	kwUnderscore = []byte("_")
-	kwLet        = []byte("let")
-	kwMutable    = []byte("mutable")
-	kwRec        = []byte("rec")
-	kwUse        = []byte("use")
-	kwFn         = []byte("fn")
-	kwIn         = []byte("in")
-	kwAnd        = []byte("and")
-	kwReturn     = []byte("return")
-	kwYield      = []byte("yield")
-	kwSeq        = []byte("seq")
-	kwAsync      = []byte("async")
-	kwTask       = []byte("task")
-	kwType       = []byte("type")
-	kwOf         = []byte("of")
-	kwSome       = []byte("Some")
-	kwNone       = []byte("None")
-	kwOk         = []byte("Ok")
-	kwError      = []byte("Error")
-	kwMeasure    = []byte("Measure")
-	kwMatch      = []byte("match")
-	kwWith       = []byte("with")
-	kwWhen       = []byte("when")
-	kwAs         = []byte("as")
-	kwFunction   = []byte("function")
-	kwIf         = []byte("if")
-	kwThen       = []byte("then")
-	kwElse       = []byte("else")
-	kwElif       = []byte("elif")
-	kwFor        = []byte("for")
-	kwTo         = []byte("to")
-	kwDownto     = []byte("downto")
-	kwDo         = []byte("do")
-	kwWhile      = []byte("while")
-	kwTry        = []byte("try")
-	kwFinally    = []byte("finally")
-	kwRaise      = []byte("raise")
-	kwException  = []byte("exception")
-	kwModule     = []byte("module")
-	kwNamespace  = []byte("namespace")
-	kwOpen       = []byte("open")
-	kwFunctor    = []byte("functor")
-	kwStruct     = []byte("struct")
-	kwSig        = []byte("sig")
-	kwEnd        = []byte("end")
-	kwMember     = []byte("member")
-	kwAbstract   = []byte("abstract")
-	kwNew        = []byte("new")
-	kwInterface  = []byte("interface")
-	kwInherit    = []byte("inherit")
-	kwStatic     = []byte("static")
-	kwVal        = []byte("val")
-	kwTrue       = []byte("true")
-	kwFalse      = []byte("false")
-	kwNot        = []byte("not")
-)
-
 func classifyKeyword(w []byte) token.TokenKind {
 	switch len(w) {
 	case 1:
@@ -649,136 +623,233 @@ func classifyKeyword(w []byte) token.TokenKind {
 			return token.TokenUnderscore
 		}
 	case 2:
-		switch {
-		case bytes.Equal(w, kwFn):
-			return token.TokenFn
-		case bytes.Equal(w, kwIn):
-			return token.TokenIn
-		case bytes.Equal(w, kwOf):
-			return token.TokenOf
-		case bytes.Equal(w, kwIf):
-			return token.TokenIf
-		case bytes.Equal(w, kwTo):
-			return token.TokenTo
-		case bytes.Equal(w, kwDo):
-			return token.TokenDo
-		case bytes.Equal(w, kwOk):
-			return token.TokenOk
-		case bytes.Equal(w, kwAs):
-			return token.TokenAs
+		switch w[0] {
+		case 'a':
+			if w[1] == 's' {
+				return token.TokenAs
+			}
+		case 'd':
+			if w[1] == 'o' {
+				return token.TokenDo
+			}
+		case 'f':
+			if w[1] == 'n' {
+				return token.TokenFn
+			}
+		case 'i':
+			if w[1] == 'f' {
+				return token.TokenIf
+			}
+			if w[1] == 'n' {
+				return token.TokenIn
+			}
+		case 'o':
+			if w[1] == 'f' {
+				return token.TokenOf
+			}
+		case 't':
+			if w[1] == 'o' {
+				return token.TokenTo
+			}
+		case 'O':
+			if w[1] == 'k' {
+				return token.TokenOk
+			}
 		}
 	case 3:
-		switch {
-		case bytes.Equal(w, kwLet):
-			return token.TokenLet
-		case bytes.Equal(w, kwRec):
-			return token.TokenRec
-		case bytes.Equal(w, kwUse):
-			return token.TokenUse
-		case bytes.Equal(w, kwAnd):
-			return token.TokenAnd
-		case bytes.Equal(w, kwSeq):
-			return token.TokenSeq
-		case bytes.Equal(w, kwFor):
-			return token.TokenFor
-		case bytes.Equal(w, kwTry):
-			return token.TokenTry
-		case bytes.Equal(w, kwSig):
-			return token.TokenSig
-		case bytes.Equal(w, kwEnd):
-			return token.TokenEnd
-		case bytes.Equal(w, kwNew):
-			return token.TokenNew
-		case bytes.Equal(w, kwVal):
-			return token.TokenVal
-		case bytes.Equal(w, kwNot):
-			return token.TokenNot
+		switch w[0] {
+		case 'a':
+			if string(w) == "and" {
+				return token.TokenAnd
+			}
+		case 'e':
+			if string(w) == "end" {
+				return token.TokenEnd
+			}
+		case 'f':
+			if string(w) == "for" {
+				return token.TokenFor
+			}
+		case 'l':
+			if string(w) == "let" {
+				return token.TokenLet
+			}
+		case 'n':
+			if string(w) == "new" {
+				return token.TokenNew
+			}
+			if string(w) == "not" {
+				return token.TokenNot
+			}
+		case 'r':
+			if string(w) == "rec" {
+				return token.TokenRec
+			}
+		case 's':
+			if string(w) == "seq" {
+				return token.TokenSeq
+			}
+			if string(w) == "sig" {
+				return token.TokenSig
+			}
+		case 't':
+			if string(w) == "try" {
+				return token.TokenTry
+			}
+		case 'u':
+			if string(w) == "use" {
+				return token.TokenUse
+			}
+		case 'v':
+			if string(w) == "val" {
+				return token.TokenVal
+			}
 		}
 	case 4:
-		switch {
-		case bytes.Equal(w, kwTask):
-			return token.TokenTask
-		case bytes.Equal(w, kwType):
-			return token.TokenType
-		case bytes.Equal(w, kwSome):
-			return token.TokenSome
-		case bytes.Equal(w, kwNone):
-			return token.TokenNone
-		case bytes.Equal(w, kwWith):
-			return token.TokenWith
-		case bytes.Equal(w, kwWhen):
-			return token.TokenWhen
-		case bytes.Equal(w, kwThen):
-			return token.TokenThen
-		case bytes.Equal(w, kwElse):
-			return token.TokenElse
-		case bytes.Equal(w, kwElif):
-			return token.TokenElif
-		case bytes.Equal(w, kwOpen):
-			return token.TokenOpen
-		case bytes.Equal(w, kwTrue):
-			return token.TokenTrue
+		switch w[0] {
+		case 'e':
+			if string(w) == "else" {
+				return token.TokenElse
+			}
+			if string(w) == "elif" {
+				return token.TokenElif
+			}
+		case 'o':
+			if string(w) == "open" {
+				return token.TokenOpen
+			}
+		case 't':
+			if string(w) == "then" {
+				return token.TokenThen
+			}
+			if string(w) == "true" {
+				return token.TokenTrue
+			}
+			if string(w) == "type" {
+				return token.TokenType
+			}
+			if string(w) == "task" {
+				return token.TokenTask
+			}
+		case 'w':
+			if string(w) == "with" {
+				return token.TokenWith
+			}
+			if string(w) == "when" {
+				return token.TokenWhen
+			}
+		case 'N':
+			if string(w) == "None" {
+				return token.TokenNone
+			}
+		case 'S':
+			if string(w) == "Some" {
+				return token.TokenSome
+			}
 		}
 	case 5:
-		switch {
-		case bytes.Equal(w, kwYield):
-			return token.TokenYield
-		case bytes.Equal(w, kwAsync):
-			return token.TokenAsync
-		case bytes.Equal(w, kwError):
-			return token.TokenError
-		case bytes.Equal(w, kwMatch):
-			return token.TokenMatch
-		case bytes.Equal(w, kwWhile):
-			return token.TokenWhile
-		case bytes.Equal(w, kwRaise):
-			return token.TokenRaise
-		case bytes.Equal(w, kwFalse):
-			return token.TokenFalse
+		switch w[0] {
+		case 'a':
+			if string(w) == "async" {
+				return token.TokenAsync
+			}
+		case 'f':
+			if string(w) == "false" {
+				return token.TokenFalse
+			}
+		case 'm':
+			if string(w) == "match" {
+				return token.TokenMatch
+			}
+		case 'r':
+			if string(w) == "raise" {
+				return token.TokenRaise
+			}
+		case 'w':
+			if string(w) == "while" {
+				return token.TokenWhile
+			}
+		case 'y':
+			if string(w) == "yield" {
+				return token.TokenYield
+			}
+		case 'E':
+			if string(w) == "Error" {
+				return token.TokenError
+			}
 		}
 	case 6:
-		switch {
-		case bytes.Equal(w, kwReturn):
-			return token.TokenReturn
-		case bytes.Equal(w, kwDownto):
-			return token.TokenDownto
-		case bytes.Equal(w, kwModule):
-			return token.TokenModule
-		case bytes.Equal(w, kwStruct):
-			return token.TokenStruct
-		case bytes.Equal(w, kwMember):
-			return token.TokenMember
-		case bytes.Equal(w, kwStatic):
-			return token.TokenStatic
+		switch w[0] {
+		case 'd':
+			if string(w) == "downto" {
+				return token.TokenDownto
+			}
+		case 'm':
+			if string(w) == "module" {
+				return token.TokenModule
+			}
+			if string(w) == "member" {
+				return token.TokenMember
+			}
+		case 'r':
+			if string(w) == "return" {
+				return token.TokenReturn
+			}
+		case 's':
+			if string(w) == "struct" {
+				return token.TokenStruct
+			}
+			if string(w) == "static" {
+				return token.TokenStatic
+			}
 		}
 	case 7:
-		switch {
-		case bytes.Equal(w, kwMutable):
-			return token.TokenMutable
-		case bytes.Equal(w, kwMeasure):
-			return token.TokenMeasure
-		case bytes.Equal(w, kwFinally):
-			return token.TokenFinally
-		case bytes.Equal(w, kwFunctor):
-			return token.TokenFunctor
-		case bytes.Equal(w, kwInherit):
-			return token.TokenInherit
+		switch w[0] {
+		case 'f':
+			if string(w) == "finally" {
+				return token.TokenFinally
+			}
+			if string(w) == "functor" {
+				return token.TokenFunctor
+			}
+		case 'i':
+			if string(w) == "inherit" {
+				return token.TokenInherit
+			}
+		case 'm':
+			if string(w) == "mutable" {
+				return token.TokenMutable
+			}
+		case 'M':
+			if string(w) == "Measure" {
+				return token.TokenMeasure
+			}
 		}
 	case 8:
-		switch {
-		case bytes.Equal(w, kwFunction):
-			return token.TokenFunction
-		case bytes.Equal(w, kwAbstract):
-			return token.TokenAbstract
+		switch w[0] {
+		case 'a':
+			if string(w) == "abstract" {
+				return token.TokenAbstract
+			}
+		case 'f':
+			if string(w) == "function" {
+				return token.TokenFunction
+			}
 		}
 	case 9:
-		switch {
-		case bytes.Equal(w, kwException):
-			return token.TokenException
-		case bytes.Equal(w, kwNamespace):
-			return token.TokenNamespace
-		case bytes.Equal(w, kwInterface):
-			return token.TokenInterface
+		switch w[0] {
+		case 'e':
+			if string(w) == "exception" {
+				return token.TokenException
+			}
+		case 'i':
+			if string(w) == "interface" {
+				return token.TokenInterface
+			}
+		case 'n':
+			if string(w) == "namespace" {
+				return token.TokenNamespace
+			}
 		}
 	}
 	return token.TokenIdent

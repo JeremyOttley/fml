@@ -166,7 +166,7 @@ func (p *Parser) parsePrefix() ast.NodeID {
 		return p.parseLetOrUse()
 	case token.TokenLetBang, token.TokenDoBang, token.TokenUseBang:
 		return p.parseBangBinding()
-	case token.TokenReturn, token.TokenReturnBang, token.TokenYield:
+	case token.TokenReturn, token.TokenReturnBang, token.TokenYield, token.TokenYieldBang:
 		return p.parseReturnOrYield()
 	case token.TokenFn:
 		return p.parseLambda()
@@ -261,7 +261,7 @@ func (p *Parser) parsePrimary() ast.NodeID {
 		if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
 			raw = raw[1 : len(raw)-1]
 		}
-		raw = unescapeStringBytes(raw)
+		raw = p.unescapeStringBytes(raw)
 		sid := p.Arena.Strings.Intern(raw)
 		return p.Arena.Add(ast.Node{
 			Kind:     ast.KindString,
@@ -343,7 +343,7 @@ func (p *Parser) parsePrimary() ast.NodeID {
 func (p *Parser) parseUnderscoreExpr() ast.NodeID {
 	tokIdx := uint32(p.pos)
 	p.advance()
-	sid := p.Arena.Strings.InternString("__arg0")
+	sid := p.getSidArg0()
 	if p.placeholderParam == ast.NoNode {
 		p.placeholderParam = p.Arena.Add(ast.Node{
 			Kind:     ast.KindIdent,
@@ -411,22 +411,26 @@ func (p *Parser) finishPlaceholderLambda(body ast.NodeID) ast.NodeID {
 func (p *Parser) parseLambda() ast.NodeID {
 	tokIdx := uint32(p.pos)
 	p.expect(token.TokenFn)
-	var params []ast.NodeID
+	paramsMark := len(p.scratch)
 	for !p.isEOF() && p.peek().Kind != token.TokenArrow {
 		param := p.parseParamPattern()
 		if param == ast.NoNode {
 			break
 		}
-		params = append(params, param)
+		p.scratch = append(p.scratch, uint32(param))
 	}
+	paramsEnd := len(p.scratch)
 	p.expect(token.TokenArrow)
 	body := p.parseBlockBody()
 
-	if len(params) == 0 {
+	if paramsEnd == paramsMark {
 		unitNode := p.Arena.Add(ast.Node{Kind: ast.KindUnit})
-		params = append(params, unitNode)
+		p.scratch = append(p.scratch, uint32(unitNode))
+		paramsEnd++
 	}
-	return p.wrapLambdaParams(tokIdx, params, body)
+	res := p.wrapLambdaParamsRaw(tokIdx, paramsMark, paramsEnd, body)
+	p.scratch = p.scratch[:paramsMark]
+	return res
 }
 
 func (p *Parser) canStartApplicationArg(k token.TokenKind) bool {
@@ -474,7 +478,7 @@ func infixPrecedence(k token.TokenKind) (prec int, rightAssoc bool) {
 	}
 }
 
-func unescapeStringBytes(raw []byte) []byte {
+func (p *Parser) unescapeStringBytes(raw []byte) []byte {
 	hasEscape := false
 	for _, b := range raw {
 		if b == '\\' {
@@ -485,7 +489,7 @@ func unescapeStringBytes(raw []byte) []byte {
 	if !hasEscape {
 		return raw
 	}
-	out := make([]byte, 0, len(raw))
+	out := p.byteBuf[:0]
 	for i := 0; i < len(raw); i++ {
 		if raw[i] == '\\' && i+1 < len(raw) {
 			i++
@@ -507,10 +511,11 @@ func unescapeStringBytes(raw []byte) []byte {
 			out = append(out, raw[i])
 		}
 	}
+	p.byteBuf = out
 	return out
 }
 
-func unescapeInterpBytes(raw []byte) []byte {
+func (p *Parser) unescapeInterpBytes(raw []byte) []byte {
 	needsWork := false
 	for i := 0; i < len(raw); i++ {
 		if raw[i] == '\\' || ((raw[i] == '{' || raw[i] == '}') && i+1 < len(raw) && raw[i+1] == raw[i]) {
@@ -521,7 +526,7 @@ func unescapeInterpBytes(raw []byte) []byte {
 	if !needsWork {
 		return raw
 	}
-	out := make([]byte, 0, len(raw))
+	out := p.byteBuf[:0]
 	for i := 0; i < len(raw); i++ {
 		if raw[i] == '\\' && i+1 < len(raw) {
 			i++
@@ -546,36 +551,37 @@ func unescapeInterpBytes(raw []byte) []byte {
 			out = append(out, raw[i])
 		}
 	}
+	p.byteBuf = out
 	return out
+}
+
+func (p *Parser) appendInterpChunk(tk token.Token, idx uint32) {
+	raw := p.unescapeInterpBytes(tk.Slice(p.src))
+	if len(raw) == 0 {
+		return
+	}
+	sid := p.Arena.Strings.Intern(raw)
+	p.scratch = append(p.scratch, uint32(p.Arena.Add(ast.Node{
+		Kind:     ast.KindString,
+		TokenIdx: idx,
+		Data:     uint64(sid),
+	})))
 }
 
 func (p *Parser) parseInterpolatedString() ast.NodeID {
 	tokIdx := uint32(p.pos)
 	first := p.advance()
-	var parts []ast.NodeID
-
-	appendChunk := func(tk token.Token, idx uint32) {
-		raw := unescapeInterpBytes(tk.Slice(p.src))
-		if len(raw) == 0 {
-			return
-		}
-		sid := p.Arena.Strings.Intern(raw)
-		parts = append(parts, p.Arena.Add(ast.Node{
-			Kind:     ast.KindString,
-			TokenIdx: idx,
-			Data:     uint64(sid),
-		}))
-	}
 
 	if first.Kind == token.TokenInterpLiteral {
-		raw := unescapeInterpBytes(first.Slice(p.src))
+		raw := p.unescapeInterpBytes(first.Slice(p.src))
 		sid := p.Arena.Strings.Intern(raw)
-		parts = append(parts, p.Arena.Add(ast.Node{
+		strNode := p.Arena.Add(ast.Node{
 			Kind:     ast.KindString,
 			TokenIdx: tokIdx,
 			Data:     uint64(sid),
-		}))
-		start, count := p.Arena.AddExtra(parts)
+		})
+		one := [1]uint32{uint32(strNode)}
+		start, count := p.Arena.AddExtraRaw(one[:])
 		return p.Arena.Add(ast.Node{
 			Kind:     ast.KindInterpolatedString,
 			TokenIdx: tokIdx,
@@ -584,7 +590,8 @@ func (p *Parser) parseInterpolatedString() ast.NodeID {
 		})
 	}
 
-	appendChunk(first, tokIdx)
+	mark := len(p.scratch)
+	p.appendInterpChunk(first, tokIdx)
 
 	for !p.isEOF() {
 		holeTokIdx := uint32(p.pos)
@@ -602,30 +609,31 @@ func (p *Parser) parseInterpolatedString() ast.NodeID {
 			fmtSID = p.Arena.Strings.Intern(fmtTok.Slice(p.src))
 		}
 
-		parts = append(parts, p.Arena.Add(ast.Node{
+		p.scratch = append(p.scratch, uint32(p.Arena.Add(ast.Node{
 			Kind:     ast.KindInterpHole,
 			TokenIdx: holeTokIdx,
 			Left:     uint32(expr),
 			Data:     uint64(fmtSID),
-		}))
+		})))
 
 		if p.peek().Kind == token.TokenInterpMid {
 			midIdx := uint32(p.pos)
 			midTok := p.advance()
-			appendChunk(midTok, midIdx)
+			p.appendInterpChunk(midTok, midIdx)
 			continue
 		}
 		if p.peek().Kind == token.TokenInterpEnd {
 			endIdx := uint32(p.pos)
 			endTok := p.advance()
-			appendChunk(endTok, endIdx)
+			p.appendInterpChunk(endTok, endIdx)
 			break
 		}
 		p.errorf(p.peek(), "unterminated interpolated string")
 		break
 	}
 
-	start, count := p.Arena.AddExtra(parts)
+	start, count := p.Arena.AddExtraRaw(p.scratch[mark:])
+	p.scratch = p.scratch[:mark]
 	return p.Arena.Add(ast.Node{
 		Kind:     ast.KindInterpolatedString,
 		TokenIdx: tokIdx,
@@ -633,4 +641,3 @@ func (p *Parser) parseInterpolatedString() ast.NodeID {
 		Right:    count,
 	})
 }
-

@@ -38,6 +38,7 @@ const (
 	TokenReturn     // return
 	TokenReturnBang // return!
 	TokenYield      // yield
+	TokenYieldBang  // yield!
 	TokenSeq        // seq
 	TokenAsync      // async
 	TokenTask       // task
@@ -88,57 +89,57 @@ const (
 	TokenVal       // val
 
 	// Operators
-	TokenAssign        // =
-	TokenMutate        // <-
-	TokenArrow         // ->
-	TokenPipeRight     // |>
-	TokenPipeLeft      // <|
-	TokenComposeRight  // >>
-	TokenComposeLeft   // <<
-	TokenCons          // ::
-	TokenAppend        // @
-	TokenRange         // ..
-	TokenPlus          // +
-	TokenMinus         // -
-	TokenStar          // *
-	TokenSlash         // /
-	TokenPercent       // %
-	TokenCaret         // ^
-	TokenEq            // == or =
-	TokenNeq           // <> or !=
-	TokenLt            // <
-	TokenLe            // <=
-	TokenGt            // >
-	TokenGe            // >=
-	TokenAndAnd        // &&
-	TokenOrOr          // ||
-	TokenNot           // not
-	TokenPipe          // |
-	TokenAmp           // &
-	TokenColon         // :
-	TokenColonQMark    // :?
-	TokenQMark         // ?
-	TokenUnderscore    // _
-	TokenDot           // .
-	TokenComma         // ,
-	TokenSemicolon     // ;
-	TokenApostrophe    // ' (type variable prefix 'a)
+	TokenAssign       // =
+	TokenMutate       // <-
+	TokenArrow        // ->
+	TokenPipeRight    // |>
+	TokenPipeLeft     // <|
+	TokenComposeRight // >>
+	TokenComposeLeft  // <<
+	TokenCons         // ::
+	TokenAppend       // @
+	TokenRange        // ..
+	TokenPlus         // +
+	TokenMinus        // -
+	TokenStar         // *
+	TokenSlash        // /
+	TokenPercent      // %
+	TokenCaret        // ^
+	TokenEq           // == or =
+	TokenNeq          // <> or !=
+	TokenLt           // <
+	TokenLe           // <=
+	TokenGt           // >
+	TokenGe           // >=
+	TokenAndAnd       // &&
+	TokenOrOr         // ||
+	TokenNot          // not
+	TokenPipe         // |
+	TokenAmp          // &
+	TokenColon        // :
+	TokenColonQMark   // :?
+	TokenQMark        // ?
+	TokenUnderscore   // _
+	TokenDot          // .
+	TokenComma        // ,
+	TokenSemicolon    // ;
+	TokenApostrophe   // ' (type variable prefix 'a)
 
 	// Delimiters & Brackets
-	TokenLParen     // (
-	TokenRParen     // )
-	TokenLBrack     // [
-	TokenRBrack     // ]
-	TokenLArray     // [|
-	TokenRArray     // |]
-	TokenLBrace     // {
-	TokenRBrace     // }
-	TokenLAttr      // [<
-	TokenRAttr      // >]
-	TokenLQuote     // <@
-	TokenRQuote     // @>
-	TokenLActive    // (|
-	TokenRActive    // |)
+	TokenLParen  // (
+	TokenRParen  // )
+	TokenLBrack  // [
+	TokenRBrack  // ]
+	TokenLArray  // [|
+	TokenRArray  // |]
+	TokenLBrace  // {
+	TokenRBrace  // }
+	TokenLAttr   // [<
+	TokenRAttr   // >]
+	TokenLQuote  // <@
+	TokenRQuote  // @>
+	TokenLActive // (|
+	TokenRActive // |)
 
 	// Interpolated String Tokens ($"...")
 	TokenInterpStart   // $"literal{
@@ -174,120 +175,121 @@ func (t Token) Slice(src []byte) []byte {
 }
 
 var kindNames = [...]string{
-	TokenEOF:          "EOF",
-	TokenIllegal:      "Illegal",
-	TokenIndent:       "INDENT",
-	TokenDedent:       "DEDENT",
-	TokenSemi:         "SEMI",
-	TokenIdent:        "Ident",
-	TokenInt:          "Int",
-	TokenFloat:        "Float",
-	TokenString:       "String",
-	TokenTrue:         "true",
-	TokenFalse:        "false",
-	TokenUnit:         "()",
-	TokenLet:          "let",
-	TokenMutable:      "mutable",
-	TokenRec:          "rec",
-	TokenUse:          "use",
-	TokenFn:           "fn",
-	TokenIn:           "in",
-	TokenAnd:          "and",
-	TokenLetBang:      "let!",
-	TokenDoBang:       "do!",
-	TokenUseBang:      "use!",
-	TokenReturn:       "return",
-	TokenReturnBang:   "return!",
-	TokenYield:        "yield",
-	TokenSeq:          "seq",
-	TokenAsync:        "async",
-	TokenTask:         "task",
-	TokenType:         "type",
-	TokenOf:           "of",
-	TokenSome:         "Some",
-	TokenNone:         "None",
-	TokenOk:           "Ok",
-	TokenError:        "Error",
-	TokenMeasure:      "Measure",
-	TokenMatch:        "match",
-	TokenWith:         "with",
-	TokenWhen:         "when",
-	TokenAs:           "as",
-	TokenFunction:     "function",
-	TokenIf:           "if",
-	TokenThen:         "then",
-	TokenElse:         "else",
-	TokenElif:         "elif",
-	TokenFor:          "for",
-	TokenTo:           "to",
-	TokenDownto:       "downto",
-	TokenDo:           "do",
-	TokenWhile:        "while",
-	TokenTry:          "try",
-	TokenFinally:      "finally",
-	TokenRaise:        "raise",
-	TokenException:    "exception",
-	TokenModule:       "module",
-	TokenNamespace:    "namespace",
-	TokenOpen:         "open",
-	TokenFunctor:      "functor",
-	TokenStruct:       "struct",
-	TokenSig:          "sig",
-	TokenEnd:          "end",
-	TokenMember:       "member",
-	TokenAbstract:     "abstract",
-	TokenNew:          "new",
-	TokenInterface:    "interface",
-	TokenInherit:      "inherit",
-	TokenStatic:       "static",
-	TokenVal:          "val",
-	TokenAssign:       "=",
-	TokenMutate:       "<-",
-	TokenArrow:        "->",
-	TokenPipeRight:    "|>",
-	TokenPipeLeft:     "<|",
-	TokenComposeRight: ">>",
-	TokenComposeLeft:  "<<",
-	TokenCons:         "::",
-	TokenAppend:       "@",
-	TokenRange:        "..",
-	TokenPlus:         "+",
-	TokenMinus:        "-",
-	TokenStar:         "*",
-	TokenSlash:        "/",
-	TokenPercent:      "%",
-	TokenCaret:        "^",
-	TokenEq:           "==",
-	TokenNeq:          "<>",
-	TokenLt:           "<",
-	TokenLe:           "<=",
-	TokenGt:           ">",
-	TokenGe:           ">=",
-	TokenAndAnd:       "&&",
-	TokenOrOr:         "||",
-	TokenNot:          "not",
-	TokenPipe:         "|",
-	TokenAmp:          "&",
-	TokenColon:        ":",
-	TokenColonQMark:   ":?",
-	TokenQMark:        "?",
-	TokenUnderscore:   "_",
-	TokenDot:          ".",
-	TokenComma:        ",",
-	TokenSemicolon:    ";",
-	TokenApostrophe:   "'",
-	TokenLParen:       "(",
-	TokenRParen:       ")",
-	TokenLBrack:       "[",
-	TokenRBrack:       "]",
-	TokenLArray:       "[|",
-	TokenRArray:       "|]",
-	TokenLBrace:       "{",
-	TokenRBrace:       "}",
-	TokenLAttr:        "[<",
-	TokenRAttr:        ">]",
-	TokenLQuote:       "<@",
-	TokenRQuote:       "@>",
+	TokenEOF:           "EOF",
+	TokenIllegal:       "Illegal",
+	TokenIndent:        "INDENT",
+	TokenDedent:        "DEDENT",
+	TokenSemi:          "SEMI",
+	TokenIdent:         "Ident",
+	TokenInt:           "Int",
+	TokenFloat:         "Float",
+	TokenString:        "String",
+	TokenTrue:          "true",
+	TokenFalse:         "false",
+	TokenUnit:          "()",
+	TokenLet:           "let",
+	TokenMutable:       "mutable",
+	TokenRec:           "rec",
+	TokenUse:           "use",
+	TokenFn:            "fn",
+	TokenIn:            "in",
+	TokenAnd:           "and",
+	TokenLetBang:       "let!",
+	TokenDoBang:        "do!",
+	TokenUseBang:       "use!",
+	TokenReturn:        "return",
+	TokenReturnBang:    "return!",
+	TokenYield:         "yield",
+	TokenYieldBang:     "yield!",
+	TokenSeq:           "seq",
+	TokenAsync:         "async",
+	TokenTask:          "task",
+	TokenType:          "type",
+	TokenOf:            "of",
+	TokenSome:          "Some",
+	TokenNone:          "None",
+	TokenOk:            "Ok",
+	TokenError:         "Error",
+	TokenMeasure:       "Measure",
+	TokenMatch:         "match",
+	TokenWith:          "with",
+	TokenWhen:          "when",
+	TokenAs:            "as",
+	TokenFunction:      "function",
+	TokenIf:            "if",
+	TokenThen:          "then",
+	TokenElse:          "else",
+	TokenElif:          "elif",
+	TokenFor:           "for",
+	TokenTo:            "to",
+	TokenDownto:        "downto",
+	TokenDo:            "do",
+	TokenWhile:         "while",
+	TokenTry:           "try",
+	TokenFinally:       "finally",
+	TokenRaise:         "raise",
+	TokenException:     "exception",
+	TokenModule:        "module",
+	TokenNamespace:     "namespace",
+	TokenOpen:          "open",
+	TokenFunctor:       "functor",
+	TokenStruct:        "struct",
+	TokenSig:           "sig",
+	TokenEnd:           "end",
+	TokenMember:        "member",
+	TokenAbstract:      "abstract",
+	TokenNew:           "new",
+	TokenInterface:     "interface",
+	TokenInherit:       "inherit",
+	TokenStatic:        "static",
+	TokenVal:           "val",
+	TokenAssign:        "=",
+	TokenMutate:        "<-",
+	TokenArrow:         "->",
+	TokenPipeRight:     "|>",
+	TokenPipeLeft:      "<|",
+	TokenComposeRight:  ">>",
+	TokenComposeLeft:   "<<",
+	TokenCons:          "::",
+	TokenAppend:        "@",
+	TokenRange:         "..",
+	TokenPlus:          "+",
+	TokenMinus:         "-",
+	TokenStar:          "*",
+	TokenSlash:         "/",
+	TokenPercent:       "%",
+	TokenCaret:         "^",
+	TokenEq:            "==",
+	TokenNeq:           "<>",
+	TokenLt:            "<",
+	TokenLe:            "<=",
+	TokenGt:            ">",
+	TokenGe:            ">=",
+	TokenAndAnd:        "&&",
+	TokenOrOr:          "||",
+	TokenNot:           "not",
+	TokenPipe:          "|",
+	TokenAmp:           "&",
+	TokenColon:         ":",
+	TokenColonQMark:    ":?",
+	TokenQMark:         "?",
+	TokenUnderscore:    "_",
+	TokenDot:           ".",
+	TokenComma:         ",",
+	TokenSemicolon:     ";",
+	TokenApostrophe:    "'",
+	TokenLParen:        "(",
+	TokenRParen:        ")",
+	TokenLBrack:        "[",
+	TokenRBrack:        "]",
+	TokenLArray:        "[|",
+	TokenRArray:        "|]",
+	TokenLBrace:        "{",
+	TokenRBrace:        "}",
+	TokenLAttr:         "[<",
+	TokenRAttr:         ">]",
+	TokenLQuote:        "<@",
+	TokenRQuote:        "@>",
 	TokenLActive:       "(|",
 	TokenRActive:       "|)",
 	TokenInterpStart:   "InterpStart",

@@ -152,7 +152,7 @@ func (p *Parser) parseComputationExpr() ast.NodeID {
 	p.expect(token.TokenLBrace)
 
 	indented := p.match(token.TokenIndent)
-	var items []ast.NodeID
+	mark := len(p.scratch)
 	p.skipSeparators()
 	for !p.isEOF() && p.peek().Kind != token.TokenRBrace {
 		if indented && p.peek().Kind == token.TokenDedent {
@@ -164,7 +164,7 @@ func (p *Parser) parseComputationExpr() ast.NodeID {
 		}
 		stmt := p.parseStatementOrExpr()
 		if stmt != ast.NoNode {
-			items = append(items, stmt)
+			p.scratch = append(p.scratch, uint32(stmt))
 		}
 		p.skipSeparators()
 	}
@@ -173,7 +173,8 @@ func (p *Parser) parseComputationExpr() ast.NodeID {
 	}
 	p.expect(token.TokenRBrace)
 
-	start, count := p.Arena.AddExtra(items)
+	start, count := p.Arena.AddExtraRaw(p.scratch[mark:])
+	p.scratch = p.scratch[:mark]
 	block := p.Arena.Add(ast.Node{
 		Kind:  ast.KindBlock,
 		Left:  start,
@@ -252,7 +253,7 @@ func (p *Parser) parseReturnOrYield() ast.NodeID {
 	tokIdx := uint32(p.pos)
 	tk := p.advance()
 	var flags uint8
-	if tk.Kind == token.TokenReturnBang {
+	if tk.Kind == token.TokenReturnBang || tk.Kind == token.TokenYieldBang {
 		flags |= ast.FlagBang
 	}
 	expr := p.parseExpr(0)
@@ -283,40 +284,60 @@ func (p *Parser) parseOpen() ast.NodeID {
 	tokIdx := uint32(p.pos)
 	p.expect(token.TokenOpen)
 	modID := p.parseQualifiedIdent()
-	modName := p.Arena.Strings.String(modID)
 
 	var loadedModNode ast.NodeID
-	if p.BaseDir != "" && !p.LoadedModules[modName] {
-		candidates := []string{
-			filepath.Join(p.BaseDir, modName+".fml"),
-			filepath.Join(p.BaseDir, strings.ToLower(modName)+".fml"),
-			filepath.Join(p.BaseDir, toSnakeCase(modName)+".fml"),
+	if p.BaseDir != "" {
+		modName := p.Arena.Strings.String(modID)
+		if p.LoadedModules == nil {
+			p.LoadedModules = make(map[string]bool, 8)
 		}
-		for _, cand := range candidates {
-			raw, err := os.ReadFile(cand)
-			if err == nil {
-				p.LoadedModules[modName] = true
-				subLex := lexer.New(raw, nil)
-				subToks := subLex.ScanAll()
-				subP := New(raw, subToks, p.Arena)
-				subP.BaseDir = p.BaseDir
-				subP.LoadedModules = p.LoadedModules
-				subRoot := subP.ParseProgram()
-				p.Errors = append(p.Errors, subP.Errors...)
+		if _, seen := p.LoadedModules[modName]; !seen {
+			var cands [3]string
+			nCands := 0
+			cands[nCands] = modName
+			nCands++
+			lower := strings.ToLower(modName)
+			if lower != modName {
+				cands[nCands] = lower
+				nCands++
+			}
+			snake := toSnakeCase(modName)
+			if snake != modName && snake != lower {
+				cands[nCands] = snake
+				nCands++
+			}
+			found := false
+			for i := 0; i < nCands; i++ {
+				cand := filepath.Join(p.BaseDir, cands[i]+".fml")
+				raw, err := os.ReadFile(cand)
+				if err == nil {
+					found = true
+					p.LoadedModules[modName] = true
+					subLex := lexer.New(raw, nil)
+					subToks := subLex.ScanAll()
+					subP := New(raw, subToks, p.Arena)
+					subP.BaseDir = p.BaseDir
+					subP.LoadedModules = p.LoadedModules
+					subRoot := subP.ParseProgram()
+					p.Errors = append(p.Errors, subP.Errors...)
 
-				progNode := *p.Arena.Get(subRoot)
-				bodyBlock := p.Arena.Add(ast.Node{
-					Kind:  ast.KindBlock,
-					Left:  progNode.Left,
-					Right: progNode.Right,
-				})
-				loadedModNode = p.Arena.Add(ast.Node{
-					Kind:     ast.KindModule,
-					TokenIdx: tokIdx,
-					Left:     uint32(bodyBlock),
-					Data:     uint64(modID),
-				})
-				break
+					progNode := *p.Arena.Get(subRoot)
+					bodyBlock := p.Arena.Add(ast.Node{
+						Kind:  ast.KindBlock,
+						Left:  progNode.Left,
+						Right: progNode.Right,
+					})
+					loadedModNode = p.Arena.Add(ast.Node{
+						Kind:     ast.KindModule,
+						TokenIdx: tokIdx,
+						Left:     uint32(bodyBlock),
+						Data:     uint64(modID),
+					})
+					break
+				}
+			}
+			if !found {
+				p.LoadedModules[modName] = false
 			}
 		}
 	}
@@ -479,7 +500,7 @@ func (p *Parser) parseSigConstraint() ast.NodeID {
 func (p *Parser) parseSigBlock(tokIdx uint32, nameID token.StringID) ast.NodeID {
 	p.expect(token.TokenSig)
 	indented := p.match(token.TokenIndent)
-	var specs []ast.NodeID
+	mark := len(p.scratch)
 	for !p.isEOF() && p.peek().Kind != token.TokenEnd {
 		p.skipSeparators()
 		if p.peek().Kind == token.TokenEnd {
@@ -492,11 +513,11 @@ func (p *Parser) parseSigBlock(tokIdx uint32, nameID token.StringID) ast.NodeID 
 		}
 		switch p.peek().Kind {
 		case token.TokenVal:
-			specs = append(specs, p.parseSigValDecl())
+			p.scratch = append(p.scratch, uint32(p.parseSigValDecl()))
 		case token.TokenType:
-			specs = append(specs, p.parseSigTypeSpec())
+			p.scratch = append(p.scratch, uint32(p.parseSigTypeSpec()))
 		case token.TokenException:
-			specs = append(specs, p.parseExceptionDecl())
+			p.scratch = append(p.scratch, uint32(p.parseExceptionDecl()))
 		default:
 			p.errorf(p.peek(), "unexpected token %s in module signature", p.peek().Kind)
 			p.advance()
@@ -507,7 +528,8 @@ func (p *Parser) parseSigBlock(tokIdx uint32, nameID token.StringID) ast.NodeID 
 		p.match(token.TokenDedent)
 	}
 	p.expect(token.TokenEnd)
-	start, count := p.Arena.AddExtra(specs)
+	start, count := p.Arena.AddExtraRaw(p.scratch[mark:])
+	p.scratch = p.scratch[:mark]
 	return p.Arena.Add(ast.Node{
 		Kind:     ast.KindSig,
 		TokenIdx: tokIdx,
@@ -541,19 +563,22 @@ func (p *Parser) parseSigTypeSpec() ast.NodeID {
 	tokIdx := uint32(p.pos)
 	p.expect(token.TokenType)
 	nameID := p.parseQualifiedIdent()
-	typeParams := p.parseTypeParams()
+	tpMark, tpEnd := p.parseTypeParams()
 	if p.match(token.TokenAssign) {
-		return p.parseTypeDeclRHS(tokIdx, nameID, typeParams)
+		res := p.parseTypeDeclRHS(tokIdx, nameID, tpMark, tpEnd)
+		p.scratch = p.scratch[:tpMark]
+		return res
 	}
 	var paramBlock ast.NodeID
-	if len(typeParams) > 0 {
-		start, count := p.Arena.AddExtra(typeParams)
+	if tpEnd > tpMark {
+		start, count := p.Arena.AddExtraRaw(p.scratch[tpMark:tpEnd])
 		paramBlock = p.Arena.Add(ast.Node{
 			Kind:  ast.KindBlock,
 			Left:  start,
 			Right: count,
 		})
 	}
+	p.scratch = p.scratch[:tpMark]
 	return p.Arena.Add(ast.Node{
 		Kind:     ast.KindTypeAlias,
 		Flags:    ast.FlagAbstract,
@@ -568,7 +593,7 @@ func (p *Parser) parseModuleBody() ast.NodeID {
 	// Support SML/OCaml `struct ... end` module blocks
 	if p.match(token.TokenStruct) {
 		indented := p.match(token.TokenIndent)
-		var stmts []ast.NodeID
+		mark := len(p.scratch)
 		for !p.isEOF() && p.peek().Kind != token.TokenEnd {
 			p.skipSeparators()
 			if p.peek().Kind == token.TokenEnd {
@@ -581,7 +606,7 @@ func (p *Parser) parseModuleBody() ast.NodeID {
 			}
 			stmt := p.parseTopLevelItem()
 			if stmt != ast.NoNode {
-				stmts = append(stmts, stmt)
+				p.scratch = append(p.scratch, uint32(stmt))
 			}
 			p.skipSeparators()
 		}
@@ -589,7 +614,8 @@ func (p *Parser) parseModuleBody() ast.NodeID {
 			p.match(token.TokenDedent)
 		}
 		p.expect(token.TokenEnd)
-		start, count := p.Arena.AddExtra(stmts)
+		start, count := p.Arena.AddExtraRaw(p.scratch[mark:])
+		p.scratch = p.scratch[:mark]
 		return p.Arena.Add(ast.Node{
 			Kind:  ast.KindBlock,
 			Left:  start,
@@ -617,17 +643,12 @@ func (p *Parser) parseModuleBody() ast.NodeID {
 
 func (p *Parser) parseQualifiedIdent() token.StringID {
 	first := p.expect(token.TokenIdent)
-	full := string(first.Slice(p.src))
-	for p.match(token.TokenDot) {
-		part := p.expect(token.TokenIdent)
-		full += "." + string(part.Slice(p.src))
-	}
-	return p.Arena.Strings.InternString(full)
+	return p.internQualifiedFrom(first)
 }
 
 func (p *Parser) parseMemberList() ast.NodeID {
 	indented := p.match(token.TokenIndent)
-	var members []ast.NodeID
+	mark := len(p.scratch)
 	for !p.isEOF() {
 		p.skipSeparators()
 		if indented && p.peek().Kind == token.TokenDedent {
@@ -638,13 +659,14 @@ func (p *Parser) parseMemberList() ast.NodeID {
 			p.peek().Kind != token.TokenVal {
 			break
 		}
-		members = append(members, p.parseSingleMember())
+		p.scratch = append(p.scratch, uint32(p.parseSingleMember()))
 		p.skipSeparators()
 	}
 	if indented {
 		p.match(token.TokenDedent)
 	}
-	start, count := p.Arena.AddExtra(members)
+	start, count := p.Arena.AddExtraRaw(p.scratch[mark:])
+	p.scratch = p.scratch[:mark]
 	return p.Arena.Add(ast.Node{
 		Kind:  ast.KindBlock,
 		Left:  start,
@@ -653,20 +675,21 @@ func (p *Parser) parseMemberList() ast.NodeID {
 }
 
 func (p *Parser) parseMemberListUntilBrace() ast.NodeID {
-	var members []ast.NodeID
+	mark := len(p.scratch)
 	for !p.isEOF() && p.peek().Kind != token.TokenRBrace {
 		p.skipSeparators()
 		if p.peek().Kind == token.TokenRBrace {
 			break
 		}
 		if p.peek().Kind == token.TokenMember || p.peek().Kind == token.TokenAbstract {
-			members = append(members, p.parseSingleMember())
+			p.scratch = append(p.scratch, uint32(p.parseSingleMember()))
 		} else {
 			break
 		}
 		p.skipSeparators()
 	}
-	start, count := p.Arena.AddExtra(members)
+	start, count := p.Arena.AddExtraRaw(p.scratch[mark:])
+	p.scratch = p.scratch[:mark]
 	return p.Arena.Add(ast.Node{
 		Kind:  ast.KindBlock,
 		Left:  start,
@@ -738,18 +761,19 @@ func (p *Parser) parseSingleMember() ast.NodeID {
 	memID := p.internTok(memTok)
 
 	// Optional parameters before `=`
-	var params []ast.NodeID
+	paramsMark := len(p.scratch)
 	for !p.isEOF() && p.peek().Kind != token.TokenAssign {
 		param := p.parseParamPattern()
 		if param == ast.NoNode {
 			break
 		}
-		params = append(params, param)
+		p.scratch = append(p.scratch, uint32(param))
 	}
+	paramsEnd := len(p.scratch)
 	p.expect(token.TokenAssign)
 	body := p.parseExpr(0)
-	for i := len(params) - 1; i >= 0; i-- {
-		pNode := params[i]
+	for i := paramsEnd - 1; i >= paramsMark; i-- {
+		pNode := ast.NodeID(p.scratch[i])
 		body = p.Arena.Add(ast.Node{
 			Kind:  ast.KindLambda,
 			Left:  uint32(pNode),
@@ -757,6 +781,7 @@ func (p *Parser) parseSingleMember() ast.NodeID {
 			Data:  p.Arena.Get(pNode).Data,
 		})
 	}
+	p.scratch = p.scratch[:paramsMark]
 	return p.Arena.Add(ast.Node{
 		Kind:     ast.KindMember,
 		Flags:    flags,
@@ -773,9 +798,10 @@ func (p *Parser) parseAttributePrefixed() ast.NodeID {
 	p.expect(token.TokenLAttr)
 	var attrID token.StringID
 	isMeasure := false
-	if p.match(token.TokenMeasure) {
+	if p.peek().Kind == token.TokenMeasure {
+		mTok := p.advance()
 		isMeasure = true
-		attrID = p.Arena.Strings.InternString("Measure")
+		attrID = p.internTok(mTok)
 	} else {
 		attrTok := p.expect(token.TokenIdent)
 		attrID = p.internTok(attrTok)

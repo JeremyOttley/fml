@@ -1238,11 +1238,18 @@ func TestLSPAndREPLNegativeAndEdgeCases(t *testing.T) {
 		if !strings.Contains(text, "42") {
 			t.Fatalf("expected REPL to recover and evaluate 42, got:\n%s", text)
 		}
+
+		// Verify yield! formats cleanly and idempotently.
+		formatted, err := FormatSource([]byte("let s = seq {\n  yield 1\n  yield! [2; 3]\n}\n"), 80)
+		if err != nil {
+			t.Fatalf("FormatSource yield! failed: %v", err)
+		}
+		if !strings.Contains(formatted, "yield! ") {
+			t.Fatalf("expected formatted output to contain yield!, got:\n%s", formatted)
+		}
+		formatted2, err := FormatSource([]byte(formatted), 80)
+		if err != nil || formatted2 != formatted {
+			t.Fatalf("FormatSource yield! not idempotent: err=%v\n1:\n%s\n2:\n%s", err, formatted, formatted2)
+		}
 	})
 }
-
-
-
-
-
-

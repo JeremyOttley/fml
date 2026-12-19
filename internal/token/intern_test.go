@@ -57,13 +57,42 @@ func TestStringTable(t *testing.T) {
 		}
 	}
 
-	// Verify zero allocations on existing lookup
+	// Verify zero allocations on existing lookup and InternString
 	probe := []byte("MailboxProcessor")
 	allocs := testing.AllocsPerRun(100, func() {
 		_ = st.Intern(probe)
 	})
 	if allocs != 0 {
 		t.Fatalf("expected 0 allocs/op on existing Intern lookup, got %v", allocs)
+	}
+	probeStr := "MailboxProcessor"
+	strAllocs := testing.AllocsPerRun(100, func() {
+		_ = st.InternString(probeStr)
+	})
+	if strAllocs != 0 {
+		t.Fatalf("expected 0 allocs/op on existing InternString lookup, got %v", strAllocs)
+	}
+
+	// Verify read-only Lookup does not mutate the table
+	beforeLen := st.Len()
+	if id, ok := st.Lookup([]byte("MailboxProcessor")); !ok || id == NoString {
+		t.Fatalf("expected Lookup hit for MailboxProcessor, got (%d, %v)", id, ok)
+	}
+	if id, ok := st.Lookup([]byte("never_interned_symbol")); ok || id != NoString {
+		t.Fatalf("expected Lookup miss, got (%d, %v)", id, ok)
+	}
+	if st.Len() != beforeLen {
+		t.Fatalf("Lookup mutated table length: %d -> %d", beforeLen, st.Len())
+	}
+
+	// Verify zero-value StringTable works safely
+	var zeroST StringTable
+	if id, ok := zeroST.Lookup([]byte("x")); ok || id != NoString {
+		t.Fatalf("expected zero-value Lookup miss, got (%d, %v)", id, ok)
+	}
+	zid := zeroST.InternString("alpha")
+	if zid == NoString || zeroST.String(zid) != "alpha" {
+		t.Fatalf("zero-value InternString failed: id=%d str=%q", zid, zeroST.String(zid))
 	}
 }
 

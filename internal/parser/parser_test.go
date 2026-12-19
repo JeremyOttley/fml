@@ -127,3 +127,48 @@ func TestGeneralizedPatternDestructuring(t *testing.T) {
 		})
 	}
 }
+
+func TestParserOptimizationsInvariants(t *testing.T) {
+	src := []byte(`
+open List
+type AliasA = ForwardB
+type ForwardB = { X: int; Y: float }
+let big = 9223372036854775807
+let eval expr =
+    match expr with
+    | Add (a, b) | Sub (a, b) when a > 0 -> (a, b, $"sum={a + b:d}")
+    | Lit n -> (n, 0, "lit")
+let (|Even|Odd|) n = if n % 2 = 0 then Even else Odd
+`)
+	p, root, err := ParseSource(src, nil)
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	if len(p.scratch) != 0 {
+		t.Fatalf("scratch stack leaked: len=%d", len(p.scratch))
+	}
+	if p.LoadedModules != nil {
+		t.Fatalf("expected nil LoadedModules when BaseDir is empty")
+	}
+	prog := p.Arena.Get(root)
+	items := p.Arena.ExtraSlice(prog.Left, prog.Right)
+	if got := p.Arena.Get(ast.NodeID(items[1])).Kind; got != ast.KindTypeAlias {
+		t.Fatalf("expected forward type AliasA to parse as KindTypeAlias, got %v", got)
+	}
+	bigLet := p.Arena.Get(ast.NodeID(items[3]))
+	bigVal := p.Arena.Get(ast.NodeID(bigLet.Left))
+	if bigVal.Kind != ast.KindInt || int64(bigVal.Data) != 9223372036854775807 {
+		t.Fatalf("expected MaxInt64, got kind=%v val=%d", bigVal.Kind, int64(bigVal.Data))
+	}
+
+	// Verify negative caching of missing stdlib module when BaseDir is set
+	dir := t.TempDir()
+	p2, _, err := ParseSourceInDir([]byte("open List\nopen List\nlet x = 1\n"), dir, nil)
+	if err != nil {
+		t.Fatalf("unexpected parse error with BaseDir: %v", err)
+	}
+	val, seen := p2.LoadedModules["List"]
+	if !seen || val {
+		t.Fatalf("expected List to be negatively cached (false, true), got (%v, %v)", val, seen)
+	}
+}

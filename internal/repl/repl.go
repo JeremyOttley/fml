@@ -111,7 +111,7 @@ func (s *Session) EvalLine(line string) (string, error) {
 
 	case strings.HasPrefix(trimmed, ":quote "):
 		expr := strings.TrimSpace(strings.TrimPrefix(trimmed, ":quote "))
-		return s. EvalLine("<@ " + expr + " @>")
+		return s.EvalLine("<@ " + expr + " @>")
 	}
 
 	fullSrc := s.buildSource(trimmed)
@@ -628,7 +628,13 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 		}
 		if n.Op == 1 {
 			extra := arena.ExtraSlice(n.Left, 3)
-			patDoc := astToDoc(arena, ast.NodeID(extra[0]))
+			patID := ast.NodeID(extra[0])
+			patNode := arena.Get(patID)
+			patDoc := astToDoc(arena, patID)
+			switch patNode.Kind {
+			case ast.KindPatConst, ast.KindPatTypeTest, ast.KindPatCons, ast.KindPatAs, ast.KindPatAnd:
+				patDoc = dSeq(dText("("), patDoc, dText(")"))
+			}
 			rhsID := ast.NodeID(extra[1])
 			inBodyID := ast.NodeID(extra[2])
 			rhsDoc := astToDoc(arena, rhsID)
@@ -1106,6 +1112,8 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 			kw = "return! "
 		} else if token.TokenKind(n.Op) == token.TokenYield {
 			kw = "yield "
+		} else if token.TokenKind(n.Op) == token.TokenYieldBang {
+			kw = "yield! "
 		}
 		return dSeq(dText(kw), astToDoc(arena, ast.NodeID(n.Left)))
 

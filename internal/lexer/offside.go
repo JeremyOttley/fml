@@ -2,55 +2,110 @@ package lexer
 
 import "fml/internal/token"
 
-// handleOffsideNewline processes column alignment after a newline with a fixed
-// 64-entry uint16 indentation stack.
-// Tracking column numbers inside the lexer avoids a separate allocation-heavy pass.
-func (l *Lexer) handleOffsideNewline() {
-	col := l.col
+const (
+	tfOpenDelim   uint8 = 1 << 0
+	tfCloseDelim  uint8 = 1 << 1
+	tfInterpOpen  uint8 = 1 << 2
+	tfInterpClose uint8 = 1 << 3
+	tfBlockOpener uint8 = 1 << 4
+	tfContPrev    uint8 = 1 << 5
+	tfContStart   uint8 = 1 << 6
+)
+
+var tokFlags [256]uint8
+
+func init() {
+	// Open delimiters
+	for _, k := range []token.TokenKind{
+		token.TokenLParen, token.TokenLBrack, token.TokenLArray, token.TokenLBrace,
+		token.TokenLAttr, token.TokenLQuote, token.TokenLActive,
+	} {
+		tokFlags[k] |= tfOpenDelim | tfInterpOpen
+	}
+	tokFlags[token.TokenInterpStart] |= tfOpenDelim
+
+	// Close delimiters
+	for _, k := range []token.TokenKind{
+		token.TokenRParen, token.TokenRBrack, token.TokenRArray, token.TokenRBrace,
+		token.TokenRAttr, token.TokenRQuote, token.TokenRActive,
+	} {
+		tokFlags[k] |= tfCloseDelim | tfInterpClose
+	}
+	tokFlags[token.TokenInterpEnd] |= tfCloseDelim
+
+	// Block openers
+	for _, k := range []token.TokenKind{
+		token.TokenAssign, token.TokenArrow, token.TokenDo, token.TokenThen,
+		token.TokenElse, token.TokenWith, token.TokenTry, token.TokenFinally,
+		token.TokenLBrace, token.TokenModule, token.TokenStruct, token.TokenSig,
+	} {
+		tokFlags[k] |= tfBlockOpener
+	}
+
+	// Continuation previous tokens
+	for _, k := range []token.TokenKind{
+		token.TokenAssign, token.TokenArrow, token.TokenPipeRight, token.TokenPipeLeft,
+		token.TokenComposeRight, token.TokenComposeLeft, token.TokenPlus, token.TokenMinus,
+		token.TokenStar, token.TokenSlash, token.TokenAndAnd, token.TokenOrOr,
+		token.TokenComma, token.TokenSemicolon, token.TokenSemi, token.TokenIndent,
+		token.TokenIn, token.TokenThen, token.TokenElse, token.TokenWith,
+		token.TokenDo, token.TokenLet, token.TokenMatch, token.TokenIf, token.TokenLBrace,
+	} {
+		tokFlags[k] |= tfContPrev
+	}
+
+	// Continuation starting tokens (matches original startsWithContinuation exactly,
+	// including TokenDoBang and excluding TokenRAttr/TokenRQuote).
+	for _, k := range []token.TokenKind{
+		token.TokenPipe, token.TokenPipeRight, token.TokenRArray, token.TokenRActive, token.TokenOrOr,
+		token.TokenRBrace, token.TokenRParen, token.TokenRBrack,
+		token.TokenPipeLeft, token.TokenComposeLeft, token.TokenComposeRight, token.TokenArrow,
+		token.TokenIn, token.TokenThen, token.TokenElse, token.TokenElif,
+		token.TokenWith, token.TokenFinally, token.TokenEnd, token.TokenAnd,
+		token.TokenDo, token.TokenDoBang, token.TokenTo, token.TokenDownto,
+	} {
+		tokFlags[k] |= tfContStart
+	}
+}
+
+// handleOffsideNewlineAt processes column alignment after a newline using the
+// pre-scan token start coordinates and already-classified nextKind.
+func (l *Lexer) handleOffsideNewlineAt(startPos int, startLine, startCol uint16, nextKind token.TokenKind) {
 	prev := l.lastKind
 	if prev == token.TokenEOF {
 		return
 	}
 
-	nextCh := byte(0)
-	var next2 byte
-	if l.pos < len(l.src) {
-		nextCh = l.src[l.pos]
-	}
-	if l.pos+1 < len(l.src) {
-		next2 = l.src[l.pos+1]
-	}
-
-	// If previous token opens an indented block and new column is deeper than current block
 	currentIndent := uint16(1)
 	if l.indentDepth > 0 {
 		currentIndent = l.indentStack[l.indentDepth-1]
 	}
 
-	if isBlockOpener(prev) && col > currentIndent {
+	prevFlags := tokFlags[prev]
+	if (prevFlags&tfBlockOpener) != 0 && startCol > currentIndent {
 		if l.indentDepth < len(l.indentStack) {
-			l.indentStack[l.indentDepth] = col
+			l.indentStack[l.indentDepth] = startCol
 			l.indentDepth++
 			l.Tokens = append(l.Tokens, token.Token{
 				Kind:  token.TokenIndent,
-				Line:  l.line,
-				Col:   col,
-				Start: uint32(l.pos),
-				End:   uint32(l.pos),
+				Line:  startLine,
+				Col:   startCol,
+				Start: uint32(startPos),
+				End:   uint32(startPos),
 			})
 		}
 		return
 	}
 
 	// Pop dedents when indentation retreats to an outer column
-	for l.indentDepth > 0 && col < l.indentStack[l.indentDepth-1] {
+	for l.indentDepth > 0 && startCol < l.indentStack[l.indentDepth-1] {
 		l.indentDepth--
 		l.Tokens = append(l.Tokens, token.Token{
 			Kind:  token.TokenDedent,
-			Line:  l.line,
-			Col:   col,
-			Start: uint32(l.pos),
-			End:   uint32(l.pos),
+			Line:  startLine,
+			Col:   startCol,
+			Start: uint32(startPos),
+			End:   uint32(startPos),
 		})
 	}
 
@@ -60,13 +115,13 @@ func (l *Lexer) handleOffsideNewline() {
 	if l.indentDepth > 0 {
 		activeCol = l.indentStack[l.indentDepth-1]
 	}
-	if col == activeCol && !isContinuationPrev(prev) && !l.startsWithContinuation(nextCh, next2) {
+	if startCol == activeCol && (prevFlags&tfContPrev) == 0 && (tokFlags[nextKind]&tfContStart) == 0 {
 		l.Tokens = append(l.Tokens, token.Token{
 			Kind:  token.TokenSemi,
-			Line:  l.line,
-			Col:   col,
-			Start: uint32(l.pos),
-			End:   uint32(l.pos),
+			Line:  startLine,
+			Col:   startCol,
+			Start: uint32(startPos),
+			End:   uint32(startPos),
 		})
 	}
 }
@@ -85,16 +140,18 @@ func (l *Lexer) flushOffsideAtEOF() {
 }
 
 func (l *Lexer) updateBracketDepth(k token.TokenKind) {
-	switch k {
-	case token.TokenLParen, token.TokenLBrack, token.TokenLArray, token.TokenLBrace, token.TokenLAttr, token.TokenLQuote, token.TokenLActive, token.TokenInterpStart:
+	flags := tokFlags[k]
+	if (flags & tfOpenDelim) != 0 {
 		if l.delimDepth < len(l.delimStack) {
-			l.delimStack[l.delimDepth] = l.indentDepth
+			l.delimStack[l.delimDepth] = uint8(l.indentDepth)
 			l.delimDepth++
 		}
-	case token.TokenRParen, token.TokenRBrack, token.TokenRArray, token.TokenRBrace, token.TokenRAttr, token.TokenRQuote, token.TokenRActive, token.TokenInterpEnd:
+		return
+	}
+	if (flags & tfCloseDelim) != 0 {
 		if l.delimDepth > 0 {
 			l.delimDepth--
-			targetDepth := l.delimStack[l.delimDepth]
+			targetDepth := int(l.delimStack[l.delimDepth])
 			for l.indentDepth > targetDepth {
 				l.indentDepth--
 				l.Tokens = append(l.Tokens, token.Token{
@@ -107,60 +164,4 @@ func (l *Lexer) updateBracketDepth(k token.TokenKind) {
 			}
 		}
 	}
-}
-
-func isBlockOpener(k token.TokenKind) bool {
-	switch k {
-	case token.TokenAssign, token.TokenArrow, token.TokenDo, token.TokenThen,
-		token.TokenElse, token.TokenWith, token.TokenTry, token.TokenFinally,
-		token.TokenLBrace, token.TokenModule, token.TokenStruct, token.TokenSig:
-		return true
-	default:
-		return false
-	}
-}
-
-func isContinuationPrev(k token.TokenKind) bool {
-	switch k {
-	case token.TokenAssign, token.TokenArrow, token.TokenPipeRight, token.TokenPipeLeft,
-		token.TokenComposeRight, token.TokenComposeLeft, token.TokenPlus, token.TokenMinus,
-		token.TokenStar, token.TokenSlash, token.TokenAndAnd, token.TokenOrOr,
-		token.TokenComma, token.TokenSemicolon, token.TokenSemi, token.TokenIndent,
-		token.TokenIn, token.TokenThen, token.TokenElse, token.TokenWith,
-		token.TokenDo, token.TokenLet, token.TokenMatch, token.TokenIf, token.TokenLBrace:
-		return true
-	default:
-		return false
-	}
-}
-
-func (l *Lexer) startsWithContinuation(ch, next byte) bool {
-	// Pipe '|', '|>', '<|', '>>', '<<', '}', ')', ']'
-	if ch == '|' || ch == '}' || ch == ')' || ch == ']' {
-		return true
-	}
-	if ch == '<' && (next == '|' || next == '<') {
-		return true
-	}
-	if ch == '>' && next == '>' {
-		return true
-	}
-	if ch == '-' && next == '>' {
-		return true
-	}
-	// Check leading continuation keywords: in, then, else, elif, with, finally, end, and, do, to
-	if isAlpha(ch) {
-		end := l.pos
-		for end < len(l.src) && (isAlphaNum(l.src[end]) || l.src[end] == '_') {
-			end++
-		}
-		kw := classifyKeyword(l.src[l.pos:end])
-		switch kw {
-		case token.TokenIn, token.TokenThen, token.TokenElse, token.TokenElif,
-			token.TokenWith, token.TokenFinally, token.TokenEnd, token.TokenAnd,
-			token.TokenDo, token.TokenTo, token.TokenDownto:
-			return true
-		}
-	}
-	return false
 }

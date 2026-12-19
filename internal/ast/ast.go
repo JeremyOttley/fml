@@ -4,7 +4,11 @@
 // inline Data for contiguous cache access.
 package ast
 
-import "fml/internal/token"
+import (
+	"slices"
+
+	"fml/internal/token"
+)
 
 // NodeID is an index into Arena.Nodes. Index 0 is reserved for NoNode.
 // A uint32 index addresses up to 4 billion nodes, uses half the space of a
@@ -115,10 +119,10 @@ const (
 	KindAttr         // [<CLIMutable>], [<Measure>]
 
 	// Type Annotations
-	KindTypeAnnot // expr : Type or param : Type
-	KindTypeIdent // int, float, string, bool, unit, 'a
-	KindTypeArrow // T1 -> T2
-	KindTypeTuple // T1 * T2
+	KindTypeAnnot          // expr : Type or param : Type
+	KindTypeIdent          // int, float, string, bool, unit, 'a
+	KindTypeArrow          // T1 -> T2
+	KindTypeTuple          // T1 * T2
 	KindTypeApp            // float<kg>, list<int>, option<int>
 	KindTypeAlias          // type Alias<'a> = TargetType
 	KindExceptionDecl      // exception NotFound of string
@@ -199,10 +203,32 @@ func (a *Arena) Get(id NodeID) *Node {
 func (a *Arena) AddExtra(children []NodeID) (start uint32, count uint32) {
 	start = uint32(len(a.Extra))
 	count = uint32(len(children))
+	if count == 0 {
+		return start, 0
+	}
+	a.Extra = slices.Grow(a.Extra, int(count))
 	for _, c := range children {
 		a.Extra = append(a.Extra, uint32(c))
 	}
 	return start, count
+}
+
+// AddExtraRaw appends raw uint32 child IDs via a single bulk slice copy.
+func (a *Arena) AddExtraRaw(children []uint32) (start uint32, count uint32) {
+	start = uint32(len(a.Extra))
+	count = uint32(len(children))
+	if count == 0 {
+		return start, 0
+	}
+	a.Extra = append(a.Extra, children...)
+	return start, count
+}
+
+// AddExtra3 appends three NodeIDs to Extra without allocating an intermediate slice.
+func (a *Arena) AddExtra3(a1, a2, a3 NodeID) uint32 {
+	start := uint32(len(a.Extra))
+	a.Extra = append(a.Extra, uint32(a1), uint32(a2), uint32(a3))
+	return start
 }
 
 // ExtraSlice returns the raw uint32 slice of auxiliary children for a start/count pair.

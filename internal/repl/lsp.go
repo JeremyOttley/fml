@@ -59,11 +59,11 @@ type lspLocation struct {
 }
 
 type lspDocumentSymbol struct {
-	Name           string    `json:"name"`
-	Detail         string    `json:"detail,omitempty"`
-	Kind           int       `json:"kind"`
-	Range          lspRange  `json:"range"`
-	SelectionRange lspRange  `json:"selectionRange"`
+	Name           string   `json:"name"`
+	Detail         string   `json:"detail,omitempty"`
+	Kind           int      `json:"kind"`
+	Range          lspRange `json:"range"`
+	SelectionRange lspRange `json:"selectionRange"`
 }
 
 type lspCompletionItem struct {
