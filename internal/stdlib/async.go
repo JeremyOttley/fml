@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"fml/internal/runtime"
-	"fml/internal/token"
 )
 
 // AsyncTask represents a lazy asynchronous workflow `func(vm *runtime.VM) (runtime.Value, error)`.
@@ -14,11 +13,13 @@ import (
 // runs thunks on separate goroutines with isolated VM snapshots and waits with a WaitGroup.
 type AsyncTask func(vm *runtime.VM) (runtime.Value, error)
 
+func formatAsyncPayload(any) string { return "<async>" }
+
 func wrapAsync(task AsyncTask) *runtime.NativeVal {
 	return &runtime.NativeVal{
 		Kind:    "Async",
 		Payload: task,
-		Format:  func() string { return "<async>" },
+		Format:  formatAsyncPayload,
 	}
 }
 
@@ -33,18 +34,7 @@ func runAsyncVal(vm *runtime.VM, v runtime.Value) (runtime.Value, error) {
 }
 
 func cloneVMForAsync(parentVM *runtime.VM) *runtime.VM {
-	child := &runtime.VM{
-		Prog:       parentVM.Prog,
-		Globals:    make(map[token.StringID]runtime.Value, len(parentVM.Globals)),
-		Stdout:     parentVM.Stdout,
-		CustomEval: parentVM.CustomEval,
-		MaxSteps:   parentVM.MaxSteps,
-		Ctx:        parentVM.Ctx,
-	}
-	for k, v := range parentVM.Globals {
-		child.Globals[k] = v
-	}
-	return child
+	return parentVM.CloneForWorker()
 }
 
 // RegisterAsync registers the `async` and `task` computation expression builders
@@ -170,7 +160,10 @@ func RegisterAsync(vm *runtime.VM) {
 		Name:  "Async.Sleep",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			ms := runtime.Deref(args[0]).(runtime.IntVal).V
+			ms, err := expectInt("Async.Sleep", args[0])
+			if err != nil {
+				return nil, err
+			}
 			return wrapAsync(func(execVM *runtime.VM) (runtime.Value, error) {
 				if ms > 0 {
 					if execVM.Ctx != nil {

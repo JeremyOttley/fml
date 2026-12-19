@@ -2,6 +2,7 @@ package stdlib
 
 import (
 	"bytes"
+	"context"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
@@ -12,10 +13,51 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"fml/internal/runtime"
 	"fml/internal/token"
 )
+
+const maxHTTPBodyBytes int64 = 64 << 20
+
+var defaultHTTPClient = &http.Client{
+	Timeout: 30 * time.Second,
+}
+
+func httpContext(vm *runtime.VM) context.Context {
+	if vm != nil && vm.Ctx != nil {
+		return vm.Ctx
+	}
+	return context.Background()
+}
+
+func expectString(fnName string, v runtime.Value) (string, error) {
+	dv := runtime.Deref(v)
+	sv, ok := dv.(runtime.StringVal)
+	if !ok {
+		return "", fmt.Errorf("%s: expected string, got %v", fnName, dv)
+	}
+	return sv.V, nil
+}
+
+func expectInt(fnName string, v runtime.Value) (int64, error) {
+	dv := runtime.Deref(v)
+	iv, ok := dv.(runtime.IntVal)
+	if !ok {
+		return 0, fmt.Errorf("%s: expected int, got %v", fnName, dv)
+	}
+	return iv.V, nil
+}
+
+func expectFloat(fnName string, v runtime.Value) (float64, error) {
+	dv := runtime.Deref(v)
+	fv, ok := dv.(runtime.FloatVal)
+	if !ok {
+		return 0, fmt.Errorf("%s: expected float, got %v", fnName, dv)
+	}
+	return fv.V, nil
+}
 
 // RegisterAll binds the complete standard library (Map, Set, Dict, StringBuilder,
 // Seq, Format, Mailbox, Chan, File, Json, Http, Async) into vm before evaluation starts.
@@ -38,7 +80,10 @@ func RegisterIONetJSON(vm *runtime.VM) {
 		Name:  "File.readText",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			path := runtime.Deref(args[0]).(runtime.StringVal).V
+			path, err := expectString("File.readText", args[0])
+			if err != nil {
+				return nil, err
+			}
 			data, err := os.ReadFile(path)
 			if err != nil {
 				return nil, fmt.Errorf("File.readText: %w", err)
@@ -51,7 +96,10 @@ func RegisterIONetJSON(vm *runtime.VM) {
 		Name:  "File.writeText",
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			path := runtime.Deref(args[0]).(runtime.StringVal).V
+			path, err := expectString("File.writeText", args[0])
+			if err != nil {
+				return nil, err
+			}
 			content := runtime.Deref(args[1]).String()
 			if err := os.WriteFile(path, []byte(content), 0600); err != nil {
 				return nil, fmt.Errorf("File.writeText: %w", err)
@@ -64,8 +112,11 @@ func RegisterIONetJSON(vm *runtime.VM) {
 		Name:  "File.exists",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			path := runtime.Deref(args[0]).(runtime.StringVal).V
-			_, err := os.Stat(path)
+			path, err := expectString("File.exists", args[0])
+			if err != nil {
+				return nil, err
+			}
+			_, err = os.Stat(path)
 			return runtime.BoolVal{V: err == nil}, nil
 		},
 	}
@@ -74,7 +125,10 @@ func RegisterIONetJSON(vm *runtime.VM) {
 		Name:  "File.openReader",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			path := runtime.Deref(args[0]).(runtime.StringVal).V
+			path, err := expectString("File.openReader", args[0])
+			if err != nil {
+				return nil, err
+			}
 			f, err := os.Open(path)
 			if err != nil {
 				return nil, fmt.Errorf("File.openReader: %w", err)
@@ -120,7 +174,10 @@ func RegisterIONetJSON(vm *runtime.VM) {
 		Name:  "Json.decode",
 		Arity: 1,
 		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			str := runtime.Deref(args[0]).(runtime.StringVal).V
+			str, err := expectString("Json.decode", args[0])
+			if err != nil {
+				return nil, err
+			}
 			dec := json.NewDecoder(strings.NewReader(str))
 			dec.UseNumber()
 			var raw any
@@ -166,14 +223,21 @@ func RegisterIONetJSON(vm *runtime.VM) {
 	httpGet := &runtime.BuiltinVal{
 		Name:  "Http.get",
 		Arity: 1,
-		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			url := runtime.Deref(args[0]).(runtime.StringVal).V
-			resp, err := http.Get(url)
+		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			url, err := expectString("Http.get", args[0])
+			if err != nil {
+				return nil, err
+			}
+			req, err := http.NewRequestWithContext(httpContext(v), http.MethodGet, url, nil)
+			if err != nil {
+				return nil, fmt.Errorf("Http.get: %w", err)
+			}
+			resp, err := defaultHTTPClient.Do(req)
 			if err != nil {
 				return nil, fmt.Errorf("Http.get: %w", err)
 			}
 			defer resp.Body.Close()
-			body, err := io.ReadAll(resp.Body)
+			body, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPBodyBytes))
 			if err != nil {
 				return nil, fmt.Errorf("Http.get read: %w", err)
 			}
@@ -184,9 +248,20 @@ func RegisterIONetJSON(vm *runtime.VM) {
 	httpGetResult := &runtime.BuiltinVal{
 		Name:  "Http.getResult",
 		Arity: 1,
-		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			url := runtime.Deref(args[0]).(runtime.StringVal).V
-			resp, err := http.Get(url)
+		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			url, err := expectString("Http.getResult", args[0])
+			if err != nil {
+				return nil, err
+			}
+			req, err := http.NewRequestWithContext(httpContext(v), http.MethodGet, url, nil)
+			if err != nil {
+				return runtime.ADTVal{
+					Tag:     errTag,
+					TagName: "Error",
+					Payload: runtime.StringVal{V: err.Error()},
+				}, nil
+			}
+			resp, err := defaultHTTPClient.Do(req)
 			if err != nil {
 				return runtime.ADTVal{
 					Tag:     errTag,
@@ -195,7 +270,7 @@ func RegisterIONetJSON(vm *runtime.VM) {
 				}, nil
 			}
 			defer resp.Body.Close()
-			body, err := io.ReadAll(resp.Body)
+			body, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPBodyBytes))
 			if err != nil {
 				return runtime.ADTVal{
 					Tag:     errTag,
@@ -221,16 +296,27 @@ func RegisterIONetJSON(vm *runtime.VM) {
 	httpPost := &runtime.BuiltinVal{
 		Name:  "Http.post",
 		Arity: 3,
-		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			url := runtime.Deref(args[0]).(runtime.StringVal).V
-			contentType := runtime.Deref(args[1]).(runtime.StringVal).V
+		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			url, err := expectString("Http.post", args[0])
+			if err != nil {
+				return nil, err
+			}
+			contentType, err := expectString("Http.post", args[1])
+			if err != nil {
+				return nil, err
+			}
 			payload := runtime.Deref(args[2]).String()
-			resp, err := http.Post(url, contentType, bytes.NewReader([]byte(payload)))
+			req, err := http.NewRequestWithContext(httpContext(v), http.MethodPost, url, bytes.NewReader([]byte(payload)))
+			if err != nil {
+				return nil, fmt.Errorf("Http.post: %w", err)
+			}
+			req.Header.Set("Content-Type", contentType)
+			resp, err := defaultHTTPClient.Do(req)
 			if err != nil {
 				return nil, fmt.Errorf("Http.post: %w", err)
 			}
 			defer resp.Body.Close()
-			body, err := io.ReadAll(resp.Body)
+			body, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPBodyBytes))
 			if err != nil {
 				return nil, fmt.Errorf("Http.post read: %w", err)
 			}
@@ -246,8 +332,15 @@ func RegisterIONetJSON(vm *runtime.VM) {
 		Name:  "Http.serveOnce",
 		Arity: 2,
 		Fn: func(parentVM *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			addr := runtime.Deref(args[0]).(runtime.StringVal).V
+			addr, err := expectString("Http.serveOnce", args[0])
+			if err != nil {
+				return nil, err
+			}
 			handlerFn := runtime.Deref(args[1])
+
+			// Snapshot parentVM globals synchronously before spawning the server goroutine
+			// so concurrent execution in parentVM cannot race with HTTP request handling.
+			baseWorkerVM := cloneVMForAsync(parentVM)
 
 			ln, err := net.Listen("tcp", addr)
 			if err != nil {
@@ -257,27 +350,24 @@ func RegisterIONetJSON(vm *runtime.VM) {
 			var closeOnce sync.Once
 			var srv *http.Server
 			srv = &http.Server{
+				ReadHeaderTimeout: 10 * time.Second,
+				ReadTimeout:       30 * time.Second,
+				WriteTimeout:      30 * time.Second,
 				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					defer closeOnce.Do(func() {
-						go func() { _ = srv.Close() }()
+						go func() { _ = srv.Shutdown(context.Background()) }()
 					})
-					reqBody, _ := io.ReadAll(r.Body)
+					reqBody, _ := io.ReadAll(io.LimitReader(r.Body, maxHTTPBodyBytes))
 					_ = r.Body.Close()
 
-					reqRec := &runtime.RecordVal{
-						Fields: map[token.StringID]runtime.Value{
-							methodFieldID: runtime.StringVal{V: r.Method},
-							pathFieldID:   runtime.StringVal{V: r.URL.Path},
-							bodyFieldID:   runtime.StringVal{V: string(reqBody)},
-						},
-						ByName: map[string]runtime.Value{
-							"Method": runtime.StringVal{V: r.Method},
-							"Path":   runtime.StringVal{V: r.URL.Path},
-							"Body":   runtime.StringVal{V: string(reqBody)},
-						},
-					}
+					reqRec := runtime.NewRecordVal(3, true)
+					reqRec.Fields = append(reqRec.Fields,
+						runtime.RecordField{ID: methodFieldID, Name: "Method", Val: runtime.StringVal{V: r.Method}},
+						runtime.RecordField{ID: pathFieldID, Name: "Path", Val: runtime.StringVal{V: r.URL.Path}},
+						runtime.RecordField{ID: bodyFieldID, Name: "Body", Val: runtime.StringVal{V: string(reqBody)}},
+					)
 
-					workerVM := cloneVMForAsync(parentVM)
+					workerVM := cloneVMForAsync(baseWorkerVM)
 					res, applyErr := workerVM.Apply(handlerFn, reqRec)
 					if applyErr != nil {
 						w.WriteHeader(http.StatusInternalServerError)
@@ -311,7 +401,20 @@ func RegisterIONetJSON(vm *runtime.VM) {
 				}),
 			}
 
+			doneCh := make(chan struct{})
+			if parentVM.Ctx != nil {
+				ctx := parentVM.Ctx
+				go func() {
+					select {
+					case <-ctx.Done():
+						closeOnce.Do(func() { _ = srv.Close() })
+					case <-doneCh:
+					}
+				}()
+			}
+
 			go func() {
+				defer close(doneCh)
 				_ = srv.Serve(ln)
 			}()
 
@@ -330,7 +433,10 @@ func RegisterIONetJSON(vm *runtime.VM) {
 		Name:  "Csv.decode",
 		Arity: 1,
 		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			raw := runtime.Deref(args[0]).(runtime.StringVal).V
+			raw, err := expectString("Csv.decode", args[0])
+			if err != nil {
+				return nil, err
+			}
 			r := csv.NewReader(strings.NewReader(strings.TrimSpace(raw)))
 			records, err := r.ReadAll()
 			if err != nil {
@@ -342,8 +448,7 @@ func RegisterIONetJSON(vm *runtime.VM) {
 			headers := records[0]
 			var rows []runtime.Value
 			for _, row := range records[1:] {
-				fields := make(map[token.StringID]runtime.Value, len(headers))
-				byName := make(map[string]runtime.Value, len(headers))
+				rec := runtime.NewRecordVal(len(headers), true)
 				for i, h := range headers {
 					colName := strings.TrimSpace(h)
 					var cellStr string
@@ -352,10 +457,9 @@ func RegisterIONetJSON(vm *runtime.VM) {
 					}
 					val := parseScalarCell(cellStr)
 					fid := v.Prog.Strings.InternString(colName)
-					fields[fid] = val
-					byName[colName] = val
+					rec.PutFieldInit(fid, colName, val)
 				}
-				rows = append(rows, &runtime.RecordVal{Fields: fields, ByName: byName})
+				rows = append(rows, rec)
 			}
 			return runtime.SliceToList(rows), nil
 		},
@@ -368,9 +472,11 @@ func RegisterIONetJSON(vm *runtime.VM) {
 		Name:  "Env.decode",
 		Arity: 1,
 		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			raw := runtime.Deref(args[0]).(runtime.StringVal).V
-			fields := make(map[token.StringID]runtime.Value)
-			byName := make(map[string]runtime.Value)
+			raw, err := expectString("Env.decode", args[0])
+			if err != nil {
+				return nil, err
+			}
+			rec := runtime.NewRecordVal(4, true)
 			for _, line := range strings.Split(raw, "\n") {
 				trimmed := strings.TrimSpace(line)
 				if trimmed == "" || strings.HasPrefix(trimmed, "#") {
@@ -384,10 +490,9 @@ func RegisterIONetJSON(vm *runtime.VM) {
 				valStr := strings.Trim(strings.TrimSpace(trimmed[idx+1:]), `"'`)
 				val := parseScalarCell(valStr)
 				fid := v.Prog.Strings.InternString(key)
-				fields[fid] = val
-				byName[key] = val
+				rec.PutFieldInit(fid, key, val)
 			}
-			return &runtime.RecordVal{Fields: fields, ByName: byName}, nil
+			return rec, nil
 		},
 	}
 	defineModuleRecord(vm, "Env", map[string]runtime.Value{
@@ -491,15 +596,13 @@ func goJSONToFMLValue(strings *token.StringTable, raw any) runtime.Value {
 		}
 		return runtime.SliceToList(items)
 	case map[string]any:
-		fields := make(map[token.StringID]runtime.Value, len(v))
-		byName := make(map[string]runtime.Value, len(v))
+		rec := runtime.NewRecordVal(len(v), true)
 		for k, elem := range v {
 			fv := goJSONToFMLValue(strings, elem)
 			fid := strings.InternString(k)
-			fields[fid] = fv
-			byName[k] = fv
+			rec.Fields = append(rec.Fields, runtime.RecordField{ID: fid, Name: k, Val: fv})
 		}
-		return &runtime.RecordVal{Fields: fields, ByName: byName}
+		return rec
 	default:
 		return runtime.StringVal{V: fmt.Sprintf("%v", v)}
 	}

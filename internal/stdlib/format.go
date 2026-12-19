@@ -2,6 +2,7 @@ package stdlib
 
 import (
 	"strings"
+	"unicode/utf8"
 
 	"fml/internal/runtime"
 )
@@ -53,7 +54,7 @@ func Pretty(maxWidth int, doc *Doc) string {
 			continue
 		case DocText:
 			out.WriteString(curr.doc.Text)
-			col += len(curr.doc.Text)
+			col += utf8.RuneCountInString(curr.doc.Text)
 		case DocLine:
 			if curr.mode {
 				out.WriteByte(' ')
@@ -112,7 +113,7 @@ func fits(remaining int, stack []layoutPair) bool {
 		case DocNil:
 			continue
 		case DocText:
-			remaining -= len(curr.doc.Text)
+			remaining -= utf8.RuneCountInString(curr.doc.Text)
 		case DocLine:
 			if curr.mode {
 				remaining--
@@ -141,11 +142,16 @@ func fits(remaining int, stack []layoutPair) bool {
 	return remaining >= 0
 }
 
+func formatDocPayload(p any) string {
+	d, _ := p.(*Doc)
+	return Pretty(80, d)
+}
+
 func wrapDoc(d *Doc) *runtime.NativeVal {
 	return &runtime.NativeVal{
 		Kind:    "Format.Doc",
 		Payload: d,
-		Format:  func() string { return Pretty(80, d) },
+		Format:  formatDocPayload,
 	}
 }
 
@@ -186,9 +192,12 @@ func RegisterFormat(vm *runtime.VM) {
 		Name:  "Format.nest",
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			ind := int(runtime.Deref(args[0]).(runtime.IntVal).V)
+			indI64, err := expectInt("Format.nest", args[0])
+			if err != nil {
+				return nil, err
+			}
 			d := unwrapDoc(args[1])
-			return wrapDoc(&Doc{Kind: DocNest, Indent: ind, Left: d}), nil
+			return wrapDoc(&Doc{Kind: DocNest, Indent: int(indI64), Left: d}), nil
 		},
 	}
 
@@ -205,9 +214,12 @@ func RegisterFormat(vm *runtime.VM) {
 		Name:  "Format.pretty",
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			width := int(runtime.Deref(args[0]).(runtime.IntVal).V)
+			widthI64, err := expectInt("Format.pretty", args[0])
+			if err != nil {
+				return nil, err
+			}
 			d := unwrapDoc(args[1])
-			return runtime.StringVal{V: Pretty(width, d)}, nil
+			return runtime.StringVal{V: Pretty(int(widthI64), d)}, nil
 		},
 	}
 

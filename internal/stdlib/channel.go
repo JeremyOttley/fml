@@ -40,11 +40,13 @@ func unwrapChan(fnName string, v runtime.Value) (*runtime.ChanVal, error) {
 	return ch, nil
 }
 
+func formatSelectCasePayload(any) string { return "<SelectCase>" }
+
 func wrapSelectCase(sc *chanSelectCase) *runtime.NativeVal {
 	return &runtime.NativeVal{
 		Kind:    "SelectCase",
 		Payload: sc,
-		Format:  func() string { return "<SelectCase>" },
+		Format:  formatSelectCasePayload,
 	}
 }
 
@@ -73,6 +75,8 @@ func safeReflectSelect(cases []reflect.SelectCase) (chosen int, recv reflect.Val
 // RegisterChannels binds first-class CSP channels and `reflect.Select` multiplexing
 // under the `Chan` module into vm.
 func RegisterChannels(vm *runtime.VM) {
+	someTag := vm.Prog.Strings.InternString("Some")
+	noneTag := vm.Prog.Strings.InternString("None")
 	chanCreate := &runtime.BuiltinVal{
 		Name:  "Chan.create",
 		Arity: 1,
@@ -148,29 +152,25 @@ func RegisterChannels(vm *runtime.VM) {
 				return nil, err
 			}
 			if !ok {
-				tag := execVM.Prog.Strings.InternString("None")
-				return runtime.ADTVal{Tag: tag, TagName: "None"}, nil
+				return runtime.ADTVal{Tag: noneTag, TagName: "None"}, nil
 			}
-			tag := execVM.Prog.Strings.InternString("Some")
-			return runtime.ADTVal{Tag: tag, TagName: "Some", Payload: val}, nil
+			return runtime.ADTVal{Tag: someTag, TagName: "Some", Payload: val}, nil
 		},
 	}
 
 	chanTryReceive := &runtime.BuiltinVal{
 		Name:  "Chan.tryReceive",
 		Arity: 1,
-		Fn: func(execVM *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			ch, err := unwrapChan("Chan.tryReceive", args[0])
 			if err != nil {
 				return nil, err
 			}
 			val, ok := ch.TryReceive()
 			if !ok {
-				tag := execVM.Prog.Strings.InternString("None")
-				return runtime.ADTVal{Tag: tag, TagName: "None"}, nil
+				return runtime.ADTVal{Tag: noneTag, TagName: "None"}, nil
 			}
-			tag := execVM.Prog.Strings.InternString("Some")
-			return runtime.ADTVal{Tag: tag, TagName: "Some", Payload: val}, nil
+			return runtime.ADTVal{Tag: someTag, TagName: "Some", Payload: val}, nil
 		},
 	}
 
@@ -401,15 +401,13 @@ func RegisterChannels(vm *runtime.VM) {
 				return execVM.Apply(sc.handler, val)
 			case selectCaseRecvOpt:
 				if !recvOK {
-					tag := execVM.Prog.Strings.InternString("None")
-					return execVM.Apply(sc.handler, runtime.ADTVal{Tag: tag, TagName: "None"})
+					return execVM.Apply(sc.handler, runtime.ADTVal{Tag: noneTag, TagName: "None"})
 				}
 				val, _ := recv.Interface().(runtime.Value)
 				if val == nil {
 					val = runtime.Unit
 				}
-				tag := execVM.Prog.Strings.InternString("Some")
-				return execVM.Apply(sc.handler, runtime.ADTVal{Tag: tag, TagName: "Some", Payload: val})
+				return execVM.Apply(sc.handler, runtime.ADTVal{Tag: someTag, TagName: "Some", Payload: val})
 			default:
 				return execVM.Apply(sc.handler, runtime.Unit)
 			}

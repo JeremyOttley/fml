@@ -507,6 +507,3 @@ func BenchmarkImmutableStringConcat(b *testing.B) {
 		_ = acc
 	}
 }
-
-
-

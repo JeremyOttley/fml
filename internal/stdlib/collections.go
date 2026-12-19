@@ -9,7 +9,6 @@ import (
 	"sync"
 
 	"fml/internal/runtime"
-	"fml/internal/token"
 )
 
 // AVLNode represents an immutable node in a persistent AVL Map or Set tree.
@@ -18,6 +17,7 @@ type AVLNode struct {
 	Key    runtime.Value
 	Val    runtime.Value
 	Height int8
+	Size   int32
 	Left   *AVLNode
 	Right  *AVLNode
 }
@@ -28,6 +28,13 @@ var avlNodePool = sync.Pool{
 	},
 }
 
+func nodeSize(n *AVLNode) int32 {
+	if n == nil {
+		return 0
+	}
+	return n.Size
+}
+
 // AcquireAVLNode fetches a clean AVLNode from the global sync.Pool.
 func AcquireAVLNode(k, v runtime.Value, left, right *AVLNode) *AVLNode {
 	n := avlNodePool.Get().(*AVLNode)
@@ -36,6 +43,7 @@ func AcquireAVLNode(k, v runtime.Value, left, right *AVLNode) *AVLNode {
 	n.Left = left
 	n.Right = right
 	n.Height = 1 + maxHeight(nodeHeight(left), nodeHeight(right))
+	n.Size = 1 + nodeSize(left) + nodeSize(right)
 	return n
 }
 
@@ -49,6 +57,7 @@ func ReleaseAVLNode(n *AVLNode) {
 	n.Left = nil
 	n.Right = nil
 	n.Height = 0
+	n.Size = 0
 	avlNodePool.Put(n)
 }
 
@@ -199,21 +208,29 @@ func AVLInOrder(root *AVLNode, out *[]*AVLNode) {
 	AVLInOrder(root.Right, out)
 }
 
-// AVLCount returns the total number of entries in root.
+// AVLCount returns the total number of entries in root in O(1) time.
 func AVLCount(root *AVLNode) int64 {
 	if root == nil {
 		return 0
 	}
-	return 1 + AVLCount(root.Left) + AVLCount(root.Right)
+	return int64(root.Size)
+}
+
+func formatMapPayload(p any) string {
+	root, _ := p.(*AVLNode)
+	return fmt.Sprintf("map[count=%d]", AVLCount(root))
+}
+
+func formatSetPayload(p any) string {
+	root, _ := p.(*AVLNode)
+	return fmt.Sprintf("set[count=%d]", AVLCount(root))
 }
 
 func wrapMap(root *AVLNode) *runtime.NativeVal {
 	return &runtime.NativeVal{
 		Kind:    "Map",
 		Payload: root,
-		Format: func() string {
-			return fmt.Sprintf("map[count=%d]", AVLCount(root))
-		},
+		Format:  formatMapPayload,
 	}
 }
 
@@ -221,9 +238,7 @@ func wrapSet(root *AVLNode) *runtime.NativeVal {
 	return &runtime.NativeVal{
 		Kind:    "Set",
 		Payload: root,
-		Format: func() string {
-			return fmt.Sprintf("set[count=%d]", AVLCount(root))
-		},
+		Format:  formatSetPayload,
 	}
 }
 
@@ -238,6 +253,8 @@ func unwrapAVL(v runtime.Value) *AVLNode {
 
 // RegisterCollections binds persistent `Map` and `Set` modules into vm.
 func RegisterCollections(vm *runtime.VM) {
+	someTag := vm.Prog.Strings.InternString("Some")
+	noneTag := vm.Prog.Strings.InternString("None")
 	emptyMap := wrapMap(nil)
 	mapAdd := &runtime.BuiltinVal{
 		Name:  "Map.add",
@@ -265,16 +282,14 @@ func RegisterCollections(vm *runtime.VM) {
 	mapTryFind := &runtime.BuiltinVal{
 		Name:  "Map.tryFind",
 		Arity: 2,
-		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			k := runtime.Deref(args[0])
 			m := unwrapAVL(args[1])
 			val, ok := AVLFind(m, k)
 			if !ok {
-				tag := v.Prog.Strings.InternString("None")
-				return runtime.ADTVal{Tag: tag, TagName: "None"}, nil
+				return runtime.ADTVal{Tag: noneTag, TagName: "None"}, nil
 			}
-			tag := v.Prog.Strings.InternString("Some")
-			return runtime.ADTVal{Tag: tag, TagName: "Some", Payload: val}, nil
+			return runtime.ADTVal{Tag: someTag, TagName: "Some", Payload: val}, nil
 		},
 	}
 	mapContainsKey := &runtime.BuiltinVal{
@@ -367,11 +382,7 @@ func RegisterCollections(vm *runtime.VM) {
 			AVLInOrder(unwrapAVL(args[1]), &nodes)
 			var res *AVLNode
 			for _, n := range nodes {
-				partial, err := v.Apply(fn, n.Key)
-				if err != nil {
-					return nil, err
-				}
-				mappedVal, err := v.Apply(partial, n.Val)
+				mappedVal, err := v.Apply2(fn, n.Key, n.Val)
 				if err != nil {
 					return nil, err
 				}
@@ -389,11 +400,7 @@ func RegisterCollections(vm *runtime.VM) {
 			AVLInOrder(unwrapAVL(args[1]), &nodes)
 			var res *AVLNode
 			for _, n := range nodes {
-				partial, err := v.Apply(pred, n.Key)
-				if err != nil {
-					return nil, err
-				}
-				keepVal, err := v.Apply(partial, n.Val)
+				keepVal, err := v.Apply2(pred, n.Key, n.Val)
 				if err != nil {
 					return nil, err
 				}
@@ -412,16 +419,13 @@ func RegisterCollections(vm *runtime.VM) {
 			state := runtime.Deref(args[1])
 			var nodes []*AVLNode
 			AVLInOrder(unwrapAVL(args[2]), &nodes)
+			var foldArgs [3]runtime.Value
 			for _, n := range nodes {
-				p1, err := v.Apply(folder, state)
-				if err != nil {
-					return nil, err
-				}
-				p2, err := v.Apply(p1, n.Key)
-				if err != nil {
-					return nil, err
-				}
-				state, err = v.Apply(p2, n.Val)
+				foldArgs[0] = state
+				foldArgs[1] = n.Key
+				foldArgs[2] = n.Val
+				var err error
+				state, err = v.ApplyN(folder, foldArgs[:])
 				if err != nil {
 					return nil, err
 				}
@@ -444,11 +448,7 @@ func RegisterCollections(vm *runtime.VM) {
 			var nodes []*AVLNode
 			AVLInOrder(unwrapAVL(args[1]), &nodes)
 			for _, n := range nodes {
-				partial, err := v.Apply(pred, n.Key)
-				if err != nil {
-					return nil, err
-				}
-				res, err := v.Apply(partial, n.Val)
+				res, err := v.Apply2(pred, n.Key, n.Val)
 				if err != nil {
 					return nil, err
 				}
@@ -467,11 +467,7 @@ func RegisterCollections(vm *runtime.VM) {
 			var nodes []*AVLNode
 			AVLInOrder(unwrapAVL(args[1]), &nodes)
 			for _, n := range nodes {
-				partial, err := v.Apply(pred, n.Key)
-				if err != nil {
-					return nil, err
-				}
-				res, err := v.Apply(partial, n.Val)
+				res, err := v.Apply2(pred, n.Key, n.Val)
 				if err != nil {
 					return nil, err
 				}
@@ -490,11 +486,7 @@ func RegisterCollections(vm *runtime.VM) {
 			var nodes []*AVLNode
 			AVLInOrder(unwrapAVL(args[1]), &nodes)
 			for _, n := range nodes {
-				partial, err := v.Apply(pred, n.Key)
-				if err != nil {
-					return nil, err
-				}
-				res, err := v.Apply(partial, n.Val)
+				res, err := v.Apply2(pred, n.Key, n.Val)
 				if err != nil {
 					return nil, err
 				}
@@ -513,21 +505,15 @@ func RegisterCollections(vm *runtime.VM) {
 			var nodes []*AVLNode
 			AVLInOrder(unwrapAVL(args[1]), &nodes)
 			for _, n := range nodes {
-				partial, err := v.Apply(pred, n.Key)
-				if err != nil {
-					return nil, err
-				}
-				res, err := v.Apply(partial, n.Val)
+				res, err := v.Apply2(pred, n.Key, n.Val)
 				if err != nil {
 					return nil, err
 				}
 				if bv, ok := runtime.Deref(res).(runtime.BoolVal); ok && bv.V {
-					tag := v.Prog.Strings.InternString("Some")
-					return runtime.ADTVal{Tag: tag, TagName: "Some", Payload: n.Key}, nil
+					return runtime.ADTVal{Tag: someTag, TagName: "Some", Payload: n.Key}, nil
 				}
 			}
-			tag := v.Prog.Strings.InternString("None")
-			return runtime.ADTVal{Tag: tag, TagName: "None"}, nil
+			return runtime.ADTVal{Tag: noneTag, TagName: "None"}, nil
 		},
 	}
 	mapPartition := &runtime.BuiltinVal{
@@ -539,11 +525,7 @@ func RegisterCollections(vm *runtime.VM) {
 			AVLInOrder(unwrapAVL(args[1]), &nodes)
 			var yes, no *AVLNode
 			for _, n := range nodes {
-				partial, err := v.Apply(pred, n.Key)
-				if err != nil {
-					return nil, err
-				}
-				res, err := v.Apply(partial, n.Val)
+				res, err := v.Apply2(pred, n.Key, n.Val)
 				if err != nil {
 					return nil, err
 				}
@@ -751,11 +733,8 @@ func RegisterCollections(vm *runtime.VM) {
 			var nodes []*AVLNode
 			AVLInOrder(unwrapAVL(args[2]), &nodes)
 			for _, n := range nodes {
-				partial, err := v.Apply(folder, state)
-				if err != nil {
-					return nil, err
-				}
-				state, err = v.Apply(partial, n.Key)
+				var err error
+				state, err = v.Apply2(folder, state, n.Key)
 				if err != nil {
 					return nil, err
 				}
@@ -898,16 +877,11 @@ func RegisterCollections(vm *runtime.VM) {
 }
 
 func defineModuleRecord(vm *runtime.VM, modName string, members map[string]runtime.Value) {
-	fields := make(map[token.StringID]runtime.Value, len(members))
-	byName := make(map[string]runtime.Value, len(members))
+	rec := runtime.NewRecordVal(len(members), true)
 	for k, v := range members {
 		fid := vm.Prog.Strings.InternString(k)
-		fields[fid] = v
-		byName[k] = v
+		rec.Fields = append(rec.Fields, runtime.RecordField{ID: fid, Name: k, Val: v})
 		vm.DefineGlobal(modName+"."+k, v)
 	}
-	vm.DefineGlobal(modName, &runtime.RecordVal{
-		Fields: fields,
-		ByName: byName,
-	})
+	vm.DefineGlobal(modName, rec)
 }

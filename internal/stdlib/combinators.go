@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"fml/internal/runtime"
 )
@@ -49,6 +50,8 @@ func listToSlice(v runtime.Value) ([]runtime.Value, error) {
 }
 
 func registerListModule(vm *runtime.VM) {
+	someTag := vm.Prog.Strings.InternString("Some")
+	noneTag := vm.Prog.Strings.InternString("None")
 	listIsEmpty := &runtime.BuiltinVal{
 		Name:  "List.isEmpty",
 		Arity: 1,
@@ -61,11 +64,15 @@ func registerListModule(vm *runtime.VM) {
 		Name:  "List.length",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			items, err := listToSlice(args[0])
-			if err != nil {
-				return nil, err
+			lv, ok := runtime.Deref(args[0]).(*runtime.ListVal)
+			if !ok {
+				return nil, fmt.Errorf("expected List, got %v", args[0])
 			}
-			return runtime.IntVal{V: int64(len(items))}, nil
+			var n int64
+			for curr := lv; curr != nil && !curr.Empty; curr = curr.Tail {
+				n++
+			}
+			return runtime.IntVal{V: n}, nil
 		},
 	}
 	listHead := &runtime.BuiltinVal{
@@ -97,14 +104,15 @@ func registerListModule(vm *runtime.VM) {
 		Name:  "List.rev",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			items, err := listToSlice(args[0])
-			if err != nil {
-				return nil, err
+			lv, ok := runtime.Deref(args[0]).(*runtime.ListVal)
+			if !ok {
+				return nil, fmt.Errorf("expected List, got %v", args[0])
 			}
-			for i, j := 0, len(items)-1; i < j; i, j = i+1, j-1 {
-				items[i], items[j] = items[j], items[i]
+			acc := runtime.EmptyList
+			for curr := lv; curr != nil && !curr.Empty; curr = curr.Tail {
+				acc = &runtime.ListVal{Head: runtime.Deref(curr.Head), Tail: acc}
 			}
-			return runtime.SliceToList(items), nil
+			return acc, nil
 		},
 	}
 	listMap := &runtime.BuiltinVal{
@@ -112,19 +120,26 @@ func registerListModule(vm *runtime.VM) {
 		Arity: 2,
 		Fn: func(vm *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			fn := runtime.Deref(args[0])
-			items, err := listToSlice(args[1])
-			if err != nil {
-				return nil, err
+			lv, ok := runtime.Deref(args[1]).(*runtime.ListVal)
+			if !ok {
+				return nil, fmt.Errorf("expected List, got %v", args[1])
 			}
-			mapped := make([]runtime.Value, len(items))
-			for i, elem := range items {
-				v, err := vm.Apply(fn, elem)
+			if lv == nil || lv.Empty {
+				return runtime.EmptyList, nil
+			}
+			var sentinel runtime.ListVal
+			tail := &sentinel
+			for curr := lv; curr != nil && !curr.Empty; curr = curr.Tail {
+				v, err := vm.Apply(fn, runtime.Deref(curr.Head))
 				if err != nil {
 					return nil, err
 				}
-				mapped[i] = v
+				node := &runtime.ListVal{Head: v}
+				tail.Tail = node
+				tail = node
 			}
-			return runtime.SliceToList(mapped), nil
+			tail.Tail = runtime.EmptyList
+			return sentinel.Tail, nil
 		},
 	}
 	listFilter := &runtime.BuiltinVal{
@@ -132,21 +147,29 @@ func registerListModule(vm *runtime.VM) {
 		Arity: 2,
 		Fn: func(vm *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			pred := runtime.Deref(args[0])
-			items, err := listToSlice(args[1])
-			if err != nil {
-				return nil, err
+			lv, ok := runtime.Deref(args[1]).(*runtime.ListVal)
+			if !ok {
+				return nil, fmt.Errorf("expected List, got %v", args[1])
 			}
-			var kept []runtime.Value
-			for _, elem := range items {
+			var sentinel runtime.ListVal
+			tail := &sentinel
+			for curr := lv; curr != nil && !curr.Empty; curr = curr.Tail {
+				elem := runtime.Deref(curr.Head)
 				res, err := vm.Apply(pred, elem)
 				if err != nil {
 					return nil, err
 				}
 				if bv, ok := runtime.Deref(res).(runtime.BoolVal); ok && bv.V {
-					kept = append(kept, elem)
+					node := &runtime.ListVal{Head: elem}
+					tail.Tail = node
+					tail = node
 				}
 			}
-			return runtime.SliceToList(kept), nil
+			if sentinel.Tail == nil {
+				return runtime.EmptyList, nil
+			}
+			tail.Tail = runtime.EmptyList
+			return sentinel.Tail, nil
 		},
 	}
 	listFold := &runtime.BuiltinVal{
@@ -155,16 +178,13 @@ func registerListModule(vm *runtime.VM) {
 		Fn: func(vm *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			folder := runtime.Deref(args[0])
 			state := runtime.Deref(args[1])
-			items, err := listToSlice(args[2])
-			if err != nil {
-				return nil, err
+			lv, ok := runtime.Deref(args[2]).(*runtime.ListVal)
+			if !ok {
+				return nil, fmt.Errorf("expected List, got %v", args[2])
 			}
-			for _, elem := range items {
-				partial, err := vm.Apply(folder, state)
-				if err != nil {
-					return nil, err
-				}
-				state, err = vm.Apply(partial, elem)
+			for curr := lv; curr != nil && !curr.Empty; curr = curr.Tail {
+				var err error
+				state, err = vm.Apply2(folder, state, runtime.Deref(curr.Head))
 				if err != nil {
 					return nil, err
 				}
@@ -207,22 +227,31 @@ func registerListModule(vm *runtime.VM) {
 		Name:  "List.sum",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			items, err := listToSlice(args[0])
-			if err != nil {
-				return nil, err
+			lv, ok := runtime.Deref(args[0]).(*runtime.ListVal)
+			if !ok {
+				return nil, fmt.Errorf("expected List, got %v", args[0])
 			}
-			if len(items) > 0 {
-				if _, isFloat := items[0].(runtime.FloatVal); isFloat {
-					var sum float64
-					for _, it := range items {
-						sum += it.(runtime.FloatVal).V
+			if lv == nil || lv.Empty {
+				return runtime.IntVal{V: 0}, nil
+			}
+			if _, isFloat := runtime.Deref(lv.Head).(runtime.FloatVal); isFloat {
+				var sum float64
+				for curr := lv; curr != nil && !curr.Empty; curr = curr.Tail {
+					v, err := expectFloat("List.sum", runtime.Deref(curr.Head))
+					if err != nil {
+						return nil, err
 					}
-					return runtime.FloatVal{V: sum}, nil
+					sum += v
 				}
+				return runtime.FloatVal{V: sum}, nil
 			}
 			var sum int64
-			for _, it := range items {
-				sum += it.(runtime.IntVal).V
+			for curr := lv; curr != nil && !curr.Empty; curr = curr.Tail {
+				v, err := expectInt("List.sum", runtime.Deref(curr.Head))
+				if err != nil {
+					return nil, err
+				}
+				sum += v
 			}
 			return runtime.IntVal{V: sum}, nil
 		},
@@ -232,22 +261,21 @@ func registerListModule(vm *runtime.VM) {
 		Arity: 2,
 		Fn: func(vm *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			pred := runtime.Deref(args[0])
-			items, err := listToSlice(args[1])
-			if err != nil {
-				return nil, err
+			lv, ok := runtime.Deref(args[1]).(*runtime.ListVal)
+			if !ok {
+				return nil, fmt.Errorf("expected List, got %v", args[1])
 			}
-			for _, elem := range items {
+			for curr := lv; curr != nil && !curr.Empty; curr = curr.Tail {
+				elem := runtime.Deref(curr.Head)
 				res, err := vm.Apply(pred, elem)
 				if err != nil {
 					return nil, err
 				}
 				if bv, ok := runtime.Deref(res).(runtime.BoolVal); ok && bv.V {
-					tag := vm.Prog.Strings.InternString("Some")
-					return runtime.ADTVal{Tag: tag, TagName: "Some", Payload: elem}, nil
+					return runtime.ADTVal{Tag: someTag, TagName: "Some", Payload: elem}, nil
 				}
 			}
-			tag := vm.Prog.Strings.InternString("None")
-			return runtime.ADTVal{Tag: tag, TagName: "None"}, nil
+			return runtime.ADTVal{Tag: noneTag, TagName: "None"}, nil
 		},
 	}
 	listExists := &runtime.BuiltinVal{
@@ -255,12 +283,12 @@ func registerListModule(vm *runtime.VM) {
 		Arity: 2,
 		Fn: func(vm *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			pred := runtime.Deref(args[0])
-			items, err := listToSlice(args[1])
-			if err != nil {
-				return nil, err
+			lv, ok := runtime.Deref(args[1]).(*runtime.ListVal)
+			if !ok {
+				return nil, fmt.Errorf("expected List, got %v", args[1])
 			}
-			for _, elem := range items {
-				res, err := vm.Apply(pred, elem)
+			for curr := lv; curr != nil && !curr.Empty; curr = curr.Tail {
+				res, err := vm.Apply(pred, runtime.Deref(curr.Head))
 				if err != nil {
 					return nil, err
 				}
@@ -276,12 +304,12 @@ func registerListModule(vm *runtime.VM) {
 		Arity: 2,
 		Fn: func(vm *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			pred := runtime.Deref(args[0])
-			items, err := listToSlice(args[1])
-			if err != nil {
-				return nil, err
+			lv, ok := runtime.Deref(args[1]).(*runtime.ListVal)
+			if !ok {
+				return nil, fmt.Errorf("expected List, got %v", args[1])
 			}
-			for _, elem := range items {
-				res, err := vm.Apply(pred, elem)
+			for curr := lv; curr != nil && !curr.Empty; curr = curr.Tail {
+				res, err := vm.Apply(pred, runtime.Deref(curr.Head))
 				if err != nil {
 					return nil, err
 				}
@@ -392,7 +420,11 @@ func registerListModule(vm *runtime.VM) {
 		Name:  "List.init",
 		Arity: 2,
 		Fn: func(vm *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			count := int(runtime.Deref(args[0]).(runtime.IntVal).V)
+			countI64, err := expectInt("List.init", args[0])
+			if err != nil {
+				return nil, err
+			}
+			count := int(countI64)
 			fn := runtime.Deref(args[1])
 			if count <= 0 {
 				return runtime.EmptyList, nil
@@ -506,7 +538,11 @@ func registerListModule(vm *runtime.VM) {
 		Name:  "List.chunkBySize",
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			size := int(runtime.Deref(args[0]).(runtime.IntVal).V)
+			sizeI64, err := expectInt("List.chunkBySize", args[0])
+			if err != nil {
+				return nil, err
+			}
+			size := int(sizeI64)
 			if size <= 0 {
 				return nil, fmt.Errorf("List.chunkBySize: size must be positive, got %d", size)
 			}
@@ -529,7 +565,11 @@ func registerListModule(vm *runtime.VM) {
 		Name:  "List.windowed",
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			size := int(runtime.Deref(args[0]).(runtime.IntVal).V)
+			sizeI64, err := expectInt("List.windowed", args[0])
+			if err != nil {
+				return nil, err
+			}
+			size := int(sizeI64)
 			if size <= 0 {
 				return nil, fmt.Errorf("List.windowed: size must be positive, got %d", size)
 			}
@@ -578,6 +618,8 @@ func registerListModule(vm *runtime.VM) {
 }
 
 func registerArrayModule(vm *runtime.VM) {
+	someTag := vm.Prog.Strings.InternString("Some")
+	noneTag := vm.Prog.Strings.InternString("None")
 	arrLength := &runtime.BuiltinVal{
 		Name:  "Array.length",
 		Arity: 1,
@@ -597,7 +639,11 @@ func registerArrayModule(vm *runtime.VM) {
 			if !ok {
 				return nil, fmt.Errorf("Array.get: expected Array, got %v", args[0])
 			}
-			idx := int(runtime.Deref(args[1]).(runtime.IntVal).V)
+			idxI64, err := expectInt("Array.get", args[1])
+			if err != nil {
+				return nil, err
+			}
+			idx := int(idxI64)
 			elem, valid := av.Get(idx)
 			if !valid {
 				return nil, fmt.Errorf("Array.get: index %d out of bounds [0, %d)", idx, av.Len())
@@ -613,7 +659,11 @@ func registerArrayModule(vm *runtime.VM) {
 			if !ok {
 				return nil, fmt.Errorf("Array.set: expected Array, got %v", args[0])
 			}
-			idx := int(runtime.Deref(args[1]).(runtime.IntVal).V)
+			idxI64, err := expectInt("Array.set", args[1])
+			if err != nil {
+				return nil, err
+			}
+			idx := int(idxI64)
 			if !av.Set(idx, runtime.Deref(args[2])) {
 				return nil, fmt.Errorf("Array.set: index %d out of bounds [0, %d)", idx, av.Len())
 			}
@@ -675,11 +725,8 @@ func registerArrayModule(vm *runtime.VM) {
 				return nil, fmt.Errorf("Array.fold: expected Array, got %v", args[2])
 			}
 			for _, elem := range av.Snapshot() {
-				partial, err := vm.Apply(folder, state)
-				if err != nil {
-					return nil, err
-				}
-				state, err = vm.Apply(partial, runtime.Deref(elem))
+				var err error
+				state, err = vm.Apply2(folder, state, runtime.Deref(elem))
 				if err != nil {
 					return nil, err
 				}
@@ -713,7 +760,11 @@ func registerArrayModule(vm *runtime.VM) {
 		Name:  "Array.init",
 		Arity: 2,
 		Fn: func(vm *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			count := int(runtime.Deref(args[0]).(runtime.IntVal).V)
+			countI64, err := expectInt("Array.init", args[0])
+			if err != nil {
+				return nil, err
+			}
+			count := int(countI64)
 			fn := runtime.Deref(args[1])
 			if count <= 0 {
 				return &runtime.ArrayVal{Elems: nil}, nil
@@ -767,12 +818,10 @@ func registerArrayModule(vm *runtime.VM) {
 					return nil, err
 				}
 				if bv, ok := runtime.Deref(res).(runtime.BoolVal); ok && bv.V {
-					tag := vm.Prog.Strings.InternString("Some")
-					return runtime.ADTVal{Tag: tag, TagName: "Some", Payload: v}, nil
+					return runtime.ADTVal{Tag: someTag, TagName: "Some", Payload: v}, nil
 				}
 			}
-			tag := vm.Prog.Strings.InternString("None")
-			return runtime.ADTVal{Tag: tag, TagName: "None"}, nil
+			return runtime.ADTVal{Tag: noneTag, TagName: "None"}, nil
 		},
 	}
 	arrExists := &runtime.BuiltinVal{
@@ -915,8 +964,16 @@ func registerArrayModule(vm *runtime.VM) {
 				return nil, fmt.Errorf("Array.sub: expected Array, got %v", args[0])
 			}
 			elems := av.Snapshot()
-			start := int(runtime.Deref(args[1]).(runtime.IntVal).V)
-			count := int(runtime.Deref(args[2]).(runtime.IntVal).V)
+			startI64, err := expectInt("Array.sub", args[1])
+			if err != nil {
+				return nil, err
+			}
+			countI64, err := expectInt("Array.sub", args[2])
+			if err != nil {
+				return nil, err
+			}
+			start := int(startI64)
+			count := int(countI64)
 			if start < 0 || count < 0 || start+count > len(elems) {
 				return nil, fmt.Errorf("Array.sub: range [%d, %d) out of bounds [0, %d)", start, start+count, len(elems))
 			}
@@ -955,15 +1012,21 @@ func registerStringModule(vm *runtime.VM) {
 		Name:  "String.length",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			s := runtime.Deref(args[0]).(runtime.StringVal).V
-			return runtime.IntVal{V: int64(len(s))}, nil
+			s, err := expectString("String.length", args[0])
+			if err != nil {
+				return nil, err
+			}
+			return runtime.IntVal{V: int64(utf8.RuneCountInString(s))}, nil
 		},
 	}
 	strTrim := &runtime.BuiltinVal{
 		Name:  "String.trim",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			s := runtime.Deref(args[0]).(runtime.StringVal).V
+			s, err := expectString("String.trim", args[0])
+			if err != nil {
+				return nil, err
+			}
 			return runtime.StringVal{V: strings.TrimSpace(s)}, nil
 		},
 	}
@@ -971,8 +1034,14 @@ func registerStringModule(vm *runtime.VM) {
 		Name:  "String.split",
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			sep := runtime.Deref(args[0]).(runtime.StringVal).V
-			s := runtime.Deref(args[1]).(runtime.StringVal).V
+			sep, err := expectString("String.split", args[0])
+			if err != nil {
+				return nil, err
+			}
+			s, err := expectString("String.split", args[1])
+			if err != nil {
+				return nil, err
+			}
 			parts := strings.Split(s, sep)
 			vals := make([]runtime.Value, len(parts))
 			for i, p := range parts {
@@ -985,7 +1054,10 @@ func registerStringModule(vm *runtime.VM) {
 		Name:  "String.join",
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			sep := runtime.Deref(args[0]).(runtime.StringVal).V
+			sep, err := expectString("String.join", args[0])
+			if err != nil {
+				return nil, err
+			}
 			items, err := listToSlice(args[1])
 			if err != nil {
 				return nil, err
@@ -1001,8 +1073,14 @@ func registerStringModule(vm *runtime.VM) {
 		Name:  "String.contains",
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			sub := runtime.Deref(args[0]).(runtime.StringVal).V
-			s := runtime.Deref(args[1]).(runtime.StringVal).V
+			sub, err := expectString("String.contains", args[0])
+			if err != nil {
+				return nil, err
+			}
+			s, err := expectString("String.contains", args[1])
+			if err != nil {
+				return nil, err
+			}
 			return runtime.BoolVal{V: strings.Contains(s, sub)}, nil
 		},
 	}
@@ -1010,7 +1088,10 @@ func registerStringModule(vm *runtime.VM) {
 		Name:  "String.toUpper",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			s := runtime.Deref(args[0]).(runtime.StringVal).V
+			s, err := expectString("String.toUpper", args[0])
+			if err != nil {
+				return nil, err
+			}
 			return runtime.StringVal{V: strings.ToUpper(s)}, nil
 		},
 	}
@@ -1018,7 +1099,10 @@ func registerStringModule(vm *runtime.VM) {
 		Name:  "String.toLower",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			s := runtime.Deref(args[0]).(runtime.StringVal).V
+			s, err := expectString("String.toLower", args[0])
+			if err != nil {
+				return nil, err
+			}
 			return runtime.StringVal{V: strings.ToLower(s)}, nil
 		},
 	}
@@ -1026,8 +1110,14 @@ func registerStringModule(vm *runtime.VM) {
 		Name:  "String.startsWith",
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			prefix := runtime.Deref(args[0]).(runtime.StringVal).V
-			s := runtime.Deref(args[1]).(runtime.StringVal).V
+			prefix, err := expectString("String.startsWith", args[0])
+			if err != nil {
+				return nil, err
+			}
+			s, err := expectString("String.startsWith", args[1])
+			if err != nil {
+				return nil, err
+			}
 			return runtime.BoolVal{V: strings.HasPrefix(s, prefix)}, nil
 		},
 	}
@@ -1035,8 +1125,14 @@ func registerStringModule(vm *runtime.VM) {
 		Name:  "String.endsWith",
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			suffix := runtime.Deref(args[0]).(runtime.StringVal).V
-			s := runtime.Deref(args[1]).(runtime.StringVal).V
+			suffix, err := expectString("String.endsWith", args[0])
+			if err != nil {
+				return nil, err
+			}
+			s, err := expectString("String.endsWith", args[1])
+			if err != nil {
+				return nil, err
+			}
 			return runtime.BoolVal{V: strings.HasSuffix(s, suffix)}, nil
 		},
 	}
@@ -1044,9 +1140,18 @@ func registerStringModule(vm *runtime.VM) {
 		Name:  "String.replace",
 		Arity: 3,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			oldSub := runtime.Deref(args[0]).(runtime.StringVal).V
-			newSub := runtime.Deref(args[1]).(runtime.StringVal).V
-			s := runtime.Deref(args[2]).(runtime.StringVal).V
+			oldSub, err := expectString("String.replace", args[0])
+			if err != nil {
+				return nil, err
+			}
+			newSub, err := expectString("String.replace", args[1])
+			if err != nil {
+				return nil, err
+			}
+			s, err := expectString("String.replace", args[2])
+			if err != nil {
+				return nil, err
+			}
 			return runtime.StringVal{V: strings.ReplaceAll(s, oldSub, newSub)}, nil
 		},
 	}
@@ -1054,36 +1159,64 @@ func registerStringModule(vm *runtime.VM) {
 		Name:  "String.indexOf",
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			sub := runtime.Deref(args[0]).(runtime.StringVal).V
-			s := runtime.Deref(args[1]).(runtime.StringVal).V
-			return runtime.IntVal{V: int64(strings.Index(s, sub))}, nil
+			sub, err := expectString("String.indexOf", args[0])
+			if err != nil {
+				return nil, err
+			}
+			s, err := expectString("String.indexOf", args[1])
+			if err != nil {
+				return nil, err
+			}
+			idx := strings.Index(s, sub)
+			if idx < 0 {
+				return runtime.IntVal{V: -1}, nil
+			}
+			return runtime.IntVal{V: int64(utf8.RuneCountInString(s[:idx]))}, nil
 		},
 	}
 	strSubstring := &runtime.BuiltinVal{
 		Name:  "String.substring",
 		Arity: 3,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			start := int(runtime.Deref(args[0]).(runtime.IntVal).V)
-			length := int(runtime.Deref(args[1]).(runtime.IntVal).V)
-			s := runtime.Deref(args[2]).(runtime.StringVal).V
+			startI64, err := expectInt("String.substring", args[0])
+			if err != nil {
+				return nil, err
+			}
+			lengthI64, err := expectInt("String.substring", args[1])
+			if err != nil {
+				return nil, err
+			}
+			s, err := expectString("String.substring", args[2])
+			if err != nil {
+				return nil, err
+			}
+			start := int(startI64)
+			length := int(lengthI64)
 			if start < 0 {
 				start = 0
 			}
-			if start >= len(s) || length <= 0 {
+			if length <= 0 {
+				return runtime.StringVal{V: ""}, nil
+			}
+			runes := []rune(s)
+			if start >= len(runes) {
 				return runtime.StringVal{V: ""}, nil
 			}
 			end := start + length
-			if end > len(s) {
-				end = len(s)
+			if end > len(runes) {
+				end = len(runes)
 			}
-			return runtime.StringVal{V: s[start:end]}, nil
+			return runtime.StringVal{V: string(runes[start:end])}, nil
 		},
 	}
 	strIsEmpty := &runtime.BuiltinVal{
 		Name:  "String.isEmpty",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			s := runtime.Deref(args[0]).(runtime.StringVal).V
+			s, err := expectString("String.isEmpty", args[0])
+			if err != nil {
+				return nil, err
+			}
 			return runtime.BoolVal{V: len(s) == 0}, nil
 		},
 	}
@@ -1091,17 +1224,34 @@ func registerStringModule(vm *runtime.VM) {
 		Name:  "String.lastIndexOf",
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			sub := runtime.Deref(args[0]).(runtime.StringVal).V
-			s := runtime.Deref(args[1]).(runtime.StringVal).V
-			return runtime.IntVal{V: int64(strings.LastIndex(s, sub))}, nil
+			sub, err := expectString("String.lastIndexOf", args[0])
+			if err != nil {
+				return nil, err
+			}
+			s, err := expectString("String.lastIndexOf", args[1])
+			if err != nil {
+				return nil, err
+			}
+			idx := strings.LastIndex(s, sub)
+			if idx < 0 {
+				return runtime.IntVal{V: -1}, nil
+			}
+			return runtime.IntVal{V: int64(utf8.RuneCountInString(s[:idx]))}, nil
 		},
 	}
 	strRepeat := &runtime.BuiltinVal{
 		Name:  "String.repeat",
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			count := int(runtime.Deref(args[0]).(runtime.IntVal).V)
-			s := runtime.Deref(args[1]).(runtime.StringVal).V
+			countI64, err := expectInt("String.repeat", args[0])
+			if err != nil {
+				return nil, err
+			}
+			s, err := expectString("String.repeat", args[1])
+			if err != nil {
+				return nil, err
+			}
+			count := int(countI64)
 			if count <= 0 || len(s) == 0 {
 				return runtime.StringVal{V: ""}, nil
 			}
@@ -1112,41 +1262,67 @@ func registerStringModule(vm *runtime.VM) {
 		Name:  "String.padLeft",
 		Arity: 3,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			width := int(runtime.Deref(args[0]).(runtime.IntVal).V)
-			padStr := runtime.Deref(args[1]).(runtime.StringVal).V
-			s := runtime.Deref(args[2]).(runtime.StringVal).V
-			if len(s) >= width {
+			widthI64, err := expectInt("String.padLeft", args[0])
+			if err != nil {
+				return nil, err
+			}
+			padStr, err := expectString("String.padLeft", args[1])
+			if err != nil {
+				return nil, err
+			}
+			s, err := expectString("String.padLeft", args[2])
+			if err != nil {
+				return nil, err
+			}
+			width := int(widthI64)
+			runeLen := utf8.RuneCountInString(s)
+			if runeLen >= width {
 				return runtime.StringVal{V: s}, nil
 			}
 			if padStr == "" {
 				padStr = " "
 			}
 			padUnit := string([]rune(padStr)[0])
-			return runtime.StringVal{V: strings.Repeat(padUnit, width-len(s)) + s}, nil
+			return runtime.StringVal{V: strings.Repeat(padUnit, width-runeLen) + s}, nil
 		},
 	}
 	strPadRight := &runtime.BuiltinVal{
 		Name:  "String.padRight",
 		Arity: 3,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			width := int(runtime.Deref(args[0]).(runtime.IntVal).V)
-			padStr := runtime.Deref(args[1]).(runtime.StringVal).V
-			s := runtime.Deref(args[2]).(runtime.StringVal).V
-			if len(s) >= width {
+			widthI64, err := expectInt("String.padRight", args[0])
+			if err != nil {
+				return nil, err
+			}
+			padStr, err := expectString("String.padRight", args[1])
+			if err != nil {
+				return nil, err
+			}
+			s, err := expectString("String.padRight", args[2])
+			if err != nil {
+				return nil, err
+			}
+			width := int(widthI64)
+			runeLen := utf8.RuneCountInString(s)
+			if runeLen >= width {
 				return runtime.StringVal{V: s}, nil
 			}
 			if padStr == "" {
 				padStr = " "
 			}
 			padUnit := string([]rune(padStr)[0])
-			return runtime.StringVal{V: s + strings.Repeat(padUnit, width-len(s))}, nil
+			return runtime.StringVal{V: s + strings.Repeat(padUnit, width-runeLen)}, nil
 		},
 	}
 	strLines := &runtime.BuiltinVal{
 		Name:  "String.lines",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			s := strings.ReplaceAll(runtime.Deref(args[0]).(runtime.StringVal).V, "\r\n", "\n")
+			raw, err := expectString("String.lines", args[0])
+			if err != nil {
+				return nil, err
+			}
+			s := strings.ReplaceAll(raw, "\r\n", "\n")
 			if s == "" {
 				return runtime.EmptyList, nil
 			}
@@ -1162,7 +1338,11 @@ func registerStringModule(vm *runtime.VM) {
 		Name:  "String.rev",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			runes := []rune(runtime.Deref(args[0]).(runtime.StringVal).V)
+			raw, err := expectString("String.rev", args[0])
+			if err != nil {
+				return nil, err
+			}
+			runes := []rune(raw)
 			for i, j := 0, len(runes)-1; i < j; i, j = i+1, j-1 {
 				runes[i], runes[j] = runes[j], runes[i]
 			}
@@ -1174,7 +1354,10 @@ func registerStringModule(vm *runtime.VM) {
 		Arity: 2,
 		Fn: func(vm *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			pred := runtime.Deref(args[0])
-			s := runtime.Deref(args[1]).(runtime.StringVal).V
+			s, err := expectString("String.forall", args[1])
+			if err != nil {
+				return nil, err
+			}
 			for _, r := range s {
 				res, err := vm.Apply(pred, runtime.StringVal{V: string(r)})
 				if err != nil {
@@ -1192,7 +1375,10 @@ func registerStringModule(vm *runtime.VM) {
 		Arity: 2,
 		Fn: func(vm *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			pred := runtime.Deref(args[0])
-			s := runtime.Deref(args[1]).(runtime.StringVal).V
+			s, err := expectString("String.exists", args[1])
+			if err != nil {
+				return nil, err
+			}
 			for _, r := range s {
 				res, err := vm.Apply(pred, runtime.StringVal{V: string(r)})
 				if err != nil {
@@ -1557,8 +1743,14 @@ func registerRegexModule(vm *runtime.VM) {
 		Name:  "Regex.isMatch",
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			pat := runtime.Deref(args[0]).(runtime.StringVal).V
-			input := runtime.Deref(args[1]).(runtime.StringVal).V
+			pat, err := expectString("Regex.isMatch", args[0])
+			if err != nil {
+				return nil, err
+			}
+			input, err := expectString("Regex.isMatch", args[1])
+			if err != nil {
+				return nil, err
+			}
 			re, err := compileCachedRegex(pat)
 			if err != nil {
 				return nil, err
@@ -1571,8 +1763,14 @@ func registerRegexModule(vm *runtime.VM) {
 		Name:  "Regex.find",
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			pat := runtime.Deref(args[0]).(runtime.StringVal).V
-			input := runtime.Deref(args[1]).(runtime.StringVal).V
+			pat, err := expectString("Regex.find", args[0])
+			if err != nil {
+				return nil, err
+			}
+			input, err := expectString("Regex.find", args[1])
+			if err != nil {
+				return nil, err
+			}
 			re, err := compileCachedRegex(pat)
 			if err != nil {
 				return nil, err
@@ -1593,8 +1791,14 @@ func registerRegexModule(vm *runtime.VM) {
 		Name:  "Regex.findAll",
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			pat := runtime.Deref(args[0]).(runtime.StringVal).V
-			input := runtime.Deref(args[1]).(runtime.StringVal).V
+			pat, err := expectString("Regex.findAll", args[0])
+			if err != nil {
+				return nil, err
+			}
+			input, err := expectString("Regex.findAll", args[1])
+			if err != nil {
+				return nil, err
+			}
 			re, err := compileCachedRegex(pat)
 			if err != nil {
 				return nil, err
@@ -1612,9 +1816,18 @@ func registerRegexModule(vm *runtime.VM) {
 		Name:  "Regex.replace",
 		Arity: 3,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			pat := runtime.Deref(args[0]).(runtime.StringVal).V
-			repl := runtime.Deref(args[1]).(runtime.StringVal).V
-			input := runtime.Deref(args[2]).(runtime.StringVal).V
+			pat, err := expectString("Regex.replace", args[0])
+			if err != nil {
+				return nil, err
+			}
+			repl, err := expectString("Regex.replace", args[1])
+			if err != nil {
+				return nil, err
+			}
+			input, err := expectString("Regex.replace", args[2])
+			if err != nil {
+				return nil, err
+			}
 			re, err := compileCachedRegex(pat)
 			if err != nil {
 				return nil, err
@@ -1627,8 +1840,14 @@ func registerRegexModule(vm *runtime.VM) {
 		Name:  "Regex.split",
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			pat := runtime.Deref(args[0]).(runtime.StringVal).V
-			input := runtime.Deref(args[1]).(runtime.StringVal).V
+			pat, err := expectString("Regex.split", args[0])
+			if err != nil {
+				return nil, err
+			}
+			input, err := expectString("Regex.split", args[1])
+			if err != nil {
+				return nil, err
+			}
 			re, err := compileCachedRegex(pat)
 			if err != nil {
 				return nil, err
@@ -1646,8 +1865,14 @@ func registerRegexModule(vm *runtime.VM) {
 		Name:  "Regex.groups",
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			pat := runtime.Deref(args[0]).(runtime.StringVal).V
-			input := runtime.Deref(args[1]).(runtime.StringVal).V
+			pat, err := expectString("Regex.groups", args[0])
+			if err != nil {
+				return nil, err
+			}
+			input, err := expectString("Regex.groups", args[1])
+			if err != nil {
+				return nil, err
+			}
 			re, err := compileCachedRegex(pat)
 			if err != nil {
 				return nil, err
@@ -2049,7 +2274,11 @@ func registerCryptoModule(vm *runtime.VM) {
 		Name:  "Crypto.randomBytesHex",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			n := int(runtime.Deref(args[0]).(runtime.IntVal).V)
+			nI64, err := expectInt("Crypto.randomBytesHex", args[0])
+			if err != nil {
+				return nil, err
+			}
+			n := int(nI64)
 			if n <= 0 {
 				return runtime.StringVal{V: ""}, nil
 			}
@@ -2081,5 +2310,3 @@ func registerCryptoModule(vm *runtime.VM) {
 		"constantTimeEq": cryptoConstantTimeEq,
 	})
 }
-
-

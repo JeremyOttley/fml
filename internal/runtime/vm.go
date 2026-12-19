@@ -30,14 +30,16 @@ func IsFatalRuntimeError(err error) bool {
 // VM runs a lowered 10-opcode ir.Program with tail-call optimization.
 // Tail calls jump to the top of Eval in a single loop without growing the Go stack.
 type VM struct {
-	Prog       *ir.Program
-	Globals    map[token.StringID]Value
-	Stdout     io.Writer
-	CustomEval func(vm *VM, id ir.InstrID, env map[token.StringID]Value) (Value, error)
-	Steps      int64
-	Allocs     int64
-	MaxSteps   int64           // 0 means unlimited
-	Ctx        context.Context // nil means no timeout/cancellation
+	Prog          *ir.Program
+	Globals       map[token.StringID]Value
+	Stdout        io.Writer
+	CustomEval    func(vm *VM, id ir.InstrID, env *Env) (Value, error)
+	Steps         int64
+	Allocs        int64
+	MaxSteps      int64           // 0 means unlimited
+	Ctx           context.Context // nil means no timeout/cancellation
+	mutatedFields map[token.StringID]bool
+	symNames      []string // read-only cache of record field StringID -> string
 }
 
 // SetStepLimit configures the maximum number of VM instruction steps permitted
@@ -84,8 +86,63 @@ func NewVM(prog *ir.Program) *VM {
 		Globals: make(map[token.StringID]Value),
 		Stdout:  os.Stdout,
 	}
+	if prog != nil {
+		vm.mutatedFields = prog.ComputeMutatedFields()
+		// Pre-cache record field names once for zero-alloc AllocRecord in VM.
+		var maxFID token.StringID
+		for _, ins := range prog.Instrs {
+			if ins.Kind == ir.IRAlloc && ins.SubOp == ir.AllocRecord {
+				for i := uint32(0); i < ins.Arg1; i += 2 {
+					fID := token.StringID(prog.Extra[ins.Arg0+i])
+					if fID > maxFID {
+						maxFID = fID
+					}
+				}
+			}
+		}
+		if maxFID > 0 && prog.Strings != nil {
+			names := make([]string, maxFID+1)
+			for _, ins := range prog.Instrs {
+				if ins.Kind == ir.IRAlloc && ins.SubOp == ir.AllocRecord {
+					for i := uint32(0); i < ins.Arg1; i += 2 {
+						fID := token.StringID(prog.Extra[ins.Arg0+i])
+						if names[fID] == "" {
+							names[fID] = prog.Strings.String(fID)
+						}
+					}
+				}
+			}
+			vm.symNames = names
+		}
+	}
 	vm.registerCoreBuiltins()
 	return vm
+}
+
+// CloneForWorker creates a goroutine-local worker VM sharing immutable program
+// metadata and shallow-copied Globals.
+func (vm *VM) CloneForWorker() *VM {
+	child := &VM{
+		Prog:          vm.Prog,
+		Globals:       make(map[token.StringID]Value, len(vm.Globals)),
+		Stdout:        vm.Stdout,
+		CustomEval:    vm.CustomEval,
+		MaxSteps:      vm.MaxSteps,
+		Ctx:           vm.Ctx,
+		mutatedFields: vm.mutatedFields,
+		symNames:      vm.symNames,
+	}
+	for k, v := range vm.Globals {
+		child.Globals[k] = v
+	}
+	return child
+}
+
+func (vm *VM) fieldName(fID token.StringID) string {
+	if int(fID) < len(vm.symNames) && vm.symNames[fID] != "" {
+		return vm.symNames[fID]
+	}
+	return vm.Prog.Strings.String(fID)
 }
 
 // DefineGlobal binds a named value in the root global environment.
@@ -153,17 +210,12 @@ func (vm *VM) Run() (Value, error) {
 	if vm.Prog.Root == ir.NoInstr {
 		return Unit, nil
 	}
-	env := make(map[token.StringID]Value, len(vm.Globals)+16)
-	for k, v := range vm.Globals {
-		env[k] = v
-	}
+	env := &Env{}
 	val, err := vm.Eval(vm.Prog.Root, env)
 	if err != nil {
 		return nil, err
 	}
-	for k, v := range env {
-		vm.Globals[k] = v
-	}
+	env.CommitToGlobals(vm.Globals)
 	return Deref(val), nil
 }
 
@@ -174,15 +226,12 @@ func (vm *VM) Apply(fnVal, argVal Value) (Value, error) {
 
 	switch fn := fnVal.(type) {
 	case *ClosureVal:
-		callEnv := make(map[token.StringID]Value, len(fn.Env)+2)
-		for k, v := range fn.Env {
-			callEnv[k] = v
-		}
+		callEnv := &Env{Captures: fn.Captures}
 		if fn.SelfSym != token.NoString {
-			callEnv[fn.SelfSym] = fn
+			callEnv.Bind(fn.SelfSym, fn)
 		}
 		if fn.Param != token.NoString {
-			callEnv[fn.Param] = argVal
+			callEnv.Bind(fn.Param, argVal)
 		}
 		if vm.CustomEval != nil {
 			return vm.CustomEval(vm, fn.Body, callEnv)
@@ -190,26 +239,150 @@ func (vm *VM) Apply(fnVal, argVal Value) (Value, error) {
 		return vm.Eval(fn.Body, callEnv)
 
 	case *BuiltinVal:
-		nextArgs := make([]Value, len(fn.Args)+1)
+		total := len(fn.Args) + 1
+		if total == fn.Arity {
+			if total <= 4 {
+				var stackArgs [4]Value
+				copy(stackArgs[:], fn.Args)
+				stackArgs[len(fn.Args)] = argVal
+				return fn.Fn(vm, stackArgs[:total])
+			}
+			callArgs := make([]Value, total)
+			copy(callArgs, fn.Args)
+			callArgs[len(fn.Args)] = argVal
+			return fn.Fn(vm, callArgs)
+		}
+		nextArgs := make([]Value, total)
 		copy(nextArgs, fn.Args)
 		nextArgs[len(fn.Args)] = argVal
-		if len(nextArgs) < fn.Arity {
-			return &BuiltinVal{
-				Name:  fn.Name,
-				Arity: fn.Arity,
-				Args:  nextArgs,
-				Fn:    fn.Fn,
-			}, nil
-		}
-		return fn.Fn(vm, nextArgs)
+		return &BuiltinVal{
+			Name:  fn.Name,
+			Arity: fn.Arity,
+			Args:  nextArgs,
+			Fn:    fn.Fn,
+		}, nil
 
 	default:
 		return nil, fmt.Errorf("attempt to call non-function value: %v (%T)", fnVal, fnVal)
 	}
 }
 
+// Apply2 invokes fnVal with two arguments, short-circuiting saturated BuiltinVals
+// without allocating an intermediate partial BuiltinVal.
+func (vm *VM) Apply2(fnVal, arg1, arg2 Value) (Value, error) {
+	fnVal = Deref(fnVal)
+	arg1 = Deref(arg1)
+	arg2 = Deref(arg2)
+	if b, ok := fnVal.(*BuiltinVal); ok {
+		total := len(b.Args) + 2
+		if total == b.Arity {
+			if total <= 4 {
+				var stackArgs [4]Value
+				copy(stackArgs[:], b.Args)
+				stackArgs[len(b.Args)] = arg1
+				stackArgs[len(b.Args)+1] = arg2
+				return b.Fn(vm, stackArgs[:total])
+			}
+			callArgs := make([]Value, total)
+			copy(callArgs, b.Args)
+			callArgs[len(b.Args)] = arg1
+			callArgs[len(b.Args)+1] = arg2
+			return b.Fn(vm, callArgs)
+		}
+		if total < b.Arity {
+			nextArgs := make([]Value, total)
+			copy(nextArgs, b.Args)
+			nextArgs[len(b.Args)] = arg1
+			nextArgs[len(b.Args)+1] = arg2
+			return &BuiltinVal{
+				Name:  b.Name,
+				Arity: b.Arity,
+				Args:  nextArgs,
+				Fn:    b.Fn,
+			}, nil
+		}
+	}
+	partial, err := vm.Apply(fnVal, arg1)
+	if err != nil {
+		return nil, err
+	}
+	return vm.Apply(partial, arg2)
+}
+
+// ApplyN invokes fnVal with multiple arguments, short-circuiting partial/saturated
+// BuiltinVals with zero intermediate BuiltinVal allocations.
+func (vm *VM) ApplyN(fnVal Value, args []Value) (Value, error) {
+	fnVal = Deref(fnVal)
+	if len(args) == 0 {
+		return fnVal, nil
+	}
+	if b, ok := fnVal.(*BuiltinVal); ok {
+		total := len(b.Args) + len(args)
+		if total == b.Arity {
+			if total <= 4 {
+				var stackArgs [4]Value
+				n := copy(stackArgs[:], b.Args)
+				for i, a := range args {
+					stackArgs[n+i] = Deref(a)
+				}
+				return b.Fn(vm, stackArgs[:total])
+			}
+			callArgs := make([]Value, total)
+			n := copy(callArgs, b.Args)
+			for i, a := range args {
+				callArgs[n+i] = Deref(a)
+			}
+			return b.Fn(vm, callArgs)
+		}
+		if total < b.Arity {
+			nextArgs := make([]Value, total)
+			n := copy(nextArgs, b.Args)
+			for i, a := range args {
+				nextArgs[n+i] = Deref(a)
+			}
+			return &BuiltinVal{
+				Name:  b.Name,
+				Arity: b.Arity,
+				Args:  nextArgs,
+				Fn:    b.Fn,
+			}, nil
+		}
+		need := b.Arity - len(b.Args)
+		var res Value
+		var err error
+		if b.Arity <= 4 {
+			var stackArgs [4]Value
+			n := copy(stackArgs[:], b.Args)
+			for i := 0; i < need; i++ {
+				stackArgs[n+i] = Deref(args[i])
+			}
+			res, err = b.Fn(vm, stackArgs[:b.Arity])
+		} else {
+			callArgs := make([]Value, b.Arity)
+			n := copy(callArgs, b.Args)
+			for i := 0; i < need; i++ {
+				callArgs[n+i] = Deref(args[i])
+			}
+			res, err = b.Fn(vm, callArgs)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return vm.ApplyN(res, args[need:])
+	}
+	cur := fnVal
+	for _, a := range args {
+		var err error
+		cur, err = vm.Apply(cur, a)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return cur, nil
+}
+
 // Eval evaluates instruction id in env using a tail-call-optimized loop.
-func (vm *VM) Eval(id ir.InstrID, env map[token.StringID]Value) (Value, error) {
+func (vm *VM) Eval(id ir.InstrID, env *Env) (Value, error) {
 tcoLoop:
 	for {
 		if id == ir.NoInstr || int(id) >= len(vm.Prog.Instrs) {
@@ -242,7 +415,7 @@ tcoLoop:
 
 		case ir.IRVar:
 			sym := token.StringID(ins.Data)
-			if v, ok := env[sym]; ok {
+			if v, ok := env.Get(sym); ok {
 				return Deref(v), nil
 			}
 			if v, ok := vm.Globals[sym]; ok {
@@ -259,20 +432,14 @@ tcoLoop:
 			if ins.Flags&ir.IRFlagRec != 0 {
 				if clos, ok := val.(*ClosureVal); ok {
 					clos.SelfSym = sym
-					clos.Env[sym] = clos
-					for prevSym, prevVal := range env {
-						if prevClos, ok := prevVal.(*ClosureVal); ok && prevClos.SelfSym != token.NoString {
-							prevClos.Env[sym] = clos
-							clos.Env[prevSym] = prevClos
-						}
-					}
+					env.WireMutualRec(sym, clos)
 				}
 			}
 			if ins.Flags&ir.IRFlagMutable != 0 {
 				val = &RefCell{Val: Deref(val)}
 			}
 			if sym != token.NoString {
-				env[sym] = val
+				env.Bind(sym, val)
 			}
 			if ir.InstrID(ins.Arg1) != ir.NoInstr {
 				if ins.Flags&ir.IRFlagDispose != 0 {
@@ -288,28 +455,105 @@ tcoLoop:
 		case ir.IRFn:
 			param := token.StringID(ins.Data)
 			body := ir.InstrID(ins.Arg0)
-			captured := make(map[token.StringID]Value, ins.Aux+2)
+			var captured []EnvBinding
+			closed := ins.Flags&ir.IRFlagClosed != 0
 			if ins.Aux > 0 {
+				env.Escaped = true
+				captured = make([]EnvBinding, 0, ins.Aux)
 				for i := uint32(0); i < ins.Aux; i++ {
 					capSym := token.StringID(vm.Prog.Extra[ins.Arg1+i])
-					if v, ok := env[capSym]; ok {
-						captured[capSym] = v
+					if v, ok := env.Get(capSym); ok {
+						captured = append(captured, EnvBinding{Sym: capSym, Val: v})
 					} else if v, ok := vm.Globals[capSym]; ok {
-						captured[capSym] = v
+						captured = append(captured, EnvBinding{Sym: capSym, Val: v})
+					} else {
+						captured = append(captured, EnvBinding{Sym: capSym, Val: nil})
 					}
 				}
-			} else if ins.Flags&ir.IRFlagClosed == 0 {
-				for k, v := range env {
-					captured[k] = v
-				}
+			} else if !closed {
+				env.Escaped = true
+				captured = env.SnapshotAll()
 			}
 			return &ClosureVal{
-				Param: param,
-				Body:  body,
-				Env:   captured,
+				Param:    param,
+				Body:     body,
+				Captures: captured,
+				Closed:   closed,
 			}, nil
 
 		case ir.IRApp:
+			// Unroll left-nested multi-arg IRApp spines for BuiltinVals to avoid
+			// intermediate partial BuiltinVal & []Value heap allocations.
+			if int(ins.Arg0) < len(vm.Prog.Instrs) && vm.Prog.Instrs[ins.Arg0].Kind == ir.IRApp {
+				var argIDs [4]ir.InstrID
+				nArgs := 1
+				argIDs[0] = ir.InstrID(ins.Arg1)
+				headID := ir.InstrID(ins.Arg0)
+				for nArgs < len(argIDs) && int(headID) < len(vm.Prog.Instrs) && vm.Prog.Instrs[headID].Kind == ir.IRApp {
+					h := vm.Prog.Instrs[headID]
+					argIDs[nArgs] = ir.InstrID(h.Arg1)
+					nArgs++
+					headID = ir.InstrID(h.Arg0)
+				}
+				// Reverse argIDs to strict left-to-right evaluation order
+				for l, r := 0, nArgs-1; l < r; l, r = l+1, r-1 {
+					argIDs[l], argIDs[r] = argIDs[r], argIDs[l]
+				}
+				headVal, err := vm.Eval(headID, env)
+				if err != nil {
+					return nil, err
+				}
+				headVal = Deref(headVal)
+				if b, ok := headVal.(*BuiltinVal); ok && len(b.Args)+nArgs <= b.Arity {
+					var argVals [4]Value
+					for i := 0; i < nArgs; i++ {
+						v, err := vm.Eval(argIDs[i], env)
+						if err != nil {
+							return nil, err
+						}
+						argVals[i] = Deref(v)
+					}
+					return vm.ApplyN(b, argVals[:nArgs])
+				}
+				cur := headVal
+				for i := 0; i < nArgs-1; i++ {
+					v, err := vm.Eval(argIDs[i], env)
+					if err != nil {
+						return nil, err
+					}
+					cur, err = vm.Apply(cur, v)
+					if err != nil {
+						return nil, err
+					}
+				}
+				lastArg, err := vm.Eval(argIDs[nArgs-1], env)
+				if err != nil {
+					return nil, err
+				}
+				cur = Deref(cur)
+				lastArg = Deref(lastArg)
+				if ins.Flags&ir.IRFlagTailCall != 0 {
+					if clos, ok := cur.(*ClosureVal); ok {
+						if env.Escaped {
+							env = &Env{}
+						} else {
+							env.N = 0
+							env.Extra = env.Extra[:0]
+						}
+						env.Captures = clos.Captures
+						if clos.SelfSym != token.NoString {
+							env.Bind(clos.SelfSym, clos)
+						}
+						if clos.Param != token.NoString {
+							env.Bind(clos.Param, lastArg)
+						}
+						id = clos.Body
+						continue tcoLoop
+					}
+				}
+				return vm.Apply(cur, lastArg)
+			}
+
 			fnVal, err := vm.Eval(ir.InstrID(ins.Arg0), env)
 			if err != nil {
 				return nil, err
@@ -321,20 +565,22 @@ tcoLoop:
 			fnVal = Deref(fnVal)
 			argVal = Deref(argVal)
 
-			// Tail-call optimization for ClosureVal
+			// Tail-call optimization for ClosureVal (0 heap allocs when !env.Escaped)
 			if ins.Flags&ir.IRFlagTailCall != 0 {
 				if clos, ok := fnVal.(*ClosureVal); ok {
-					nextEnv := make(map[token.StringID]Value, len(clos.Env)+2)
-					for k, v := range clos.Env {
-						nextEnv[k] = v
+					if env.Escaped {
+						env = &Env{}
+					} else {
+						env.N = 0
+						env.Extra = env.Extra[:0]
 					}
+					env.Captures = clos.Captures
 					if clos.SelfSym != token.NoString {
-						nextEnv[clos.SelfSym] = clos
+						env.Bind(clos.SelfSym, clos)
 					}
 					if clos.Param != token.NoString {
-						nextEnv[clos.Param] = argVal
+						env.Bind(clos.Param, argVal)
 					}
-					env = nextEnv
 					id = clos.Body
 					continue tcoLoop
 				}
@@ -391,7 +637,7 @@ tcoLoop:
 	}
 }
 
-func (vm *VM) evalPrim(ins ir.IRInstr, env map[token.StringID]Value) (Value, error) {
+func (vm *VM) evalPrim(ins ir.IRInstr, env *Env) (Value, error) {
 	switch ins.SubOp {
 	case ir.PrimWhile:
 		for {
@@ -410,16 +656,78 @@ func (vm *VM) evalPrim(ins ir.IRInstr, env map[token.StringID]Value) (Value, err
 		return Unit, nil
 
 	case ir.PrimForTo:
+		varSym := token.StringID(ins.Data)
+		if int(ins.Arg0) < len(vm.Prog.Instrs) {
+			rIns := vm.Prog.Instrs[ins.Arg0]
+			if rIns.Kind == ir.IRPrim && rIns.SubOp == ir.PrimRange {
+				startV, err := vm.Eval(ir.InstrID(rIns.Arg0), env)
+				if err != nil {
+					return nil, err
+				}
+				endV, err := vm.Eval(ir.InstrID(rIns.Arg1), env)
+				if err != nil {
+					return nil, err
+				}
+				startInt, okL := Deref(startV).(IntVal)
+				endInt, okR := Deref(endV).(IntVal)
+				if !okL || !okR {
+					return nil, fmt.Errorf("type error: '..' range requires int bounds")
+				}
+				downto := ins.Flags != 0 || rIns.Flags != 0
+				if downto {
+					for i := startInt.V; i >= endInt.V; i-- {
+						if err := vm.CheckLimits(); err != nil {
+							return nil, err
+						}
+						env.Bind(varSym, IntVal{V: i})
+						if _, err := vm.Eval(ir.InstrID(ins.Arg1), env); err != nil {
+							return nil, err
+						}
+						if i == endInt.V {
+							break
+						}
+					}
+				} else {
+					for i := startInt.V; i <= endInt.V; i++ {
+						if err := vm.CheckLimits(); err != nil {
+							return nil, err
+						}
+						env.Bind(varSym, IntVal{V: i})
+						if _, err := vm.Eval(ir.InstrID(ins.Arg1), env); err != nil {
+							return nil, err
+						}
+						if i == endInt.V {
+							break
+						}
+					}
+				}
+				return Unit, nil
+			}
+		}
 		rVal, err := vm.Eval(ir.InstrID(ins.Arg0), env)
 		if err != nil {
 			return nil, err
 		}
-		varSym := token.StringID(ins.Data)
-		elems := listToSlice(Deref(rVal))
-		for _, elem := range elems {
-			env[varSym] = elem
-			if _, err := vm.Eval(ir.InstrID(ins.Arg1), env); err != nil {
-				return nil, err
+		switch c := Deref(rVal).(type) {
+		case *ListVal:
+			for curr := c; curr != nil && !curr.Empty; curr = curr.Tail {
+				if err := vm.CheckLimits(); err != nil {
+					return nil, err
+				}
+				env.Bind(varSym, curr.Head)
+				if _, err := vm.Eval(ir.InstrID(ins.Arg1), env); err != nil {
+					return nil, err
+				}
+			}
+		case *ArrayVal:
+			for _, elem := range c.Snapshot() {
+				if err := vm.CheckLimits(); err != nil {
+					return nil, err
+				}
+				env.Bind(varSym, elem)
+				if _, err := vm.Eval(ir.InstrID(ins.Arg1), env); err != nil {
+					return nil, err
+				}
 			}
 		}
 		return Unit, nil
@@ -430,11 +738,26 @@ func (vm *VM) evalPrim(ins ir.IRInstr, env map[token.StringID]Value) (Value, err
 			return nil, err
 		}
 		varSym := token.StringID(ins.Data)
-		elems := listToSlice(Deref(cVal))
-		for _, elem := range elems {
-			env[varSym] = elem
-			if _, err := vm.Eval(ir.InstrID(ins.Arg1), env); err != nil {
-				return nil, err
+		switch c := Deref(cVal).(type) {
+		case *ListVal:
+			for curr := c; curr != nil && !curr.Empty; curr = curr.Tail {
+				if err := vm.CheckLimits(); err != nil {
+					return nil, err
+				}
+				env.Bind(varSym, curr.Head)
+				if _, err := vm.Eval(ir.InstrID(ins.Arg1), env); err != nil {
+					return nil, err
+				}
+			}
+		case *ArrayVal:
+			for _, elem := range c.Snapshot() {
+				if err := vm.CheckLimits(); err != nil {
+					return nil, err
+				}
+				env.Bind(varSym, elem)
+				if _, err := vm.Eval(ir.InstrID(ins.Arg1), env); err != nil {
+					return nil, err
+				}
 			}
 		}
 		return Unit, nil
@@ -443,7 +766,7 @@ func (vm *VM) evalPrim(ins ir.IRInstr, env map[token.StringID]Value) (Value, err
 		res, err := vm.Eval(ir.InstrID(ins.Arg0), env)
 		cleanupVal, cErr := vm.Eval(ir.InstrID(ins.Arg1), env)
 		if ins.Flags&ir.IRFlagDispose != 0 {
-			if symVal, ok := env[token.StringID(vm.Prog.Instrs[ins.Arg1].Data)]; ok {
+			if symVal, ok := env.Get(token.StringID(vm.Prog.Instrs[ins.Arg1].Data)); ok {
 				disposeValue(symVal)
 			} else {
 				disposeValue(cleanupVal)
@@ -465,11 +788,8 @@ func (vm *VM) evalPrim(ins ir.IRInstr, env map[token.StringID]Value) (Value, err
 			}
 			handlerEnv := env
 			if exnSym := token.StringID(ins.Data); exnSym != token.NoString {
-				handlerEnv = make(map[token.StringID]Value, len(env)+1)
-				for k, v := range env {
-					handlerEnv[k] = v
-				}
-				handlerEnv[exnSym] = ExtractExceptionValue(vm.Prog.Strings, err)
+				handlerEnv = env.Clone()
+				handlerEnv.Bind(exnSym, ExtractExceptionValue(vm.Prog.Strings, err))
 			}
 			return vm.Eval(ir.InstrID(ins.Arg1), handlerEnv)
 		}
@@ -676,22 +996,32 @@ func EvalBinaryPrim(subOp uint16, flags uint8, lhs, rhs Value) (Value, error) {
 		}
 		start := startVal.V
 		end := endVal.V
-		var items []Value
-		if flags != 0 && start >= end {
-			for i := start; i >= end; i-- {
-				items = append(items, IntVal{V: i})
+		res := EmptyList
+		if flags != 0 {
+			if start >= end {
+				for i := end; i <= start; i++ {
+					res = &ListVal{Head: IntVal{V: i}, Tail: res}
+					if i == start {
+						break
+					}
+				}
 			}
 		} else {
-			for i := start; i <= end; i++ {
-				items = append(items, IntVal{V: i})
+			if start <= end {
+				for i := end; i >= start; i-- {
+					res = &ListVal{Head: IntVal{V: i}, Tail: res}
+					if i == start {
+						break
+					}
+				}
 			}
 		}
-		return SliceToList(items), nil
+		return res, nil
 	}
 	return Unit, nil
 }
 
-func (vm *VM) evalAlloc(ins ir.IRInstr, env map[token.StringID]Value) (Value, error) {
+func (vm *VM) evalAlloc(ins ir.IRInstr, env *Env) (Value, error) {
 	switch ins.SubOp {
 	case ir.AllocTuple, ir.AllocArray:
 		elems := make([]Value, ins.Arg1)
@@ -721,17 +1051,25 @@ func (vm *VM) evalAlloc(ins ir.IRInstr, env map[token.StringID]Value) (Value, er
 		return SliceToList(elems), nil
 
 	case ir.AllocRecord:
-		fields := make(map[token.StringID]Value, ins.Arg1/2+4)
-		byName := make(map[string]Value, ins.Arg1/2+4)
+		nFields := int(ins.Arg1 / 2)
+		capHint := nFields
+		if ins.Flags != 0 {
+			capHint += 4
+		}
+		rec := NewRecordVal(capHint, true)
+		immutable := true
 		if ins.Flags != 0 {
 			baseVal, err := vm.Eval(ir.InstrID(ins.Aux), env)
 			if err != nil {
 				return nil, err
 			}
 			if baseRec, ok := Deref(baseVal).(*RecordVal); ok {
-				baseRec.CopyInto(fields, byName)
+				if !rec.CopyFieldsFrom(baseRec) {
+					immutable = false
+				}
 			}
 		}
+		hasMut := len(vm.mutatedFields) > 0
 		for i := uint32(0); i < ins.Arg1; i += 2 {
 			fID := token.StringID(vm.Prog.Extra[ins.Arg0+i])
 			valInstr := ir.InstrID(vm.Prog.Extra[ins.Arg0+i+1])
@@ -739,11 +1077,19 @@ func (vm *VM) evalAlloc(ins ir.IRInstr, env map[token.StringID]Value) (Value, er
 			if err != nil {
 				return nil, err
 			}
+			if hasMut && vm.mutatedFields[fID] {
+				immutable = false
+			}
 			dv := Deref(v)
-			fields[fID] = dv
-			byName[vm.Prog.Strings.String(fID)] = dv
+			fName := vm.fieldName(fID)
+			if ins.Flags == 0 {
+				rec.Fields = append(rec.Fields, RecordField{ID: fID, Name: fName, Val: dv})
+			} else {
+				rec.PutFieldInit(fID, fName, dv)
+			}
 		}
-		return &RecordVal{Fields: fields, ByName: byName}, nil
+		rec.Immutable = immutable
+		return rec, nil
 
 	case ir.AllocADT:
 		tag := token.StringID(ins.Data)
@@ -766,11 +1112,11 @@ func (vm *VM) evalAlloc(ins ir.IRInstr, env map[token.StringID]Value) (Value, er
 	}
 }
 
-func (vm *VM) evalLoad(ins ir.IRInstr, env map[token.StringID]Value) (Value, error) {
+func (vm *VM) evalLoad(ins ir.IRInstr, env *Env) (Value, error) {
 	// Check if loading a qualified module symbol `Module.member`
 	if ins.SubOp == ir.LoadRecordField && ins.Aux != 0 {
 		qualSym := token.StringID(ins.Aux)
-		if v, ok := env[qualSym]; ok {
+		if v, ok := env.Get(qualSym); ok {
 			return Deref(v), nil
 		}
 		if v, ok := vm.Globals[qualSym]; ok {
@@ -798,8 +1144,11 @@ func (vm *VM) evalLoad(ins ir.IRInstr, env map[token.StringID]Value) (Value, err
 			return nil, fmt.Errorf("field access on non-record value %v", target)
 		}
 		fID := token.StringID(ins.Data)
+		if v, exists := rec.GetFieldByID(fID); exists {
+			return v, nil
+		}
 		fName := vm.Prog.Strings.String(fID)
-		if v, exists := rec.GetField(fID, fName); exists {
+		if v, exists := rec.GetField(token.NoString, fName); exists {
 			return v, nil
 		}
 		return nil, fmt.Errorf("missing record field %q", fName)
@@ -851,7 +1200,7 @@ func (vm *VM) evalLoad(ins ir.IRInstr, env map[token.StringID]Value) (Value, err
 	}
 }
 
-func (vm *VM) evalStore(ins ir.IRInstr, env map[token.StringID]Value) (Value, error) {
+func (vm *VM) evalStore(ins ir.IRInstr, env *Env) (Value, error) {
 	if ins.SubOp == ir.StoreRecordField {
 		recvVal, err := vm.Eval(ir.InstrID(ins.Arg0), env)
 		if err != nil {
@@ -899,7 +1248,7 @@ func (vm *VM) evalStore(ins ir.IRInstr, env map[token.StringID]Value) (Value, er
 		return Unit, nil
 	}
 	sym := token.StringID(ins.Data)
-	if existing, ok := env[sym]; ok {
+	if existing, ok := env.Get(sym); ok {
 		if cell, isCell := existing.(*RefCell); isCell {
 			cell.Set(val)
 			return Unit, nil
@@ -911,7 +1260,7 @@ func (vm *VM) evalStore(ins ir.IRInstr, env map[token.StringID]Value) (Value, er
 			return Unit, nil
 		}
 	}
-	env[sym] = &RefCell{Val: val}
+	env.Bind(sym, &RefCell{Val: val})
 	return Unit, nil
 }
 

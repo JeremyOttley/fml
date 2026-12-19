@@ -245,14 +245,16 @@ func EmitGoSourceWithOptions(prog *ir.Program, opts AOTOptions) ([]byte, error) 
 	buf.WriteString("\t\"strconv\"\n")
 	buf.WriteString("\t\"strings\"\n")
 	buf.WriteString("\t\"sync/atomic\"\n")
-	buf.WriteString("\t\"time\"\n\n")
+	buf.WriteString("\t\"time\"\n")
+	buf.WriteString("\t\"unicode/utf8\"\n\n")
 	buf.WriteString("\t\"fml/internal/ir\"\n")
 	buf.WriteString("\t\"fml/internal/runtime\"\n")
 	buf.WriteString("\t\"fml/internal/stdlib\"\n")
 	buf.WriteString("\t\"fml/internal/token\"\n")
 	buf.WriteString(")\n\n")
 	buf.WriteString("var _ = math.Pi\n")
-	buf.WriteString("var _ = strings.TrimSpace\n\n")
+	buf.WriteString("var _ = strings.TrimSpace\n")
+	buf.WriteString("var _ = utf8.RuneCountInString\n\n")
 
 	// Emit human-readable disassembly comments
 	buf.WriteString("// Lowered 10-Opcode IR Disassembly:\n")
@@ -271,7 +273,7 @@ func EmitGoSourceWithOptions(prog *ir.Program, opts AOTOptions) ([]byte, error) 
 	scalars := analyzeAOTScalars(prog)
 	emitAOTScalarHelpers(&buf)
 	emitAOTNativeFunctions(&buf, prog, scalars)
-	buf.WriteString("func evalAOT(vm *runtime.VM, id ir.InstrID, env map[token.StringID]runtime.Value) (aotRes runtime.Value, aotErr error) {\n")
+	buf.WriteString("func evalAOT(vm *runtime.VM, id ir.InstrID, env *runtime.Env) (aotRes runtime.Value, aotErr error) {\n")
 	buf.WriteString("\tdefer func() {\n")
 	buf.WriteString("\t\tif r := recover(); r != nil {\n")
 	buf.WriteString("\t\t\tif abort, ok := r.(aotGuardAbort); ok {\n")
@@ -282,6 +284,9 @@ func EmitGoSourceWithOptions(prog *ir.Program, opts AOTOptions) ([]byte, error) 
 	buf.WriteString("\t\t\tpanic(r)\n")
 	buf.WriteString("\t\t}\n")
 	buf.WriteString("\t}()\n")
+	buf.WriteString("\treturn evalAOTInner(vm, id, env)\n")
+	buf.WriteString("}\n\n")
+	buf.WriteString("func evalAOTInner(vm *runtime.VM, id ir.InstrID, env *runtime.Env) (runtime.Value, error) {\n")
 	var switchBuf bytes.Buffer
 	for i, ins := range prog.Instrs {
 		emitCompiledCase(&switchBuf, prog, ir.InstrID(i), ins, selfTailCalls, scalars)
@@ -352,13 +357,10 @@ func EmitGoSourceWithOptions(prog *ir.Program, opts AOTOptions) ([]byte, error) 
 	buf.WriteString("\tprog := buildProgram()\n")
 	buf.WriteString("\tvm := runtime.NewVM(prog)\n")
 	buf.WriteString("\tvm.CustomEval = evalAOT\n")
-	buf.WriteString("\tif maxSteps > 0 {\n\t\tvm.SetStepLimit(maxSteps)\n\t\taotMaxSteps = maxSteps\n\t}\n")
-	buf.WriteString("\tif timeout > 0 {\n\t\tcancel := vm.SetTimeout(timeout)\n\t\tdefer cancel()\n\t\taotCtx = vm.Ctx\n\t}\n")
+	buf.WriteString("\tif maxSteps > 0 {\n\t\tvm.SetStepLimit(maxSteps)\n\t\taotMaxSteps = maxSteps\n\t\tif maxSteps < 64 {\n\t\t\taotBatchMask = 0\n\t\t}\n\t}\n")
+	buf.WriteString("\tif timeout > 0 {\n\t\tcancel := vm.SetTimeout(timeout)\n\t\tdefer cancel()\n\t\taotCtx = vm.Ctx\n\t\tstop := context.AfterFunc(vm.Ctx, func() { aotTimedOut.Store(true) })\n\t\tdefer stop()\n\t}\n")
 	buf.WriteString("\tstdlib.RegisterAll(vm)\n")
-	buf.WriteString("\tenv := make(map[token.StringID]runtime.Value, len(vm.Globals)+16)\n")
-	buf.WriteString("\tfor k, v := range vm.Globals {\n")
-	buf.WriteString("\t\tenv[k] = v\n")
-	buf.WriteString("\t}\n")
+	buf.WriteString("\tenv := &runtime.Env{}\n")
 	fmt.Fprintf(&buf, "\tval, err := evalAOT(vm, ir.InstrID(%d), env)\n", prog.Root)
 	buf.WriteString("\tif err != nil {\n")
 	buf.WriteString("\t\tfmt.Fprintf(os.Stderr, \"runtime error: %v\\n\", err)\n")
@@ -776,36 +778,44 @@ type aotNativeFn struct {
 }
 
 type aotScalarInfo struct {
-	instr      []scalarKind
-	def        map[ir.InstrID]scalarKind
-	compInstr  []*aotCompositeShape
-	compDef    map[ir.InstrID]*aotCompositeShape
-	adtCaseTag map[ir.InstrID]token.StringID
-	varDef     map[ir.InstrID]ir.InstrID
-	storeDef   map[ir.InstrID]ir.InstrID
-	nativeFns  map[ir.InstrID]*aotNativeFn
+	instr         []scalarKind
+	def           map[ir.InstrID]scalarKind
+	compInstr     []*aotCompositeShape
+	compDef       map[ir.InstrID]*aotCompositeShape
+	adtCaseTag    map[ir.InstrID]token.StringID
+	varDef        map[ir.InstrID]ir.InstrID
+	storeDef      map[ir.InstrID]ir.InstrID
+	capturedDefs  map[ir.InstrID]bool
+	nativeFns     map[ir.InstrID]*aotNativeFn
+	mutatedFields map[token.StringID]bool
 }
 
 func emitAOTScalarHelpers(buf *bytes.Buffer) {
 	buf.WriteString("type aotGuardAbort struct {\n\terr error\n}\n\n")
-	buf.WriteString("var (\n\taotSteps    atomic.Int64\n\taotMaxSteps int64\n\taotCtx      context.Context\n)\n\n")
+	buf.WriteString("var (\n\taotSteps     atomic.Int64\n\taotMaxSteps  int64\n\taotCtx       context.Context\n\taotTimedOut  atomic.Bool\n\taotBatchMask int64 = 63\n)\n\n")
+	buf.WriteString("func aotCheckLimitsBatch(delta int64) {\n")
+	buf.WriteString("\tif aotMaxSteps > 0 {\n")
+	buf.WriteString("\t\tif steps := aotSteps.Add(delta); steps > aotMaxSteps {\n")
+	buf.WriteString("\t\t\tpanic(aotGuardAbort{err: fmt.Errorf(\"%w (limit: %d)\", runtime.ErrStepLimitExceeded, aotMaxSteps)})\n")
+	buf.WriteString("\t\t}\n")
+	buf.WriteString("\t}\n")
+	buf.WriteString("\tif aotTimedOut.Load() {\n")
+	buf.WriteString("\t\terr := context.DeadlineExceeded\n")
+	buf.WriteString("\t\tif aotCtx != nil && aotCtx.Err() != nil {\n")
+	buf.WriteString("\t\t\terr = aotCtx.Err()\n")
+	buf.WriteString("\t\t}\n")
+	buf.WriteString("\t\tpanic(aotGuardAbort{err: fmt.Errorf(\"%w: %v\", runtime.ErrExecutionCancelled, err)})\n")
+	buf.WriteString("\t}\n")
+	buf.WriteString("}\n\n")
 	buf.WriteString("func aotCheckLimits() {\n")
 	buf.WriteString("\tif aotMaxSteps <= 0 && aotCtx == nil {\n")
 	buf.WriteString("\t\treturn\n")
 	buf.WriteString("\t}\n")
-	buf.WriteString("\tsteps := aotSteps.Add(1)\n")
-	buf.WriteString("\tif aotMaxSteps > 0 && steps > aotMaxSteps {\n")
-	buf.WriteString("\t\tpanic(aotGuardAbort{err: fmt.Errorf(\"%w (limit: %d)\", runtime.ErrStepLimitExceeded, aotMaxSteps)})\n")
-	buf.WriteString("\t}\n")
-	buf.WriteString("\tif aotCtx != nil && (steps&1023 == 0 || steps == 1) {\n")
-	buf.WriteString("\t\tif err := aotCtx.Err(); err != nil {\n")
-	buf.WriteString("\t\t\tpanic(aotGuardAbort{err: fmt.Errorf(\"%w: %v\", runtime.ErrExecutionCancelled, err)})\n")
-	buf.WriteString("\t\t}\n")
-	buf.WriteString("\t}\n")
+	buf.WriteString("\taotCheckLimitsBatch(1)\n")
 	buf.WriteString("}\n\n")
 
-	buf.WriteString("func aotLoadValue(vm *runtime.VM, env map[token.StringID]runtime.Value, sym token.StringID) runtime.Value {\n")
-	buf.WriteString("\tif v, ok := env[sym]; ok {\n")
+	buf.WriteString("func aotLoadValue(vm *runtime.VM, env *runtime.Env, sym token.StringID) runtime.Value {\n")
+	buf.WriteString("\tif v, ok := env.Get(sym); ok {\n")
 	buf.WriteString("\t\treturn runtime.Deref(v)\n")
 	buf.WriteString("\t}\n")
 	buf.WriteString("\tif v, ok := vm.Globals[sym]; ok {\n")
@@ -814,8 +824,8 @@ func emitAOTScalarHelpers(buf *bytes.Buffer) {
 	buf.WriteString("\treturn runtime.Unit\n")
 	buf.WriteString("}\n\n")
 
-	buf.WriteString("func aotLoadADTTag(vm *runtime.VM, env map[token.StringID]runtime.Value, sym token.StringID) int64 {\n")
-	buf.WriteString("\tif v, ok := env[sym]; ok {\n")
+	buf.WriteString("func aotLoadADTTag(vm *runtime.VM, env *runtime.Env, sym token.StringID) int64 {\n")
+	buf.WriteString("\tif v, ok := env.Get(sym); ok {\n")
 	buf.WriteString("\t\tif adt, ok := runtime.Deref(v).(runtime.ADTVal); ok {\n")
 	buf.WriteString("\t\t\treturn int64(adt.Tag)\n")
 	buf.WriteString("\t\t}\n")
@@ -828,8 +838,8 @@ func emitAOTScalarHelpers(buf *bytes.Buffer) {
 	buf.WriteString("\treturn 0\n")
 	buf.WriteString("}\n\n")
 
-	buf.WriteString("func aotLoadInt(vm *runtime.VM, env map[token.StringID]runtime.Value, sym token.StringID) int64 {\n")
-	buf.WriteString("\tif v, ok := env[sym]; ok {\n")
+	buf.WriteString("func aotLoadInt(vm *runtime.VM, env *runtime.Env, sym token.StringID) int64 {\n")
+	buf.WriteString("\tif v, ok := env.Get(sym); ok {\n")
 	buf.WriteString("\t\tif iv, ok := runtime.Deref(v).(runtime.IntVal); ok {\n")
 	buf.WriteString("\t\t\treturn iv.V\n")
 	buf.WriteString("\t\t}\n")
@@ -842,8 +852,8 @@ func emitAOTScalarHelpers(buf *bytes.Buffer) {
 	buf.WriteString("\treturn 0\n")
 	buf.WriteString("}\n\n")
 
-	buf.WriteString("func aotLoadFloat(vm *runtime.VM, env map[token.StringID]runtime.Value, sym token.StringID) float64 {\n")
-	buf.WriteString("\tif v, ok := env[sym]; ok {\n")
+	buf.WriteString("func aotLoadFloat(vm *runtime.VM, env *runtime.Env, sym token.StringID) float64 {\n")
+	buf.WriteString("\tif v, ok := env.Get(sym); ok {\n")
 	buf.WriteString("\t\tif fv, ok := runtime.Deref(v).(runtime.FloatVal); ok {\n")
 	buf.WriteString("\t\t\treturn fv.V\n")
 	buf.WriteString("\t\t}\n")
@@ -856,8 +866,8 @@ func emitAOTScalarHelpers(buf *bytes.Buffer) {
 	buf.WriteString("\treturn 0\n")
 	buf.WriteString("}\n\n")
 
-	buf.WriteString("func aotLoadBool(vm *runtime.VM, env map[token.StringID]runtime.Value, sym token.StringID) bool {\n")
-	buf.WriteString("\tif v, ok := env[sym]; ok {\n")
+	buf.WriteString("func aotLoadBool(vm *runtime.VM, env *runtime.Env, sym token.StringID) bool {\n")
+	buf.WriteString("\tif v, ok := env.Get(sym); ok {\n")
 	buf.WriteString("\t\tif bv, ok := runtime.Deref(v).(runtime.BoolVal); ok {\n")
 	buf.WriteString("\t\t\treturn bv.V\n")
 	buf.WriteString("\t\t}\n")
@@ -870,8 +880,8 @@ func emitAOTScalarHelpers(buf *bytes.Buffer) {
 	buf.WriteString("\treturn false\n")
 	buf.WriteString("}\n\n")
 
-	buf.WriteString("func aotLoadString(vm *runtime.VM, env map[token.StringID]runtime.Value, sym token.StringID) string {\n")
-	buf.WriteString("\tif v, ok := env[sym]; ok {\n")
+	buf.WriteString("func aotLoadString(vm *runtime.VM, env *runtime.Env, sym token.StringID) string {\n")
+	buf.WriteString("\tif v, ok := env.Get(sym); ok {\n")
 	buf.WriteString("\t\tif sv, ok := runtime.Deref(v).(runtime.StringVal); ok {\n")
 	buf.WriteString("\t\t\treturn sv.V\n")
 	buf.WriteString("\t\t}\n")
@@ -886,10 +896,18 @@ func emitAOTScalarHelpers(buf *bytes.Buffer) {
 
 	buf.WriteString("func aotSubstring(start, length int64, s string) string {\n")
 	buf.WriteString("\tif start < 0 {\n\t\tstart = 0\n\t}\n")
-	buf.WriteString("\tif int(start) >= len(s) || length <= 0 {\n\t\treturn \"\"\n\t}\n")
+	buf.WriteString("\tif length <= 0 {\n\t\treturn \"\"\n\t}\n")
+	buf.WriteString("\trunes := []rune(s)\n")
+	buf.WriteString("\tif int(start) >= len(runes) {\n\t\treturn \"\"\n\t}\n")
 	buf.WriteString("\tend := int(start + length)\n")
-	buf.WriteString("\tif end > len(s) {\n\t\tend = len(s)\n\t}\n")
-	buf.WriteString("\treturn s[int(start):end]\n")
+	buf.WriteString("\tif end > len(runes) {\n\t\tend = len(runes)\n\t}\n")
+	buf.WriteString("\treturn string(runes[int(start):end])\n")
+	buf.WriteString("}\n\n")
+
+	buf.WriteString("func aotIndexOf(s, sub string) int64 {\n")
+	buf.WriteString("\tidx := strings.Index(s, sub)\n")
+	buf.WriteString("\tif idx < 0 {\n\t\treturn -1\n\t}\n")
+	buf.WriteString("\treturn int64(utf8.RuneCountInString(s[:idx]))\n")
 	buf.WriteString("}\n\n")
 
 	buf.WriteString("func aotAbsInt(x int64) int64 {\n\tif x < 0 {\n\t\treturn -x\n\t}\n\treturn x\n}\n\n")
@@ -929,19 +947,21 @@ func resolveMathSymbol(prog *ir.Program, id ir.InstrID) string {
 // Record, Option, and Result expressions then compile to unboxed Go code.
 func analyzeAOTScalars(prog *ir.Program) *aotScalarInfo {
 	info := &aotScalarInfo{
-		instr:      make([]scalarKind, len(prog.Instrs)),
-		def:        make(map[ir.InstrID]scalarKind),
-		compInstr:  make([]*aotCompositeShape, len(prog.Instrs)),
-		compDef:    make(map[ir.InstrID]*aotCompositeShape),
-		adtCaseTag: make(map[ir.InstrID]token.StringID),
-		varDef:     make(map[ir.InstrID]ir.InstrID),
-		storeDef:   make(map[ir.InstrID]ir.InstrID),
+		instr:         make([]scalarKind, len(prog.Instrs)),
+		def:           make(map[ir.InstrID]scalarKind),
+		compInstr:     make([]*aotCompositeShape, len(prog.Instrs)),
+		compDef:       make(map[ir.InstrID]*aotCompositeShape),
+		adtCaseTag:    make(map[ir.InstrID]token.StringID),
+		varDef:        make(map[ir.InstrID]ir.InstrID),
+		storeDef:      make(map[ir.InstrID]ir.InstrID),
+		capturedDefs:  make(map[ir.InstrID]bool),
+		mutatedFields: prog.ComputeMutatedFields(),
 	}
 	if prog == nil || len(prog.Instrs) == 0 || prog.Root == ir.NoInstr {
 		return info
 	}
 
-	resolveLexicalDefs(prog, prog.Root, make(map[token.StringID]ir.InstrID), info, make(map[ir.InstrID]bool))
+	resolveLexicalDefs(prog, prog.Root, make(map[token.StringID]ir.InstrID), ir.NoInstr, make(map[ir.InstrID]ir.InstrID), info, make(map[ir.InstrID]bool))
 	markADTSwitchCasePayloads(prog, info)
 
 	type fnSig struct {
@@ -1815,8 +1835,12 @@ func emitAOTNativeFunctions(buf *bytes.Buffer, _ *ir.Program, scalars *aotScalar
 		fmt.Fprintf(buf, "// Native unboxed Go function for %s\n", fn.name)
 		fmt.Fprintf(buf, "func aotFn_%d(%s) %s {\n", fn.letID, strings.Join(params, ", "), goReturnTypeForFn(fn))
 		if fn.hasTailLoop {
+			buf.WriteString("\tvar aotTick int64\n")
 			buf.WriteString("aotTailLoop:\n\tfor {\n")
-			buf.WriteString("\t\taotCheckLimits()\n")
+			buf.WriteString("\t\taotTick++\n")
+			buf.WriteString("\t\tif (aotMaxSteps > 0 || aotCtx != nil) && aotTick&aotBatchMask == 0 {\n")
+			buf.WriteString("\t\t\taotCheckLimitsBatch(aotBatchMask + 1)\n")
+			buf.WriteString("\t\t}\n")
 			buf.WriteString(fn.bodyCode)
 			buf.WriteString("\t}\n")
 		} else {
@@ -1893,7 +1917,11 @@ func flattenSeqBlockChildren(prog *ir.Program, ins ir.IRInstr) []ir.InstrID {
 }
 
 func emitNativeLetBinding(prog *ir.Program, letID, rhsID ir.InstrID, scalars *aotScalarInfo, candidates map[ir.InstrID]*aotNativeFn, nextVars map[ir.InstrID]string, nextCompVars map[ir.InstrID][]string) (string, bool) {
+	isMutable := int(letID) < len(prog.Instrs) && prog.Instrs[letID].Flags&ir.IRFlagMutable != 0
 	if compShape := scalars.compDef[letID]; compShape != nil {
+		if isMutable {
+			return "", false
+		}
 		cVars := make([]string, len(compShape.components))
 		for i := range compShape.components {
 			cVars[i] = fmt.Sprintf("local_%d_c%d", letID, i)
@@ -1924,6 +1952,198 @@ func emitNativeLetBinding(prog *ir.Program, letID, rhsID ir.InstrID, scalars *ao
 	return fmt.Sprintf("\t%s := %s\n\t_ = %s\n", localName, rhsExpr, localName), true
 }
 
+func isUnboxableNativeLet(ins ir.IRInstr, letID ir.InstrID, scalars *aotScalarInfo) bool {
+	if ins.Kind != ir.IRLet {
+		return false
+	}
+	if ins.Flags == 0 {
+		return true
+	}
+	return ins.Flags == ir.IRFlagMutable && scalars != nil && !scalars.capturedDefs[letID]
+}
+
+// emitNativeStmt lowers unit-valued imperative statements (let mutable, IRStore,
+// PrimWhile, PrimForTo, PrimSeqBlock, unit if/else) inside aotNativeFn (OPT-BE-03).
+func emitNativeStmt(prog *ir.Program, id ir.InstrID, scalars *aotScalarInfo, candidates map[ir.InstrID]*aotNativeFn, localVars map[ir.InstrID]string, compVars map[ir.InstrID][]string) (string, bool) {
+	if id == ir.NoInstr || int(id) >= len(prog.Instrs) {
+		return "", false
+	}
+	ins := prog.Instrs[id]
+
+	switch ins.Kind {
+	case ir.IRConst:
+		if ins.SubOp == ir.ConstUnit {
+			return "", true
+		}
+		return "", false
+
+	case ir.IRLet:
+		if !isUnboxableNativeLet(ins, id, scalars) {
+			return "", false
+		}
+		if ir.InstrID(ins.Arg1) == ir.NoInstr {
+			return emitNativeLetBinding(prog, id, ir.InstrID(ins.Arg0), scalars, candidates, localVars, compVars)
+		}
+		nextVars := cloneLocalVars(localVars)
+		nextCompVars := cloneCompVars(compVars)
+		bindCode, ok := emitNativeLetBinding(prog, id, ir.InstrID(ins.Arg0), scalars, candidates, nextVars, nextCompVars)
+		if !ok {
+			return "", false
+		}
+		restCode, ok := emitNativeStmt(prog, ir.InstrID(ins.Arg1), scalars, candidates, nextVars, nextCompVars)
+		if !ok {
+			return "", false
+		}
+		return bindCode + restCode, true
+
+	case ir.IRStore:
+		if ins.SubOp != ir.StoreVar && ins.SubOp != ir.StoreRef {
+			return "", false
+		}
+		defID, ok := scalars.storeDef[id]
+		if !ok || defID == ir.NoInstr || scalars.capturedDefs[defID] {
+			return "", false
+		}
+		if int(defID) >= len(prog.Instrs) || prog.Instrs[defID].Kind != ir.IRLet || prog.Instrs[defID].Flags != ir.IRFlagMutable {
+			return "", false
+		}
+		targetVar, exists := localVars[defID]
+		if !exists {
+			return "", false
+		}
+		k := scalars.def[defID]
+		if !isNativeScalarKind(k) {
+			return "", false
+		}
+		rhsExpr, ok := nativeScalarExpr(prog, ir.InstrID(ins.Arg1), k, scalars, candidates, localVars, compVars)
+		if !ok {
+			return "", false
+		}
+		return fmt.Sprintf("\t%s = %s\n", targetVar, rhsExpr), true
+
+	case ir.IRPrim:
+		switch ins.SubOp {
+		case ir.PrimSeqBlock:
+			if ins.Arg1 == 0 {
+				return "", true
+			}
+			children := flattenSeqBlockChildren(prog, ins)
+			nextVars := cloneLocalVars(localVars)
+			nextCompVars := cloneCompVars(compVars)
+			var out strings.Builder
+			for _, ch := range children {
+				if int(ch) >= len(prog.Instrs) {
+					return "", false
+				}
+				chIns := prog.Instrs[ch]
+				if isUnboxableNativeLet(chIns, ch, scalars) && ir.InstrID(chIns.Arg1) == ir.NoInstr {
+					bindCode, ok := emitNativeLetBinding(prog, ch, ir.InstrID(chIns.Arg0), scalars, candidates, nextVars, nextCompVars)
+					if !ok {
+						return "", false
+					}
+					out.WriteString(bindCode)
+					continue
+				}
+				stCode, ok := emitNativeStmt(prog, ch, scalars, candidates, nextVars, nextCompVars)
+				if !ok {
+					return "", false
+				}
+				out.WriteString(stCode)
+			}
+			return out.String(), true
+
+		case ir.PrimWhile:
+			condExpr, ok := nativeScalarExpr(prog, ir.InstrID(ins.Arg0), scalarBool, scalars, candidates, localVars, compVars)
+			if !ok {
+				return "", false
+			}
+			bodyCode, ok := emitNativeStmt(prog, ir.InstrID(ins.Arg1), scalars, candidates, localVars, compVars)
+			if !ok {
+				return "", false
+			}
+			var sb strings.Builder
+			fmt.Fprintf(&sb, "\tvar aotLoopTick_%d int64\n", id)
+			fmt.Fprintf(&sb, "\tfor %s {\n", condExpr)
+			fmt.Fprintf(&sb, "\t\taotLoopTick_%d++\n", id)
+			fmt.Fprintf(&sb, "\t\tif (aotMaxSteps > 0 || aotCtx != nil) && aotLoopTick_%d&aotBatchMask == 0 {\n", id)
+			sb.WriteString("\t\t\taotCheckLimitsBatch(aotBatchMask + 1)\n")
+			sb.WriteString("\t\t}\n")
+			sb.WriteString(bodyCode)
+			sb.WriteString("\t}\n")
+			return sb.String(), true
+
+		case ir.PrimForTo:
+			if int(ins.Arg0) >= len(prog.Instrs) {
+				return "", false
+			}
+			rIns := prog.Instrs[ins.Arg0]
+			if rIns.Kind != ir.IRPrim || rIns.SubOp != ir.PrimRange {
+				return "", false
+			}
+			startExpr, okS := nativeScalarExpr(prog, ir.InstrID(rIns.Arg0), scalarInt, scalars, candidates, localVars, compVars)
+			endExpr, okE := nativeScalarExpr(prog, ir.InstrID(rIns.Arg1), scalarInt, scalars, candidates, localVars, compVars)
+			if !okS || !okE {
+				return "", false
+			}
+			loopVar := fmt.Sprintf("local_%d", id)
+			loopVars := cloneLocalVars(localVars)
+			loopVars[id] = loopVar
+			bodyCode, okB := emitNativeStmt(prog, ir.InstrID(ins.Arg1), scalars, candidates, loopVars, compVars)
+			if !okB {
+				return "", false
+			}
+			downto := ins.Flags != 0 || rIns.Flags != 0
+			var sb strings.Builder
+			fmt.Fprintf(&sb, "\tvar aotLoopTick_%d int64\n", id)
+			if downto {
+				fmt.Fprintf(&sb, "\tfor %s, aotEnd_%d := %s, %s; %s >= aotEnd_%d; %s-- {\n",
+					loopVar, id, startExpr, endExpr, loopVar, id, loopVar)
+			} else {
+				fmt.Fprintf(&sb, "\tfor %s, aotEnd_%d := %s, %s; %s <= aotEnd_%d; %s++ {\n",
+					loopVar, id, startExpr, endExpr, loopVar, id, loopVar)
+			}
+			fmt.Fprintf(&sb, "\t\t_ = %s\n", loopVar)
+			fmt.Fprintf(&sb, "\t\taotLoopTick_%d++\n", id)
+			fmt.Fprintf(&sb, "\t\tif (aotMaxSteps > 0 || aotCtx != nil) && aotLoopTick_%d&aotBatchMask == 0 {\n", id)
+			sb.WriteString("\t\t\taotCheckLimitsBatch(aotBatchMask + 1)\n")
+			sb.WriteString("\t\t}\n")
+			sb.WriteString(bodyCode)
+			if downto {
+				fmt.Fprintf(&sb, "\t\tif %s == aotEnd_%d {\n\t\t\tbreak\n\t\t}\n", loopVar, id)
+			} else {
+				fmt.Fprintf(&sb, "\t\tif %s == aotEnd_%d {\n\t\t\tbreak\n\t\t}\n", loopVar, id)
+			}
+			sb.WriteString("\t}\n")
+			return sb.String(), true
+		}
+
+	case ir.IRSwitch:
+		count := uint32(ins.Data)
+		if count == 1 && int(ins.Arg1+1) < len(prog.Extra) {
+			caseTag := prog.Extra[ins.Arg1]
+			target := ir.InstrID(prog.Extra[ins.Arg1+1])
+			if caseTag == 0 || caseTag == 1 {
+				if condExpr, ok := nativeScalarExpr(prog, ir.InstrID(ins.Arg0), scalarBool, scalars, candidates, localVars, compVars); ok {
+					targetCode, okT := emitNativeStmt(prog, target, scalars, candidates, localVars, compVars)
+					auxCode, okA := emitNativeStmt(prog, ir.InstrID(ins.Aux), scalars, candidates, localVars, compVars)
+					if okT && okA {
+						cond := condExpr
+						if caseTag == 0 {
+							cond = fmt.Sprintf("!(%s)", condExpr)
+						}
+						if auxCode == "" {
+							return fmt.Sprintf("\tif %s {\n%s\t}\n", cond, targetCode), true
+						}
+						return fmt.Sprintf("\tif %s {\n%s\t} else {\n%s\t}\n", cond, targetCode, auxCode), true
+					}
+				}
+			}
+		}
+	}
+
+	return "", false
+}
+
 func emitNativeBlock(prog *ir.Program, id ir.InstrID, retKind scalarKind, retComp *aotCompositeShape, scalars *aotScalarInfo, candidates map[ir.InstrID]*aotNativeFn, localVars map[ir.InstrID]string, compVars map[ir.InstrID][]string, selfLetID ir.InstrID) (string, bool) {
 	if id == ir.NoInstr || int(id) >= len(prog.Instrs) {
 		return "", false
@@ -1932,7 +2152,7 @@ func emitNativeBlock(prog *ir.Program, id ir.InstrID, retKind scalarKind, retCom
 
 	switch ins.Kind {
 	case ir.IRLet:
-		if ins.Flags != 0 || ir.InstrID(ins.Arg1) == ir.NoInstr {
+		if !isUnboxableNativeLet(ins, id, scalars) || ir.InstrID(ins.Arg1) == ir.NoInstr {
 			return "", false
 		}
 		nextVars := cloneLocalVars(localVars)
@@ -1962,14 +2182,19 @@ func emitNativeBlock(prog *ir.Program, id ir.InstrID, retKind scalarKind, retCom
 					return "", false
 				}
 				chIns := prog.Instrs[ch]
-				if chIns.Kind != ir.IRLet || chIns.Flags != 0 || ir.InstrID(chIns.Arg1) != ir.NoInstr {
-					return "", false
+				if isUnboxableNativeLet(chIns, ch, scalars) && ir.InstrID(chIns.Arg1) == ir.NoInstr {
+					bindCode, ok := emitNativeLetBinding(prog, ch, ir.InstrID(chIns.Arg0), scalars, candidates, nextVars, nextCompVars)
+					if !ok {
+						return "", false
+					}
+					out.WriteString(bindCode)
+					continue
 				}
-				bindCode, ok := emitNativeLetBinding(prog, ch, ir.InstrID(chIns.Arg0), scalars, candidates, nextVars, nextCompVars)
+				stmtCode, ok := emitNativeStmt(prog, ch, scalars, candidates, nextVars, nextCompVars)
 				if !ok {
 					return "", false
 				}
-				out.WriteString(bindCode)
+				out.WriteString(stmtCode)
 			}
 			lastChild := children[len(children)-1]
 			tailCode, ok := emitNativeBlock(prog, lastChild, retKind, retComp, scalars, candidates, nextVars, nextCompVars, selfLetID)
@@ -2792,7 +3017,7 @@ func nativeScalarExpr(prog *ir.Program, id ir.InstrID, wantKind scalarKind, scal
 		case "String.length":
 			if wantKind == scalarInt && len(revArgs) == 1 {
 				if a0, ok0 := nativeScalarExpr(prog, revArgs[0], scalarString, scalars, candidates, localVars, cVars); ok0 {
-					return fmt.Sprintf("int64(len(%s))", a0), true
+					return fmt.Sprintf("int64(utf8.RuneCountInString(%s))", a0), true
 				}
 			}
 		case "String.trim", "String.toUpper", "String.toLower":
@@ -2828,7 +3053,7 @@ func nativeScalarExpr(prog *ir.Program, id ir.InstrID, wantKind scalarKind, scal
 				a0, ok0 := nativeScalarExpr(prog, revArgs[1], scalarString, scalars, candidates, localVars, cVars)
 				a1, ok1 := nativeScalarExpr(prog, revArgs[0], scalarString, scalars, candidates, localVars, cVars)
 				if ok0 && ok1 {
-					return fmt.Sprintf("int64(strings.Index(%s, %s))", a1, a0), true
+					return fmt.Sprintf("aotIndexOf(%s, %s)", a1, a0), true
 				}
 			}
 		case "String.replace":
@@ -3327,7 +3552,7 @@ func cloneLexScope(src map[token.StringID]ir.InstrID) map[token.StringID]ir.Inst
 	return dst
 }
 
-func resolveLexicalDefs(prog *ir.Program, id ir.InstrID, scope map[token.StringID]ir.InstrID, info *aotScalarInfo, visited map[ir.InstrID]bool) {
+func resolveLexicalDefs(prog *ir.Program, id ir.InstrID, scope map[token.StringID]ir.InstrID, enclosingFn ir.InstrID, defOwnerFn map[ir.InstrID]ir.InstrID, info *aotScalarInfo, visited map[ir.InstrID]bool) {
 	if id == ir.NoInstr || int(id) >= len(prog.Instrs) || visited[id] {
 		return
 	}
@@ -3341,39 +3566,44 @@ func resolveLexicalDefs(prog *ir.Program, id ir.InstrID, scope map[token.StringI
 		sym := token.StringID(ins.Data)
 		if defID, ok := scope[sym]; ok {
 			info.varDef[id] = defID
+			if owner, hasOwner := defOwnerFn[defID]; hasOwner && owner != enclosingFn {
+				info.capturedDefs[defID] = true
+			}
 		}
 	case ir.IRLet:
 		sym := token.StringID(ins.Data)
+		defOwnerFn[id] = enclosingFn
 		rhsScope := scope
 		if ins.Flags&ir.IRFlagRec != 0 && sym != token.NoString {
 			rhsScope = cloneLexScope(scope)
 			rhsScope[sym] = id
 		}
-		resolveLexicalDefs(prog, ir.InstrID(ins.Arg0), rhsScope, info, visited)
+		resolveLexicalDefs(prog, ir.InstrID(ins.Arg0), rhsScope, enclosingFn, defOwnerFn, info, visited)
 		if ir.InstrID(ins.Arg1) != ir.NoInstr {
 			bodyScope := cloneLexScope(scope)
 			if sym != token.NoString {
 				bodyScope[sym] = id
 			}
-			resolveLexicalDefs(prog, ir.InstrID(ins.Arg1), bodyScope, info, visited)
+			resolveLexicalDefs(prog, ir.InstrID(ins.Arg1), bodyScope, enclosingFn, defOwnerFn, info, visited)
 		}
 	case ir.IRFn:
+		defOwnerFn[id] = id
 		bodyScope := cloneLexScope(scope)
 		if param := token.StringID(ins.Data); param != token.NoString {
 			bodyScope[param] = id
 		}
-		resolveLexicalDefs(prog, ir.InstrID(ins.Arg0), bodyScope, info, visited)
+		resolveLexicalDefs(prog, ir.InstrID(ins.Arg0), bodyScope, id, defOwnerFn, info, visited)
 	case ir.IRApp:
-		resolveLexicalDefs(prog, ir.InstrID(ins.Arg0), scope, info, visited)
-		resolveLexicalDefs(prog, ir.InstrID(ins.Arg1), scope, info, visited)
+		resolveLexicalDefs(prog, ir.InstrID(ins.Arg0), scope, enclosingFn, defOwnerFn, info, visited)
+		resolveLexicalDefs(prog, ir.InstrID(ins.Arg1), scope, enclosingFn, defOwnerFn, info, visited)
 	case ir.IRSwitch:
-		resolveLexicalDefs(prog, ir.InstrID(ins.Arg0), scope, info, visited)
+		resolveLexicalDefs(prog, ir.InstrID(ins.Arg0), scope, enclosingFn, defOwnerFn, info, visited)
 		count := uint32(ins.Data)
 		for i := uint32(0); i < count; i++ {
 			target := ir.InstrID(prog.Extra[ins.Arg1+i*2+1])
-			resolveLexicalDefs(prog, target, scope, info, visited)
+			resolveLexicalDefs(prog, target, scope, enclosingFn, defOwnerFn, info, visited)
 		}
-		resolveLexicalDefs(prog, ir.InstrID(ins.Aux), scope, info, visited)
+		resolveLexicalDefs(prog, ir.InstrID(ins.Aux), scope, enclosingFn, defOwnerFn, info, visited)
 	case ir.IRPrim:
 		if ins.SubOp == ir.PrimSeqBlock {
 			blockScope := cloneLexScope(scope)
@@ -3382,15 +3612,17 @@ func resolveLexicalDefs(prog *ir.Program, id ir.InstrID, scope map[token.StringI
 				if int(ch) < len(prog.Instrs) {
 					chIns := prog.Instrs[ch]
 					if chIns.Kind == ir.IRLet && chIns.Flags&ir.IRFlagRec != 0 && chIns.Data != 0 {
+						defOwnerFn[ch] = enclosingFn
 						blockScope[token.StringID(chIns.Data)] = ch
 					}
 				}
 			}
 			for _, ch := range children {
-				resolveLexicalDefs(prog, ch, blockScope, info, visited)
+				resolveLexicalDefs(prog, ch, blockScope, enclosingFn, defOwnerFn, info, visited)
 				if int(ch) < len(prog.Instrs) {
 					chIns := prog.Instrs[ch]
 					if chIns.Kind == ir.IRLet && ir.InstrID(chIns.Arg1) == ir.NoInstr && chIns.Data != 0 {
+						defOwnerFn[ch] = enclosingFn
 						blockScope[token.StringID(chIns.Data)] = ch
 					}
 				}
@@ -3400,51 +3632,55 @@ func resolveLexicalDefs(prog *ir.Program, id ir.InstrID, scope map[token.StringI
 		if ins.SubOp == ir.PrimSprintf {
 			for i := uint32(0); i < ins.Arg1; i += 2 {
 				ch := ir.InstrID(prog.Extra[ins.Arg0+i])
-				resolveLexicalDefs(prog, ch, scope, info, visited)
+				resolveLexicalDefs(prog, ch, scope, enclosingFn, defOwnerFn, info, visited)
 			}
 			return
 		}
 		if ins.SubOp == ir.PrimForIn || ins.SubOp == ir.PrimForTo || ins.SubOp == ir.PrimTryWith {
-			resolveLexicalDefs(prog, ir.InstrID(ins.Arg0), scope, info, visited)
+			resolveLexicalDefs(prog, ir.InstrID(ins.Arg0), scope, enclosingFn, defOwnerFn, info, visited)
+			defOwnerFn[id] = enclosingFn
 			loopScope := cloneLexScope(scope)
 			if sym := token.StringID(ins.Data); sym != token.NoString {
 				loopScope[sym] = id
 			}
-			resolveLexicalDefs(prog, ir.InstrID(ins.Arg1), loopScope, info, visited)
+			resolveLexicalDefs(prog, ir.InstrID(ins.Arg1), loopScope, enclosingFn, defOwnerFn, info, visited)
 			return
 		}
-		resolveLexicalDefs(prog, ir.InstrID(ins.Arg0), scope, info, visited)
-		resolveLexicalDefs(prog, ir.InstrID(ins.Arg1), scope, info, visited)
+		resolveLexicalDefs(prog, ir.InstrID(ins.Arg0), scope, enclosingFn, defOwnerFn, info, visited)
+		resolveLexicalDefs(prog, ir.InstrID(ins.Arg1), scope, enclosingFn, defOwnerFn, info, visited)
 	case ir.IRAlloc:
 		if ins.SubOp == ir.AllocADT {
-			resolveLexicalDefs(prog, ir.InstrID(ins.Arg0), scope, info, visited)
+			resolveLexicalDefs(prog, ir.InstrID(ins.Arg0), scope, enclosingFn, defOwnerFn, info, visited)
 			return
 		}
 		if ins.SubOp == ir.AllocRecord {
 			if ins.Flags != 0 {
-				resolveLexicalDefs(prog, ir.InstrID(ins.Aux), scope, info, visited)
+				resolveLexicalDefs(prog, ir.InstrID(ins.Aux), scope, enclosingFn, defOwnerFn, info, visited)
 			}
 			for i := uint32(0); i < ins.Arg1; i += 2 {
 				valID := ir.InstrID(prog.Extra[ins.Arg0+i+1])
-				resolveLexicalDefs(prog, valID, scope, info, visited)
+				resolveLexicalDefs(prog, valID, scope, enclosingFn, defOwnerFn, info, visited)
 			}
 			return
 		}
 		for i := uint32(0); i < ins.Arg1; i++ {
 			ch := ir.InstrID(prog.Extra[ins.Arg0+i])
-			resolveLexicalDefs(prog, ch, scope, info, visited)
+			resolveLexicalDefs(prog, ch, scope, enclosingFn, defOwnerFn, info, visited)
 		}
 	case ir.IRLoad:
-		resolveLexicalDefs(prog, ir.InstrID(ins.Arg0), scope, info, visited)
+		resolveLexicalDefs(prog, ir.InstrID(ins.Arg0), scope, enclosingFn, defOwnerFn, info, visited)
 	case ir.IRStore:
 		if ins.SubOp == ir.StoreVar || ins.SubOp == ir.StoreRef {
 			if defID, ok := scope[token.StringID(ins.Data)]; ok {
 				info.storeDef[id] = defID
+				if owner, hasOwner := defOwnerFn[defID]; hasOwner && owner != enclosingFn {
+					info.capturedDefs[defID] = true
+				}
 			}
 		}
-		resolveLexicalDefs(prog, ir.InstrID(ins.Arg0), scope, info, visited)
-		resolveLexicalDefs(prog, ir.InstrID(ins.Arg1), scope, info, visited)
-		resolveLexicalDefs(prog, ir.InstrID(ins.Aux), scope, info, visited)
+		resolveLexicalDefs(prog, ir.InstrID(ins.Arg0), scope, enclosingFn, defOwnerFn, info, visited)
+		resolveLexicalDefs(prog, ir.InstrID(ins.Arg1), scope, enclosingFn, defOwnerFn, info, visited)
+		resolveLexicalDefs(prog, ir.InstrID(ins.Aux), scope, enclosingFn, defOwnerFn, info, visited)
 	}
 }
 
@@ -3523,15 +3759,22 @@ func unboxedCompositeCallValueExpr(prog *ir.Program, id ir.InstrID, scalars *aot
 		return sb.String(), true
 
 	case compRecord:
-		fmt.Fprintf(&sb, "\tfields := make(map[token.StringID]runtime.Value, %d)\n", len(sh.fieldIDs))
-		fmt.Fprintf(&sb, "\tbyName := make(map[string]runtime.Value, %d)\n", len(sh.fieldIDs))
+		immutable := true
+		if scalars != nil && len(scalars.mutatedFields) > 0 {
+			for _, fID := range sh.fieldIDs {
+				if scalars.mutatedFields[fID] {
+					immutable = false
+					break
+				}
+			}
+		}
+		fmt.Fprintf(&sb, "\trec := runtime.NewRecordVal(%d, %v)\n", len(sh.fieldIDs), immutable)
 		for i, fID := range sh.fieldIDs {
 			fName := prog.Strings.String(fID)
 			bExpr := boxScalarExpr(sh.components[i], tmpVars[i])
-			fmt.Fprintf(&sb, "\tfields[token.StringID(%d)] = %s\n", fID, bExpr)
-			fmt.Fprintf(&sb, "\tbyName[%q] = fields[token.StringID(%d)]\n", fName, fID)
+			fmt.Fprintf(&sb, "\trec.Fields = append(rec.Fields, runtime.RecordField{ID: token.StringID(%d), Name: %q, Val: %s})\n", fID, fName, bExpr)
 		}
-		sb.WriteString("\treturn &runtime.RecordVal{Fields: fields, ByName: byName}\n}()")
+		sb.WriteString("\treturn rec\n}()")
 		return sb.String(), true
 
 	case compADT:
@@ -3623,7 +3866,7 @@ func emitCompiledCase(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 
 	case ir.IRVar:
 		symName := prog.Strings.String(token.StringID(ins.Data))
-		fmt.Fprintf(buf, "\t\t\tif v, ok := env[token.StringID(%d)]; ok {\n", ins.Data)
+		fmt.Fprintf(buf, "\t\t\tif v, ok := env.Get(token.StringID(%d)); ok {\n", ins.Data)
 		buf.WriteString("\t\t\t\treturn runtime.Deref(v), nil\n")
 		buf.WriteString("\t\t\t}\n")
 		fmt.Fprintf(buf, "\t\t\tif v, ok := vm.Globals[token.StringID(%d)]; ok {\n", ins.Data)
@@ -3640,7 +3883,7 @@ func emitCompiledCase(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 					buf.WriteString("\t\t\tval = &runtime.RefCell{Val: val}\n")
 				}
 				if sym != token.NoString {
-					fmt.Fprintf(buf, "\t\t\tenv[token.StringID(%d)] = val\n", sym)
+					fmt.Fprintf(buf, "\t\t\tenv.Bind(token.StringID(%d), val)\n", sym)
 				}
 				if ir.InstrID(ins.Arg1) != ir.NoInstr {
 					fmt.Fprintf(buf, "\t\t\tid = %d\n\t\t\tcontinue tcoLoop\n", ins.Arg1)
@@ -3650,29 +3893,23 @@ func emitCompiledCase(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 				return
 			}
 		}
-		fmt.Fprintf(buf, "\t\t\tval, err := evalAOT(vm, %d, env)\n", ins.Arg0)
+		fmt.Fprintf(buf, "\t\t\tval, err := evalAOTInner(vm, %d, env)\n", ins.Arg0)
 		buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
 		if ins.Flags&ir.IRFlagRec != 0 {
-			fmt.Fprintf(buf, "\t\t\tif clos, ok := val.(*runtime.ClosureVal); ok {\n")
+			buf.WriteString("\t\t\tif clos, ok := val.(*runtime.ClosureVal); ok {\n")
 			fmt.Fprintf(buf, "\t\t\t\tclos.SelfSym = token.StringID(%d)\n", sym)
-			fmt.Fprintf(buf, "\t\t\t\tclos.Env[token.StringID(%d)] = clos\n", sym)
-			buf.WriteString("\t\t\t\tfor prevSym, prevVal := range env {\n")
-			buf.WriteString("\t\t\t\t\tif prevClos, ok := prevVal.(*runtime.ClosureVal); ok && prevClos.SelfSym != token.NoString {\n")
-			fmt.Fprintf(buf, "\t\t\t\t\t\tprevClos.Env[token.StringID(%d)] = clos\n", sym)
-			buf.WriteString("\t\t\t\t\t\tclos.Env[prevSym] = prevClos\n")
-			buf.WriteString("\t\t\t\t\t}\n")
-			buf.WriteString("\t\t\t\t}\n")
+			fmt.Fprintf(buf, "\t\t\t\tenv.WireMutualRec(token.StringID(%d), clos)\n", sym)
 			buf.WriteString("\t\t\t}\n")
 		}
 		if ins.Flags&ir.IRFlagMutable != 0 {
 			buf.WriteString("\t\t\tval = &runtime.RefCell{Val: runtime.Deref(val)}\n")
 		}
 		if sym != token.NoString {
-			fmt.Fprintf(buf, "\t\t\tenv[token.StringID(%d)] = val\n", sym)
+			fmt.Fprintf(buf, "\t\t\tenv.Bind(token.StringID(%d), val)\n", sym)
 		}
 		if ir.InstrID(ins.Arg1) != ir.NoInstr {
 			if ins.Flags&ir.IRFlagDispose != 0 {
-				fmt.Fprintf(buf, "\t\t\tres, err := evalAOT(vm, %d, env)\n", ins.Arg1)
+				fmt.Fprintf(buf, "\t\t\tres, err := evalAOTInner(vm, %d, env)\n", ins.Arg1)
 				buf.WriteString("\t\t\truntime.DisposeValue(val)\n")
 				buf.WriteString("\t\t\treturn res, err\n")
 			} else {
@@ -3685,23 +3922,28 @@ func emitCompiledCase(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 	case ir.IRFn:
 		param := token.StringID(ins.Data)
 		body := ir.InstrID(ins.Arg0)
+		closed := ins.Flags&ir.IRFlagClosed != 0
 		if ins.Aux > 0 {
-			fmt.Fprintf(buf, "\t\t\tcaptured := make(map[token.StringID]runtime.Value, %d)\n", ins.Aux+2)
+			buf.WriteString("\t\t\tenv.Escaped = true\n")
+			fmt.Fprintf(buf, "\t\t\tcaptured := make([]runtime.EnvBinding, 0, %d)\n", ins.Aux)
 			for i := uint32(0); i < ins.Aux; i++ {
 				capSym := token.StringID(prog.Extra[ins.Arg1+i])
-				fmt.Fprintf(buf, "\t\t\tif v, ok := env[token.StringID(%d)]; ok {\n", capSym)
-				fmt.Fprintf(buf, "\t\t\t\tcaptured[token.StringID(%d)] = v\n", capSym)
+				fmt.Fprintf(buf, "\t\t\tif v, ok := env.Get(token.StringID(%d)); ok {\n", capSym)
+				fmt.Fprintf(buf, "\t\t\t\tcaptured = append(captured, runtime.EnvBinding{Sym: token.StringID(%d), Val: v})\n", capSym)
 				fmt.Fprintf(buf, "\t\t\t} else if v, ok := vm.Globals[token.StringID(%d)]; ok {\n", capSym)
-				fmt.Fprintf(buf, "\t\t\t\tcaptured[token.StringID(%d)] = v\n", capSym)
+				fmt.Fprintf(buf, "\t\t\t\tcaptured = append(captured, runtime.EnvBinding{Sym: token.StringID(%d), Val: v})\n", capSym)
+				buf.WriteString("\t\t\t} else {\n")
+				fmt.Fprintf(buf, "\t\t\t\tcaptured = append(captured, runtime.EnvBinding{Sym: token.StringID(%d), Val: nil})\n", capSym)
 				buf.WriteString("\t\t\t}\n")
 			}
-		} else if ins.Flags&ir.IRFlagClosed != 0 {
-			buf.WriteString("\t\t\tcaptured := make(map[token.StringID]runtime.Value, 2)\n")
+			fmt.Fprintf(buf, "\t\t\treturn &runtime.ClosureVal{Param: token.StringID(%d), Body: %d, Captures: captured, Closed: %v}, nil\n", param, body, closed)
+		} else if closed {
+			fmt.Fprintf(buf, "\t\t\treturn &runtime.ClosureVal{Param: token.StringID(%d), Body: %d, Closed: true}, nil\n", param, body)
 		} else {
-			buf.WriteString("\t\t\tcaptured := make(map[token.StringID]runtime.Value, len(env)+2)\n")
-			buf.WriteString("\t\t\tfor k, v := range env {\n\t\t\t\tcaptured[k] = v\n\t\t\t}\n")
+			buf.WriteString("\t\t\tenv.Escaped = true\n")
+			buf.WriteString("\t\t\tcaptured := env.SnapshotAll()\n")
+			fmt.Fprintf(buf, "\t\t\treturn &runtime.ClosureVal{Param: token.StringID(%d), Body: %d, Captures: captured}, nil\n", param, body)
 		}
-		fmt.Fprintf(buf, "\t\t\treturn &runtime.ClosureVal{Param: token.StringID(%d), Body: %d, Env: captured}, nil\n", param, body)
 
 	case ir.IRApp:
 		if tc, ok := selfTailCalls[id]; ok {
@@ -3728,21 +3970,20 @@ func emitCompiledCase(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 						}
 					}
 				}
-				fmt.Fprintf(buf, "\t\t\targVal_%d, err := evalAOT(vm, %d, env)\n", i, argID)
+				fmt.Fprintf(buf, "\t\t\targVal_%d, err := evalAOTInner(vm, %d, env)\n", i, argID)
 				buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
 			}
 			if tc.inPlaceEnv {
 				for i, p := range tc.params {
 					if p != token.NoString {
-						fmt.Fprintf(buf, "\t\t\tenv[token.StringID(%d)] = runtime.Deref(argVal_%d)\n", p, i)
+						fmt.Fprintf(buf, "\t\t\tenv.Bind(token.StringID(%d), runtime.Deref(argVal_%d))\n", p, i)
 					}
 				}
 			} else {
-				buf.WriteString("\t\t\tnextEnv := make(map[token.StringID]runtime.Value, len(env)+2)\n")
-				buf.WriteString("\t\t\tfor k, v := range env {\n\t\t\t\tnextEnv[k] = v\n\t\t\t}\n")
+				buf.WriteString("\t\t\tnextEnv := env.Clone()\n")
 				for i, p := range tc.params {
 					if p != token.NoString {
-						fmt.Fprintf(buf, "\t\t\tnextEnv[token.StringID(%d)] = runtime.Deref(argVal_%d)\n", p, i)
+						fmt.Fprintf(buf, "\t\t\tnextEnv.Bind(token.StringID(%d), runtime.Deref(argVal_%d))\n", p, i)
 					}
 				}
 				buf.WriteString("\t\t\tenv = nextEnv\n")
@@ -3755,19 +3996,55 @@ func emitCompiledCase(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 			fmt.Fprintf(buf, "\t\t\treturn %s, nil\n", uVal)
 			return
 		}
-		fmt.Fprintf(buf, "\t\t\tfnVal, err := evalAOT(vm, %d, env)\n", ins.Arg0)
+		// Unroll left-nested multi-arg IRApp spines for BuiltinVals (OPT-BE-05).
+		if ins.Flags&ir.IRFlagTailCall == 0 && int(ins.Arg0) < len(prog.Instrs) && prog.Instrs[ins.Arg0].Kind == ir.IRApp {
+			var argIDs [4]ir.InstrID
+			nArgs := 1
+			argIDs[0] = ir.InstrID(ins.Arg1)
+			headID := ir.InstrID(ins.Arg0)
+			for nArgs < len(argIDs) && int(headID) < len(prog.Instrs) && prog.Instrs[headID].Kind == ir.IRApp {
+				h := prog.Instrs[headID]
+				argIDs[nArgs] = ir.InstrID(h.Arg1)
+				nArgs++
+				headID = ir.InstrID(h.Arg0)
+			}
+			for l, r := 0, nArgs-1; l < r; l, r = l+1, r-1 {
+				argIDs[l], argIDs[r] = argIDs[r], argIDs[l]
+			}
+			fmt.Fprintf(buf, "\t\t\theadVal, err := evalAOTInner(vm, %d, env)\n", headID)
+			buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
+			buf.WriteString("\t\t\theadVal = runtime.Deref(headVal)\n")
+			fmt.Fprintf(buf, "\t\t\tif b, ok := headVal.(*runtime.BuiltinVal); ok && len(b.Args)+%d <= b.Arity {\n", nArgs)
+			fmt.Fprintf(buf, "\t\t\t\tvar argVals [%d]runtime.Value\n", nArgs)
+			for i := 0; i < nArgs; i++ {
+				fmt.Fprintf(buf, "\t\t\t\tav_%d, err := evalAOTInner(vm, %d, env)\n", i, argIDs[i])
+				buf.WriteString("\t\t\t\tif err != nil {\n\t\t\t\t\treturn nil, err\n\t\t\t\t}\n")
+				fmt.Fprintf(buf, "\t\t\t\targVals[%d] = runtime.Deref(av_%d)\n", i, i)
+			}
+			buf.WriteString("\t\t\t\treturn vm.ApplyN(b, argVals[:])\n")
+			buf.WriteString("\t\t\t}\n")
+			buf.WriteString("\t\t\tcurVal := headVal\n")
+			for i := 0; i < nArgs; i++ {
+				fmt.Fprintf(buf, "\t\t\tfav_%d, err := evalAOTInner(vm, %d, env)\n", i, argIDs[i])
+				buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
+				fmt.Fprintf(buf, "\t\t\tcurVal, err = vm.Apply(curVal, fav_%d)\n", i)
+				buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
+			}
+			buf.WriteString("\t\t\treturn curVal, nil\n")
+			return
+		}
+		fmt.Fprintf(buf, "\t\t\tfnVal, err := evalAOTInner(vm, %d, env)\n", ins.Arg0)
 		buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
-		fmt.Fprintf(buf, "\t\t\targVal, err := evalAOT(vm, %d, env)\n", ins.Arg1)
+		fmt.Fprintf(buf, "\t\t\targVal, err := evalAOTInner(vm, %d, env)\n", ins.Arg1)
 		buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
 		if ins.Flags&ir.IRFlagTailCall != 0 {
 			buf.WriteString("\t\t\tfnVal = runtime.Deref(fnVal)\n")
 			buf.WriteString("\t\t\targVal = runtime.Deref(argVal)\n")
 			buf.WriteString("\t\t\tif clos, ok := fnVal.(*runtime.ClosureVal); ok {\n")
-			buf.WriteString("\t\t\t\tnextEnv := make(map[token.StringID]runtime.Value, len(clos.Env)+2)\n")
-			buf.WriteString("\t\t\t\tfor k, v := range clos.Env {\n\t\t\t\t\tnextEnv[k] = v\n\t\t\t\t}\n")
-			buf.WriteString("\t\t\t\tif clos.SelfSym != token.NoString {\n\t\t\t\t\tnextEnv[clos.SelfSym] = clos\n\t\t\t\t}\n")
-			buf.WriteString("\t\t\t\tif clos.Param != token.NoString {\n\t\t\t\t\tnextEnv[clos.Param] = argVal\n\t\t\t\t}\n")
-			buf.WriteString("\t\t\t\tenv = nextEnv\n")
+			buf.WriteString("\t\t\t\tif env.Escaped {\n\t\t\t\t\tenv = &runtime.Env{}\n\t\t\t\t} else {\n\t\t\t\t\tenv.N = 0\n\t\t\t\t\tenv.Extra = env.Extra[:0]\n\t\t\t\t}\n")
+			buf.WriteString("\t\t\t\tenv.Captures = clos.Captures\n")
+			buf.WriteString("\t\t\t\tif clos.SelfSym != token.NoString {\n\t\t\t\t\tenv.Bind(clos.SelfSym, clos)\n\t\t\t\t}\n")
+			buf.WriteString("\t\t\t\tif clos.Param != token.NoString {\n\t\t\t\t\tenv.Bind(clos.Param, argVal)\n\t\t\t\t}\n")
 			buf.WriteString("\t\t\t\tid = clos.Body\n")
 			buf.WriteString("\t\t\t\tcontinue tcoLoop\n")
 			buf.WriteString("\t\t\t}\n")
@@ -3779,7 +4056,7 @@ func emitCompiledCase(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 		if count == 1 && int(ins.Arg1+1) < len(prog.Extra) {
 			caseTag := prog.Extra[ins.Arg1]
 			target := ir.InstrID(prog.Extra[ins.Arg1+1])
-			if (caseTag == 0 || caseTag == 1) {
+			if caseTag == 0 || caseTag == 1 {
 				if condExpr, ok := unboxedBoolExpr(prog, ir.InstrID(ins.Arg0), scalars); ok {
 					buf.WriteString("\t\t\t// Unboxed boolean branch specialization\n")
 					if caseTag == 1 {
@@ -3810,7 +4087,7 @@ func emitCompiledCase(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 			buf.WriteString("\t\t\t}\n")
 			return
 		}
-		fmt.Fprintf(buf, "\t\t\tscrutVal, err := evalAOT(vm, %d, env)\n", ins.Arg0)
+		fmt.Fprintf(buf, "\t\t\tscrutVal, err := evalAOTInner(vm, %d, env)\n", ins.Arg0)
 		buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
 		buf.WriteString("\t\t\tscrutTag := runtime.ExtractSwitchTag(runtime.Deref(scrutVal), vm.Prog.Strings)\n")
 		buf.WriteString("\t\t\tswitch scrutTag {\n")
@@ -3841,14 +4118,14 @@ func emitCompiledCase(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 			if int(ins.Arg0) < len(prog.Instrs) && prog.Instrs[ins.Arg0].Kind == ir.IRVar {
 				fmt.Fprintf(buf, "\t\t\trecvVal := aotLoadValue(vm, env, token.StringID(%d))\n", prog.Instrs[ins.Arg0].Data)
 			} else {
-				fmt.Fprintf(buf, "\t\t\trecvVal, err := evalAOT(vm, %d, env)\n", ins.Arg0)
+				fmt.Fprintf(buf, "\t\t\trecvVal, err := evalAOTInner(vm, %d, env)\n", ins.Arg0)
 				buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
 				buf.WriteString("\t\t\trecvVal = runtime.Deref(recvVal)\n")
 			}
 			if uVal, ok := unboxedValueExpr(prog, ir.InstrID(ins.Arg1), scalars); ok {
 				fmt.Fprintf(buf, "\t\t\tval := runtime.Value(%s)\n", uVal)
 			} else {
-				fmt.Fprintf(buf, "\t\t\tval, err := evalAOT(vm, %d, env)\n", ins.Arg1)
+				fmt.Fprintf(buf, "\t\t\tval, err := evalAOTInner(vm, %d, env)\n", ins.Arg1)
 				buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
 				buf.WriteString("\t\t\tval = runtime.Deref(val)\n")
 			}
@@ -3863,14 +4140,14 @@ func emitCompiledCase(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 		if uVal, ok := unboxedValueExpr(prog, ir.InstrID(ins.Arg1), scalars); ok {
 			fmt.Fprintf(buf, "\t\t\tval := runtime.Value(%s)\n", uVal)
 		} else {
-			fmt.Fprintf(buf, "\t\t\tval, err := evalAOT(vm, %d, env)\n", ins.Arg1)
+			fmt.Fprintf(buf, "\t\t\tval, err := evalAOTInner(vm, %d, env)\n", ins.Arg1)
 			buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
 			buf.WriteString("\t\t\tval = runtime.Deref(val)\n")
 		}
 		if ins.SubOp == ir.StoreArrayElem {
-			fmt.Fprintf(buf, "\t\t\tarrVal, err := evalAOT(vm, %d, env)\n", ins.Arg0)
+			fmt.Fprintf(buf, "\t\t\tarrVal, err := evalAOTInner(vm, %d, env)\n", ins.Arg0)
 			buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
-			fmt.Fprintf(buf, "\t\t\tidxVal, err := evalAOT(vm, %d, env)\n", ins.Aux)
+			fmt.Fprintf(buf, "\t\t\tidxVal, err := evalAOTInner(vm, %d, env)\n", ins.Aux)
 			buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
 			buf.WriteString("\t\t\tarr, okA := runtime.Deref(arrVal).(*runtime.ArrayVal)\n")
 			buf.WriteString("\t\t\tiv, okI := runtime.Deref(idxVal).(runtime.IntVal)\n")
@@ -3879,7 +4156,7 @@ func emitCompiledCase(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 			buf.WriteString("\t\t\treturn runtime.Unit, nil\n")
 		} else {
 			sym := token.StringID(ins.Data)
-			fmt.Fprintf(buf, "\t\t\tif existing, ok := env[token.StringID(%d)]; ok {\n", sym)
+			fmt.Fprintf(buf, "\t\t\tif existing, ok := env.Get(token.StringID(%d)); ok {\n", sym)
 			buf.WriteString("\t\t\t\tif cell, isCell := existing.(*runtime.RefCell); isCell {\n")
 			buf.WriteString("\t\t\t\t\tcell.Set(val)\n\t\t\t\t\treturn runtime.Unit, nil\n")
 			buf.WriteString("\t\t\t\t}\n\t\t\t}\n")
@@ -3887,7 +4164,7 @@ func emitCompiledCase(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 			buf.WriteString("\t\t\t\tif cell, isCell := existing.(*runtime.RefCell); isCell {\n")
 			buf.WriteString("\t\t\t\t\tcell.Set(val)\n\t\t\t\t\treturn runtime.Unit, nil\n")
 			buf.WriteString("\t\t\t\t}\n\t\t\t}\n")
-			fmt.Fprintf(buf, "\t\t\tenv[token.StringID(%d)] = &runtime.RefCell{Val: val}\n", sym)
+			fmt.Fprintf(buf, "\t\t\tenv.Bind(token.StringID(%d), &runtime.RefCell{Val: val})\n", sym)
 			buf.WriteString("\t\t\treturn runtime.Unit, nil\n")
 		}
 	}
@@ -3902,7 +4179,7 @@ func emitCompiledPrim(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 		}
 		for j := uint32(0); j < ins.Arg1-1; j++ {
 			childID := prog.Extra[ins.Arg0+j]
-			fmt.Fprintf(buf, "\t\t\tif _, err := evalAOT(vm, %d, env); err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n", childID)
+			fmt.Fprintf(buf, "\t\t\tif _, err := evalAOTInner(vm, %d, env); err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n", childID)
 		}
 		lastChild := prog.Extra[ins.Arg0+ins.Arg1-1]
 		fmt.Fprintf(buf, "\t\t\tid = %d\n\t\t\tcontinue tcoLoop\n", lastChild)
@@ -3912,37 +4189,104 @@ func emitCompiledPrim(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 		if condExpr, ok := unboxedBoolExpr(prog, ir.InstrID(ins.Arg0), scalars); ok {
 			buf.WriteString("\t\t\t// Unboxed while-loop condition specialization\n")
 			fmt.Fprintf(buf, "\t\t\tfor %s {\n", condExpr)
-			fmt.Fprintf(buf, "\t\t\t\tif _, err := evalAOT(vm, %d, env); err != nil {\n\t\t\t\t\treturn nil, err\n\t\t\t\t}\n", ins.Arg1)
+			fmt.Fprintf(buf, "\t\t\t\tif _, err := evalAOTInner(vm, %d, env); err != nil {\n\t\t\t\t\treturn nil, err\n\t\t\t\t}\n", ins.Arg1)
 			buf.WriteString("\t\t\t}\n")
 			buf.WriteString("\t\t\treturn runtime.Unit, nil\n")
 			return
 		}
 		buf.WriteString("\t\t\tfor {\n")
-		fmt.Fprintf(buf, "\t\t\t\tcVal, err := evalAOT(vm, %d, env)\n", ins.Arg0)
+		fmt.Fprintf(buf, "\t\t\t\tcVal, err := evalAOTInner(vm, %d, env)\n", ins.Arg0)
 		buf.WriteString("\t\t\t\tif err != nil {\n\t\t\t\t\treturn nil, err\n\t\t\t\t}\n")
 		buf.WriteString("\t\t\t\tbv, ok := runtime.Deref(cVal).(runtime.BoolVal)\n")
 		buf.WriteString("\t\t\t\tif !ok || !bv.V {\n\t\t\t\t\tbreak\n\t\t\t\t}\n")
-		fmt.Fprintf(buf, "\t\t\t\tif _, err := evalAOT(vm, %d, env); err != nil {\n\t\t\t\t\treturn nil, err\n\t\t\t\t}\n", ins.Arg1)
+		fmt.Fprintf(buf, "\t\t\t\tif _, err := evalAOTInner(vm, %d, env); err != nil {\n\t\t\t\t\treturn nil, err\n\t\t\t\t}\n", ins.Arg1)
 		buf.WriteString("\t\t\t}\n")
 		buf.WriteString("\t\t\treturn runtime.Unit, nil\n")
 		return
 
-	case ir.PrimForTo, ir.PrimForIn:
-		fmt.Fprintf(buf, "\t\t\trVal, err := evalAOT(vm, %d, env)\n", ins.Arg0)
+	case ir.PrimForTo:
+		if int(ins.Arg0) < len(prog.Instrs) {
+			rIns := prog.Instrs[ins.Arg0]
+			if rIns.Kind == ir.IRPrim && rIns.SubOp == ir.PrimRange {
+				buf.WriteString("\t\t\t// Direct integer for-to loop (0 ListVal/slice allocations)\n")
+				if sExpr, okS := unboxedIntExpr(prog, ir.InstrID(rIns.Arg0), scalars); okS {
+					fmt.Fprintf(buf, "\t\t\taotStart := %s\n", sExpr)
+				} else {
+					fmt.Fprintf(buf, "\t\t\tsVal, err := evalAOTInner(vm, %d, env)\n", rIns.Arg0)
+					buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
+					buf.WriteString("\t\t\tsInt, okS := runtime.Deref(sVal).(runtime.IntVal)\n")
+					buf.WriteString("\t\t\tif !okS {\n\t\t\t\treturn nil, fmt.Errorf(\"type error: '..' range requires int bounds\")\n\t\t\t}\n")
+					buf.WriteString("\t\t\taotStart := sInt.V\n")
+				}
+				if eExpr, okE := unboxedIntExpr(prog, ir.InstrID(rIns.Arg1), scalars); okE {
+					fmt.Fprintf(buf, "\t\t\taotEnd := %s\n", eExpr)
+				} else {
+					fmt.Fprintf(buf, "\t\t\teVal, err := evalAOTInner(vm, %d, env)\n", rIns.Arg1)
+					buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
+					buf.WriteString("\t\t\teInt, okE := runtime.Deref(eVal).(runtime.IntVal)\n")
+					buf.WriteString("\t\t\tif !okE {\n\t\t\t\treturn nil, fmt.Errorf(\"type error: '..' range requires int bounds\")\n\t\t\t}\n")
+					buf.WriteString("\t\t\taotEnd := eInt.V\n")
+				}
+				downto := ins.Flags != 0 || rIns.Flags != 0
+				if downto {
+					buf.WriteString("\t\t\tfor aotI := aotStart; aotI >= aotEnd; aotI-- {\n")
+				} else {
+					buf.WriteString("\t\t\tfor aotI := aotStart; aotI <= aotEnd; aotI++ {\n")
+				}
+				buf.WriteString("\t\t\t\tif err := vm.CheckLimits(); err != nil {\n\t\t\t\t\treturn nil, err\n\t\t\t\t}\n")
+				fmt.Fprintf(buf, "\t\t\t\tenv.Bind(token.StringID(%d), runtime.IntVal{V: aotI})\n", token.StringID(ins.Data))
+				fmt.Fprintf(buf, "\t\t\t\tif _, err := evalAOTInner(vm, %d, env); err != nil {\n\t\t\t\t\treturn nil, err\n\t\t\t\t}\n", ins.Arg1)
+				buf.WriteString("\t\t\t\tif aotI == aotEnd {\n\t\t\t\t\tbreak\n\t\t\t\t}\n")
+				buf.WriteString("\t\t\t}\n")
+				buf.WriteString("\t\t\treturn runtime.Unit, nil\n")
+				return
+			}
+		}
+		fmt.Fprintf(buf, "\t\t\trVal, err := evalAOTInner(vm, %d, env)\n", ins.Arg0)
 		buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
-		fmt.Fprintf(buf, "\t\t\tfor _, elem := range runtime.ListToSlice(runtime.Deref(rVal)) {\n")
-		fmt.Fprintf(buf, "\t\t\t\tenv[token.StringID(%d)] = elem\n", token.StringID(ins.Data))
-		fmt.Fprintf(buf, "\t\t\t\tif _, err := evalAOT(vm, %d, env); err != nil {\n\t\t\t\t\treturn nil, err\n\t\t\t\t}\n", ins.Arg1)
+		buf.WriteString("\t\t\tswitch c := runtime.Deref(rVal).(type) {\n")
+		buf.WriteString("\t\t\tcase *runtime.ListVal:\n")
+		buf.WriteString("\t\t\t\tfor curr := c; curr != nil && !curr.Empty; curr = curr.Tail {\n")
+		buf.WriteString("\t\t\t\t\tif err := vm.CheckLimits(); err != nil {\n\t\t\t\t\t\treturn nil, err\n\t\t\t\t\t}\n")
+		fmt.Fprintf(buf, "\t\t\t\t\tenv.Bind(token.StringID(%d), curr.Head)\n", token.StringID(ins.Data))
+		fmt.Fprintf(buf, "\t\t\t\t\tif _, err := evalAOTInner(vm, %d, env); err != nil {\n\t\t\t\t\t\treturn nil, err\n\t\t\t\t\t}\n", ins.Arg1)
+		buf.WriteString("\t\t\t\t}\n")
+		buf.WriteString("\t\t\tcase *runtime.ArrayVal:\n")
+		buf.WriteString("\t\t\t\tfor _, elem := range c.Snapshot() {\n")
+		buf.WriteString("\t\t\t\t\tif err := vm.CheckLimits(); err != nil {\n\t\t\t\t\t\treturn nil, err\n\t\t\t\t\t}\n")
+		fmt.Fprintf(buf, "\t\t\t\t\tenv.Bind(token.StringID(%d), elem)\n", token.StringID(ins.Data))
+		fmt.Fprintf(buf, "\t\t\t\t\tif _, err := evalAOTInner(vm, %d, env); err != nil {\n\t\t\t\t\t\treturn nil, err\n\t\t\t\t\t}\n", ins.Arg1)
+		buf.WriteString("\t\t\t\t}\n")
+		buf.WriteString("\t\t\t}\n")
+		buf.WriteString("\t\t\treturn runtime.Unit, nil\n")
+		return
+
+	case ir.PrimForIn:
+		fmt.Fprintf(buf, "\t\t\trVal, err := evalAOTInner(vm, %d, env)\n", ins.Arg0)
+		buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
+		buf.WriteString("\t\t\tswitch c := runtime.Deref(rVal).(type) {\n")
+		buf.WriteString("\t\t\tcase *runtime.ListVal:\n")
+		buf.WriteString("\t\t\t\tfor curr := c; curr != nil && !curr.Empty; curr = curr.Tail {\n")
+		buf.WriteString("\t\t\t\t\tif err := vm.CheckLimits(); err != nil {\n\t\t\t\t\t\treturn nil, err\n\t\t\t\t\t}\n")
+		fmt.Fprintf(buf, "\t\t\t\t\tenv.Bind(token.StringID(%d), curr.Head)\n", token.StringID(ins.Data))
+		fmt.Fprintf(buf, "\t\t\t\t\tif _, err := evalAOTInner(vm, %d, env); err != nil {\n\t\t\t\t\t\treturn nil, err\n\t\t\t\t\t}\n", ins.Arg1)
+		buf.WriteString("\t\t\t\t}\n")
+		buf.WriteString("\t\t\tcase *runtime.ArrayVal:\n")
+		buf.WriteString("\t\t\t\tfor _, elem := range c.Snapshot() {\n")
+		buf.WriteString("\t\t\t\t\tif err := vm.CheckLimits(); err != nil {\n\t\t\t\t\t\treturn nil, err\n\t\t\t\t\t}\n")
+		fmt.Fprintf(buf, "\t\t\t\t\tenv.Bind(token.StringID(%d), elem)\n", token.StringID(ins.Data))
+		fmt.Fprintf(buf, "\t\t\t\t\tif _, err := evalAOTInner(vm, %d, env); err != nil {\n\t\t\t\t\t\treturn nil, err\n\t\t\t\t\t}\n", ins.Arg1)
+		buf.WriteString("\t\t\t\t}\n")
 		buf.WriteString("\t\t\t}\n")
 		buf.WriteString("\t\t\treturn runtime.Unit, nil\n")
 		return
 
 	case ir.PrimTryFinally:
-		fmt.Fprintf(buf, "\t\t\tres, err := evalAOT(vm, %d, env)\n", ins.Arg0)
-		fmt.Fprintf(buf, "\t\t\tcleanupVal, cErr := evalAOT(vm, %d, env)\n", ins.Arg1)
+		fmt.Fprintf(buf, "\t\t\tres, err := evalAOTInner(vm, %d, env)\n", ins.Arg0)
+		fmt.Fprintf(buf, "\t\t\tcleanupVal, cErr := evalAOTInner(vm, %d, env)\n", ins.Arg1)
 		if ins.Flags&ir.IRFlagDispose != 0 && int(ins.Arg1) < len(prog.Instrs) {
 			disposeSym := token.StringID(prog.Instrs[ins.Arg1].Data)
-			fmt.Fprintf(buf, "\t\t\tif symVal, ok := env[token.StringID(%d)]; ok {\n", disposeSym)
+			fmt.Fprintf(buf, "\t\t\tif symVal, ok := env.Get(token.StringID(%d)); ok {\n", disposeSym)
 			buf.WriteString("\t\t\t\truntime.DisposeValue(symVal)\n")
 			buf.WriteString("\t\t\t} else {\n\t\t\t\truntime.DisposeValue(cleanupVal)\n\t\t\t}\n")
 		} else {
@@ -3954,13 +4298,12 @@ func emitCompiledPrim(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 		return
 
 	case ir.PrimTryWith:
-		fmt.Fprintf(buf, "\t\t\tres, err := evalAOT(vm, %d, env)\n", ins.Arg0)
+		fmt.Fprintf(buf, "\t\t\tres, err := evalAOTInner(vm, %d, env)\n", ins.Arg0)
 		buf.WriteString("\t\t\tif err != nil {\n")
 		buf.WriteString("\t\t\t\tif runtime.IsFatalRuntimeError(err) {\n\t\t\t\t\treturn nil, err\n\t\t\t\t}\n")
 		if exnSym := token.StringID(ins.Data); exnSym != token.NoString {
-			buf.WriteString("\t\t\t\thEnv := make(map[token.StringID]runtime.Value, len(env)+1)\n")
-			buf.WriteString("\t\t\t\tfor k, v := range env {\n\t\t\t\t\thEnv[k] = v\n\t\t\t\t}\n")
-			fmt.Fprintf(buf, "\t\t\t\thEnv[token.StringID(%d)] = runtime.ExtractExceptionValue(vm.Prog.Strings, err)\n", exnSym)
+			buf.WriteString("\t\t\t\thEnv := env.Clone()\n")
+			fmt.Fprintf(buf, "\t\t\t\thEnv.Bind(token.StringID(%d), runtime.ExtractExceptionValue(vm.Prog.Strings, err))\n", exnSym)
 			buf.WriteString("\t\t\t\tenv = hEnv\n")
 		}
 		fmt.Fprintf(buf, "\t\t\t\tid = %d\n\t\t\t\tcontinue tcoLoop\n", ins.Arg1)
@@ -3969,7 +4312,7 @@ func emitCompiledPrim(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 		return
 
 	case ir.PrimRaise:
-		fmt.Fprintf(buf, "\t\t\tv, err := evalAOT(vm, %d, env)\n", ins.Arg0)
+		fmt.Fprintf(buf, "\t\t\tv, err := evalAOTInner(vm, %d, env)\n", ins.Arg0)
 		buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
 		buf.WriteString("\t\t\treturn nil, runtime.NewRaisedException(v)\n")
 		return
@@ -4021,7 +4364,7 @@ func emitCompiledPrim(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 			}
 			tmpVar := fmt.Sprintf("sp_%d", argIdx)
 			argIdx++
-			fmt.Fprintf(buf, "\t\t\t%s, err := evalAOT(vm, %d, env)\n", tmpVar, valID)
+			fmt.Fprintf(buf, "\t\t\t%s, err := evalAOTInner(vm, %d, env)\n", tmpVar, valID)
 			buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
 			fmtBuf.WriteString("%s")
 			if spec == "" {
@@ -4048,7 +4391,7 @@ func emitCompiledPrim(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 			fmt.Fprintf(buf, "\t\t\treturn runtime.FloatVal{V: %s}, nil\n", fExpr)
 			return
 		}
-		fmt.Fprintf(buf, "\t\t\tv, err := evalAOT(vm, %d, env)\n", ins.Arg0)
+		fmt.Fprintf(buf, "\t\t\tv, err := evalAOTInner(vm, %d, env)\n", ins.Arg0)
 		buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
 		buf.WriteString("\t\t\tswitch nv := runtime.Deref(v).(type) {\n")
 		buf.WriteString("\t\t\tcase runtime.IntVal:\n\t\t\t\treturn runtime.IntVal{V: -nv.V}, nil\n")
@@ -4062,7 +4405,7 @@ func emitCompiledPrim(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 			fmt.Fprintf(buf, "\t\t\treturn runtime.BoolVal{V: %s}, nil\n", bExpr)
 			return
 		}
-		fmt.Fprintf(buf, "\t\t\tv, err := evalAOT(vm, %d, env)\n", ins.Arg0)
+		fmt.Fprintf(buf, "\t\t\tv, err := evalAOTInner(vm, %d, env)\n", ins.Arg0)
 		buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
 		buf.WriteString("\t\t\tbv, ok := runtime.Deref(v).(runtime.BoolVal)\n")
 		buf.WriteString("\t\t\tif !ok {\n\t\t\t\treturn nil, fmt.Errorf(\"not requires bool\")\n\t\t\t}\n")
@@ -4119,9 +4462,9 @@ func emitCompiledPrim(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 	}
 
 	// Binary primitives fallback
-	fmt.Fprintf(buf, "\t\t\tlhs, err := evalAOT(vm, %d, env)\n", ins.Arg0)
+	fmt.Fprintf(buf, "\t\t\tlhs, err := evalAOTInner(vm, %d, env)\n", ins.Arg0)
 	buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
-	fmt.Fprintf(buf, "\t\t\trhs, err := evalAOT(vm, %d, env)\n", ins.Arg1)
+	fmt.Fprintf(buf, "\t\t\trhs, err := evalAOTInner(vm, %d, env)\n", ins.Arg1)
 	buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
 	fmt.Fprintf(buf, "\t\t\treturn runtime.EvalBinaryPrim(%d, %d, lhs, rhs)\n", ins.SubOp, ins.Flags)
 }
@@ -4146,7 +4489,7 @@ func emitCompiledAlloc(buf *bytes.Buffer, prog *ir.Program, ins ir.IRInstr, scal
 			if uVal, ok := unboxedValueExpr(prog, ch, scalars); ok {
 				fmt.Fprintf(buf, "\t\t\telems[%d] = %s\n", i, uVal)
 			} else {
-				fmt.Fprintf(buf, "\t\t\tv, err = evalAOT(vm, %d, env)\n", ch)
+				fmt.Fprintf(buf, "\t\t\tv, err = evalAOTInner(vm, %d, env)\n", ch)
 				buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
 				fmt.Fprintf(buf, "\t\t\telems[%d] = runtime.Deref(v)\n", i)
 			}
@@ -4161,13 +4504,27 @@ func emitCompiledAlloc(buf *bytes.Buffer, prog *ir.Program, ins ir.IRInstr, scal
 		}
 
 	case ir.AllocRecord:
-		fmt.Fprintf(buf, "\t\t\tfields := make(map[token.StringID]runtime.Value, %d)\n", ins.Arg1/2+4)
-		fmt.Fprintf(buf, "\t\t\tbyName := make(map[string]runtime.Value, %d)\n", ins.Arg1/2+4)
+		nFields := int(ins.Arg1 / 2)
+		capHint := nFields
 		if ins.Flags != 0 {
-			fmt.Fprintf(buf, "\t\t\tbaseVal, err := evalAOT(vm, %d, env)\n", ins.Aux)
+			capHint += 4
+		}
+		canBeImmutable := true
+		if scalars != nil && len(scalars.mutatedFields) > 0 {
+			for i := uint32(0); i < ins.Arg1; i += 2 {
+				fID := token.StringID(prog.Extra[ins.Arg0+i])
+				if scalars.mutatedFields[fID] {
+					canBeImmutable = false
+					break
+				}
+			}
+		}
+		fmt.Fprintf(buf, "\t\t\trec := runtime.NewRecordVal(%d, %v)\n", capHint, canBeImmutable)
+		if ins.Flags != 0 {
+			fmt.Fprintf(buf, "\t\t\tbaseVal, err := evalAOTInner(vm, %d, env)\n", ins.Aux)
 			buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
 			buf.WriteString("\t\t\tif baseRec, ok := runtime.Deref(baseVal).(*runtime.RecordVal); ok {\n")
-			buf.WriteString("\t\t\t\tbaseRec.CopyInto(fields, byName)\n")
+			buf.WriteString("\t\t\t\tif !rec.CopyFieldsFrom(baseRec) {\n\t\t\t\t\trec.Immutable = false\n\t\t\t\t}\n")
 			buf.WriteString("\t\t\t}\n")
 		}
 		needsEval := false
@@ -4186,17 +4543,23 @@ func emitCompiledAlloc(buf *bytes.Buffer, prog *ir.Program, ins ir.IRInstr, scal
 			valInstr := ir.InstrID(prog.Extra[ins.Arg0+i+1])
 			fName := prog.Strings.String(fID)
 			if uVal, ok := unboxedValueExpr(prog, valInstr, scalars); ok {
-				fmt.Fprintf(buf, "\t\t\tfields[token.StringID(%d)] = %s\n", fID, uVal)
-				fmt.Fprintf(buf, "\t\t\tbyName[%q] = fields[token.StringID(%d)]\n", fName, fID)
+				if ins.Flags == 0 {
+					fmt.Fprintf(buf, "\t\t\trec.Fields = append(rec.Fields, runtime.RecordField{ID: token.StringID(%d), Name: %q, Val: %s})\n", fID, fName, uVal)
+				} else {
+					fmt.Fprintf(buf, "\t\t\trec.PutFieldInit(token.StringID(%d), %q, %s)\n", fID, fName, uVal)
+				}
 			} else {
-				fmt.Fprintf(buf, "\t\t\tfv, fErr = evalAOT(vm, %d, env)\n", valInstr)
+				fmt.Fprintf(buf, "\t\t\tfv, fErr = evalAOTInner(vm, %d, env)\n", valInstr)
 				buf.WriteString("\t\t\tif fErr != nil {\n\t\t\t\treturn nil, fErr\n\t\t\t}\n")
 				buf.WriteString("\t\t\tfv = runtime.Deref(fv)\n")
-				fmt.Fprintf(buf, "\t\t\tfields[token.StringID(%d)] = fv\n", fID)
-				fmt.Fprintf(buf, "\t\t\tbyName[%q] = fv\n", fName)
+				if ins.Flags == 0 {
+					fmt.Fprintf(buf, "\t\t\trec.Fields = append(rec.Fields, runtime.RecordField{ID: token.StringID(%d), Name: %q, Val: fv})\n", fID, fName)
+				} else {
+					fmt.Fprintf(buf, "\t\t\trec.PutFieldInit(token.StringID(%d), %q, fv)\n", fID, fName)
+				}
 			}
 		}
-		buf.WriteString("\t\t\treturn &runtime.RecordVal{Fields: fields, ByName: byName}, nil\n")
+		buf.WriteString("\t\t\treturn rec, nil\n")
 
 	case ir.AllocADT:
 		tag := token.StringID(ins.Data)
@@ -4205,7 +4568,7 @@ func emitCompiledAlloc(buf *bytes.Buffer, prog *ir.Program, ins ir.IRInstr, scal
 			if uVal, ok := unboxedValueExpr(prog, ir.InstrID(ins.Arg0), scalars); ok {
 				fmt.Fprintf(buf, "\t\t\treturn runtime.ADTVal{Tag: token.StringID(%d), TagName: %q, Payload: %s}, nil\n", tag, tagName, uVal)
 			} else {
-				fmt.Fprintf(buf, "\t\t\tv, err := evalAOT(vm, %d, env)\n", ins.Arg0)
+				fmt.Fprintf(buf, "\t\t\tv, err := evalAOTInner(vm, %d, env)\n", ins.Arg0)
 				buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
 				fmt.Fprintf(buf, "\t\t\treturn runtime.ADTVal{Tag: token.StringID(%d), TagName: %q, Payload: runtime.Deref(v)}, nil\n", tag, tagName)
 			}
@@ -4221,7 +4584,7 @@ func emitCompiledAlloc(buf *bytes.Buffer, prog *ir.Program, ins ir.IRInstr, scal
 func emitCompiledLoad(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir.IRInstr, scalars *aotScalarInfo) {
 	if ins.SubOp == ir.LoadRecordField && ins.Aux != 0 {
 		qualSym := token.StringID(ins.Aux)
-		fmt.Fprintf(buf, "\t\t\tif v, ok := env[token.StringID(%d)]; ok {\n", qualSym)
+		fmt.Fprintf(buf, "\t\t\tif v, ok := env.Get(token.StringID(%d)); ok {\n", qualSym)
 		buf.WriteString("\t\t\t\treturn runtime.Deref(v), nil\n\t\t\t}\n")
 		fmt.Fprintf(buf, "\t\t\tif v, ok := vm.Globals[token.StringID(%d)]; ok {\n", qualSym)
 		buf.WriteString("\t\t\t\treturn runtime.Deref(v), nil\n\t\t\t}\n")
@@ -4234,7 +4597,7 @@ func emitCompiledLoad(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 	if int(ins.Arg0) < len(prog.Instrs) && prog.Instrs[ins.Arg0].Kind == ir.IRVar {
 		fmt.Fprintf(buf, "\t\t\ttarget := aotLoadValue(vm, env, token.StringID(%d))\n", prog.Instrs[ins.Arg0].Data)
 	} else {
-		fmt.Fprintf(buf, "\t\t\ttarget, err := evalAOT(vm, %d, env)\n", ins.Arg0)
+		fmt.Fprintf(buf, "\t\t\ttarget, err := evalAOTInner(vm, %d, env)\n", ins.Arg0)
 		buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
 		buf.WriteString("\t\t\ttarget = runtime.Deref(target)\n")
 	}
@@ -4252,7 +4615,8 @@ func emitCompiledLoad(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 		fName := prog.Strings.String(fID)
 		buf.WriteString("\t\t\trec, ok := target.(*runtime.RecordVal)\n")
 		buf.WriteString("\t\t\tif !ok {\n\t\t\t\treturn nil, fmt.Errorf(\"field access on non-record value %v\", target)\n\t\t\t}\n")
-		fmt.Fprintf(buf, "\t\t\tif v, exists := rec.GetField(token.StringID(%d), %q); exists {\n\t\t\t\treturn v, nil\n\t\t\t}\n", fID, fName)
+		fmt.Fprintf(buf, "\t\t\tif v, exists := rec.GetFieldByID(token.StringID(%d)); exists {\n\t\t\t\treturn v, nil\n\t\t\t}\n", fID)
+		fmt.Fprintf(buf, "\t\t\tif v, exists := rec.GetField(token.NoString, %q); exists {\n\t\t\t\treturn v, nil\n\t\t\t}\n", fName)
 		fmt.Fprintf(buf, "\t\t\treturn nil, fmt.Errorf(\"missing record field %%q\", %q)\n", fName)
 
 	case ir.LoadADTTag:
@@ -4268,7 +4632,7 @@ func emitCompiledLoad(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 		}
 		buf.WriteString("\t\t\t\tif adt.Payload != nil {\n\t\t\t\t\treturn adt.Payload, nil\n\t\t\t\t}\n")
 		if ins.Arg1 != 0 {
-			fmt.Fprintf(buf, "\t\t\t\treturn evalAOT(vm, %d, env)\n", ins.Arg1)
+			fmt.Fprintf(buf, "\t\t\t\treturn evalAOTInner(vm, %d, env)\n", ins.Arg1)
 		}
 		buf.WriteString("\t\t\t}\n")
 		buf.WriteString("\t\t\treturn runtime.Unit, nil\n")

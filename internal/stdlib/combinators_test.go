@@ -2,6 +2,7 @@ package stdlib
 
 import (
 	"testing"
+	"unicode/utf8"
 
 	"fml/internal/ir"
 	"fml/internal/parser"
@@ -386,7 +387,57 @@ func TestStdlibNegativeErrorPaths(t *testing.T) {
 	}
 }
 
-
-
-
-
+func TestStringUTF8RuneSemantics(t *testing.T) {
+	t.Parallel()
+	src := `
+let s = "héllo"
+let n = String.length s
+let sub = String.substring 0 2 s
+let idx = String.indexOf "ll" s
+let lidx = String.lastIndexOf "l" s
+let pl = String.padLeft 7 "." s
+let pr = String.padRight 7 "." s
+let rv = String.rev s
+let jp = "日本語テスト"
+let jpLen = String.length jp
+let jpSub = String.substring 2 3 jp
+let jpIdx = String.indexOf "テ" jp
+(n, sub, idx, lidx, pl, pr, rv, jpLen, jpSub, jpIdx)
+`
+	res := evalFML(t, src)
+	tup, ok := res.(runtime.TupleVal)
+	if !ok || len(tup.Elems) != 10 {
+		t.Fatalf("expected 10-tuple, got %v", res)
+	}
+	if got := tup.Elems[0].(runtime.IntVal).V; got != 5 {
+		t.Fatalf("String.length(\"héllo\") = %d, want 5", got)
+	}
+	sub := tup.Elems[1].(runtime.StringVal).V
+	if sub != "hé" || !utf8.ValidString(sub) {
+		t.Fatalf("String.substring 0 2 \"héllo\" = %q (valid=%v), want \"hé\"", sub, utf8.ValidString(sub))
+	}
+	if got := tup.Elems[2].(runtime.IntVal).V; got != 2 {
+		t.Fatalf("String.indexOf \"ll\" \"héllo\" = %d, want 2", got)
+	}
+	if got := tup.Elems[3].(runtime.IntVal).V; got != 3 {
+		t.Fatalf("String.lastIndexOf \"l\" \"héllo\" = %d, want 3", got)
+	}
+	if got := tup.Elems[4].(runtime.StringVal).V; got != "..héllo" {
+		t.Fatalf("String.padLeft 7 \".\" \"héllo\" = %q, want \"..héllo\"", got)
+	}
+	if got := tup.Elems[5].(runtime.StringVal).V; got != "héllo.." {
+		t.Fatalf("String.padRight 7 \".\" \"héllo\" = %q, want \"héllo..\"", got)
+	}
+	if got := tup.Elems[6].(runtime.StringVal).V; got != "olléh" {
+		t.Fatalf("String.rev \"héllo\" = %q, want \"olléh\"", got)
+	}
+	if got := tup.Elems[7].(runtime.IntVal).V; got != 6 {
+		t.Fatalf("String.length(\"日本語テスト\") = %d, want 6", got)
+	}
+	if got := tup.Elems[8].(runtime.StringVal).V; got != "語テス" {
+		t.Fatalf("String.substring 2 3 \"日本語テスト\" = %q, want \"語テス\"", got)
+	}
+	if got := tup.Elems[9].(runtime.IntVal).V; got != 3 {
+		t.Fatalf("String.indexOf \"テ\" \"日本語テスト\" = %d, want 3", got)
+	}
+}

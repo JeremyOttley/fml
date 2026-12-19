@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"fml/internal/ir"
 	"fml/internal/parser"
@@ -122,10 +123,8 @@ func TestJSONConversionAllTypesAndCSVEnvErrors(t *testing.T) {
 		st := token.NewStringTable(32, 32)
 		dict := runtime.NewDictVal(4)
 		dict.Set(runtime.StringVal{V: "k"}, runtime.IntVal{V: 9})
-		rec := &runtime.RecordVal{
-			Fields: map[token.StringID]runtime.Value{st.InternString("a"): runtime.BoolVal{V: true}},
-			ByName: map[string]runtime.Value{"a": runtime.BoolVal{V: true}},
-		}
+		rec := runtime.NewRecordVal(1, true)
+		rec.PutFieldInit(st.InternString("a"), "a", runtime.BoolVal{V: true})
 		tup := runtime.TupleVal{Elems: []runtime.Value{
 			runtime.Unit,
 			runtime.BoolVal{V: false},
@@ -246,3 +245,146 @@ if r1.active && env.ENABLED then r1.count + env.PORT else 0
 	})
 }
 
+func TestHttpServeOnceConcurrentGlobalsNoRace(t *testing.T) {
+	t.Parallel()
+	// Start Http.serveOnce, fire an async client request while the main VM keeps
+	// writing new global bindings. Under -race, this verifies parentVM.Globals is
+	// snapshotted before spawning the HTTP server goroutine.
+	src := `
+let base = "ok"
+let url = Http.serveOnce "127.0.0.1:0" (fn req -> $"{base}:{req.Path}")
+let bg = async {
+  return Http.get $"{url}/ping"
+}
+let g1 = 1
+let g2 = 2
+let g3 = g1 + g2
+let g4 = g3 * 10
+let resp = Async.RunSynchronously bg
+$"{resp}:{g4}"
+`
+	res := runWithAllStdlib(t, src)
+	sv, ok := res.(runtime.StringVal)
+	if !ok || sv.V != "ok:/ping:30" {
+		t.Fatalf("expected \"ok:/ping:30\", got %v", res)
+	}
+}
+
+func TestHttpGetContextCancellation(t *testing.T) {
+	t.Parallel()
+	unblock := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-unblock:
+		case <-r.Context().Done():
+		}
+		_, _ = w.Write([]byte("late"))
+	}))
+	defer func() {
+		close(unblock)
+		srv.Close()
+	}()
+
+	src := fmt.Sprintf(`Http.get %q`, srv.URL)
+	p, root, err := parser.ParseSource([]byte(src), nil)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	chk := types.NewChecker(p.Arena, nil)
+	if _, err := chk.Infer(root); err != nil {
+		t.Fatalf("infer failed: %v", err)
+	}
+	prog := ir.Lower(p.Arena, chk.Types, root)
+	vm := runtime.NewVM(prog)
+	cancel := vm.SetTimeout(60 * time.Millisecond)
+	defer cancel()
+	RegisterAll(vm)
+
+	start := time.Now()
+	_, err = vm.Run()
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatalf("expected timeout/cancellation error from Http.get")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("Http.get ignored VM context timeout (took %v)", elapsed)
+	}
+}
+
+func TestStdlibWrongArgTypesReturnErrorNotPanic(t *testing.T) {
+	t.Parallel()
+	prog := ir.NewProgram(8, token.NewStringTable(256, 32))
+	vm := runtime.NewVM(prog)
+	RegisterAll(vm)
+
+	callBuiltin := func(name string, args ...runtime.Value) error {
+		sym := prog.Strings.InternString(name)
+		fn, ok := vm.Globals[sym]
+		if !ok {
+			t.Fatalf("missing stdlib builtin %q", name)
+		}
+		cur := fn
+		var err error
+		for _, a := range args {
+			cur, err = vm.Apply(cur, a)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	intVal := runtime.IntVal{V: 7}
+	strVal := runtime.StringVal{V: "abc"}
+	badCases := []struct {
+		name string
+		args []runtime.Value
+	}{
+		{"File.readText", []runtime.Value{intVal}},
+		{"File.writeText", []runtime.Value{intVal, strVal}},
+		{"File.exists", []runtime.Value{intVal}},
+		{"File.openReader", []runtime.Value{intVal}},
+		{"Json.decode", []runtime.Value{intVal}},
+		{"Http.get", []runtime.Value{intVal}},
+		{"Http.getResult", []runtime.Value{intVal}},
+		{"Http.post", []runtime.Value{intVal, strVal, strVal}},
+		{"Http.post", []runtime.Value{strVal, intVal, strVal}},
+		{"Http.serveOnce", []runtime.Value{intVal, strVal}},
+		{"Csv.decode", []runtime.Value{intVal}},
+		{"Env.decode", []runtime.Value{intVal}},
+		{"Async.Sleep", []runtime.Value{strVal}},
+		{"Format.nest", []runtime.Value{strVal, intVal}},
+		{"Format.pretty", []runtime.Value{strVal, intVal}},
+		{"Seq.init", []runtime.Value{strVal, intVal}},
+		{"Seq.take", []runtime.Value{strVal, runtime.EmptyList}},
+		{"Seq.skip", []runtime.Value{strVal, runtime.EmptyList}},
+		{"Seq.sum", []runtime.Value{runtime.SliceToList([]runtime.Value{strVal})}},
+		{"List.sum", []runtime.Value{runtime.SliceToList([]runtime.Value{strVal})}},
+		{"List.init", []runtime.Value{strVal, intVal}},
+		{"List.chunkBySize", []runtime.Value{strVal, runtime.EmptyList}},
+		{"List.windowed", []runtime.Value{strVal, runtime.EmptyList}},
+		{"Array.get", []runtime.Value{&runtime.ArrayVal{Elems: []runtime.Value{intVal}}, strVal}},
+		{"Array.set", []runtime.Value{&runtime.ArrayVal{Elems: []runtime.Value{intVal}}, strVal, intVal}},
+		{"Array.init", []runtime.Value{strVal, intVal}},
+		{"Array.sub", []runtime.Value{&runtime.ArrayVal{Elems: []runtime.Value{intVal}}, strVal, intVal}},
+		{"String.length", []runtime.Value{intVal}},
+		{"String.substring", []runtime.Value{strVal, intVal, strVal}},
+		{"String.substring", []runtime.Value{intVal, intVal, intVal}},
+		{"String.indexOf", []runtime.Value{intVal, strVal}},
+		{"String.lastIndexOf", []runtime.Value{strVal, intVal}},
+		{"String.padLeft", []runtime.Value{strVal, strVal, strVal}},
+		{"String.padRight", []runtime.Value{intVal, strVal, intVal}},
+		{"String.repeat", []runtime.Value{strVal, strVal}},
+		{"String.rev", []runtime.Value{intVal}},
+		{"Regex.isMatch", []runtime.Value{intVal, strVal}},
+		{"Regex.find", []runtime.Value{strVal, intVal}},
+		{"Regex.replace", []runtime.Value{intVal, strVal, strVal}},
+		{"Crypto.randomBytesHex", []runtime.Value{strVal}},
+	}
+
+	for _, tc := range badCases {
+		if err := callBuiltin(tc.name, tc.args...); err == nil {
+			t.Fatalf("%s(%v): expected type error, got nil", tc.name, tc.args)
+		}
+	}
+}

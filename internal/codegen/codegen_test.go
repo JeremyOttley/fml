@@ -10,8 +10,28 @@ import (
 	"time"
 
 	"fml/internal/ir"
+	"fml/internal/parser"
 	"fml/internal/token"
+	"fml/internal/types"
 )
+
+// compileFileUnoptimized lowers srcPath to IR without running ir.Optimize so
+// white-box AOT codegen marker tests can inspect un-inlined function synthesis
+// while BuildBinary still exercises the full optimized compilation pipeline.
+func compileFileUnoptimized(srcPath string) (*ir.Program, error) {
+	p, root, err := parser.ParseFile(srcPath, nil)
+	if err != nil {
+		return nil, err
+	}
+	baseDir := filepath.Dir(srcPath)
+	chk := types.NewChecker(p.Arena, nil)
+	chk.BaseDir = baseDir
+	chk.AttachSource(p.Source(), p.Tokens())
+	if _, err := chk.Infer(root); err != nil {
+		return nil, err
+	}
+	return ir.LowerInDir(p.Arena, chk.Types, root, baseDir), nil
+}
 
 func TestAOTBuildAndRunNativeBinary(t *testing.T) {
 	t.Parallel()
@@ -276,9 +296,9 @@ printfn (fib10 + accum)
 		t.Fatalf("write source failed: %v", err)
 	}
 
-	prog, err := CompileFile(srcPath)
+	prog, err := compileFileUnoptimized(srcPath)
 	if err != nil {
-		t.Fatalf("CompileFile failed: %v", err)
+		t.Fatalf("compileFileUnoptimized failed: %v", err)
 	}
 	goSrcBytes, err := EmitGoSource(prog)
 	if err != nil {
@@ -338,9 +358,9 @@ printfn f20
 		t.Fatalf("write source failed: %v", err)
 	}
 
-	prog, err := CompileFile(srcPath)
+	prog, err := compileFileUnoptimized(srcPath)
 	if err != nil {
-		t.Fatalf("CompileFile failed: %v", err)
+		t.Fatalf("compileFileUnoptimized failed: %v", err)
 	}
 	goSrcBytes, err := EmitGoSource(prog)
 	if err != nil {
@@ -458,9 +478,9 @@ printfn (s144 + h34)
 		t.Fatalf("write source failed: %v", err)
 	}
 
-	prog, err := CompileFile(srcPath)
+	prog, err := compileFileUnoptimized(srcPath)
 	if err != nil {
-		t.Fatalf("CompileFile failed: %v", err)
+		t.Fatalf("compileFileUnoptimized failed: %v", err)
 	}
 	goSrcBytes, err := EmitGoSource(prog)
 	if err != nil {
@@ -618,9 +638,9 @@ printfn (computeComposite 23 5)
 		t.Fatalf("write source failed: %v", err)
 	}
 
-	prog, err := CompileFile(srcPath)
+	prog, err := compileFileUnoptimized(srcPath)
 	if err != nil {
-		t.Fatalf("CompileFile failed: %v", err)
+		t.Fatalf("compileFileUnoptimized failed: %v", err)
 	}
 	goSrcBytes, err := EmitGoSource(prog)
 	if err != nil {
@@ -1526,5 +1546,133 @@ func TestAOTHelpersUnitCoverage(t *testing.T) {
 	}
 }
 
+func TestAOTParityUTF8StringsAndSeqYield(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	srcPath := filepath.Join(tmpDir, "utf8_seq.fml")
+	binPath := filepath.Join(tmpDir, "utf8_seq_bin")
 
+	src := `
+let s = "héllo"
+let n = String.length s
+let sub = String.substring 0 2 s
+let idx = String.indexOf "ll" s
+let xs = seq {
+  for i in [1; 2; 3] do
+    yield (i * 10)
+  yield! [40; 50]
+}
+let total = Seq.sum xs
+printfn $"{n}:{sub}:{idx}:{total}"
+`
+	if err := os.WriteFile(srcPath, []byte(src), 0600); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+	if err := BuildBinary(srcPath, binPath); err != nil {
+		t.Fatalf("BuildBinary failed: %v", err)
+	}
+	out, err := exec.Command(binPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("AOT binary execution failed: %v\n%s", err, string(out))
+	}
+	if got := strings.TrimSpace(string(out)); got != "5:hé:2:150" {
+		t.Fatalf("expected AOT output \"5:hé:2:150\", got %q", got)
+	}
+}
 
+func TestAOTBackendOptimizationsInvariants(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	srcPath := filepath.Join(tmpDir, "be_opts.fml")
+	binPath := filepath.Join(tmpDir, "be_opts_bin")
+
+	src := `
+let sumFor (n: int) =
+    let mutable acc = 0
+    for i = 1 to n do
+        acc <- acc + i
+    acc
+
+let sumDown (n: int) =
+    let mutable acc = 0
+    for i = n downto 1 do
+        acc <- acc + i
+    acc
+
+let sumWhile (n: int) =
+    let mutable acc = 0
+    let mutable k = n
+    while k > 0 do
+        acc <- acc + k
+        k <- k - 1
+    acc
+
+let capturedCounter (n: int) =
+    let mutable c = 0
+    let bump = fn d ->
+        c <- c + d
+        c
+    let first = bump n
+    first + bump 5 - first
+
+let rec isEven (n: int) =
+    if n == 0 then true else isOdd (n - 1)
+and isOdd (n: int) =
+    if n == 0 then false else isEven (n - 1)
+
+type Box = { V: int }
+let readBox (b: Box) = b.V
+
+let r1 = readBox { V = sumFor 1000 }
+let r2 = sumDown 100
+let r3 = sumWhile 50
+let r4 = capturedCounter 10
+let r5 = isEven 20000
+printfn $"{r1}:{r2}:{r3}:{r4}:{r5}"
+`
+	if err := os.WriteFile(srcPath, []byte(src), 0600); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+
+	prog, err := compileFileUnoptimized(srcPath)
+	if err != nil {
+		t.Fatalf("compileFileUnoptimized failed: %v", err)
+	}
+	goSrcBytes, err := EmitGoSource(prog)
+	if err != nil {
+		t.Fatalf("EmitGoSource failed: %v", err)
+	}
+	goSrc := string(goSrcBytes)
+
+	required := []string{
+		"func evalAOTInner(",
+		"aotCheckLimitsBatch(",
+		"context.AfterFunc(",
+		"// Native unboxed Go function for sumFor",
+		"// Native unboxed Go function for sumDown",
+		"// Native unboxed Go function for sumWhile",
+		"*runtime.Env",
+		"rec.GetFieldByID(",
+	}
+	for _, marker := range required {
+		if !strings.Contains(goSrc, marker) {
+			t.Fatalf("expected %q in generated AOT Go source", marker)
+		}
+	}
+	// capturedCounter captures mutable c in inner lambda, so it MUST NOT be unboxed into aotNativeFn
+	if strings.Contains(goSrc, "// Native unboxed Go function for capturedCounter") {
+		t.Fatalf("capturedCounter captures mutable local c and must not be unboxed into aotNativeFn")
+	}
+
+	if err := BuildBinary(srcPath, binPath); err != nil {
+		t.Fatalf("BuildBinary failed: %v", err)
+	}
+	out, err := exec.Command(binPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("AOT binary execution failed: %v\n%s", err, string(out))
+	}
+	// sumFor 1000 = 500500, sumDown 100 = 5050, sumWhile 50 = 1275, capturedCounter 10 = 15, isEven 20000 = true
+	if got := strings.TrimSpace(string(out)); got != "500500:5050:1275:15:true" {
+		t.Fatalf("expected \"500500:5050:1275:15:true\", got %q", got)
+	}
+}

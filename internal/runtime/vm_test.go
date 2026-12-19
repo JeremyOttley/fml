@@ -494,8 +494,8 @@ func TestDictStringBuilderAndChanRuntimeSafety(t *testing.T) {
 		t.Fatalf("expected dict count 3 after compound key overwrite, got %d", d.Count())
 	}
 
-	rec1 := &RecordVal{ByName: map[string]Value{"a": IntVal{V: 1}, "b": IntVal{V: 2}}}
-	rec2 := &RecordVal{ByName: map[string]Value{"b": IntVal{V: 2}, "a": IntVal{V: 1}}}
+	rec1 := &RecordVal{Immutable: true, Fields: []RecordField{{Name: "a", Val: IntVal{V: 1}}, {Name: "b", Val: IntVal{V: 2}}}}
+	rec2 := &RecordVal{Immutable: true, Fields: []RecordField{{Name: "b", Val: IntVal{V: 2}}, {Name: "a", Val: IntVal{V: 1}}}}
 	d.Set(rec1, StringVal{V: "rec-ok"})
 	if got, ok := d.Get(rec2); !ok || !ValuesEqual(got, StringVal{V: "rec-ok"}) {
 		t.Fatalf("expected order-independent record key lookup, got (%v, %v)", got, ok)
@@ -682,7 +682,7 @@ CounterA.read a2 + CounterB.read b1 + Accum.get () + topVal
 	if !ok {
 		t.Fatalf("expected CounterA to be *RecordVal, got %T", counterAVal)
 	}
-	if _, leaked := rec.Fields[p.Arena.Strings.InternString("validateStep")]; leaked {
+	if _, leaked := rec.GetFieldByID(p.Arena.Strings.InternString("validateStep")); leaked {
 		t.Fatalf("private helper validateStep leaked into runtime RecordVal for CounterA")
 	}
 	if len(rec.Fields) != 3 {
@@ -695,10 +695,10 @@ CounterA.read a2 + CounterB.read b1 + Accum.get () + topVal
 		t.Fatalf("expected Accum in Globals")
 	}
 	accumRec := accumVal.(*RecordVal)
-	if _, leaked := accumRec.Fields[p.Arena.Strings.InternString("total")]; leaked {
+	if _, leaked := accumRec.GetFieldByID(p.Arena.Strings.InternString("total")); leaked {
 		t.Fatalf("private mutable total leaked into runtime RecordVal for Accum")
 	}
-	if _, leaked := accumRec.Fields[p.Arena.Strings.InternString("clamp")]; leaked {
+	if _, leaked := accumRec.GetFieldByID(p.Arena.Strings.InternString("clamp")); leaked {
 		t.Fatalf("private helper clamp leaked into runtime RecordVal for Accum")
 	}
 }
@@ -775,10 +775,8 @@ EncapCounter.increment ec 9
 	// Thread-safety stress test on RecordVal concurrent reads, writes, equality, and snapshots under -race
 	st := token.NewStringTable(64, 16)
 	fID := st.InternString("count")
-	rec := &RecordVal{
-		Fields: map[token.StringID]Value{fID: IntVal{V: 0}},
-		ByName: map[string]Value{"count": IntVal{V: 0}},
-	}
+	rec := NewRecordVal(1, false)
+	rec.PutFieldInit(fID, "count", IntVal{V: 0})
 	var wg sync.WaitGroup
 	for g := 0; g < 8; g++ {
 		wg.Add(1)
@@ -791,9 +789,8 @@ EncapCounter.increment ec 9
 				}
 				_ = rec.String()
 				_ = ValuesEqual(rec, rec)
-				dstF := make(map[token.StringID]Value, 2)
-				dstN := make(map[string]Value, 2)
-				rec.CopyInto(dstF, dstN)
+				dst := NewRecordVal(2, false)
+				dst.CopyFieldsFrom(rec)
 			}
 		}(g)
 	}
@@ -1134,20 +1131,20 @@ func TestValueEqualityHashCompareAndString(t *testing.T) {
 
 	negZero := math.Copysign(0, -1)
 	recA := &RecordVal{
-		Fields: map[token.StringID]Value{fX: IntVal{V: 1}, fY: StringVal{V: "a"}},
-		ByName: map[string]Value{"x": IntVal{V: 1}, "y": StringVal{V: "a"}},
+		Immutable: true,
+		Fields:    []RecordField{{ID: fX, Name: "x", Val: IntVal{V: 1}}, {ID: fY, Name: "y", Val: StringVal{V: "a"}}},
 	}
 	recB := &RecordVal{
-		Fields: map[token.StringID]Value{fX: IntVal{V: 1}, fY: StringVal{V: "a"}},
-		ByName: map[string]Value{"x": IntVal{V: 1}, "y": StringVal{V: "a"}},
+		Immutable: true,
+		Fields:    []RecordField{{ID: fX, Name: "x", Val: IntVal{V: 1}}, {ID: fY, Name: "y", Val: StringVal{V: "a"}}},
 	}
 	recDiff := &RecordVal{
-		Fields: map[token.StringID]Value{fX: IntVal{V: 2}, fY: StringVal{V: "a"}},
-		ByName: map[string]Value{"x": IntVal{V: 2}, "y": StringVal{V: "a"}},
+		Immutable: true,
+		Fields:    []RecordField{{ID: fX, Name: "x", Val: IntVal{V: 2}}, {ID: fY, Name: "y", Val: StringVal{V: "a"}}},
 	}
 	recShort := &RecordVal{
-		Fields: map[token.StringID]Value{fX: IntVal{V: 1}},
-		ByName: map[string]Value{"x": IntVal{V: 1}},
+		Immutable: true,
+		Fields:    []RecordField{{ID: fX, Name: "x", Val: IntVal{V: 1}}},
 	}
 
 	list12 := SliceToList([]Value{IntVal{V: 1}, IntVal{V: 2}})
@@ -1273,7 +1270,7 @@ func TestValueEqualityHashCompareAndString(t *testing.T) {
 		clos := &ClosureVal{}
 		disp := &DisposableVal{Inner: StringVal{V: "handle"}}
 		natDefault := &NativeVal{Kind: "myNative", Payload: 1}
-		natCustom := &NativeVal{Kind: "custom", Format: func() string { return "formatted_native" }}
+		natCustom := &NativeVal{Kind: "custom", Format: func(any) string { return "formatted_native" }}
 		sb := NewStringBuilderVal(8)
 		sb.Append("hi")
 
@@ -1467,6 +1464,123 @@ res
 		}
 		if _, err := runArrayStore(IntVal{V: 0}, 0); err == nil {
 			t.Fatalf("expected type error storing into non-array")
+		}
+	})
+}
+
+func TestRuntimeBackendOptimizationsInvariants(t *testing.T) {
+	t.Parallel()
+
+	t.Run("OPT-BE-01_mutual_rec_TCO_and_escaped_closures", func(t *testing.T) {
+		src := `
+let rec isEven (n: int) =
+    if n == 0 then true else isOdd (n - 1)
+and isOdd (n: int) =
+    if n == 0 then false else isEven (n - 1)
+
+let rec buildThunks (n: int) (acc: (unit -> int) list) =
+    if n == 0 then acc
+    else
+        let thunk = fn () -> n
+        buildThunks (n - 1) (thunk :: acc)
+
+let thunks = buildThunks 3 []
+let firstVal =
+    match thunks with
+    | f :: _ -> f ()
+    | [] -> -1
+(isEven 20000, firstVal)
+`
+		p, root, err := parser.ParseSource([]byte(src), nil)
+		if err != nil {
+			t.Fatalf("parse failed: %v", err)
+		}
+		chk := types.NewChecker(p.Arena, nil)
+		if _, err := chk.Infer(root); err != nil {
+			t.Fatalf("infer failed: %v", err)
+		}
+		prog := ir.Lower(p.Arena, chk.Types, root)
+		vm := NewVM(prog)
+		res, err := vm.Run()
+		if err != nil {
+			t.Fatalf("vm.Run failed: %v", err)
+		}
+		tup, ok := res.(TupleVal)
+		if !ok || len(tup.Elems) != 2 || !tup.Elems[0].(BoolVal).V || tup.Elems[1].(IntVal).V != 1 {
+			t.Fatalf("expected (true, 1), got %v", res)
+		}
+	})
+
+	t.Run("OPT-BE-03_direct_for_to_downto_and_for_in", func(t *testing.T) {
+		src := `
+let mutable s1 = 0
+for i = 1 to 100 do
+    s1 <- s1 + i
+let mutable s2 = 0
+for i = 10 downto 1 do
+    s2 <- s2 + i
+let mutable s3 = 0
+for i = 1 downto 5 do
+    s3 <- s3 + i
+let mutable s4 = 0
+for x in [10; 20; 30] do
+    s4 <- s4 + x
+(s1, s2, s3, s4)
+`
+		p, root, err := parser.ParseSource([]byte(src), nil)
+		if err != nil {
+			t.Fatalf("parse failed: %v", err)
+		}
+		chk := types.NewChecker(p.Arena, nil)
+		if _, err := chk.Infer(root); err != nil {
+			t.Fatalf("infer failed: %v", err)
+		}
+		prog := ir.Lower(p.Arena, chk.Types, root)
+		vm := NewVM(prog)
+		res, err := vm.Run()
+		if err != nil {
+			t.Fatalf("vm.Run failed: %v", err)
+		}
+		tup := res.(TupleVal)
+		if tup.Elems[0].(IntVal).V != 5050 || tup.Elems[1].(IntVal).V != 55 ||
+			tup.Elems[2].(IntVal).V != 0 || tup.Elems[3].(IntVal).V != 60 {
+			t.Fatalf("expected (5050, 55, 0, 60), got %v", res)
+		}
+	})
+
+	t.Run("OPT-BE-04_immutable_record_guard_and_GetFieldByID", func(t *testing.T) {
+		st := token.NewStringTable(64, 16)
+		xID := st.InternString("x")
+		rec := NewRecordVal(2, true)
+		rec.PutFieldInit(xID, "x", IntVal{V: 42})
+		if v, ok := rec.GetFieldByID(xID); !ok || v.(IntVal).V != 42 {
+			t.Fatalf("expected GetFieldByID(x)==42, got (%v, %v)", v, ok)
+		}
+		if rec.SetField(xID, "x", IntVal{V: 99}) {
+			t.Fatalf("expected SetField to reject mutation on Immutable RecordVal")
+		}
+	})
+
+	t.Run("OPT-BE-05_Apply2_and_ApplyN", func(t *testing.T) {
+		add3 := &BuiltinVal{
+			Name:  "add3",
+			Arity: 3,
+			Fn: func(_ *VM, args []Value) (Value, error) {
+				return IntVal{V: args[0].(IntVal).V + args[1].(IntVal).V + args[2].(IntVal).V}, nil
+			},
+		}
+		vm := NewVM(ir.NewProgram(16, token.NewStringTable(16, 16)))
+		part, err := vm.Apply2(add3, IntVal{V: 10}, IntVal{V: 20})
+		if err != nil {
+			t.Fatalf("Apply2 partial failed: %v", err)
+		}
+		res, err := vm.Apply(part, IntVal{V: 12})
+		if err != nil || res.(IntVal).V != 42 {
+			t.Fatalf("expected 42 from partial Apply2+Apply, got (%v, %v)", res, err)
+		}
+		resN, err := vm.ApplyN(add3, []Value{IntVal{V: 1}, IntVal{V: 2}, IntVal{V: 3}})
+		if err != nil || resN.(IntVal).V != 6 {
+			t.Fatalf("expected 6 from ApplyN, got (%v, %v)", resN, err)
 		}
 	})
 }

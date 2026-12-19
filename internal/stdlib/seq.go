@@ -11,11 +11,13 @@ import (
 // Call `next()` to get each value, and stop calling it when finished.
 type SeqIter func() func() (runtime.Value, bool, error)
 
+func formatSeqPayload(any) string { return "<seq>" }
+
 func wrapSeq(iter SeqIter) *runtime.NativeVal {
 	return &runtime.NativeVal{
 		Kind:    "Seq",
 		Payload: iter,
-		Format:  func() string { return "<seq>" },
+		Format:  formatSeqPayload,
 	}
 }
 
@@ -39,7 +41,21 @@ func unwrapSeq(v runtime.Value) (SeqIter, error) {
 			}
 		}, nil
 	}
-	return nil, fmt.Errorf("expected Seq or List value, got %v", v)
+	if av, ok := v.(*runtime.ArrayVal); ok {
+		elems := av.Snapshot()
+		return func() func() (runtime.Value, bool, error) {
+			idx := 0
+			return func() (runtime.Value, bool, error) {
+				if idx >= len(elems) {
+					return nil, false, nil
+				}
+				val := elems[idx]
+				idx++
+				return val, true, nil
+			}
+		}, nil
+	}
+	return nil, fmt.Errorf("expected Seq, List, or Array value, got %v", v)
 }
 
 // RegisterSeq registers the lazy `Seq` module in vm.
@@ -48,7 +64,10 @@ func RegisterSeq(vm *runtime.VM) {
 		Name:  "Seq.init",
 		Arity: 2,
 		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			count := runtime.Deref(args[0]).(runtime.IntVal).V
+			count, err := expectInt("Seq.init", args[0])
+			if err != nil {
+				return nil, err
+			}
 			fn := runtime.Deref(args[1])
 			return wrapSeq(func() func() (runtime.Value, bool, error) {
 				idx := int64(0)
@@ -139,7 +158,10 @@ func RegisterSeq(vm *runtime.VM) {
 		Name:  "Seq.take",
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			limit := runtime.Deref(args[0]).(runtime.IntVal).V
+			limit, err := expectInt("Seq.take", args[0])
+			if err != nil {
+				return nil, err
+			}
 			srcIter, err := unwrapSeq(args[1])
 			if err != nil {
 				return nil, err
@@ -180,7 +202,10 @@ func RegisterSeq(vm *runtime.VM) {
 		Name:  "Seq.skip",
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			skipCount := runtime.Deref(args[0]).(runtime.IntVal).V
+			skipCount, err := expectInt("Seq.skip", args[0])
+			if err != nil {
+				return nil, err
+			}
 			srcIter, err := unwrapSeq(args[1])
 			if err != nil {
 				return nil, err
@@ -321,11 +346,7 @@ func RegisterSeq(vm *runtime.VM) {
 				if !ok {
 					break
 				}
-				partial, err := v.Apply(folder, state)
-				if err != nil {
-					return nil, err
-				}
-				state, err = v.Apply(partial, elem)
+				state, err = v.Apply2(folder, state, elem)
 				if err != nil {
 					return nil, err
 				}
@@ -368,7 +389,10 @@ func RegisterSeq(vm *runtime.VM) {
 				return nil, err
 			}
 			next := srcIter()
-			var total int64
+			var intTotal int64
+			var floatTotal float64
+			isFloat := false
+			first := true
 			for {
 				elem, ok, err := next()
 				if err != nil {
@@ -377,15 +401,224 @@ func RegisterSeq(vm *runtime.VM) {
 				if !ok {
 					break
 				}
-				total += runtime.Deref(elem).(runtime.IntVal).V
+				dv := runtime.Deref(elem)
+				if first {
+					first = false
+					if fv, ok := dv.(runtime.FloatVal); ok {
+						isFloat = true
+						floatTotal = fv.V
+						continue
+					}
+				}
+				if isFloat {
+					fv, err := expectFloat("Seq.sum", dv)
+					if err != nil {
+						return nil, err
+					}
+					floatTotal += fv
+				} else {
+					iv, err := expectInt("Seq.sum", dv)
+					if err != nil {
+						return nil, err
+					}
+					intTotal += iv
+				}
 			}
-			return runtime.IntVal{V: total}, nil
+			if isFloat {
+				return runtime.FloatVal{V: floatTotal}, nil
+			}
+			return runtime.IntVal{V: intTotal}, nil
+		},
+	}
+
+	seqSingleton := &runtime.BuiltinVal{
+		Name:  "Seq.singleton",
+		Arity: 1,
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			val := runtime.Deref(args[0])
+			return wrapSeq(func() func() (runtime.Value, bool, error) {
+				yielded := false
+				return func() (runtime.Value, bool, error) {
+					if yielded {
+						return nil, false, nil
+					}
+					yielded = true
+					return val, true, nil
+				}
+			}), nil
+		},
+	}
+
+	seqDelay := &runtime.BuiltinVal{
+		Name:  "Seq.delay",
+		Arity: 1,
+		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			thunk := runtime.Deref(args[0])
+			return wrapSeq(func() func() (runtime.Value, bool, error) {
+				var innerNext func() (runtime.Value, bool, error)
+				started := false
+				return func() (runtime.Value, bool, error) {
+					if !started {
+						started = true
+						seqVal, err := v.Apply(thunk, runtime.Unit)
+						if err != nil {
+							return nil, false, err
+						}
+						iter, err := unwrapSeq(seqVal)
+						if err != nil {
+							return nil, false, err
+						}
+						innerNext = iter()
+					}
+					return innerNext()
+				}
+			}), nil
+		},
+	}
+
+	seqCollect := &runtime.BuiltinVal{
+		Name:  "Seq.collect",
+		Arity: 2,
+		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			fn := runtime.Deref(args[0])
+			srcIter, err := unwrapSeq(args[1])
+			if err != nil {
+				return nil, err
+			}
+			return wrapSeq(func() func() (runtime.Value, bool, error) {
+				outerNext := srcIter()
+				var innerNext func() (runtime.Value, bool, error)
+				return func() (runtime.Value, bool, error) {
+					for {
+						if innerNext != nil {
+							elem, ok, err := innerNext()
+							if err != nil || ok {
+								return elem, ok, err
+							}
+							innerNext = nil
+						}
+						outerElem, ok, err := outerNext()
+						if err != nil || !ok {
+							return nil, ok, err
+						}
+						subSeqVal, err := v.Apply(fn, outerElem)
+						if err != nil {
+							return nil, false, err
+						}
+						subIter, err := unwrapSeq(subSeqVal)
+						if err != nil {
+							return nil, false, err
+						}
+						innerNext = subIter()
+					}
+				}
+			}), nil
+		},
+	}
+
+	seqForTo := &runtime.BuiltinVal{
+		Name:  "Seq.forTo",
+		Arity: 4,
+		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			start, err := expectInt("Seq.forTo", args[0])
+			if err != nil {
+				return nil, err
+			}
+			end, err := expectInt("Seq.forTo", args[1])
+			if err != nil {
+				return nil, err
+			}
+			step, err := expectInt("Seq.forTo", args[2])
+			if err != nil {
+				return nil, err
+			}
+			fn := runtime.Deref(args[3])
+			return wrapSeq(func() func() (runtime.Value, bool, error) {
+				cur := start
+				var innerNext func() (runtime.Value, bool, error)
+				return func() (runtime.Value, bool, error) {
+					for {
+						if innerNext != nil {
+							elem, ok, err := innerNext()
+							if err != nil || ok {
+								return elem, ok, err
+							}
+							innerNext = nil
+						}
+						if (step >= 0 && cur > end) || (step < 0 && cur < end) {
+							return nil, false, nil
+						}
+						i := cur
+						cur += step
+						subSeqVal, err := v.Apply(fn, runtime.IntVal{V: i})
+						if err != nil {
+							return nil, false, err
+						}
+						subIter, err := unwrapSeq(subSeqVal)
+						if err != nil {
+							return nil, false, err
+						}
+						innerNext = subIter()
+					}
+				}
+			}), nil
+		},
+	}
+
+	seqWhileLoop := &runtime.BuiltinVal{
+		Name:  "Seq.whileLoop",
+		Arity: 2,
+		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			condFn := runtime.Deref(args[0])
+			bodyFn := runtime.Deref(args[1])
+			return wrapSeq(func() func() (runtime.Value, bool, error) {
+				var innerNext func() (runtime.Value, bool, error)
+				done := false
+				return func() (runtime.Value, bool, error) {
+					for {
+						if innerNext != nil {
+							elem, ok, err := innerNext()
+							if err != nil || ok {
+								return elem, ok, err
+							}
+							innerNext = nil
+						}
+						if done {
+							return nil, false, nil
+						}
+						condVal, err := v.Apply(condFn, runtime.Unit)
+						if err != nil {
+							return nil, false, err
+						}
+						bv, ok := runtime.Deref(condVal).(runtime.BoolVal)
+						if !ok || !bv.V {
+							done = true
+							return nil, false, nil
+						}
+						subSeqVal, err := v.Apply(bodyFn, runtime.Unit)
+						if err != nil {
+							return nil, false, err
+						}
+						subIter, err := unwrapSeq(subSeqVal)
+						if err != nil {
+							return nil, false, err
+						}
+						innerNext = subIter()
+					}
+				}
+			}), nil
 		},
 	}
 
 	defineModuleRecord(vm, "Seq", map[string]runtime.Value{
 		"empty":        seqEmpty,
+		"singleton":    seqSingleton,
 		"ofList":       seqOfList,
+		"ofSeq":        seqOfList,
+		"delay":        seqDelay,
+		"collect":      seqCollect,
+		"forTo":        seqForTo,
+		"whileLoop":    seqWhileLoop,
 		"init":         seqInit,
 		"initInfinite": seqInitInfinite,
 		"map":          seqMap,

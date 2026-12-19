@@ -47,19 +47,19 @@ func (b BoolVal) String() string {
 // IntVal represents a 64-bit signed integer value.
 type IntVal struct{ V int64 }
 
-func (IntVal) isValue()       {}
+func (IntVal) isValue()         {}
 func (i IntVal) String() string { return fmt.Sprintf("%d", i.V) }
 
 // FloatVal represents a 64-bit IEEE-754 floating-point value.
 type FloatVal struct{ V float64 }
 
-func (FloatVal) isValue()       {}
+func (FloatVal) isValue()         {}
 func (f FloatVal) String() string { return fmt.Sprintf("%g", f.V) }
 
 // StringVal represents an immutable UTF-8 string value.
 type StringVal struct{ V string }
 
-func (StringVal) isValue()       {}
+func (StringVal) isValue()         {}
 func (s StringVal) String() string { return s.V }
 
 // TupleVal represents a heterogeneous tuple `(v1, v2, ...)`.
@@ -155,92 +155,194 @@ func (a *ArrayVal) String() string {
 	return "[|" + strings.Join(parts, "; ") + "|]"
 }
 
+// RecordField stores a single field slot inside a compact RecordVal.
+type RecordField struct {
+	ID   token.StringID
+	Name string
+	Val  Value
+}
+
 // RecordVal represents a structural record or module namespace table.
-// Access to mutable record fields is synchronized via mu for thread safety.
+// Records with <= 4 fields store slots inline with zero secondary allocations.
+// Immutable records bypass sync.RWMutex locking completely (Immutable is set
+// before the pointer is published, guaranteeing happens-before safety).
 type RecordVal struct {
-	mu     sync.RWMutex
-	Fields map[token.StringID]Value
-	ByName map[string]Value
+	mu        sync.RWMutex
+	Immutable bool
+	Fields    []RecordField
+	inline    [4]RecordField
+}
+
+// NewRecordVal constructs a compact RecordVal with inline storage for <= 4 fields.
+func NewRecordVal(capHint int, immutable bool) *RecordVal {
+	r := &RecordVal{Immutable: immutable}
+	if capHint <= len(r.inline) {
+		r.Fields = r.inline[:0]
+	} else {
+		r.Fields = make([]RecordField, 0, capHint)
+	}
+	return r
 }
 
 func (*RecordVal) isValue() {}
 
-// GetField retrieves a record field by StringID or name under a read lock.
+// PutFieldInit sets or appends a field during record construction prior to publication.
+func (r *RecordVal) PutFieldInit(fID token.StringID, fName string, v Value) {
+	for i := range r.Fields {
+		if (fID != token.NoString && r.Fields[i].ID == fID) || (fName != "" && r.Fields[i].Name == fName) {
+			r.Fields[i].Val = v
+			if r.Fields[i].ID == token.NoString {
+				r.Fields[i].ID = fID
+			}
+			if r.Fields[i].Name == "" {
+				r.Fields[i].Name = fName
+			}
+			return
+		}
+	}
+	r.Fields = append(r.Fields, RecordField{ID: fID, Name: fName, Val: v})
+}
+
+// CopyFieldsFrom copies all fields from base into r during record-update construction.
+// Returns false if base is mutable (so caller can keep r.Immutable = false).
+func (r *RecordVal) CopyFieldsFrom(base *RecordVal) bool {
+	if base == nil {
+		return true
+	}
+	if base.Immutable {
+		if len(r.Fields) == 0 && len(base.Fields) <= len(r.inline) {
+			n := copy(r.inline[:], base.Fields)
+			r.Fields = r.inline[:n]
+		} else {
+			r.Fields = append(r.Fields, base.Fields...)
+		}
+		return true
+	}
+	base.mu.RLock()
+	if len(r.Fields) == 0 && len(base.Fields) <= len(r.inline) {
+		n := copy(r.inline[:], base.Fields)
+		r.Fields = r.inline[:n]
+	} else {
+		r.Fields = append(r.Fields, base.Fields...)
+	}
+	base.mu.RUnlock()
+	return false
+}
+
+// GetFieldByID retrieves a record field by StringID without allocating a field name.
+// Lock-free when r.Immutable is true.
+func (r *RecordVal) GetFieldByID(fID token.StringID) (Value, bool) {
+	if fID == token.NoString {
+		return nil, false
+	}
+	if !r.Immutable {
+		r.mu.RLock()
+		defer r.mu.RUnlock()
+	}
+	for i := range r.Fields {
+		if r.Fields[i].ID == fID {
+			return r.Fields[i].Val, true
+		}
+	}
+	return nil, false
+}
+
+// GetField retrieves a record field by StringID or name.
+// Lock-free when r.Immutable is true.
 func (r *RecordVal) GetField(fID token.StringID, fName string) (Value, bool) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
+	if !r.Immutable {
+		r.mu.RLock()
+		defer r.mu.RUnlock()
+	}
 	if fID != token.NoString {
-		if v, exists := r.Fields[fID]; exists {
-			return v, true
+		for i := range r.Fields {
+			if r.Fields[i].ID == fID {
+				return r.Fields[i].Val, true
+			}
 		}
 	}
 	if fName != "" {
-		if v, exists := r.ByName[fName]; exists {
-			return v, true
+		for i := range r.Fields {
+			if r.Fields[i].Name == fName {
+				return r.Fields[i].Val, true
+			}
 		}
 	}
 	return nil, false
 }
 
 // SetField updates an existing record field under a write lock.
-// Returns false if the field does not exist on the record.
+// Returns false if the record is immutable or the field does not exist.
 func (r *RecordVal) SetField(fID token.StringID, fName string, v Value) bool {
+	if r.Immutable {
+		return false
+	}
 	v = Deref(v)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	_, inFields := r.Fields[fID]
-	_, inByName := r.ByName[fName]
-	if !inFields && !inByName {
-		return false
+	for i := range r.Fields {
+		if (fID != token.NoString && r.Fields[i].ID == fID) || (fName != "" && r.Fields[i].Name == fName) {
+			r.Fields[i].Val = v
+			if r.Fields[i].ID == token.NoString {
+				r.Fields[i].ID = fID
+			}
+			if r.Fields[i].Name == "" {
+				r.Fields[i].Name = fName
+			}
+			return true
+		}
 	}
-	if r.Fields == nil {
-		r.Fields = make(map[token.StringID]Value, 4)
-	}
-	if r.ByName == nil {
-		r.ByName = make(map[string]Value, 4)
-	}
-	if fID != token.NoString {
-		r.Fields[fID] = v
-	}
-	if fName != "" {
-		r.ByName[fName] = v
-	}
-	return true
+	return false
 }
 
-// CopyInto copies all fields of r into dstFields and dstByName under a read lock.
-func (r *RecordVal) CopyInto(dstFields map[token.StringID]Value, dstByName map[string]Value) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	for k, v := range r.Fields {
-		dstFields[k] = v
-	}
-	for k, v := range r.ByName {
-		dstByName[k] = v
-	}
-}
-
-// SnapshotByName returns a shallow copy of r.ByName taken under a read lock.
+// SnapshotByName returns a map copy of r's fields keyed by field name.
 func (r *RecordVal) SnapshotByName() map[string]Value {
-	r.mu.RLock()
-	snap := make(map[string]Value, len(r.ByName))
-	for k, v := range r.ByName {
-		snap[k] = v
+	if !r.Immutable {
+		r.mu.RLock()
+		defer r.mu.RUnlock()
 	}
-	r.mu.RUnlock()
+	snap := make(map[string]Value, len(r.Fields))
+	for i := range r.Fields {
+		snap[r.Fields[i].Name] = r.Fields[i].Val
+	}
 	return snap
 }
 
+func (r *RecordVal) snapshotFields(buf *[8]RecordField) []RecordField {
+	if r.Immutable {
+		return r.Fields
+	}
+	r.mu.RLock()
+	var fields []RecordField
+	if len(r.Fields) <= len(buf) {
+		n := copy(buf[:], r.Fields)
+		fields = buf[:n]
+	} else {
+		fields = make([]RecordField, len(r.Fields))
+		copy(fields, r.Fields)
+	}
+	r.mu.RUnlock()
+	return fields
+}
+
 func (r *RecordVal) String() string {
-	snap := r.SnapshotByName()
-	if len(snap) == 0 {
+	var stackBuf [8]RecordField
+	fields := r.snapshotFields(&stackBuf)
+	if len(fields) == 0 {
 		return "{}"
 	}
-	var parts []string
-	for k, v := range snap {
-		parts = append(parts, fmt.Sprintf("%s = %s", k, v.String()))
+	var sb strings.Builder
+	sb.WriteString("{ ")
+	for i := range fields {
+		if i > 0 {
+			sb.WriteString("; ")
+		}
+		sb.WriteString(fields[i].Name)
+		sb.WriteString(" = ")
+		sb.WriteString(fields[i].Val.String())
 	}
-	return "{ " + strings.Join(parts, "; ") + " }"
+	sb.WriteString(" }")
+	return sb.String()
 }
 
 // ADTVal represents an Algebraic Data Type (Discriminated Union, Option, or Result) variant.
@@ -284,15 +386,221 @@ func (r *RefCell) Set(v Value) {
 
 func (r *RefCell) String() string { return r.Get().String() }
 
-// ClosureVal represents a first-class function closure with its flat captured environment.
-type ClosureVal struct {
-	Param   token.StringID
-	Body    ir.InstrID
-	Env     map[token.StringID]Value
-	SelfSym token.StringID
+// EnvBinding stores a single (symbol, value) pair in a flat lexical frame or
+// immutable closure capture slice.
+type EnvBinding struct {
+	Sym token.StringID
+	Val Value
 }
 
-func (*ClosureVal) isValue()       {}
+// Env is a goroutine-local flat lexical frame with inline storage for up to 4
+// local bindings and zero-copy sharing of an immutable closure Captures slice.
+// When a closure captures bindings from this frame, Escaped is marked true so
+// in-place TCO reuse allocates a fresh frame instead of overwriting live state.
+type Env struct {
+	Captures []EnvBinding
+	Inline   [4]EnvBinding
+	N        int
+	Extra    []EnvBinding
+	Escaped  bool
+}
+
+// Get looks up sym in local bindings first (Inline/Extra), then Captures.
+func (e *Env) Get(sym token.StringID) (Value, bool) {
+	if e == nil || sym == token.NoString {
+		return nil, false
+	}
+	for i := len(e.Extra) - 1; i >= 0; i-- {
+		if e.Extra[i].Sym == sym {
+			if e.Extra[i].Val == nil {
+				continue
+			}
+			return e.Extra[i].Val, true
+		}
+	}
+	for i := e.N - 1; i >= 0; i-- {
+		if e.Inline[i].Sym == sym {
+			if e.Inline[i].Val == nil {
+				continue
+			}
+			return e.Inline[i].Val, true
+		}
+	}
+	for i := len(e.Captures) - 1; i >= 0; i-- {
+		if e.Captures[i].Sym == sym {
+			if e.Captures[i].Val == nil {
+				continue
+			}
+			return e.Captures[i].Val, true
+		}
+	}
+	return nil, false
+}
+
+// Bind sets sym to val in the local frame, updating an existing local slot in place
+// (never mutating the shared immutable Captures slice).
+func (e *Env) Bind(sym token.StringID, val Value) {
+	if sym == token.NoString {
+		return
+	}
+	for i := 0; i < e.N; i++ {
+		if e.Inline[i].Sym == sym {
+			e.Inline[i].Val = val
+			return
+		}
+	}
+	for i := range e.Extra {
+		if e.Extra[i].Sym == sym {
+			e.Extra[i].Val = val
+			return
+		}
+	}
+	if e.N < len(e.Inline) {
+		e.Inline[e.N] = EnvBinding{Sym: sym, Val: val}
+		e.N++
+		return
+	}
+	e.Extra = append(e.Extra, EnvBinding{Sym: sym, Val: val})
+}
+
+// Clone returns a shallow copy of e sharing the immutable Captures slice.
+func (e *Env) Clone() *Env {
+	if e == nil {
+		return &Env{}
+	}
+	c := &Env{
+		Captures: e.Captures,
+		Inline:   e.Inline,
+		N:        e.N,
+	}
+	if len(e.Extra) > 0 {
+		c.Extra = make([]EnvBinding, len(e.Extra))
+		copy(c.Extra, e.Extra)
+	}
+	return c
+}
+
+// SnapshotAll flattens all bindings visible in e (Captures + Inline + Extra)
+// into a fresh immutable slice for unclosed closures.
+func (e *Env) SnapshotAll() []EnvBinding {
+	if e == nil {
+		return nil
+	}
+	total := len(e.Captures) + e.N + len(e.Extra)
+	if total == 0 {
+		return nil
+	}
+	out := make([]EnvBinding, 0, total)
+	appendOrUpdate := func(b EnvBinding) {
+		if b.Sym == token.NoString {
+			return
+		}
+		for i := range out {
+			if out[i].Sym == b.Sym {
+				out[i].Val = b.Val
+				return
+			}
+		}
+		out = append(out, b)
+	}
+	for _, b := range e.Captures {
+		appendOrUpdate(b)
+	}
+	for i := 0; i < e.N; i++ {
+		appendOrUpdate(e.Inline[i])
+	}
+	for _, b := range e.Extra {
+		appendOrUpdate(b)
+	}
+	return out
+}
+
+// CommitToGlobals writes all top-level local bindings in e into globals.
+func (e *Env) CommitToGlobals(globals map[token.StringID]Value) {
+	if e == nil {
+		return
+	}
+	for i := 0; i < e.N; i++ {
+		if e.Inline[i].Sym != token.NoString && e.Inline[i].Val != nil {
+			globals[e.Inline[i].Sym] = e.Inline[i].Val
+		}
+	}
+	for _, b := range e.Extra {
+		if b.Sym != token.NoString && b.Val != nil {
+			globals[b.Sym] = b.Val
+		}
+	}
+}
+
+// WireMutualRec resolves forward mutual `let rec ... and ...` bindings in the
+// current local frame without mutating unrelated earlier closed closures.
+func (e *Env) WireMutualRec(sym token.StringID, clos *ClosureVal) {
+	if e == nil || clos == nil || sym == token.NoString {
+		return
+	}
+	wirePrev := func(prevSym token.StringID, prevVal Value) {
+		prevClos, ok := prevVal.(*ClosureVal)
+		if !ok || prevClos == clos || prevClos.SelfSym == token.NoString {
+			return
+		}
+		// Fill pending forward-capture slot if prevClos captured sym before sym was bound.
+		filled := false
+		for i := range prevClos.Captures {
+			if prevClos.Captures[i].Sym == sym {
+				if prevClos.Captures[i].Val == nil {
+					prevClos.Captures[i].Val = clos
+				}
+				filled = true
+				break
+			}
+		}
+		if !filled && !prevClos.Closed {
+			prevClos.BindCapture(sym, clos)
+		}
+		if !clos.Closed {
+			clos.BindCapture(prevSym, prevClos)
+		} else {
+			// Also resolve if clos itself had a pending nil slot for prevSym.
+			for i := range clos.Captures {
+				if clos.Captures[i].Sym == prevSym && clos.Captures[i].Val == nil {
+					clos.Captures[i].Val = prevClos
+					break
+				}
+			}
+		}
+	}
+	for i := 0; i < e.N; i++ {
+		wirePrev(e.Inline[i].Sym, e.Inline[i].Val)
+	}
+	for _, b := range e.Extra {
+		wirePrev(b.Sym, b.Val)
+	}
+}
+
+// ClosureVal represents a first-class function closure with its immutable captured slice.
+type ClosureVal struct {
+	Param    token.StringID
+	Body     ir.InstrID
+	Captures []EnvBinding
+	SelfSym  token.StringID
+	Closed   bool
+}
+
+// BindCapture sets or appends a capture binding on c prior to publication.
+func (c *ClosureVal) BindCapture(sym token.StringID, val Value) {
+	if sym == token.NoString {
+		return
+	}
+	for i := range c.Captures {
+		if c.Captures[i].Sym == sym {
+			c.Captures[i].Val = val
+			return
+		}
+	}
+	c.Captures = append(c.Captures, EnvBinding{Sym: sym, Val: val})
+}
+
+func (*ClosureVal) isValue()         {}
 func (c *ClosureVal) String() string { return "<fn>" }
 
 // BuiltinVal represents a curried native Go standard library function exposed to FML.
@@ -303,7 +611,7 @@ type BuiltinVal struct {
 	Fn    func(vm *VM, args []Value) (Value, error)
 }
 
-func (*BuiltinVal) isValue()       {}
+func (*BuiltinVal) isValue()         {}
 func (b *BuiltinVal) String() string { return fmt.Sprintf("<builtin:%s>", b.Name) }
 
 // DisposableVal wraps a resource that implements deterministic `use` cleanup.
@@ -313,7 +621,7 @@ type DisposableVal struct {
 	OnDispose func()
 }
 
-func (*DisposableVal) isValue()       {}
+func (*DisposableVal) isValue()         {}
 func (d *DisposableVal) String() string { return d.Inner.String() }
 
 // Dispose invokes the cleanup callback at most once.
@@ -332,13 +640,13 @@ func (d *DisposableVal) Dispose() {
 type NativeVal struct {
 	Kind    string
 	Payload any
-	Format  func() string
+	Format  func(any) string
 }
 
 func (*NativeVal) isValue() {}
 func (n *NativeVal) String() string {
 	if n.Format != nil {
-		return n.Format()
+		return n.Format(n.Payload)
 	}
 	return fmt.Sprintf("<%s>", n.Kind)
 }
@@ -441,12 +749,13 @@ func hashValue(v Value) uint64 {
 		}
 		return h
 	case *RecordVal:
-		snap := tv.SnapshotByName()
-		h = fnvMix(fnvMix(h, 10), uint64(len(snap)))
+		var stackBuf [8]RecordField
+		fields := tv.snapshotFields(&stackBuf)
+		h = fnvMix(fnvMix(h, 10), uint64(len(fields)))
 		var xorAcc uint64
-		for k, fv := range snap {
-			fh := fnvHashString(fnvOffset, k)
-			fh = fnvMix(fh, hashValue(fv))
+		for i := range fields {
+			fh := fnvHashString(fnvOffset, fields[i].Name)
+			fh = fnvMix(fh, hashValue(fields[i].Val))
 			xorAcc ^= fh
 		}
 		return fnvMix(h, xorAcc)
@@ -868,14 +1177,27 @@ func ValuesEqual(a, b Value) bool {
 		if va == vb {
 			return true
 		}
-		snapA := va.SnapshotByName()
-		snapB := vb.SnapshotByName()
-		if len(snapA) != len(snapB) {
+		var bufA, bufB [8]RecordField
+		fieldsA := va.snapshotFields(&bufA)
+		fieldsB := vb.snapshotFields(&bufB)
+		if len(fieldsA) != len(fieldsB) {
 			return false
 		}
-		for k, fv := range snapA {
-			other, exists := snapB[k]
-			if !exists || !ValuesEqual(fv, other) {
+		for i := range fieldsA {
+			fa := &fieldsA[i]
+			matched := false
+			for j := range fieldsB {
+				fb := &fieldsB[j]
+				if (fa.Name != "" && fb.Name != "" && fa.Name == fb.Name) ||
+					(fa.Name == "" && fb.Name == "" && fa.ID != token.NoString && fa.ID == fb.ID) {
+					if !ValuesEqual(fa.Val, fb.Val) {
+						return false
+					}
+					matched = true
+					break
+				}
+			}
+			if !matched {
 				return false
 			}
 		}

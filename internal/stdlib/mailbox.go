@@ -5,7 +5,6 @@ import (
 	"sync"
 
 	"fml/internal/runtime"
-	"fml/internal/token"
 )
 
 type mailboxEnvelope struct {
@@ -35,17 +34,7 @@ func newMailboxActor(parentVM *runtime.VM, bodyFn runtime.Value) *MailboxActor {
 	}
 
 	// Snapshot Globals for the actor goroutine so concurrent execution is race-free
-	actorVM := &runtime.VM{
-		Prog:       parentVM.Prog,
-		Globals:    make(map[token.StringID]runtime.Value, len(parentVM.Globals)),
-		Stdout:     parentVM.Stdout,
-		CustomEval: parentVM.CustomEval,
-		MaxSteps:   parentVM.MaxSteps,
-		Ctx:        parentVM.Ctx,
-	}
-	for k, v := range parentVM.Globals {
-		actorVM.Globals[k] = v
-	}
+	actorVM := parentVM.CloneForWorker()
 
 	inboxVal := wrapActor(actor)
 	go func() {
@@ -60,12 +49,14 @@ func (a *MailboxActor) Stop() {
 	})
 }
 
+func formatMailboxPayload(any) string { return "<MailboxProcessor>" }
+
 func wrapActor(a *MailboxActor) *runtime.DisposableVal {
 	return &runtime.DisposableVal{
 		Inner: &runtime.NativeVal{
 			Kind:    "MailboxProcessor",
 			Payload: a,
-			Format:  func() string { return "<MailboxProcessor>" },
+			Format:  formatMailboxPayload,
 		},
 		OnDispose: a.Stop,
 	}

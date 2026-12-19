@@ -16,6 +16,8 @@ func unwrapDict(fnName string, v runtime.Value) (*runtime.DictVal, error) {
 
 // RegisterDict binds the mutable O(1) amortized hash dictionary `Dict` module into vm.
 func RegisterDict(vm *runtime.VM) {
+	someTag := vm.Prog.Strings.InternString("Some")
+	noneTag := vm.Prog.Strings.InternString("None")
 	dictCreate := &runtime.BuiltinVal{
 		Name:  "Dict.create",
 		Arity: 1,
@@ -61,18 +63,16 @@ func RegisterDict(vm *runtime.VM) {
 	dictTryFind := &runtime.BuiltinVal{
 		Name:  "Dict.tryFind",
 		Arity: 2,
-		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			d, err := unwrapDict("Dict.tryFind", args[0])
 			if err != nil {
 				return nil, err
 			}
 			val, ok := d.Get(args[1])
 			if !ok {
-				tag := v.Prog.Strings.InternString("None")
-				return runtime.ADTVal{Tag: tag, TagName: "None"}, nil
+				return runtime.ADTVal{Tag: noneTag, TagName: "None"}, nil
 			}
-			tag := v.Prog.Strings.InternString("Some")
-			return runtime.ADTVal{Tag: tag, TagName: "Some", Payload: val}, nil
+			return runtime.ADTVal{Tag: someTag, TagName: "Some", Payload: val}, nil
 		},
 	}
 

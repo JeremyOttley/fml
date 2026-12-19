@@ -72,4 +72,81 @@ let narrow = Format.pretty 10 doc
 	if !strings.Contains(narrow, "\n    let x = 42\nend") {
 		t.Fatalf("expected multi-line indented layout at width 10, got %q", narrow)
 	}
+
+	// Verify UTF-8 text width is counted by runes rather than raw bytes:
+	// "héllo" (5 runes, 6 bytes) + " " (1) + "wörld" (5 runes, 6 bytes) = 11 runes <= 11.
+	utf8Doc := &Doc{
+		Kind: DocGroup,
+		Left: &Doc{
+			Kind:  DocCat,
+			Left:  &Doc{Kind: DocText, Text: "héllo"},
+			Right: &Doc{Kind: DocCat, Left: &Doc{Kind: DocLine}, Right: &Doc{Kind: DocText, Text: "wörld"}},
+		},
+	}
+	if got := Pretty(11, utf8Doc); got != "héllo wörld" {
+		t.Fatalf("Pretty(11, utf8Doc) = %q, want single-line \"héllo wörld\"", got)
+	}
+}
+
+func TestSeqComputationExpressionsAndYieldBang(t *testing.T) {
+	t.Parallel()
+	src := `
+let s1 = seq {
+  yield 1
+  yield 2
+  yield 3
+}
+let s2 = seq {
+  yield 1
+  yield! [2; 3]
+  yield! [| 4; 5 |]
+}
+let s3 = seq {
+  for i in [1; 2; 3] do
+    yield (i * 10)
+}
+let s4 = seq {
+  for i = 1 to 1000000 do
+    yield i
+} |> Seq.take 5
+let s5 = seq {
+  for i = 5 downto 1 do
+    if i % 2 == 1 then
+      yield i
+}
+let s6 = seq {
+  let mutable i = 0
+  while true do
+    yield i
+    i <- i + 1
+} |> Seq.take 4
+let s7 = seq {
+  for x in [Some 10; None; Some 20] do
+    match x with
+    | Some v -> yield v
+    | None -> ()
+}
+let fsum = Seq.sum (seq { yield 1.5; yield 2.5 })
+(Seq.toList s1, Seq.toList s2, Seq.toList s3, Seq.toList s4, Seq.toList s5, Seq.toList s6, Seq.toList s7, fsum)
+`
+	res := evalFML(t, src)
+	tup, ok := res.(runtime.TupleVal)
+	if !ok || len(tup.Elems) != 8 {
+		t.Fatalf("expected 8-tuple, got %v", res)
+	}
+	wants := []string{
+		"[1; 2; 3]",
+		"[1; 2; 3; 4; 5]",
+		"[10; 20; 30]",
+		"[1; 2; 3; 4; 5]",
+		"[5; 3; 1]",
+		"[0; 1; 2; 3]",
+		"[10; 20]",
+		"4",
+	}
+	for i, want := range wants {
+		if got := tup.Elems[i].String(); got != want {
+			t.Fatalf("seq test element %d = %q, want %q", i, got, want)
+		}
+	}
 }
