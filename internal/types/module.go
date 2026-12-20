@@ -750,6 +750,62 @@ func (c *Checker) inferModuleOrFunctor(id ast.NodeID, n ast.Node) (TypeID, error
 		}
 		return c.recordNodeType(id, TypeUnit), nil
 	}
+	// Check if this is a Module alias: `module Alias [: SIG] = TargetMod`
+	if bodyNode.Kind == ast.KindIdent {
+		targetModName := token.StringID(bodyNode.Data)
+		targetDef, ok := c.Functors.Modules[targetModName]
+		if !ok {
+			return NoType, fmt.Errorf("unknown module %q", c.AST.Strings.String(targetModName))
+		}
+		if hasSig {
+			preSnap := c.snapshotTypeEnv()
+			localBindings := make(map[token.StringID]Binding, len(targetDef.Exports))
+			for k, sch := range targetDef.Exports {
+				localBindings[k] = Binding{Scheme: sch}
+			}
+			declaredTypes := make(map[token.StringID]bool, len(targetDef.Types)+len(targetDef.TypeAliases))
+			for tName, tID := range targetDef.Types {
+				c.setNamedType(tName, tID)
+				declaredTypes[tName] = true
+			}
+			for aName, aInfo := range targetDef.TypeAliases {
+				c.setTypeAlias(aName, aInfo)
+				declaredTypes[aName] = true
+			}
+			modDef, err := c.validateAndSealModule(modName, sig, localBindings, declaredTypes, preSnap)
+			if err != nil {
+				return NoType, err
+			}
+			c.qualPrefixes[modName] = true
+			c.Functors.Modules[modName] = modDef
+			return c.recordNodeType(id, TypeUnit), nil
+		}
+		exports := make(map[token.StringID]TypeScheme, len(targetDef.Exports))
+		modStr := c.AST.Strings.String(modName)
+		c.qualPrefixes[modName] = true
+		for k, sch := range targetDef.Exports {
+			exports[k] = sch
+			qual := c.AST.Strings.InternString(modStr + "." + c.AST.Strings.String(k))
+			c.defineGlobal(qual, Binding{Scheme: sch})
+		}
+		modTypes := make(map[token.StringID]TypeID, len(targetDef.Types))
+		for k, v := range targetDef.Types {
+			modTypes[k] = v
+		}
+		modAliases := make(map[token.StringID]TypeAliasInfo, len(targetDef.TypeAliases))
+		for k, v := range targetDef.TypeAliases {
+			modAliases[k] = v
+		}
+		c.Functors.Modules[modName] = ModuleDef{
+			Name:        modName,
+			Exports:     exports,
+			Types:       modTypes,
+			TypeAliases: modAliases,
+			Sealed:      targetDef.Sealed,
+			SigName:     targetDef.SigName,
+		}
+		return c.recordNodeType(id, TypeUnit), nil
+	}
 
 	var preSnap typeEnvMark
 	if hasSig {

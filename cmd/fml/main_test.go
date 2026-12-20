@@ -1002,4 +1002,13 @@ score 0 + score 3 + score (-5) + unwrapOrZero (Some 13) + unwrapOrZero None
 			t.Fatalf("expected 142, got %v", val)
 		}
 	})
+
+	t.Run("doc_newly_typed_stdlib_modules", func(t *testing.T) {
+		for _, mod := range []string{"Format", "Mailbox", "ReplyChannel", "Quote", "Csv", "Env"} {
+			code, stdout, stderr := runCLI("", "doc", mod)
+			if code != 0 || stderr != "" || !strings.Contains(stdout, "val "+mod+".") {
+				t.Fatalf("fml doc %s failed: code=%d stdout=%q stderr=%q", mod, code, stdout, stderr)
+			}
+		}
+	})
 }

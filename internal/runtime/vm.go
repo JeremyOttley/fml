@@ -203,6 +203,18 @@ func (vm *VM) registerCoreBuiltins() {
 		fmt.Fprintln(v.Stdout, a0.String())
 		return Unit, nil
 	})
+	vm.DefineBuiltin("failwith", 1, func(v *VM, args []Value) (Value, error) {
+		msg := Deref(args[0]).String()
+		var tag token.StringID
+		if v.Prog != nil && v.Prog.Strings != nil {
+			tag = v.Prog.Strings.InternString("Failure")
+		}
+		return nil, NewRaisedException(ADTVal{
+			Tag:     tag,
+			TagName: "Failure",
+			Payload: StringVal{V: msg},
+		})
+	})
 }
 
 // Run executes the root instruction of the VM's Program.

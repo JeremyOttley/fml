@@ -187,4 +187,15 @@ func RegisterMailbox(vm *runtime.VM) {
 		"Receive":           mbReceive,
 		"PostAndAsyncReply": mbPostAndAsyncReply,
 	})
+
+	replyFn := &runtime.BuiltinVal{
+		Name:  "ReplyChannel.Reply",
+		Arity: 2,
+		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			return v.Apply(runtime.Deref(args[0]), runtime.Deref(args[1]))
+		},
+	}
+	defineModuleRecord(vm, "ReplyChannel", map[string]runtime.Value{
+		"Reply": replyFn,
+	})
 }

@@ -302,7 +302,7 @@ let finallyVal =
     finally
         total <- total + 0
 
-let lz = lazy (finallyVal + optAdd () 5 + optAdd 2 5 + optAdd (Some 3) 5)
+let lz = fn () -> finallyVal + optAdd () 5 + optAdd 2 5 + optAdd (Some 3) 5
 let s = seq {
     yield 1
     yield 2
@@ -327,7 +327,7 @@ let _f = makeAdder 1
 let _s = s
 let _w = wf
 let _e = even 4
-Lazy.force lz
+lz ()
 `
 		prog := lowerChecked(t, src, "")
 		// Verify refutable let failure message includes source line diagnostic from formatLetMatchFailure/findTokenForNode

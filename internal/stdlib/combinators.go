@@ -192,6 +192,29 @@ func registerListModule(vm *runtime.VM) {
 			return state, nil
 		},
 	}
+	listReduce := &runtime.BuiltinVal{
+		Name:  "List.reduce",
+		Arity: 2,
+		Fn: func(vm *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			reducer := runtime.Deref(args[0])
+			lv, ok := runtime.Deref(args[1]).(*runtime.ListVal)
+			if !ok {
+				return nil, fmt.Errorf("expected List, got %v", args[1])
+			}
+			if lv == nil || lv.Empty {
+				return nil, fmt.Errorf("List.reduce: empty list")
+			}
+			state := runtime.Deref(lv.Head)
+			for curr := lv.Tail; curr != nil && !curr.Empty; curr = curr.Tail {
+				var err error
+				state, err = vm.Apply2(reducer, state, runtime.Deref(curr.Head))
+				if err != nil {
+					return nil, err
+				}
+			}
+			return state, nil
+		},
+	}
 	listSortBy := &runtime.BuiltinVal{
 		Name:  "List.sortBy",
 		Arity: 2,
@@ -599,6 +622,7 @@ func registerListModule(vm *runtime.VM) {
 		"map":         listMap,
 		"filter":      listFilter,
 		"fold":        listFold,
+		"reduce":      listReduce,
 		"sortBy":      listSortBy,
 		"sum":         listSum,
 		"tryFind":     listTryFind,
@@ -1451,6 +1475,17 @@ func registerOptionModule(vm *runtime.VM) {
 			return runtime.Deref(adt.Payload), nil
 		},
 	}
+	optGet := &runtime.BuiltinVal{
+		Name:  "Option.get",
+		Arity: 1,
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			adt, ok := runtime.Deref(args[0]).(runtime.ADTVal)
+			if !ok || adt.Tag == noneID || adt.TagName == "None" {
+				return nil, fmt.Errorf("Option.get: option value was None")
+			}
+			return runtime.Deref(adt.Payload), nil
+		},
+	}
 	optMap := &runtime.BuiltinVal{
 		Name:  "Option.map",
 		Arity: 2,
@@ -1539,6 +1574,7 @@ func registerOptionModule(vm *runtime.VM) {
 		"isSome":       optIsSome,
 		"isNone":       optIsNone,
 		"defaultValue": optDefaultValue,
+		"get":          optGet,
 		"map":          optMap,
 		"bind":         optBind,
 		"filter":       optFilter,

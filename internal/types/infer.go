@@ -230,6 +230,9 @@ func (c *Checker) registerBuiltins() {
 	c.define(s.InternString("fst"), TypeScheme{Vars: []TypeID{a, b}, Body: fstTy}, false)
 	c.define(s.InternString("snd"), TypeScheme{Vars: []TypeID{a, b}, Body: sndTy}, false)
 
+	failTy := c.Types.Add(TypeNode{Kind: TyArrow, Left: uint32(TypeString), Right: uint32(a)})
+	c.define(s.InternString("failwith"), TypeScheme{Vars: []TypeID{a}, Body: failTy}, false)
+
 	// Built-in Expr ADT for first-class AST quotations <@ ... @>
 	exprName := s.InternString("Expr")
 	exprTy := c.Types.Add(TypeNode{Kind: TyADT, Name: exprName})
@@ -329,6 +332,7 @@ func (c *Checker) registerCombinatorTypes() {
 	c.define(s.InternString("List.map"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(arrow(a, b), arrow(listOf(a), listOf(b)))}, false)
 	c.define(s.InternString("List.filter"), TypeScheme{Vars: []TypeID{a}, Body: arrow(arrow(a, TypeBool), arrow(listOf(a), listOf(a)))}, false)
 	c.define(s.InternString("List.fold"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(arrow(a, arrow(b, a)), arrow(a, arrow(listOf(b), a)))}, false)
+	c.define(s.InternString("List.reduce"), TypeScheme{Vars: []TypeID{a}, Body: arrow(arrow(a, arrow(a, a)), arrow(listOf(a), a))}, false)
 	c.define(s.InternString("List.sortBy"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(arrow(a, b), arrow(listOf(a), listOf(a)))}, false)
 	c.define(s.InternString("List.sum"), TypeScheme{Vars: []TypeID{a}, Body: arrow(listOf(a), a)}, false)
 	c.define(s.InternString("List.tryFind"), TypeScheme{Vars: []TypeID{a}, Body: arrow(arrow(a, TypeBool), arrow(listOf(a), optOf(a)))}, false)
@@ -384,6 +388,8 @@ func (c *Checker) registerCombinatorTypes() {
 	c.define(s.InternString("Seq.fold"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(arrow(a, arrow(b, a)), arrow(a, arrow(seqOf(b), a)))}, false)
 	c.define(s.InternString("Seq.toList"), TypeScheme{Vars: []TypeID{a}, Body: arrow(seqOf(a), listOf(a))}, false)
 	c.define(s.InternString("Seq.sum"), TypeScheme{Vars: []TypeID{a}, Body: arrow(seqOf(a), a)}, false)
+	c.define(s.InternString("Seq.forTo"), TypeScheme{Vars: []TypeID{a}, Body: arrow(TypeInt, arrow(TypeInt, arrow(TypeInt, arrow(arrow(TypeInt, seqOf(a)), seqOf(a)))))}, false)
+	c.define(s.InternString("Seq.whileLoop"), TypeScheme{Vars: []TypeID{a}, Body: arrow(arrow(TypeUnit, TypeBool), arrow(arrow(TypeUnit, seqOf(a)), seqOf(a)))}, false)
 
 	// String combinators
 	c.define(s.InternString("String.length"), TypeScheme{Body: arrow(TypeString, TypeInt)}, false)
@@ -412,6 +418,7 @@ func (c *Checker) registerCombinatorTypes() {
 	c.define(s.InternString("Option.isSome"), TypeScheme{Vars: []TypeID{a}, Body: arrow(optOf(a), TypeBool)}, false)
 	c.define(s.InternString("Option.isNone"), TypeScheme{Vars: []TypeID{a}, Body: arrow(optOf(a), TypeBool)}, false)
 	c.define(s.InternString("Option.defaultValue"), TypeScheme{Vars: []TypeID{a}, Body: arrow(a, arrow(optOf(a), a))}, false)
+	c.define(s.InternString("Option.get"), TypeScheme{Vars: []TypeID{a}, Body: arrow(optOf(a), a)}, false)
 	c.define(s.InternString("Option.map"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(arrow(a, b), arrow(optOf(a), optOf(b)))}, false)
 	c.define(s.InternString("Option.bind"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(arrow(a, optOf(b)), arrow(optOf(a), optOf(b)))}, false)
 	c.define(s.InternString("Option.filter"), TypeScheme{Vars: []TypeID{a}, Body: arrow(arrow(a, TypeBool), arrow(optOf(a), optOf(a)))}, false)
@@ -596,6 +603,50 @@ func (c *Checker) registerCombinatorTypes() {
 	c.define(s.InternString("Chan.onTimeout"), TypeScheme{Vars: []TypeID{a}, Body: arrow(TypeInt, arrow(arrow(TypeUnit, a), selectCaseOf(a)))}, false)
 	c.define(s.InternString("Chan.onDefault"), TypeScheme{Vars: []TypeID{a}, Body: arrow(arrow(TypeUnit, a), selectCaseOf(a))}, false)
 	c.define(s.InternString("Chan.select"), TypeScheme{Vars: []TypeID{a}, Body: arrow(listOf(selectCaseOf(a)), a)}, false)
+
+	// Pretty-printing Format module
+	docName := s.InternString("Doc")
+	docTy := c.Types.Add(TypeNode{Kind: TyADT, Name: docName})
+	c.NamedTypes[docName] = docTy
+	c.define(s.InternString("Format.empty"), TypeScheme{Body: docTy}, false)
+	c.define(s.InternString("Format.line"), TypeScheme{Body: docTy}, false)
+	c.define(s.InternString("Format.doc"), TypeScheme{Body: arrow(TypeString, docTy)}, false)
+	c.define(s.InternString("Format.text"), TypeScheme{Body: arrow(TypeString, docTy)}, false)
+	c.define(s.InternString("Format.cat"), TypeScheme{Body: arrow(docTy, arrow(docTy, docTy))}, false)
+	c.define(s.InternString("Format.concat"), TypeScheme{Body: arrow(docTy, arrow(docTy, docTy))}, false)
+	c.define(s.InternString("Format.nest"), TypeScheme{Body: arrow(TypeInt, arrow(docTy, docTy))}, false)
+	c.define(s.InternString("Format.group"), TypeScheme{Body: arrow(docTy, docTy)}, false)
+	c.define(s.InternString("Format.pretty"), TypeScheme{Body: arrow(TypeInt, arrow(docTy, TypeString))}, false)
+
+	// MailboxProcessor actor module & ReplyChannel
+	mailboxName := s.InternString("Mailbox")
+	mailboxTy := c.Types.Add(TypeNode{Kind: TyADT, Name: mailboxName})
+	c.NamedTypes[mailboxName] = mailboxTy
+	c.define(s.InternString("Mailbox.Start"), TypeScheme{Vars: []TypeID{a}, Body: arrow(arrow(mailboxTy, a), mailboxTy)}, false)
+	c.define(s.InternString("Mailbox.Post"), TypeScheme{Vars: []TypeID{a}, Body: arrow(mailboxTy, arrow(a, TypeUnit))}, false)
+	c.define(s.InternString("Mailbox.Receive"), TypeScheme{Vars: []TypeID{a}, Body: arrow(mailboxTy, a)}, false)
+	c.define(s.InternString("Mailbox.PostAndAsyncReply"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(mailboxTy, arrow(a, b))}, false)
+	c.define(s.InternString("ReplyChannel.Reply"), TypeScheme{Vars: []TypeID{a}, Body: arrow(arrow(a, TypeUnit), arrow(a, TypeUnit))}, false)
+
+	// AST Quotation Quote module
+	exprTy := c.NamedTypes[s.InternString("Expr")]
+	c.define(s.InternString("Quote.toString"), TypeScheme{Body: arrow(exprTy, TypeString)}, false)
+	c.define(s.InternString("Quote.eval"), TypeScheme{Vars: []TypeID{a}, Body: arrow(exprTy, a)}, false)
+
+	// Csv and Env decoders
+	c.define(s.InternString("Csv.decode"), TypeScheme{Vars: []TypeID{a}, Body: arrow(TypeString, listOf(a))}, false)
+	c.define(s.InternString("Env.decode"), TypeScheme{Vars: []TypeID{a}, Body: arrow(TypeString, a)}, false)
+
+	// Computation expression builder modules (option / result)
+	c.define(s.InternString("option.Bind"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(optOf(a), arrow(arrow(a, optOf(b)), optOf(b)))}, false)
+	c.define(s.InternString("option.Return"), TypeScheme{Vars: []TypeID{a}, Body: arrow(a, optOf(a))}, false)
+	c.define(s.InternString("option.ReturnFrom"), TypeScheme{Vars: []TypeID{a}, Body: arrow(optOf(a), optOf(a))}, false)
+	c.define(s.InternString("option.Zero"), TypeScheme{Vars: []TypeID{a}, Body: arrow(TypeUnit, optOf(a))}, false)
+
+	c.define(s.InternString("result.Bind"), TypeScheme{Vars: []TypeID{a, b, e}, Body: arrow(resOf(a, e), arrow(arrow(a, resOf(b, e)), resOf(b, e)))}, false)
+	c.define(s.InternString("result.Return"), TypeScheme{Vars: []TypeID{a, e}, Body: arrow(a, resOf(a, e))}, false)
+	c.define(s.InternString("result.ReturnFrom"), TypeScheme{Vars: []TypeID{a, e}, Body: arrow(resOf(a, e), resOf(a, e))}, false)
+	c.define(s.InternString("result.Zero"), TypeScheme{Vars: []TypeID{e}, Body: arrow(TypeUnit, resOf(TypeUnit, e))}, false)
 }
 
 func (c *Checker) setNamedType(k token.StringID, v TypeID) {
@@ -1033,10 +1084,7 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 			})
 			return c.recordNodeType(id, fnTy), nil
 		}
-		// Unbound external/stdlib symbol: bind a fresh variable so inference can proceed
-		fv := c.Types.FreshVar()
-		c.define(name, TypeScheme{Body: fv}, false)
-		return c.recordNodeType(id, fv), nil
+		return NoType, fmt.Errorf("unbound identifier %q", c.AST.Strings.String(name))
 
 	case ast.KindLet, ast.KindLetMutable, ast.KindLetRec, ast.KindUse:
 		return c.inferLet(id, n)
@@ -1491,11 +1539,9 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 					return NoType, fmt.Errorf("symbol %q is not exported by module %q",
 						c.AST.Strings.String(fName), modPrefix)
 				}
-			}
-			modBytes := c.AST.Strings.Bytes(modID)
-			if len(modBytes) > 0 && modBytes[0] >= 'A' && modBytes[0] <= 'Z' {
 				if _, isBound := c.lookup(modID); !isBound {
-					return c.recordNodeType(id, c.Types.FreshVar()), nil
+					return NoType, fmt.Errorf("module %q has no member %q",
+						c.AST.Strings.String(modID), c.AST.Strings.String(fName))
 				}
 			}
 		}
@@ -1538,7 +1584,7 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 			c.Types.SetRowField(recvRoot, fName, fTy)
 			return c.recordNodeType(id, fTy), nil
 		}
-		return c.recordNodeType(id, c.Types.FreshVar()), nil
+		return NoType, fmt.Errorf("type %s has no field or member %q", c.Types.Format(recvRoot), c.AST.Strings.String(fName))
 
 	case ast.KindDUType:
 		duName := token.StringID(n.Data)

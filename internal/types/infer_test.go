@@ -2,6 +2,7 @@ package types
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"fml/internal/ast"
@@ -598,5 +599,84 @@ let dist a b = (a.x - b.x) + (a.y - b.y)
 	})
 	if allocs != 0 {
 		t.Fatalf("expected 0 allocs on cached MultiplyMeasures hit, got %v", allocs)
+	}
+}
+
+func TestStdlibSignaturesAndStrictLookup(t *testing.T) {
+	t.Parallel()
+
+	// 1. Valid usages of newly typed stdlib modules + failwith / List.reduce / Option.get
+	validCases := []struct {
+		name string
+		src  string
+	}{
+		{"format_valid", `let d = Format.group (Format.cat (Format.text "a") (Format.nest 2 Format.line))` + "\n" + `Format.pretty 80 d`},
+		{"mailbox_reply_valid", `
+let w = Mailbox.Start (fn inbox ->
+    let req = Mailbox.Receive inbox
+    let v = fst req
+    let ch = snd req
+    ReplyChannel.Reply ch (v + 1)
+)
+Mailbox.Post w 1
+Mailbox.PostAndAsyncReply w 41
+`},
+		{"quote_valid", `let q = <@ 1 + 2 @>` + "\n" + `let _s : string = Quote.toString q` + "\n" + `let v : int = Quote.eval q` + "\n" + `v`},
+		{"csv_env_valid", `let _rows = Csv.decode "a,b\n1,2"` + "\n" + `let _env = Env.decode "X=1"` + "\n" + `()`},
+		{"failwith_and_reduce_get", `
+let x = if false then failwith "boom" else List.reduce (fn a b -> a + b) [1; 2; 3]
+x + Option.get (Some 36)
+`},
+		{"module_alias", `
+module A =
+    let inc x = x + 1
+module B = A
+B.inc 41
+`},
+	}
+	for _, tc := range validCases {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			p, root, err := parser.ParseSource([]byte(tc.src), nil)
+			if err != nil {
+				t.Fatalf("parse error: %v", err)
+			}
+			chk := NewChecker(p.Arena, nil)
+			if _, err := chk.Infer(root); err != nil {
+				t.Fatalf("expected valid typecheck, got: %v", err)
+			}
+		})
+	}
+
+	// 2. Invalid usages that MUST be rejected statically
+	invalidCases := []struct {
+		name    string
+		src     string
+		wantSub string
+	}{
+		{"unbound_ident", `let x = totallyUndefinedVar + 1`, `unbound identifier "totallyUndefinedVar"`},
+		{"typoed_stdlib_call", `List.mapp (fn x -> x + 1) [1; 2]`, `module "List" has no member "mapp"`},
+		{"unknown_module", `NoSuchModule.foo 1`, `unbound identifier "NoSuchModule"`},
+		{"non_record_field_int", `(42).noSuchField`, `has no field or member "noSuchField"`},
+		{"non_record_field_string", `"hello".nope`, `has no field or member "nope"`},
+		{"non_record_field_list", `[1; 2].foo`, `has no field or member "foo"`},
+		{"format_pretty_bad_args", `Format.pretty "not_int" 123`, `cannot unify`},
+		{"quote_toString_bad_arg", `Quote.toString 42`, `cannot unify`},
+		{"mailbox_post_bad_actor", `Mailbox.Post 123 "msg"`, `cannot unify`},
+		{"csv_decode_bad_arg", `Csv.decode 42`, `cannot unify`},
+		{"env_decode_bad_arg", `Env.decode 42`, `cannot unify`},
+	}
+	for _, tc := range invalidCases {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			p, root, err := parser.ParseSource([]byte(tc.src), nil)
+			if err != nil {
+				t.Fatalf("parse error: %v", err)
+			}
+			chk := NewChecker(p.Arena, nil)
+			if _, err := chk.Infer(root); err == nil {
+				t.Fatalf("expected type error containing %q, got nil", tc.wantSub)
+			} else if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("expected error containing %q, got: %v", tc.wantSub, err)
+			}
+		})
 	}
 }

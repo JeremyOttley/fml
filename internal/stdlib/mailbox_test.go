@@ -120,4 +120,25 @@ run ()
 			t.Fatalf("expected 42, got %v", res)
 		}
 	})
+
+	t.Run("reply_channel_module_and_failwith", func(t *testing.T) {
+		src := `
+let actor = Mailbox.Start (fn inbox ->
+    let req = Mailbox.Receive inbox
+    let v = fst req
+    let ch = snd req
+    ReplyChannel.Reply ch (v + 10)
+)
+let a = Mailbox.PostAndAsyncReply actor 32
+let b = try failwith "boom" with | Failure msg -> if msg = "boom" then 1 else 0
+let c = List.reduce (fn x y -> x + y) [1; 2; 3]
+let d = Option.get (Some 4)
+a + b + c + d
+`
+		res := runWithAllStdlib(t, src)
+		// 42 + 1 + 6 + 4 = 53
+		if iv, ok := res.(runtime.IntVal); !ok || iv.V != 53 {
+			t.Fatalf("expected 53, got %v", res)
+		}
+	})
 }
