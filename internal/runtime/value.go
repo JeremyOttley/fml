@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"fml/internal/ir"
 	"fml/internal/token"
@@ -928,8 +929,9 @@ func (d *DictVal) String() string {
 // StringBuilderVal represents a mutable, thread-safe string builder backed by
 // Go's strings.Builder for O(N) string assembly without intermediate allocations.
 type StringBuilderVal struct {
-	Lock    sync.Mutex
-	Builder strings.Builder
+	Lock      sync.Mutex
+	Builder   strings.Builder
+	runeCount int
 }
 
 // NewStringBuilderVal allocates a StringBuilderVal with an optional initial byte capacity.
@@ -945,16 +947,20 @@ func (*StringBuilderVal) isValue() {}
 
 // Append appends s to the builder.
 func (sb *StringBuilderVal) Append(s string) {
+	n := utf8.RuneCountInString(s)
 	sb.Lock.Lock()
 	sb.Builder.WriteString(s)
+	sb.runeCount += n
 	sb.Lock.Unlock()
 }
 
 // AppendLine appends s followed by a newline to the builder.
 func (sb *StringBuilderVal) AppendLine(s string) {
+	n := utf8.RuneCountInString(s) + 1
 	sb.Lock.Lock()
 	sb.Builder.WriteString(s)
 	sb.Builder.WriteByte('\n')
+	sb.runeCount += n
 	sb.Lock.Unlock()
 }
 
@@ -962,6 +968,7 @@ func (sb *StringBuilderVal) AppendLine(s string) {
 func (sb *StringBuilderVal) Clear() {
 	sb.Lock.Lock()
 	sb.Builder.Reset()
+	sb.runeCount = 0
 	sb.Lock.Unlock()
 }
 
@@ -969,6 +976,14 @@ func (sb *StringBuilderVal) Clear() {
 func (sb *StringBuilderVal) Len() int {
 	sb.Lock.Lock()
 	n := sb.Builder.Len()
+	sb.Lock.Unlock()
+	return n
+}
+
+// RuneLen returns the current accumulated UTF-8 rune count in O(1).
+func (sb *StringBuilderVal) RuneLen() int {
+	sb.Lock.Lock()
+	n := sb.runeCount
 	sb.Lock.Unlock()
 	return n
 }

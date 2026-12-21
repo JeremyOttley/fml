@@ -59,6 +59,66 @@ func expectFloat(fnName string, v runtime.Value) (float64, error) {
 	return fv.V, nil
 }
 
+func expectCallable(fnName string, v runtime.Value) (runtime.Value, error) {
+	dv := runtime.Deref(v)
+	switch dv.(type) {
+	case *runtime.ClosureVal, *runtime.BuiltinVal:
+		return dv, nil
+	default:
+		return nil, fmt.Errorf("%s: expected function, got %v", fnName, dv)
+	}
+}
+
+func handleHTTPRequest(
+	w http.ResponseWriter,
+	r *http.Request,
+	baseWorkerVM *runtime.VM,
+	handlerFn runtime.Value,
+	methodFieldID, pathFieldID, bodyFieldID token.StringID,
+) {
+	reqBody, _ := io.ReadAll(io.LimitReader(r.Body, maxHTTPBodyBytes))
+	_ = r.Body.Close()
+
+	reqRec := runtime.NewRecordVal(3, true)
+	reqRec.Fields = append(reqRec.Fields,
+		runtime.RecordField{ID: methodFieldID, Name: "Method", Val: runtime.StringVal{V: r.Method}},
+		runtime.RecordField{ID: pathFieldID, Name: "Path", Val: runtime.StringVal{V: r.URL.Path}},
+		runtime.RecordField{ID: bodyFieldID, Name: "Body", Val: runtime.StringVal{V: string(reqBody)}},
+	)
+
+	workerVM := cloneVMForAsync(baseWorkerVM)
+	res, applyErr := workerVM.Apply(handlerFn, reqRec)
+	if applyErr != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(applyErr.Error()))
+		return
+	}
+
+	status := http.StatusOK
+	respBody := ""
+	if rec, ok := runtime.Deref(res).(*runtime.RecordVal); ok {
+		if stVal, hasSt := rec.GetField(token.NoString, "Status"); hasSt {
+			if iv, okInt := runtime.Deref(stVal).(runtime.IntVal); okInt {
+				status = int(iv.V)
+			}
+		}
+		if bdVal, hasBd := rec.GetField(token.NoString, "Body"); hasBd {
+			if sv, okStr := runtime.Deref(bdVal).(runtime.StringVal); okStr {
+				respBody = sv.V
+			} else {
+				respBody = bdVal.String()
+			}
+		}
+	} else if sv, okStr := runtime.Deref(res).(runtime.StringVal); okStr {
+		respBody = sv.V
+	} else if res != nil {
+		respBody = res.String()
+	}
+
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(respBody))
+}
+
 // RegisterAll binds the complete standard library (Map, Set, Dict, StringBuilder,
 // Seq, Format, Mailbox, Chan, File, Json, Http, Async) into vm before evaluation starts.
 func RegisterAll(vm *runtime.VM) {
@@ -134,14 +194,18 @@ func RegisterIONetJSON(vm *runtime.VM) {
 				return nil, fmt.Errorf("File.openReader: %w", err)
 			}
 			data, readErr := io.ReadAll(f)
+			closeErr := f.Close()
 			if readErr != nil {
-				_ = f.Close()
-				return nil, readErr
+				return nil, fmt.Errorf("File.openReader: %w", readErr)
 			}
+			if closeErr != nil {
+				return nil, fmt.Errorf("File.openReader: %w", closeErr)
+			}
+			var disposeOnce sync.Once
 			return &runtime.DisposableVal{
 				Inner: runtime.StringVal{V: string(data)},
 				OnDispose: func() {
-					_ = f.Close()
+					disposeOnce.Do(func() {})
 				},
 			}, nil
 		},
@@ -417,6 +481,8 @@ func RegisterIONetJSON(vm *runtime.VM) {
 	methodFieldID := vm.Prog.Strings.InternString("Method")
 	pathFieldID := vm.Prog.Strings.InternString("Path")
 	bodyFieldID := vm.Prog.Strings.InternString("Body")
+	urlFieldID := vm.Prog.Strings.InternString("url")
+	stopFieldID := vm.Prog.Strings.InternString("stop")
 
 	httpServeOnce := &runtime.BuiltinVal{
 		Name:  "Http.serveOnce",
@@ -426,7 +492,10 @@ func RegisterIONetJSON(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			handlerFn := runtime.Deref(args[1])
+			handlerFn, err := expectCallable("Http.serveOnce", args[1])
+			if err != nil {
+				return nil, err
+			}
 
 			// Snapshot parentVM globals synchronously before spawning the server goroutine
 			// so concurrent execution in parentVM cannot race with HTTP request handling.
@@ -447,47 +516,7 @@ func RegisterIONetJSON(vm *runtime.VM) {
 					defer closeOnce.Do(func() {
 						go func() { _ = srv.Shutdown(context.Background()) }()
 					})
-					reqBody, _ := io.ReadAll(io.LimitReader(r.Body, maxHTTPBodyBytes))
-					_ = r.Body.Close()
-
-					reqRec := runtime.NewRecordVal(3, true)
-					reqRec.Fields = append(reqRec.Fields,
-						runtime.RecordField{ID: methodFieldID, Name: "Method", Val: runtime.StringVal{V: r.Method}},
-						runtime.RecordField{ID: pathFieldID, Name: "Path", Val: runtime.StringVal{V: r.URL.Path}},
-						runtime.RecordField{ID: bodyFieldID, Name: "Body", Val: runtime.StringVal{V: string(reqBody)}},
-					)
-
-					workerVM := cloneVMForAsync(baseWorkerVM)
-					res, applyErr := workerVM.Apply(handlerFn, reqRec)
-					if applyErr != nil {
-						w.WriteHeader(http.StatusInternalServerError)
-						_, _ = w.Write([]byte(applyErr.Error()))
-						return
-					}
-
-					status := http.StatusOK
-					respBody := ""
-					if rec, ok := runtime.Deref(res).(*runtime.RecordVal); ok {
-						if stVal, hasSt := rec.GetField(token.NoString, "Status"); hasSt {
-							if iv, okInt := runtime.Deref(stVal).(runtime.IntVal); okInt {
-								status = int(iv.V)
-							}
-						}
-						if bdVal, hasBd := rec.GetField(token.NoString, "Body"); hasBd {
-							if sv, okStr := runtime.Deref(bdVal).(runtime.StringVal); okStr {
-								respBody = sv.V
-							} else {
-								respBody = bdVal.String()
-							}
-						}
-					} else if sv, okStr := runtime.Deref(res).(runtime.StringVal); okStr {
-						respBody = sv.V
-					} else if res != nil {
-						respBody = res.String()
-					}
-
-					w.WriteHeader(status)
-					_, _ = w.Write([]byte(respBody))
+					handleHTTPRequest(w, r, baseWorkerVM, handlerFn, methodFieldID, pathFieldID, bodyFieldID)
 				}),
 			}
 
@@ -509,6 +538,91 @@ func RegisterIONetJSON(vm *runtime.VM) {
 			}()
 
 			return runtime.StringVal{V: "http://" + ln.Addr().String()}, nil
+		},
+	}
+
+	httpServe := &runtime.BuiltinVal{
+		Name:  "Http.serve",
+		Arity: 2,
+		Fn: func(parentVM *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			addr, err := expectString("Http.serve", args[0])
+			if err != nil {
+				return nil, err
+			}
+			handlerFn, err := expectCallable("Http.serve", args[1])
+			if err != nil {
+				return nil, err
+			}
+
+			// Snapshot parentVM globals synchronously before starting the server goroutine
+			// so concurrent execution in parentVM cannot race with HTTP request handling.
+			baseWorkerVM := cloneVMForAsync(parentVM)
+
+			ln, err := net.Listen("tcp", addr)
+			if err != nil {
+				return nil, fmt.Errorf("Http.serve listen: %w", err)
+			}
+
+			srv := &http.Server{
+				ReadHeaderTimeout: 10 * time.Second,
+				ReadTimeout:       30 * time.Second,
+				WriteTimeout:      30 * time.Second,
+				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					handleHTTPRequest(w, r, baseWorkerVM, handlerFn, methodFieldID, pathFieldID, bodyFieldID)
+				}),
+			}
+
+			doneCh := make(chan struct{})
+			var stopOnce sync.Once
+			stopFn := func() {
+				stopOnce.Do(func() {
+					shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					defer cancel()
+					if err := srv.Shutdown(shutCtx); err != nil {
+						_ = srv.Close()
+					}
+					_ = ln.Close()
+					<-doneCh
+				})
+			}
+
+			go func() {
+				defer close(doneCh)
+				_ = srv.Serve(ln)
+			}()
+
+			if parentVM.Ctx != nil {
+				ctx := parentVM.Ctx
+				go func() {
+					select {
+					case <-ctx.Done():
+						stopFn()
+					case <-doneCh:
+					}
+				}()
+			}
+
+			serverRec := runtime.NewRecordVal(2, true)
+			serverRec.Fields = append(serverRec.Fields,
+				runtime.RecordField{ID: urlFieldID, Name: "url", Val: runtime.StringVal{V: "http://" + ln.Addr().String()}},
+				runtime.RecordField{
+					ID:   stopFieldID,
+					Name: "stop",
+					Val: &runtime.BuiltinVal{
+						Name:  "Http.Server.stop",
+						Arity: 1,
+						Fn: func(_ *runtime.VM, _ []runtime.Value) (runtime.Value, error) {
+							stopFn()
+							return runtime.Unit, nil
+						},
+					},
+				},
+			)
+
+			return &runtime.DisposableVal{
+				Inner:     serverRec,
+				OnDispose: stopFn,
+			}, nil
 		},
 	}
 
@@ -581,6 +695,7 @@ func RegisterIONetJSON(vm *runtime.VM) {
 		"getResult": httpGetResult,
 		"post":      httpPost,
 		"request":   httpRequest,
+		"serve":     httpServe,
 		"serveOnce": httpServeOnce,
 	})
 

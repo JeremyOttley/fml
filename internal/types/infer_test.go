@@ -667,6 +667,11 @@ B.inc 41
 		{"mailbox_post_bad_actor", `Mailbox.Post 123 "msg"`, `cannot unify`},
 		{"csv_decode_bad_arg", `Csv.decode 42`, `cannot unify`},
 		{"env_decode_bad_arg", `Env.decode 42`, `cannot unify`},
+		{"http_serve_bad_addr", `Http.serve 42 (fn req -> "ok")`, `cannot unify`},
+		{"http_serve_bad_handler", `Http.serve "127.0.0.1:0" 42`, `cannot unify`},
+		{"http_serve_url_not_int", `let use s = Http.serve "127.0.0.1:0" (fn req -> "ok")` + "\n" + `s.url + 1`, `cannot unify`},
+		{"http_serve_stop_bad_arg", `let use s = Http.serve "127.0.0.1:0" (fn req -> "ok")` + "\n" + `s.stop 42`, `cannot unify`},
+		{"http_serve_unknown_field", `let use s = Http.serve "127.0.0.1:0" (fn req -> "ok")` + "\n" + `s.unknownField`, `has no field 'unknownField'`},
 	}
 	for _, tc := range invalidCases {
 		t.Run("invalid_"+tc.name, func(t *testing.T) {
@@ -1327,5 +1332,31 @@ let t = Node (b1.Value, Leaf, Node (20, Leaf, Leaf))
 		if _, err := chk.Infer(root); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestHttpServeTypeInference(t *testing.T) {
+	t.Parallel()
+	src := `
+let run () =
+    let use srv = Http.serve "127.0.0.1:0" (fn req ->
+        { Status = 200; Body = req.Method + ":" + req.Path + ":" + req.Body }
+    )
+    let u : string = srv.url
+    let doneUnit : unit = srv.stop ()
+    (u, doneUnit)
+run ()
+`
+	p, root, err := parser.ParseSource([]byte(src), nil)
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	chk := NewChecker(p.Arena, nil)
+	ty, err := chk.Infer(root)
+	if err != nil {
+		t.Fatalf("expected Http.serve program to typecheck, got: %v", err)
+	}
+	if got := chk.Types.Format(ty); got != "(string * unit)" {
+		t.Fatalf("expected inferred type (string * unit), got %s", got)
 	}
 }

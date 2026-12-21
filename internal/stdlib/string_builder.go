@@ -89,7 +89,7 @@ func RegisterStringBuilder(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			return runtime.IntVal{V: int64(sb.Len())}, nil
+			return runtime.IntVal{V: int64(sb.RuneLen())}, nil
 		},
 	}
 

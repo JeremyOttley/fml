@@ -1,6 +1,7 @@
 package stdlib
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -8,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
 	"time"
@@ -358,6 +360,9 @@ func TestStdlibWrongArgTypesReturnErrorNotPanic(t *testing.T) {
 		{"Http.request", []runtime.Value{strVal, intVal, strVal, strVal}},
 		{"Http.request", []runtime.Value{strVal, strVal, intVal, strVal}},
 		{"Http.serveOnce", []runtime.Value{intVal, strVal}},
+		{"Http.serveOnce", []runtime.Value{strVal, intVal}},
+		{"Http.serve", []runtime.Value{intVal, strVal}},
+		{"Http.serve", []runtime.Value{strVal, intVal}},
 		{"Csv.decode", []runtime.Value{intVal}},
 		{"Env.decode", []runtime.Value{intVal}},
 		{"Async.Sleep", []runtime.Value{strVal}},
@@ -593,4 +598,221 @@ $"{List.length lines}:{String.join "," entries}:{stillExists}:{okResp}:{errResp}
 	if _, err := call("Json.tryDecode", runtime.IntVal{V: 1}); err == nil {
 		t.Fatalf("expected error from Json.tryDecode(int)")
 	}
+}
+
+func TestFileOpenReaderClosesFDImmediatelyAndIdempotentDispose(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	filePath := filepath.Join(tmpDir, "eager_close.txt")
+	const wantContent = "hello eager close\nline2"
+	if err := os.WriteFile(filePath, []byte(wantContent), 0600); err != nil {
+		t.Fatalf("write temp file: %v", err)
+	}
+
+	prog := ir.NewProgram(8, token.NewStringTable(256, 32))
+	vm := runtime.NewVM(prog)
+	RegisterAll(vm)
+
+	openFn := vm.Globals[prog.Strings.InternString("File.openReader")]
+	val, err := vm.Apply(openFn, runtime.StringVal{V: filePath})
+	if err != nil {
+		t.Fatalf("File.openReader failed: %v", err)
+	}
+	dv, ok := val.(*runtime.DisposableVal)
+	if !ok {
+		t.Fatalf("expected *runtime.DisposableVal, got %T", val)
+	}
+	if sv, ok := dv.Inner.(runtime.StringVal); !ok || sv.V != wantContent {
+		t.Fatalf("expected Inner %q, got %v", wantContent, dv.Inner)
+	}
+
+	// Verify the OS file descriptor is already closed before Dispose is called.
+	if goruntime.GOOS == "linux" {
+		entries, err := os.ReadDir("/proc/self/fd")
+		if err == nil {
+			for _, e := range entries {
+				target, lerr := os.Readlink(filepath.Join("/proc/self/fd", e.Name()))
+				if lerr == nil && (target == filePath || target == filePath+" (deleted)") {
+					t.Fatalf("File.openReader retained open FD %s -> %s before disposal", e.Name(), target)
+				}
+			}
+		}
+	}
+
+	// Removing the file before disposal must succeed cleanly.
+	if err := os.Remove(filePath); err != nil {
+		t.Fatalf("expected file to be removable before disposal: %v", err)
+	}
+
+	// Idempotent disposal must not panic and must mark the value disposed.
+	dv.Dispose()
+	dv.Dispose()
+	if !dv.Disposed {
+		t.Fatalf("expected DisposableVal.Disposed to be true")
+	}
+	if sv, ok := dv.Inner.(runtime.StringVal); !ok || sv.V != wantContent {
+		t.Fatalf("expected Inner %q to remain readable after disposal, got %v", wantContent, dv.Inner)
+	}
+
+	// Verify `let use` backwards compatibility, including deleting the file inside the `let use` scope.
+	filePath2 := filepath.Join(tmpDir, "let_use.txt")
+	if err := os.WriteFile(filePath2, []byte("from-let-use"), 0600); err != nil {
+		t.Fatalf("write temp file 2: %v", err)
+	}
+	src := fmt.Sprintf(`
+let readAndUnlink () =
+    let use content = File.openReader %q
+    File.delete %q
+    content
+readAndUnlink ()
+`, filePath2, filePath2)
+	res := runWithAllStdlib(t, src)
+	if sv, ok := res.(runtime.StringVal); !ok || sv.V != "from-let-use" {
+		t.Fatalf("expected \"from-let-use\", got %v", res)
+	}
+}
+
+func TestHttpServePersistentLifecycleAndConcurrency(t *testing.T) {
+	t.Parallel()
+
+	t.Run("SequentialConcurrentAndLetUseAutoShutdown", func(t *testing.T) {
+		t.Parallel()
+		src := `
+let runServer () =
+    let prefix = "srv"
+    let use srv = Http.serve "127.0.0.1:0" (fn req ->
+        if req.Path == "/json" then
+            { Status = 201; Body = $"{prefix}:{req.Method}:{req.Body}" }
+        else
+            { Status = 200; Body = $"{prefix}:{req.Method}:{req.Path}" }
+    )
+    let r1 = Http.get $"{srv.url}/one"
+    let r2 = Http.post $"{srv.url}/json" "text/plain" "payload"
+    let t1 = async { return Http.get $"{srv.url}/c1" }
+    let t2 = async { return Http.get $"{srv.url}/c2" }
+    let t3 = async { return Http.get $"{srv.url}/c3" }
+    let t4 = async { return Http.get $"{srv.url}/c4" }
+    let tasks = [t1; t2; t3; t4]
+    let g1 = 10
+    let g2 = g1 * 2
+    let parallelRes = Async.RunSynchronously (Async.Parallel tasks)
+    let joined = String.join "," parallelRes
+    (srv.url, $"{r1}|{r2}|{joined}|{g2}")
+
+runServer ()
+`
+		res := runWithAllStdlib(t, src)
+		tup, ok := res.(runtime.TupleVal)
+		if !ok || len(tup.Elems) != 2 {
+			t.Fatalf("expected 2-tuple (url, summary), got %v", res)
+		}
+		srvURL := tup.Elems[0].(runtime.StringVal).V
+		summary := tup.Elems[1].(runtime.StringVal).V
+		want := "srv:GET:/one|srv:POST:payload|srv:GET:/c1,srv:GET:/c2,srv:GET:/c3,srv:GET:/c4|20"
+		if summary != want {
+			t.Fatalf("expected %q, got %q", want, summary)
+		}
+
+		// After `let use` scope exits, the server must be shut down.
+		client := &http.Client{Timeout: 500 * time.Millisecond}
+		resp, err := client.Get(srvURL + "/after")
+		if err == nil {
+			_ = resp.Body.Close()
+			t.Fatalf("expected connection failure after `let use` disposal, but got status %d", resp.StatusCode)
+		}
+	})
+
+	t.Run("ExplicitStopAndIdempotency", func(t *testing.T) {
+		t.Parallel()
+		src := `
+let srv = Http.serve "127.0.0.1:0" (fn req -> $"echo:{req.Path}")
+let a = Http.get $"{srv.url}/first"
+let b = Http.get $"{srv.url}/second"
+srv.stop ()
+srv.stop ()
+let afterRes = Http.getResult $"{srv.url}/third"
+let afterFailed = Result.isError afterRes
+$"{a}|{b}|{afterFailed}"
+`
+		res := runWithAllStdlib(t, src)
+		want := "echo:/first|echo:/second|true"
+		if sv, ok := res.(runtime.StringVal); !ok || sv.V != want {
+			t.Fatalf("expected %q, got %v", want, res)
+		}
+	})
+
+	t.Run("ContextCancellationShutsDownServer", func(t *testing.T) {
+		t.Parallel()
+		prog := ir.NewProgram(8, token.NewStringTable(256, 32))
+		vm := runtime.NewVM(prog)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		vm.SetContext(ctx)
+		RegisterAll(vm)
+
+		handler := &runtime.BuiltinVal{
+			Name:  "testHandler",
+			Arity: 1,
+			Fn: func(_ *runtime.VM, _ []runtime.Value) (runtime.Value, error) {
+				return runtime.StringVal{V: "alive"}, nil
+			},
+		}
+		serveFn := vm.Globals[prog.Strings.InternString("Http.serve")]
+		cur, err := vm.Apply(serveFn, runtime.StringVal{V: "127.0.0.1:0"})
+		if err != nil {
+			t.Fatalf("Http.serve partial apply failed: %v", err)
+		}
+		srvVal, err := vm.Apply(cur, handler)
+		if err != nil {
+			t.Fatalf("Http.serve failed: %v", err)
+		}
+		rec := runtime.Deref(srvVal).(*runtime.RecordVal)
+		urlVal, _ := rec.GetField(token.NoString, "url")
+		srvURL := urlVal.(runtime.StringVal).V
+
+		client := &http.Client{Timeout: 500 * time.Millisecond}
+		resp, err := client.Get(srvURL + "/ping")
+		if err != nil {
+			t.Fatalf("expected server to respond before cancel: %v", err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if string(body) != "alive" {
+			t.Fatalf("expected body \"alive\", got %q", string(body))
+		}
+
+		cancel()
+
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			r2, err2 := client.Get(srvURL + "/after-cancel")
+			if err2 != nil {
+				break
+			}
+			_ = r2.Body.Close()
+			if time.Now().After(deadline) {
+				t.Fatalf("expected Http.serve to shut down after VM context cancellation")
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	})
+
+	t.Run("InvalidAddressReturnsError", func(t *testing.T) {
+		t.Parallel()
+		src := `Http.serve "invalid:addr:999999" (fn req -> "ok")`
+		p, root, err := parser.ParseSource([]byte(src), nil)
+		if err != nil {
+			t.Fatalf("parse failed: %v", err)
+		}
+		chk := types.NewChecker(p.Arena, nil)
+		if _, err := chk.Infer(root); err != nil {
+			t.Fatalf("infer failed: %v", err)
+		}
+		prog := ir.Lower(p.Arena, chk.Types, root)
+		vm := runtime.NewVM(prog)
+		RegisterAll(vm)
+		if _, err := vm.Run(); err == nil {
+			t.Fatalf("expected listen error for invalid address")
+		}
+	})
 }

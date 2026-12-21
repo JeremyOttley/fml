@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"fml/internal/ir"
 	"fml/internal/parser"
@@ -533,7 +534,7 @@ func TestDictStringBuilderAndChanRuntimeSafety(t *testing.T) {
 		t.Fatalf("expected StringBuilder length 800, got %d", sb.Len())
 	}
 	sb.Clear()
-	if sb.Len() != 0 || sb.ToString() != "" {
+	if sb.Len() != 0 || sb.RuneLen() != 0 || sb.ToString() != "" {
 		t.Fatalf("expected cleared StringBuilder to be empty")
 	}
 
@@ -2038,5 +2039,63 @@ func TestRuntimeValuesEnvDictChanAndHelpersUnit(t *testing.T) {
 	}
 	if v, err := avm.ApplyN(makeAdder5, []Value{IntVal{V: 1}, IntVal{V: 2}, IntVal{V: 3}, IntVal{V: 4}, IntVal{V: 5}, IntVal{V: 6}}); err != nil || v.(IntVal).V != 21 {
 		t.Fatalf("ApplyN over-saturated >4 failed: %v %v", v, err)
+	}
+}
+
+func TestStringBuilderValUTF8RuneLen(t *testing.T) {
+	t.Parallel()
+	sb := NewStringBuilderVal(0)
+	if sb.Len() != 0 || sb.RuneLen() != 0 {
+		t.Fatalf("expected empty builder len=0 runeLen=0, got %d/%d", sb.Len(), sb.RuneLen())
+	}
+
+	s1 := "héllo 🌍"
+	sb.Append(s1)
+	if sb.Len() != len(s1) {
+		t.Fatalf("expected byte Len()=%d, got %d", len(s1), sb.Len())
+	}
+	if sb.RuneLen() != utf8.RuneCountInString(s1) || sb.RuneLen() != 7 {
+		t.Fatalf("expected RuneLen()=7, got %d", sb.RuneLen())
+	}
+
+	s2 := "日本語"
+	sb.AppendLine(s2)
+	wantStr := s1 + s2 + "\n"
+	if sb.ToString() != wantStr {
+		t.Fatalf("expected %q, got %q", wantStr, sb.ToString())
+	}
+	if sb.Len() != len(wantStr) {
+		t.Fatalf("expected byte Len()=%d, got %d", len(wantStr), sb.Len())
+	}
+	if sb.RuneLen() != utf8.RuneCountInString(wantStr) || sb.RuneLen() != 11 {
+		t.Fatalf("expected RuneLen()=11, got %d", sb.RuneLen())
+	}
+
+	sb.Clear()
+	if sb.Len() != 0 || sb.RuneLen() != 0 || sb.ToString() != "" {
+		t.Fatalf("expected Clear() to reset Len/RuneLen/ToString, got %d/%d/%q", sb.Len(), sb.RuneLen(), sb.ToString())
+	}
+
+	// Concurrent multi-byte UTF-8 appends maintain exact byte and rune counts.
+	const workers = 4
+	const iters = 50
+	const chunk = "é🌍"
+	var wg sync.WaitGroup
+	for g := 0; g < workers; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				sb.Append(chunk)
+				sb.AppendLine("α")
+			}
+		}()
+	}
+	wg.Wait()
+	wantBytes := workers * iters * (len(chunk) + len("α") + 1)
+	wantRunes := workers * iters * (utf8.RuneCountInString(chunk) + 2)
+	if sb.Len() != wantBytes || sb.RuneLen() != wantRunes {
+		t.Fatalf("concurrent UTF-8 counts mismatch: got bytes=%d runes=%d, want bytes=%d runes=%d",
+			sb.Len(), sb.RuneLen(), wantBytes, wantRunes)
 	}
 }

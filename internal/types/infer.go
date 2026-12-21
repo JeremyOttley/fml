@@ -574,6 +574,10 @@ func (c *Checker) registerCombinatorTypes() {
 	c.define(s.InternString("Http.post"), TypeScheme{Body: arrow(TypeString, arrow(TypeString, arrow(TypeString, TypeString)))}, false)
 	c.define(s.InternString("Http.request"), TypeScheme{Body: arrow(TypeString, arrow(TypeString, arrow(TypeString, arrow(TypeString, resOf(TypeString, TypeString)))))}, false)
 	c.define(s.InternString("Http.serveOnce"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(TypeString, arrow(arrow(a, b), TypeString))}, false)
+	httpServerTy := c.Types.Add(TypeNode{Kind: TyRecord, Name: token.NoString})
+	c.Types.SetRowField(httpServerTy, s.InternString("url"), TypeString)
+	c.Types.SetRowField(httpServerTy, s.InternString("stop"), arrow(TypeUnit, TypeUnit))
+	c.define(s.InternString("Http.serve"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(TypeString, arrow(arrow(a, b), httpServerTy))}, false)
 
 	// Mutable Dict combinators (F05)
 	c.define(s.InternString("Dict.create"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(TypeInt, dictOf(a, b))}, false)

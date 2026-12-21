@@ -262,6 +262,37 @@ if lenAfter == 0 && lenBefore == String.length report then report else "FAIL"
 	}
 }
 
+func TestStringBuilderUTF8RuneParity(t *testing.T) {
+	t.Parallel()
+	src := `
+let sb = StringBuilder.create ()
+StringBuilder.append sb "héllo 🌍"
+let len1 = StringBuilder.length sb
+let strLen1 = String.length (StringBuilder.toString sb)
+StringBuilder.appendLine sb "日本語"
+let len2 = StringBuilder.length sb
+let strLen2 = String.length (StringBuilder.toString sb)
+StringBuilder.append sb "αβγ"
+let len3 = StringBuilder.length sb
+let strLen3 = String.length (StringBuilder.toString sb)
+StringBuilder.clear sb
+let len4 = StringBuilder.length sb
+(len1, strLen1, len2, strLen2, len3, strLen3, len4)
+`
+	res := runWithAllStdlib(t, src)
+	tup, ok := res.(runtime.TupleVal)
+	if !ok || len(tup.Elems) != 7 {
+		t.Fatalf("expected 7-tuple of lengths, got %v", res)
+	}
+	want := []int64{7, 7, 11, 11, 14, 14, 0}
+	for i, w := range want {
+		iv, ok := tup.Elems[i].(runtime.IntVal)
+		if !ok || iv.V != w {
+			t.Fatalf("elem[%d]: expected %d, got %v", i, w, tup.Elems[i])
+		}
+	}
+}
+
 func verifyAVLInvariants(t *testing.T, root *AVLNode) (int8, int64) {
 	t.Helper()
 	var walk func(n *AVLNode, minKey, maxKey *int64) (int8, int64)
