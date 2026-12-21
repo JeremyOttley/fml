@@ -11,6 +11,7 @@ import (
 )
 
 func TestIRSpec(t *testing.T) {
+	t.Parallel()
 	if irKindCount > 10 {
 		t.Fatalf("IR instruction count %d exceeds architectural ceiling of 10", irKindCount)
 	}
@@ -89,6 +90,76 @@ let clo = fn z -> z + b.Count + acc
 	}
 	if AppendProgram(dst, nil) != NoInstr {
 		t.Fatalf("expected NoInstr when appending nil program")
+	}
+	var nilProg *Program
+	if got := nilProg.ComputeMutatedFields(); got != nil {
+		t.Fatalf("expected nil mutated fields for nil program, got %v", got)
+	}
+	// Cover AppendProgram relocation for AllocRef and StoreArrayElem
+	srcRef := NewProgram(16, st)
+	c0 := srcRef.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: 0})
+	c9 := srcRef.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: 9})
+	refVal := srcRef.Emit(IRInstr{Kind: IRAlloc, SubOp: AllocRef, Arg0: uint32(c9)})
+	arrVal := srcRef.Emit(IRInstr{Kind: IRAlloc, SubOp: AllocArray, Arg0: 0, Arg1: 0})
+	stArr := srcRef.Emit(IRInstr{Kind: IRStore, SubOp: StoreArrayElem, Arg0: uint32(arrVal), Arg1: uint32(c0), Aux: uint32(c9)})
+	sIdx, sCnt := srcRef.AddExtra([]InstrID{refVal, stArr})
+	srcRef.Root = srcRef.Emit(IRInstr{Kind: IRPrim, SubOp: PrimSeqBlock, Arg0: sIdx, Arg1: sCnt})
+	if AppendProgram(dst, srcRef) == NoInstr {
+		t.Fatalf("expected valid relocated root for AllocRef/StoreArrayElem")
+	}
+}
+
+func TestClosureConversionEdgeCases(t *testing.T) {
+	t.Parallel()
+	// Empty program is a no-op
+	empty := NewProgram(0, nil)
+	ConvertClosures(empty)
+
+	// Program with NoInstr root falls back to scanning all IRFn instructions
+	st := token.NewStringTable(64, 16)
+	xSym := st.InternString("x")
+	ySym := st.InternString("y")
+	p := NewProgram(16, st)
+	c1 := p.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: 1})
+	p.Emit(IRInstr{Kind: IRLet, Arg0: uint32(c1), Arg1: uint32(NoInstr), Data: uint64(xSym)})
+	vx := p.Emit(IRInstr{Kind: IRVar, Data: uint64(xSym)})
+	fnID := p.Emit(IRInstr{Kind: IRFn, Arg0: uint32(vx), Arg1: uint32(NoInstr), Data: uint64(ySym)})
+	p.Root = NoInstr
+	ConvertClosures(p)
+	if p.Instrs[fnID].Flags&IRFlagClosed == 0 || p.Instrs[fnID].Aux != 1 {
+		t.Fatalf("expected fallback ConvertClosures to capture x, got %+v", p.Instrs[fnID])
+	}
+
+	// Unreachable dead IRFn is closed with 0 captures; closure capturing across sprintf, for-in, for-to, try-with, record update, store
+	src := `
+type Rec = { A: int; B: int }
+let outer baseVal =
+    let mutable acc = baseVal
+    let r = { A = baseVal; B = 1 }
+    fn k ->
+        let msg = $"k={k} acc={acc}"
+        for i = 1 to 2 do acc <- acc + i
+        for x in [1; 2] do acc <- acc + x
+        let r2 = { r with B = k }
+        let v = try acc + r2.A with | e -> 0
+        (msg, v)
+outer 5
+`
+	pr, root, err := parser.ParseSource([]byte(src), nil)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	chk := types.NewChecker(pr.Arena, nil)
+	if _, err := chk.Infer(root); err != nil {
+		t.Fatalf("infer failed: %v", err)
+	}
+	prog := Lower(pr.Arena, chk.Types, root)
+	// Emit an unreachable dead IRFn and re-run ConvertClosures
+	deadBody := prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: 0})
+	deadFn := prog.Emit(IRInstr{Kind: IRFn, Arg0: uint32(deadBody), Arg1: uint32(NoInstr), Data: uint64(prog.Strings.InternString("dead"))})
+	ConvertClosures(prog)
+	if prog.Instrs[deadFn].Flags&IRFlagClosed == 0 || prog.Instrs[deadFn].Aux != 0 {
+		t.Fatalf("expected unreachable IRFn to be closed with 0 captures, got %+v", prog.Instrs[deadFn])
 	}
 }
 

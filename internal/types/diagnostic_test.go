@@ -8,6 +8,7 @@ import (
 )
 
 func TestSourceDiagnosticsWithLineColAndCarets(t *testing.T) {
+	t.Parallel()
 	src := []byte(`let x = 10
 let y = "hello"
 let bad = x + y

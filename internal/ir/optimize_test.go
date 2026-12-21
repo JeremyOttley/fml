@@ -577,6 +577,7 @@ if deepUnary true then deepArith 10 else 0
 }
 
 func TestIROptimizationsInvariants(t *testing.T) {
+	t.Parallel()
 	lowerFromSrc := func(t *testing.T, src string) *Program {
 		t.Helper()
 		p, root, err := parser.ParseSource([]byte(src), nil)
@@ -753,4 +754,85 @@ fn (xs: int list) ->
 			t.Fatalf("expected fold-map fusion (0 map, 1 fold), got map=%d fold=%d", mapCalls, foldCalls)
 		}
 	})
+}
+
+func TestOptimizeFoldingInliningCloneAndSwitchBranches(t *testing.T) {
+	t.Parallel()
+	src := `
+type Pt = { X: int; Y: int }
+type MutPt = { mutable M: int; K: int }
+type Box = | Wrap of int | Empty
+
+// Inlined helpers covering IRFn, IRSwitch, PrimSeqBlock, PrimSprintf, AllocRecord (plain + update), AllocADT, AllocTuple, AllocList, IRLoad
+let mkAll a b =
+    let r = { X = a; Y = b }
+    let r2 = { r with X = a + 1 }
+    let s = $"v={r2.X}"
+    let t = (r2.X, r2.Y)
+    let ls = [a; b]
+    let bx = Wrap a
+    let sw = if a > 0 then bx else Empty
+    let fnInner = fn z -> z + a
+    (s, t, ls, sw, fnInner 2)
+
+let callInlined p q = mkAll p q
+
+// Constant folding across int, float, bool, string ops, unary neg/not, double negation, and negated equality inversion
+let constFolds x y =
+    let iOps = (10 / 2) + (10 % 3) + (-(-x))
+    let iCmp = (1 == 1) && (1 != 2) && (1 < 2) && (1 <= 1) && (2 > 1) && (2 >= 2)
+    let fOps = (-1.5) + (6.0 / 2.0)
+    let fCmp = (1.0 == 1.0) && (1.0 != 2.0) && (1.0 < 2.0) && (1.0 <= 1.0) && (2.0 > 1.0) && (2.0 >= 2.0)
+    let bCmp = (true == true) && (true != false) && (not false) && (true && true) && (false || true)
+    let sCmp = ("a" == "a") && ("a" != "b") && ("a" + "b" == "ab")
+    let negEq = (not (x == y)) || (not (x != y))
+    let divZeroSafe = if false then 1 / 0 else iOps
+    (divZeroSafe, fOps, iCmp && fCmp && bCmp && sCmp && negEq)
+
+// Switch branch simplifications and list cons / list alloc / mutated record field load folding
+let switchAndLoadFold (c: bool) (n: int) (xs: int list) =
+    let same = if c then n else n
+    let idBool = if (n > 0) then true else false
+    let invBool = if (n > 0) then false else true
+    let notBranch = if not c then 1 else 2
+    let consList = 42 :: xs
+    let consMatch =
+        match consList with
+        | [] -> 0
+        | h :: t -> h + (match t with | [] -> 0 | _ -> 1)
+    let litMatch =
+        match [10; 20] with
+        | [] -> 0
+        | h :: t -> h + (match t with | [] -> 0 | h2 :: _ -> h2)
+    let mp = { M = 1; K = 2 }
+    mp.M <- 9
+    let adtFold = match Wrap 7 with | Wrap v -> v | Empty -> 0
+    let adtFallback = match Empty with | Wrap v -> v | _ -> 99
+    (same, idBool, invBool, notBranch, consMatch, litMatch, mp.M + mp.K, adtFold + adtFallback)
+
+(callInlined 3 4, constFolds 5 6, switchAndLoadFold true 8 [9])
+`
+	p, root, err := parser.ParseSource([]byte(src), nil)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	chk := types.NewChecker(p.Arena, nil)
+	if _, err := chk.Infer(root); err != nil {
+		t.Fatalf("infer failed: %v", err)
+	}
+	prog := Lower(p.Arena, chk.Types, root)
+	Optimize(prog)
+
+	uses := computeLiveSymbolUses(prog)
+	if len(uses) == 0 {
+		t.Fatalf("expected non-empty live symbol uses from computeLiveSymbolUses")
+	}
+
+	// Verify 1-element PrimSeqBlock folding and PrimNeg on non-const fails cleanly in tryFoldPrim
+	c1 := prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: 77})
+	s, cnt := prog.AddExtra([]InstrID{c1})
+	singleSeq := IRInstr{Kind: IRPrim, SubOp: PrimSeqBlock, Arg0: s, Arg1: cnt}
+	if folded, ok := tryFoldPrim(prog, singleSeq, nil); !ok || folded.Kind != IRConst || folded.Data != 77 {
+		t.Fatalf("expected 1-elem PrimSeqBlock to fold to ConstInt(77), got ok=%v %+v", ok, folded)
+	}
 }

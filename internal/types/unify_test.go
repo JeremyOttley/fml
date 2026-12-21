@@ -8,6 +8,7 @@ import (
 )
 
 func TestUnify(t *testing.T) {
+	t.Parallel()
 	ta := NewTypeArena(512, nil)
 
 	// Unify ('a -> int) with (bool -> 'b)
@@ -40,6 +41,7 @@ func TestUnify(t *testing.T) {
 }
 
 func TestUnifyRowRecords(t *testing.T) {
+	t.Parallel()
 	st := token.NewStringTable(32, 32)
 	ta := NewTypeArena(128, st)
 	fA := st.InternString("a")

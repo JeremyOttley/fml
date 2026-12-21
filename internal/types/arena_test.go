@@ -37,6 +37,7 @@ func TestTypeArenaUnionFind(t *testing.T) {
 }
 
 func TestTypeArenaExtraSlice(t *testing.T) {
+	t.Parallel()
 	ta := NewTypeArena(64, nil)
 	if got := ta.ExtraSlice(0, 0); got != nil {
 		t.Fatalf("expected nil for zero count, got %v", got)

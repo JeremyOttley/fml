@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"fml/internal/ast"
 	"fml/internal/parser"
 	"fml/internal/token"
 	"fml/internal/types"
@@ -435,4 +436,239 @@ let seqUseIn = seq {
 			t.Fatalf("expected PrimTryFinally with IRFlagDispose for block-style `use s1` inside seq")
 		}
 	})
+}
+
+func TestLowerSeqExpressionsAllForms(t *testing.T) {
+	t.Parallel()
+	src := `
+let s1 = seq {
+    let mutable n = 0
+    if n == 0 then
+        yield 1
+    else
+        yield! [2; 3]
+    if n < 5 then
+        yield 4
+    for x in [10; 20] do
+        yield x
+    for i = 1 to 3 do
+        yield i
+    for j = 3 downto 1 do
+        yield j
+    while n < 2 do
+        n <- n + 1
+        yield n
+    match n with
+    | 2 -> yield 200
+    | _ -> yield 0
+    let (a, b) = (7, 8) in yield (a + b)
+    let k = 9 in yield k
+    let ignored = 123
+    try
+        yield 300
+    finally
+        n <- n + 0
+    try
+        yield 400
+    with
+    | _ -> yield 401
+}
+let s2 = seq {
+    let x = 10
+    ()
+}
+(s1, s2)
+`
+	p, root, err := parser.ParseSource([]byte(src), nil)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	chk := types.NewChecker(p.Arena, nil)
+	if _, err := chk.Infer(root); err != nil {
+		t.Fatalf("infer failed: %v", err)
+	}
+	prog := Lower(p.Arena, chk.Types, root)
+
+	seenHelpers := map[string]bool{}
+	for _, ins := range prog.Instrs {
+		if ins.Kind == IRVar {
+			name := prog.Strings.String(token.StringID(ins.Data))
+			if strings.HasPrefix(name, "Seq.") {
+				seenHelpers[name] = true
+			}
+		}
+	}
+	for _, want := range []string{"Seq.singleton", "Seq.ofSeq", "Seq.empty", "Seq.collect", "Seq.forTo", "Seq.whileLoop", "Seq.append", "Seq.delay"} {
+		if !seenHelpers[want] {
+			t.Fatalf("expected %s helper in lowered seq IR, seen=%v", want, seenHelpers)
+		}
+	}
+
+	// Verify direct lowerSeqNode edge cases: NoNode and KindBindBang with/without FlagUse
+	st := p.Arena.Strings
+	l := &Lowerer{
+		AST:               p.Arena,
+		Types:             chk.Types,
+		Prog:              NewProgram(32, st),
+		ModuleExports:     make(map[token.StringID][]token.StringID),
+		ActivePatFns:      make(map[token.StringID]token.StringID),
+		PartialActivePats: make(map[token.StringID]token.StringID),
+	}
+	if emptyID := l.lowerSeqNode(ast.NoNode); emptyID == NoInstr {
+		t.Fatalf("expected Seq.empty instr for NoNode")
+	}
+	rhs := p.Arena.Add(ast.Node{Kind: ast.KindInt, Data: 1})
+	body := p.Arena.Add(ast.Node{Kind: ast.KindReturn, Op: uint16(token.TokenYield), Left: uint32(rhs)})
+	bindNode := p.Arena.Add(ast.Node{
+		Kind:  ast.KindBindBang,
+		Flags: ast.FlagUse,
+		Left:  uint32(rhs),
+		Right: uint32(body),
+		Data:  uint64(st.InternString("res")),
+	})
+	if !l.containsSeqYield(bindNode) {
+		t.Fatalf("expected containsSeqYield=true for KindBindBang wrapping yield")
+	}
+	bindInstr := l.lowerSeqNode(bindNode)
+	if l.Prog.Instrs[bindInstr].Kind != IRLet || l.Prog.Instrs[bindInstr].Flags&IRFlagDispose == 0 {
+		t.Fatalf("expected IRLet with IRFlagDispose for KindBindBang in seq, got %+v", l.Prog.Instrs[bindInstr])
+	}
+	if l.containsSeqYield(ast.NoNode) {
+		t.Fatalf("expected containsSeqYield(NoNode)=false")
+	}
+}
+
+func TestLowerCompExprOpenQuotesExtAndInterp(t *testing.T) {
+	t.Parallel()
+	src := `
+module EmptyMod = struct
+end
+open EmptyMod
+
+module OneMod = struct
+    let only = 11
+end
+open OneMod
+
+module MultiMod = struct
+    let a = 1
+    let b = 2
+end
+open MultiMod
+
+type System.Double with
+    member this.Half () = this / 2.0
+    member this.Neg () = -this
+
+type System.String with
+    member this.Same () = this
+
+type System.Boolean with
+    member this.Flip () = not this
+
+type PlainClass(seed: int) =
+    val mutable count : int
+    val ratio : float
+    val ok : bool
+    val label : string
+    val extra : unit
+    member _.Get () = seed
+
+let optWithLetAndUse = option {
+    let x = 10
+    use h = "handle"
+    let ignored = x + 1
+    return x
+}
+
+let optTailLet = option {
+    let x = 5
+    return x
+}
+
+let optEmpty = option {
+    if false then return 1
+}
+
+let qUnit = <@ () @>
+let qLetSeq = <@ let a = 1 in let b = 2 in a + b @>
+let qRec = <@ let rec f n = if n == 0 then 0 else f (n - 1) in f 3 @>
+
+let sEmpty = $""
+let sLit = $"plain"
+let sInterp = $"a={a} b={b:d}!"
+
+let (|AlwaysEven|AlwaysOdd|) n = if n % 2 == 0 then AlwaysEven else AlwaysOdd
+let (AlwaysEven as ae) = 2
+let [la; lb] = [1; 2]
+type PairR = { X: int; Y: int }
+let { X = 1; Y = ry } = { X = 1; Y = 9 }
+
+let pc = PlainClass 3
+(only, a, b, (4.0).Half (), (4.0).Neg (), ("hi").Same (), (true).Flip (), pc.Get (), optWithLetAndUse, optTailLet, optEmpty, qUnit, qLetSeq, qRec, sEmpty, sLit, sInterp, ae, la + lb + ry)
+`
+	p, root, err := parser.ParseSource([]byte(src), nil)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	chk := types.NewChecker(p.Arena, nil)
+	if _, err := chk.Infer(root); err != nil {
+		t.Fatalf("infer failed: %v", err)
+	}
+	prog := Lower(p.Arena, chk.Types, root)
+	if prog.Root == NoInstr || len(prog.Instrs) == 0 {
+		t.Fatalf("expected non-empty IR program")
+	}
+
+	// Verify empty builder body emits Zero call and interpolated strings fold literals
+	foundSprintf := false
+	foundPlain := false
+	for _, ins := range prog.Instrs {
+		if ins.Kind == IRPrim && ins.SubOp == PrimSprintf {
+			foundSprintf = true
+		}
+		if ins.Kind == IRConst && ins.SubOp == ConstString && prog.Strings.String(token.StringID(ins.Data)) == "plain" {
+			foundPlain = true
+		}
+	}
+	if !foundSprintf || !foundPlain {
+		t.Fatalf("expected PrimSprintf=%v and folded ConstString(\"plain\")=%v", foundSprintf, foundPlain)
+	}
+
+	// Verify formatLetMatchFailure fallback when no tokens exist and empty comp expr Zero lowering
+	l := &Lowerer{
+		AST:   ast.NewArena(32, 32, token.NewStringTable(64, 16)),
+		Types: types.NewTypeArena(64, nil),
+		Prog:  NewProgram(32, token.NewStringTable(64, 16)),
+	}
+	if msg := l.formatLetMatchFailure(ast.NoNode, 0); msg != "match failure in let binding" {
+		t.Fatalf("unexpected fallback message: %q", msg)
+	}
+	zeroID := l.lowerCompStmts(l.AST.Strings.InternString("option"), nil, true)
+	if l.Prog.Instrs[zeroID].Kind != IRApp || l.Prog.Instrs[zeroID].Flags&IRFlagTailCall == 0 {
+		t.Fatalf("expected tail IRApp to Zero for empty comp stmts, got %+v", l.Prog.Instrs[zeroID])
+	}
+	// Verify lowerQuote block forms (empty, single-stmt, multi-stmt let, multi-stmt non-let, and NoNode)
+	if l.lowerQuote(ast.NoNode) == NoInstr {
+		t.Fatalf("expected QUnit for lowerQuote(NoNode)")
+	}
+	emptyBlk := l.AST.Add(ast.Node{Kind: ast.KindBlock})
+	if l.lowerQuote(emptyBlk) == NoInstr {
+		t.Fatalf("expected QUnit for empty quote block")
+	}
+	n1 := l.AST.Add(ast.Node{Kind: ast.KindInt, Data: 1})
+	n2 := l.AST.Add(ast.Node{Kind: ast.KindInt, Data: 2})
+	s1, c1 := l.AST.AddExtra([]ast.NodeID{n1})
+	if l.lowerQuote(l.AST.Add(ast.Node{Kind: ast.KindBlock, Left: s1, Right: c1})) == NoInstr {
+		t.Fatalf("expected QInt for single-stmt quote block")
+	}
+	letNode := l.AST.Add(ast.Node{Kind: ast.KindLet, Left: uint32(n1), Data: uint64(l.AST.Strings.InternString("x"))})
+	s2, c2 := l.AST.AddExtra([]ast.NodeID{letNode, n2})
+	if l.lowerQuote(l.AST.Add(ast.Node{Kind: ast.KindBlock, Left: s2, Right: c2})) == NoInstr {
+		t.Fatalf("expected QLet for multi-stmt let quote block")
+	}
+	s3, c3 := l.AST.AddExtra([]ast.NodeID{n1, n2})
+	if l.lowerQuote(l.AST.Add(ast.Node{Kind: ast.KindBlock, Left: s3, Right: c3})) == NoInstr {
+		t.Fatalf("expected QInt for multi-stmt non-let quote block")
+	}
 }

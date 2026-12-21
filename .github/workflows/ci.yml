@@ -31,7 +31,7 @@ jobs:
 
       - name: Check gofmt
         run: |
-          unformatted=$(gofmt -l cmd/ internal/)
+          unformatted=$(gofmt -l embed.go cmd/ internal/)
           if [ -n "$unformatted" ]; then
             echo "Unformatted Go files:"
             echo "$unformatted"
@@ -41,8 +41,18 @@ jobs:
       - name: Run go vet
         run: go vet ./...
 
-      - name: Run full test suite with race detector
-        run: go test -race -shuffle=on ./...
+      - name: Run full test suite with race detector and shuffle
+        run: go test -race -shuffle=on -count=2 ./...
+
+      - name: Run benchmark compile and smoke check
+        run: go test -run=^$ -bench=. -benchtime=1x ./...
+
+      - name: Enforce cross-package coverage gate (>= 90.0%)
+        run: |
+          go test -coverpkg=./... -coverprofile=/tmp/cov_all.out ./...
+          total=$(go tool cover -func=/tmp/cov_all.out | awk '/^total:/ {gsub(/%/, "", $3); print $3}')
+          echo "Cross-package coverage: ${total}%"
+          awk -v cov="$total" 'BEGIN { if (cov + 0 < 90.0) { printf "error: coverage %.1f%% is below 90.0%% gate\n", cov; exit 1 } }'
 
       - name: Run fuzz smoke tests
         run: |
@@ -50,12 +60,22 @@ jobs:
           go test -run=^$ -fuzz=FuzzFormatterIdempotency -fuzztime=3s ./internal/repl
           go test -run=^$ -fuzz=FuzzLSPReadPayload -fuzztime=3s ./internal/repl
 
-      - name: Build CLI and verify examples (VM + AOT)
+      - name: Build CLI and verify examples (VM + AOT + standalone)
         run: |
-          go build -o /tmp/fml ./cmd/fml
+          go build -trimpath -o /tmp/fml ./cmd/fml
           /tmp/fml test examples/core_suite_test.fml
-          for f in examples/actor_pipeline.fml examples/exception_test.fml examples/physics_units.fml examples/type_providers_and_quotations.fml; do
+          for f in examples/*.fml; do
             /tmp/fml run "$f"
             /tmp/fml build -o /tmp/fml-example-bin "$f"
             /tmp/fml-example-bin
           done
+          cat <<'EOF' > /tmp/fml_standalone_check.fml
+          let x = [1; 2; 3; 4] |> List.map (fn n -> n * 10) |> List.sum
+          print $"standalone={x}"
+          EOF
+          out=$(cd /tmp && /tmp/fml build -o /tmp/fml-standalone-bin /tmp/fml_standalone_check.fml && /tmp/fml-standalone-bin)
+          if [ "$out" != "standalone=100" ]; then
+            echo "error: unexpected standalone AOT output: $out"
+            exit 1
+          fi
+          rm -f /tmp/fml_standalone_check.fml /tmp/fml-standalone-bin /tmp/fml-example-bin

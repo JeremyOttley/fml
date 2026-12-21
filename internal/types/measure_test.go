@@ -7,6 +7,7 @@ import (
 )
 
 func TestUnitsOfMeasure(t *testing.T) {
+	t.Parallel()
 	// Valid dimensional analysis: kg * (m / s^2) == kg*m/s^2
 	validSrc := []byte(`
 [<Measure>] type kg

@@ -3,7 +3,9 @@ package ir
 import (
 	"testing"
 
+	"fml/internal/ast"
 	"fml/internal/parser"
+	"fml/internal/token"
 	"fml/internal/types"
 )
 
@@ -137,5 +139,125 @@ let onlyOne x =
 				}
 			}
 		})
+	}
+}
+
+func TestMatchCompileTagBucketsAndNestedPatterns(t *testing.T) {
+	t.Parallel()
+	src := `
+type Expr =
+    | Num of int
+    | Pair of int * int
+    | Empty
+
+type Box = { Tag: int; Val: int }
+
+let (|ModEq|_|) d rem n = if n % d == rem then Some (n / d) else None
+let (|SplitSign|SplitZero|) offset n =
+    if n + offset == 0 then SplitZero else SplitSign (n + offset)
+
+let matchADT e =
+    match e with
+    | Num n when n > 10 -> n * 2
+    | Num 0 -> 100
+    | Num n -> n
+    | Pair (0, y) when y > 0 -> y
+    | Pair (x, y) -> x + y
+    | Empty when true -> 1
+    | Empty -> 0
+
+let matchLists xs =
+    match xs with
+    | [] -> 0
+    | [1] -> 10
+    | [1; 2] -> 20
+    | [1; x] when x > 5 -> x
+    | [a; b] -> a + b
+    | 0 :: y :: rest when y > 0 -> y + List.length rest
+    | h :: rest -> h + List.length rest
+
+let matchArrays arr =
+    match arr with
+    | [| |] -> 0
+    | [| 1; 2 |] -> 12
+    | [| 1; x |] -> x
+    | [| a; b; c |] -> a + b + c
+    | _ -> -1
+
+let matchRecords b =
+    match b with
+    | { Tag = 1; Val = v } when v > 0 -> v
+    | { Tag = 1; Val = v } -> -v
+    | { Tag = t; Val = v } -> t + v
+
+let matchActive n =
+    let a =
+        match n with
+        | ModEq 3 0 q when q > 2 -> q
+        | ModEq 3 0 q -> q + 10
+        | _ -> 0
+    let b =
+        match n with
+        | SplitSign 1 v when v > 0 -> v
+        | SplitSign 1 v -> -v
+        | SplitZero 1 -> 0
+        | _ -> 0
+    a + b
+
+let matchInSeq e = seq {
+    match e with
+    | Num n when n > 0 -> yield n
+    | Num _ -> yield 0
+    | _ -> yield -1
+}
+
+(matchADT (Num 5), matchLists [1; 2], matchArrays [| 1; 2 |], matchRecords { Tag = 1; Val = 3 }, matchActive 9, matchInSeq (Num 2))
+`
+	p, root, err := parser.ParseSource([]byte(src), nil)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	chk := types.NewChecker(p.Arena, nil)
+	if _, err := chk.Infer(root); err != nil {
+		t.Fatalf("infer failed: %v", err)
+	}
+	prog := Lower(p.Arena, chk.Types, root)
+
+	switches := 0
+	for _, ins := range prog.Instrs {
+		if ins.Kind == IRSwitch {
+			switches++
+		}
+	}
+	if switches < 6 {
+		t.Fatalf("expected multiple IRSwitch decision trees, got %d", switches)
+	}
+
+	// Verify emitPatternCondition direct wrapper on literal and type-test patterns
+	l := &Lowerer{
+		AST:               p.Arena,
+		Types:             chk.Types,
+		Prog:              NewProgram(32, p.Arena.Strings),
+		ActivePatFns:      make(map[token.StringID]token.StringID),
+		PartialActivePats: make(map[token.StringID]token.StringID),
+	}
+	lit := p.Arena.Add(ast.Node{Kind: ast.KindInt, Data: 7})
+	pat := p.Arena.Add(ast.Node{Kind: ast.KindPatConst, Left: uint32(lit)})
+	scrut := l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: 7})
+	if cond := l.emitPatternCondition(pat, scrut); cond == NoInstr {
+		t.Fatalf("expected non-empty condition from emitPatternCondition for int literal pattern")
+	}
+	// Type-test fallback branches when TypeTestKind is not recorded in TypeArena
+	ttAnyExn := p.Arena.Add(ast.Node{Kind: ast.KindPatTypeTest, Data: uint64(p.Arena.Strings.InternString("exn"))})
+	if cond := l.emitPatternCondition(ttAnyExn, scrut); cond == NoInstr {
+		t.Fatalf("expected non-empty condition for :? exn type test")
+	}
+	ttStatic := p.Arena.Add(ast.Node{Kind: ast.KindPatTypeTest, Data: uint64(p.Arena.Strings.InternString("int"))})
+	if cond := l.emitPatternCondition(ttStatic, scrut); cond != NoInstr {
+		t.Fatalf("expected NoInstr for static :? int type test, got %d", cond)
+	}
+	ttCustom := p.Arena.Add(ast.Node{Kind: ast.KindPatTypeTest, Data: uint64(p.Arena.Strings.InternString("MyExn"))})
+	if cond := l.emitPatternCondition(ttCustom, scrut); cond == NoInstr {
+		t.Fatalf("expected non-empty condition for :? MyExn type test")
 	}
 }
