@@ -8,9 +8,11 @@ package codegen
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"go/format"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"os/exec"
@@ -80,6 +82,16 @@ func CacheHits(srcPath string) uint64 {
 	return 0
 }
 
+const (
+	maxDigestWalkDepth = 8
+	maxDigestFiles     = 512
+)
+
+func isDigestTrackedFile(name string) bool {
+	ext := filepath.Ext(name)
+	return ext == ".fml" || ext == ".json" || ext == ".csv" || ext == ".env" || name == ".env" || strings.HasPrefix(name, ".env.")
+}
+
 func computeCompilationDigest(srcPath string) ([32]byte, error) {
 	h := sha256.New()
 	src, err := os.ReadFile(srcPath)
@@ -87,26 +99,50 @@ func computeCompilationDigest(srcPath string) ([32]byte, error) {
 		return [32]byte{}, err
 	}
 	h.Write(src)
+	h.Write([]byte{0})
 	baseDir := filepath.Dir(srcPath)
-	if entries, err := os.ReadDir(baseDir); err == nil {
-		var names []string
-		for _, e := range entries {
-			if e.IsDir() {
-				continue
+	var relPaths []string
+	_ = filepath.WalkDir(baseDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if d != nil && d.IsDir() {
+				return filepath.SkipDir
 			}
-			name := e.Name()
-			ext := filepath.Ext(name)
-			if ext == ".fml" || ext == ".json" || ext == ".csv" || ext == ".env" || name == ".env" || strings.HasPrefix(name, ".env.") {
-				names = append(names, name)
+			return nil
+		}
+		rel, err := filepath.Rel(baseDir, path)
+		if err != nil || rel == "." {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+		if d.IsDir() {
+			name := d.Name()
+			if strings.HasPrefix(name, ".") || name == "node_modules" {
+				return filepath.SkipDir
+			}
+			if strings.Count(relSlash, "/")+1 > maxDigestWalkDepth {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if isDigestTrackedFile(d.Name()) {
+			relPaths = append(relPaths, relSlash)
+			if len(relPaths) >= maxDigestFiles {
+				return fs.SkipAll
 			}
 		}
-		sort.Strings(names)
-		for _, name := range names {
-			h.Write([]byte(name))
-			if b, err := os.ReadFile(filepath.Join(baseDir, name)); err == nil {
-				h.Write(b)
-			}
+		return nil
+	})
+	sort.Strings(relPaths)
+	for _, relPath := range relPaths {
+		h.Write([]byte(relPath))
+		h.Write([]byte{0})
+		if b, err := os.ReadFile(filepath.Join(baseDir, filepath.FromSlash(relPath))); err == nil {
+			h.Write(b)
 		}
+		h.Write([]byte{0})
 	}
 	var sum [32]byte
 	copy(sum[:], h.Sum(nil))
@@ -4665,6 +4701,28 @@ func emitCompiledLoad(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 	}
 }
 
+var (
+	embeddedRuntimeMu sync.RWMutex
+	embeddedRuntimeFS fs.FS
+
+	errModuleRootNotFound = errors.New("cannot locate fml module root (go.mod)")
+)
+
+// SetEmbeddedRuntime registers an embedded filesystem containing go.mod and
+// the internal runtime packages used as a fallback when building AOT binaries
+// outside an fml source tree.
+func SetEmbeddedRuntime(fsys fs.FS) {
+	embeddedRuntimeMu.Lock()
+	embeddedRuntimeFS = fsys
+	embeddedRuntimeMu.Unlock()
+}
+
+func getEmbeddedRuntime() fs.FS {
+	embeddedRuntimeMu.RLock()
+	defer embeddedRuntimeMu.RUnlock()
+	return embeddedRuntimeFS
+}
+
 // BuildBinary compiles an FML source file at srcPath into a standalone native
 // executable at outBinPath using the Go toolchain.
 func BuildBinary(srcPath, outBinPath string) error {
@@ -4698,39 +4756,106 @@ func BuildBinaryWithOptions(srcPath, outBinPath string, opts AOTOptions) error {
 		return err
 	}
 
-	modRoot, err := resolveModuleRoot()
-	if err != nil {
-		return err
+	modRoot, modErr := resolveModuleRoot()
+	return buildGoBinary(goSrc, absOut, modRoot, modErr, getEmbeddedRuntime())
+}
+
+func buildGoBinary(goSrc []byte, absOut, modRoot string, modErr error, embeddedFS fs.FS) error {
+	if modErr != nil {
+		if !errors.Is(modErr, errModuleRootNotFound) || embeddedFS == nil {
+			return modErr
+		}
 	}
+
 	tmpDir, err := os.MkdirTemp("", "fml-aot-*")
 	if err != nil {
 		return fmt.Errorf("create temp build dir: %w", err)
 	}
 	defer os.RemoveAll(tmpDir)
 
-	// Stage a temporary `module fml` workspace in os.TempDir() that symlinks
-	// `<modRoot>/internal`, so `go build` can import `fml/internal/*` without
-	// writing temporary files into a potentially read-only source tree.
+	if modErr == nil {
+		if err := stageModuleRootWorkspace(tmpDir, modRoot); err != nil {
+			return err
+		}
+	} else {
+		if err := stageEmbeddedRuntimeWorkspace(tmpDir, embeddedFS); err != nil {
+			return err
+		}
+	}
+
+	mainGoPath := filepath.Join(tmpDir, "main.go")
+	if err := os.WriteFile(mainGoPath, goSrc, 0o600); err != nil {
+		return fmt.Errorf("write generated Go source: %w", err)
+	}
+
+	cmd := exec.Command("go", "build", "-trimpath", "-o", absOut, mainGoPath)
+	cmd.Dir = tmpDir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("go build failed: %w\n%s", err, string(out))
+	}
+	return nil
+}
+
+// stageModuleRootWorkspace creates a temporary `module fml` workspace in tmpDir
+// that symlinks `<modRoot>/internal` so `go build` can import `fml/internal/*`
+// without writing temporary files into a potentially read-only source tree.
+func stageModuleRootWorkspace(tmpDir, modRoot string) error {
 	goModBytes, err := os.ReadFile(filepath.Join(modRoot, "go.mod"))
 	if err != nil {
 		goModBytes = []byte("module fml\n\ngo 1.24\n")
 	}
-	if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), goModBytes, 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), goModBytes, 0o600); err != nil {
 		return fmt.Errorf("write temp go.mod: %w", err)
 	}
 	if err := os.Symlink(filepath.Join(modRoot, "internal"), filepath.Join(tmpDir, "internal")); err != nil {
 		return fmt.Errorf("link fml internal packages: %w", err)
 	}
+	return nil
+}
 
-	mainGoPath := filepath.Join(tmpDir, "main.go")
-	if err := os.WriteFile(mainGoPath, goSrc, 0600); err != nil {
-		return fmt.Errorf("write generated Go source: %w", err)
+// stageEmbeddedRuntimeWorkspace extracts go.mod and non-test Go source files
+// from the embedded runtime filesystem into tmpDir.
+func stageEmbeddedRuntimeWorkspace(tmpDir string, fsys fs.FS) error {
+	if fsys == nil {
+		return errors.New("embedded runtime filesystem is nil")
 	}
-
-	cmd := exec.Command("go", "build", "-o", absOut, mainGoPath)
-	cmd.Dir = tmpDir
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("go build failed: %w\n%s", err, string(out))
+	wroteGoMod := false
+	err := fs.WalkDir(fsys, ".", func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if path == "." {
+			return nil
+		}
+		cleanPath := filepath.Clean(filepath.FromSlash(path))
+		if strings.HasPrefix(cleanPath, "..") || filepath.IsAbs(cleanPath) {
+			return fmt.Errorf("invalid embedded path %q", path)
+		}
+		dstPath := filepath.Join(tmpDir, cleanPath)
+		if d.IsDir() {
+			return os.MkdirAll(dstPath, 0o700)
+		}
+		if path == "go.mod" {
+			wroteGoMod = true
+		} else if !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		if err := os.MkdirAll(filepath.Dir(dstPath), 0o700); err != nil {
+			return err
+		}
+		data, err := fs.ReadFile(fsys, path)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(dstPath, data, 0o600)
+	})
+	if err != nil {
+		return fmt.Errorf("extract embedded fml runtime: %w", err)
+	}
+	if !wroteGoMod {
+		if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), []byte("module fml\n\ngo 1.24\n"), 0o600); err != nil {
+			return fmt.Errorf("write temp go.mod: %w", err)
+		}
 	}
 	return nil
 }
@@ -4804,5 +4929,5 @@ func resolveModuleRoot() (string, error) {
 			return root, nil
 		}
 	}
-	return "", fmt.Errorf("cannot locate fml module root (go.mod); run from the fml source tree or set FML_ROOT=/path/to/fml")
+	return "", fmt.Errorf("%w; run from the fml source tree or set FML_ROOT=/path/to/fml", errModuleRootNotFound)
 }

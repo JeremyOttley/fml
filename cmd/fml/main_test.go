@@ -1226,3 +1226,68 @@ $"{litOk}:{exprRes}:{t1 + t2}:{finCount}:{divRes}:{arrRes}"
 		}
 	})
 }
+
+func TestStandaloneTrimpathBinaryBuildsAOTOutsideRepo(t *testing.T) {
+	t.Parallel()
+	tmpDir := t.TempDir()
+	fmlBin := filepath.Join(tmpDir, "fml")
+
+	// Build a standalone -trimpath fml binary so runtime.Caller paths no longer
+	// point to the repository checkout on disk.
+	buildFML := exec.Command("go", "build", "-trimpath", "-o", fmlBin, ".")
+	if out, err := buildFML.CombinedOutput(); err != nil {
+		t.Fatalf("go build -trimpath ./cmd/fml failed: %v\n%s", err, string(out))
+	}
+
+	// Stage a small FML program outside the repository tree.
+	appSrc := filepath.Join(tmpDir, "app.fml")
+	appBin := filepath.Join(tmpDir, "app")
+	src := `
+let rec fact n =
+    if n <= 1 then 1 else n * fact (n - 1)
+$"fact(6)={fact 6}"
+`
+	if err := os.WriteFile(appSrc, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build environment with FML_ROOT explicitly empty.
+	var envNoRoot []string
+	for _, kv := range os.Environ() {
+		if strings.HasPrefix(kv, "FML_ROOT=") {
+			continue
+		}
+		envNoRoot = append(envNoRoot, kv)
+	}
+	envNoRoot = append(envNoRoot, "FML_ROOT=")
+
+	// Run `<tmp>/fml build -o <tmp>/app <tmp>/app.fml` from outside the repo.
+	aotCmd := exec.Command(fmlBin, "build", "-o", appBin, appSrc)
+	aotCmd.Dir = tmpDir
+	aotCmd.Env = envNoRoot
+	if out, err := aotCmd.CombinedOutput(); err != nil {
+		t.Fatalf("standalone fml build outside repo failed: %v\n%s", err, string(out))
+	}
+
+	// Execute the compiled AOT binary and verify stdout and exit code 0.
+	runOut, err := exec.Command(appBin).CombinedOutput()
+	if err != nil {
+		t.Fatalf("standalone AOT binary execution failed: %v\n%s", err, string(runOut))
+	}
+	if got := strings.TrimSpace(string(runOut)); got != "fact(6)=720" {
+		t.Fatalf("expected \"fact(6)=720\", got %q", got)
+	}
+
+	// Explicit invalid FML_ROOT must still return an error rather than silently falling back.
+	envBadRoot := append(append([]string(nil), envNoRoot[:len(envNoRoot)-1]...), "FML_ROOT="+filepath.Join(tmpDir, "missing-fml-root"))
+	badCmd := exec.Command(fmlBin, "build", "-o", filepath.Join(tmpDir, "app_bad"), appSrc)
+	badCmd.Dir = tmpDir
+	badCmd.Env = envBadRoot
+	badOut, err := badCmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected invalid FML_ROOT to fail, succeeded with output: %s", string(badOut))
+	}
+	if !strings.Contains(string(badOut), "FML_ROOT=") {
+		t.Fatalf("expected FML_ROOT error message, got: %s", string(badOut))
+	}
+}

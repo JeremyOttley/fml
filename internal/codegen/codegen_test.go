@@ -2,15 +2,20 @@ package codegen
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"fml/internal/ir"
 	"fml/internal/parser"
+	"fml/internal/runtime"
 	"fml/internal/token"
 	"fml/internal/types"
 )
@@ -2005,6 +2010,249 @@ let boxedLoops (fnBound: int -> int) (xs: int list) =
 	fbStr := string(fbOut)
 	if !strings.Contains(fbStr, "unary negation requires numeric value") || !strings.Contains(fbStr, "not requires bool") {
 		t.Fatalf("expected boxed PrimNeg/PrimNot emission in fallback IR")
+	}
+}
+
+func TestCompileCacheInvalidatesSubdirectoryModuleAndGuards(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	subDir := filepath.Join(dir, "Sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	helperPath := filepath.Join(subDir, "Helper.fml")
+	if err := os.WriteFile(helperPath, []byte("let value = 10\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	srcPath := filepath.Join(dir, "app.fml")
+	if err := os.WriteFile(srcPath, []byte("open Sub.Helper\nvalue + 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	evalProg := func(prog *ir.Program) int64 {
+		t.Helper()
+		vm := runtime.NewVM(prog)
+		v, err := vm.Run()
+		if err != nil {
+			t.Fatalf("vm.Run failed: %v", err)
+		}
+		iv, ok := v.(runtime.IntVal)
+		if !ok {
+			t.Fatalf("expected IntVal, got %T (%v)", v, v)
+		}
+		return iv.V
+	}
+
+	prog1, err := CompileFile(srcPath)
+	if err != nil {
+		t.Fatalf("CompileFile initial failed: %v", err)
+	}
+	if got := evalProg(prog1); got != 11 {
+		t.Fatalf("expected initial result 11, got %d", got)
+	}
+	if hits := CacheHits(srcPath); hits != 0 {
+		t.Fatalf("expected 0 cache hits after first compile, got %d", hits)
+	}
+
+	// Second compile with unchanged files must hit CompileCache.
+	prog2, err := CompileFile(srcPath)
+	if err != nil {
+		t.Fatalf("CompileFile cached failed: %v", err)
+	}
+	if got := evalProg(prog2); got != 11 {
+		t.Fatalf("expected cached result 11, got %d", got)
+	}
+	if hits := CacheHits(srcPath); hits != 1 {
+		t.Fatalf("expected 1 cache hit on unchanged subdirectory module, got %d", hits)
+	}
+
+	d1, err := computeCompilationDigest(srcPath)
+	if err != nil {
+		t.Fatalf("digest 1 failed: %v", err)
+	}
+
+	// Modify Sub/Helper.fml: digest must change and CompileCache must invalidate.
+	if err := os.WriteFile(helperPath, []byte("let value = 41\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d2, err := computeCompilationDigest(srcPath)
+	if err != nil {
+		t.Fatalf("digest 2 failed: %v", err)
+	}
+	if d1 == d2 {
+		t.Fatalf("expected compilation digest to change when Sub/Helper.fml changes")
+	}
+
+	prog3, err := CompileFile(srcPath)
+	if err != nil {
+		t.Fatalf("CompileFile after Sub/Helper edit failed: %v", err)
+	}
+	if got := evalProg(prog3); got != 42 {
+		t.Fatalf("expected invalidated recompile result 42, got %d", got)
+	}
+	if hits := CacheHits(srcPath); hits != 0 {
+		t.Fatalf("expected cache entry reset (0 hits) after subdirectory invalidation, got %d", hits)
+	}
+
+	// Nested schema files (.json, .env.*) in subdirectories also invalidate digest.
+	nestedEnv := filepath.Join(subDir, ".env.local")
+	if err := os.WriteFile(nestedEnv, []byte("MODE=dev\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d3, err := computeCompilationDigest(srcPath)
+	if err != nil {
+		t.Fatalf("digest 3 failed: %v", err)
+	}
+	if d2 == d3 {
+		t.Fatalf("expected compilation digest to change when Sub/.env.local is added")
+	}
+
+	// Guard checks: hidden dirs (.git), node_modules, symlinks (including loops),
+	// and files deeper than maxDigestWalkDepth must be skipped safely.
+	for _, skipDir := range []string{filepath.Join(dir, ".git"), filepath.Join(dir, "node_modules")} {
+		if err := os.MkdirAll(skipDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(skipDir, "ignored.fml"), []byte("let x = 1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(dir, filepath.Join(dir, "loop_link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(helperPath, filepath.Join(dir, "file_link.fml")); err != nil {
+		t.Fatal(err)
+	}
+	deepDir := dir
+	for i := 0; i <= maxDigestWalkDepth; i++ {
+		deepDir = filepath.Join(deepDir, fmt.Sprintf("d%d", i+1))
+	}
+	if err := os.MkdirAll(deepDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(deepDir, "too_deep.fml"), []byte("let deep = 9\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d4, err := computeCompilationDigest(srcPath)
+	if err != nil {
+		t.Fatalf("digest 4 failed: %v", err)
+	}
+	if d3 != d4 {
+		t.Fatalf("expected hidden dirs, node_modules, symlinks, and depth>%d files to be skipped", maxDigestWalkDepth)
+	}
+}
+
+func TestEmbeddedRuntimeWorkspaceExtractionAndAOTBuild(t *testing.T) {
+	modRoot, err := resolveModuleRoot()
+	if err != nil {
+		t.Fatalf("resolveModuleRoot failed: %v", err)
+	}
+
+	// Build an in-memory fs.FS mirroring root embed.go (go.mod + the 6 runtime packages,
+	// including *_test.go files so extraction filtering is exercised).
+	mapFS := make(fstest.MapFS)
+	goModBytes, err := os.ReadFile(filepath.Join(modRoot, "go.mod"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mapFS["go.mod"] = &fstest.MapFile{Data: goModBytes, Mode: 0o644}
+
+	pkgDirs := []string{
+		"internal/token",
+		"internal/ast",
+		"internal/types",
+		"internal/ir",
+		"internal/runtime",
+		"internal/stdlib",
+	}
+	for _, relDir := range pkgDirs {
+		absDir := filepath.Join(modRoot, filepath.FromSlash(relDir))
+		err := filepath.WalkDir(absDir, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			rel, err := filepath.Rel(modRoot, path)
+			if err != nil {
+				return err
+			}
+			relSlash := filepath.ToSlash(rel)
+			if d.IsDir() {
+				mapFS[relSlash] = &fstest.MapFile{Mode: fs.ModeDir | 0o755}
+				return nil
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			mapFS[relSlash] = &fstest.MapFile{Data: data, Mode: 0o644}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("collect %s: %v", relDir, err)
+		}
+	}
+
+	// Verify SetEmbeddedRuntime / getEmbeddedRuntime round-trip.
+	prevFS := getEmbeddedRuntime()
+	t.Cleanup(func() { SetEmbeddedRuntime(prevFS) })
+	SetEmbeddedRuntime(mapFS)
+	if getEmbeddedRuntime() == nil {
+		t.Fatalf("expected getEmbeddedRuntime to return registered FS")
+	}
+
+	// Verify stageEmbeddedRuntimeWorkspace writes go.mod + non-test .go files and skips *_test.go.
+	extractDir := t.TempDir()
+	if err := stageEmbeddedRuntimeWorkspace(extractDir, mapFS); err != nil {
+		t.Fatalf("stageEmbeddedRuntimeWorkspace failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(extractDir, "go.mod")); err != nil {
+		t.Fatalf("expected extracted go.mod: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(extractDir, "internal", "runtime", "vm.go")); err != nil {
+		t.Fatalf("expected extracted internal/runtime/vm.go: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(extractDir, "internal", "runtime", "vm_test.go")); !os.IsNotExist(err) {
+		t.Fatalf("expected *_test.go files to be skipped during extraction, stat err=%v", err)
+	}
+
+	// Compile a small program to Go source and build via the embedded fallback path.
+	tmpDir := t.TempDir()
+	srcPath := filepath.Join(tmpDir, "embed_app.fml")
+	if err := os.WriteFile(srcPath, []byte("let rec sum n acc = if n <= 0 then acc else sum (n - 1) (acc + n)\nsum 10 0\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prog, err := CompileFile(srcPath)
+	if err != nil {
+		t.Fatalf("CompileFile failed: %v", err)
+	}
+	goSrc, err := EmitGoSource(prog)
+	if err != nil {
+		t.Fatalf("EmitGoSource failed: %v", err)
+	}
+
+	// 1. Missing module root + embedded FS present -> must build and run via embedded fallback.
+	outBin := filepath.Join(tmpDir, "embed_bin")
+	notFoundErr := fmt.Errorf("%w; test fallback", errModuleRootNotFound)
+	if err := buildGoBinary(goSrc, outBin, "", notFoundErr, mapFS); err != nil {
+		t.Fatalf("buildGoBinary embedded fallback failed: %v", err)
+	}
+	out, err := exec.Command(outBin).CombinedOutput()
+	if err != nil {
+		t.Fatalf("running embedded-built AOT binary failed: %v\n%s", err, string(out))
+	}
+	if got := strings.TrimSpace(string(out)); got != "55" {
+		t.Fatalf("expected \"55\", got %q", got)
+	}
+
+	// 2. Explicit invalid FML_ROOT error -> must return error instead of falling back.
+	explicitErr := errors.New(`FML_ROOT="/bad/path" does not contain the fml go.mod module`)
+	if err := buildGoBinary(goSrc, filepath.Join(tmpDir, "bad_root_bin"), "", explicitErr, mapFS); !errors.Is(err, explicitErr) {
+		t.Fatalf("expected explicit FML_ROOT error to be returned, got %v", err)
+	}
+
+	// 3. Missing module root + nil embedded FS -> must return errModuleRootNotFound.
+	if err := buildGoBinary(goSrc, filepath.Join(tmpDir, "no_embed_bin"), "", notFoundErr, nil); !errors.Is(err, errModuleRootNotFound) {
+		t.Fatalf("expected errModuleRootNotFound when embedded FS is nil, got %v", err)
 	}
 }
 

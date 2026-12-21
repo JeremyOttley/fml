@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"fml"
 	"fml/internal/ast"
 	"fml/internal/codegen"
 	"fml/internal/ir"
@@ -27,6 +28,10 @@ import (
 
 // Version is the semantic version reported by `fml --version`.
 var Version = "0.1.0"
+
+func init() {
+	codegen.SetEmbeddedRuntime(fml.RuntimeFS)
+}
 
 // ExecOptions configures optional VM runtime safety limits, program arguments,
 // and diagnostic output.
