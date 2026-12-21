@@ -2392,15 +2392,16 @@ func (c *Checker) inferClass(id ast.NodeID, n ast.Node) (TypeID, error) {
 					return NoType, err
 				}
 				setField(mName, mTy, false)
+				if mn.Flags&ast.FlagStatic != 0 {
+					qualSym := c.AST.Strings.InternString(c.AST.Strings.String(className) + "." + c.AST.Strings.String(mName))
+					c.defineGlobal(qualSym, Binding{Scheme: c.Generalize(mTy)})
+				}
 			}
 		}
 	}
 	c.popScope()
 	c.Types.Level--
 
-	start, count := c.Types.AddExtra(fTypes)
-	c.Types.Nodes[classTy].Left = start
-	c.Types.Nodes[classTy].Right = count
 	c.setRecord(className, RecordInfo{
 		RecordType:   classTy,
 		FieldNames:   fNames,

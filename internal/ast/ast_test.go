@@ -50,4 +50,43 @@ func TestASTNodeSizeAndArenaZeroAlloc(t *testing.T) {
 	if allocs != 0 {
 		t.Fatalf("expected 0 allocs/op on pre-allocated Arena.Add, got %v", allocs)
 	}
+
+	// Cover default capacities, nil StringTable, empty slices, AddExtraRaw, and AddExtra3
+	small := NewArena(0, 0, nil)
+	if small.Strings == nil || cap(small.Nodes) < 256 || cap(small.Extra) < 256 {
+		t.Fatalf("expected default Arena capacities and non-nil Strings")
+	}
+	if s, c := small.AddExtra(nil); c != 0 || small.ExtraSlice(s, c) != nil {
+		t.Fatalf("expected empty AddExtra / ExtraSlice")
+	}
+	if s, c := small.AddExtraRaw(nil); c != 0 || small.ExtraSlice(s, c) != nil {
+		t.Fatalf("expected empty AddExtraRaw")
+	}
+	n1 := small.Add(Node{Kind: KindInt, Data: 1})
+	n2 := small.Add(Node{Kind: KindInt, Data: 2})
+	n3 := small.Add(Node{Kind: KindInt, Data: 3})
+	rawStart, rawCnt := small.AddExtraRaw([]uint32{uint32(n1), uint32(n2)})
+	if rawCnt != 2 || len(small.ExtraSlice(rawStart, rawCnt)) != 2 {
+		t.Fatalf("unexpected AddExtraRaw result")
+	}
+	s3 := small.AddExtra3(n1, n2, n3)
+	if got := small.ExtraSlice(s3, 3); len(got) != 3 || NodeID(got[2]) != n3 {
+		t.Fatalf("unexpected AddExtra3 result: %v", got)
+	}
+}
+
+func BenchmarkArenaAddAndExtra(b *testing.B) {
+	st := token.NewStringTable(4096, 512)
+	arena := NewArena(4096, 4096, st)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		arena.Nodes = arena.Nodes[:1]
+		arena.Extra = arena.Extra[:0]
+		for j := 0; j < 64; j++ {
+			a := arena.Add(Node{Kind: KindInt, Data: uint64(j)})
+			c := arena.Add(Node{Kind: KindInt, Data: uint64(j + 1)})
+			_ = arena.AddExtra3(a, c, a)
+		}
+	}
 }

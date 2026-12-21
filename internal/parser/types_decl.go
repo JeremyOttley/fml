@@ -92,8 +92,8 @@ func (p *Parser) parseSingleTypeDeclBody(tokIdx uint32, isMeasure bool) ast.Node
 		})
 	}
 
-	// Primary constructor class: `type MyClass(x: int) = ...`
-	if p.peek().Kind == token.TokenLParen {
+	// Primary constructor class: `type MyClass(x: int) = ...` or `type MyClass() = ...`
+	if p.peek().Kind == token.TokenLParen || p.peek().Kind == token.TokenUnit {
 		p.scratch = p.scratch[:tpMark]
 		ctorParam := p.parseParamPattern()
 		p.expect(token.TokenAssign)

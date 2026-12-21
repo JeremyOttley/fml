@@ -1739,3 +1739,297 @@ String.join ":" (Sys.args ())
 		t.Fatalf("expected \"x:y:z\", got %q", got)
 	}
 }
+
+func TestResolveModuleRootAndDisassembleCoverage(t *testing.T) {
+	// Exercise FML_ROOT env lookup (valid and invalid)
+	validRoot := findModuleRoot()
+	t.Setenv("FML_ROOT", validRoot)
+	got, err := resolveModuleRoot()
+	if err != nil || got == "" {
+		t.Fatalf("expected valid FML_ROOT to resolve, got (%q, %v)", got, err)
+	}
+	t.Setenv("FML_ROOT", t.TempDir())
+	if _, err := resolveModuleRoot(); err == nil {
+		t.Fatalf("expected invalid FML_ROOT to return error")
+	}
+
+	// Exercise Disassemble across diverse IR instructions
+	src := []byte(`
+type Pt = { mutable X: int; Y: int }
+let p = { X = 1; Y = 2 }
+p.X <- 10
+let mutable s = 0
+for i = 1 to 3 do s <- s + i
+let msg = $"x={p.X:d}"
+(s, msg)
+`)
+	p, root, err := parser.ParseSource(src, nil)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	chk := types.NewChecker(p.Arena, nil)
+	if _, err := chk.Infer(root); err != nil {
+		t.Fatalf("infer failed: %v", err)
+	}
+	prog := ir.Lower(p.Arena, chk.Types, root)
+	dis := Disassemble(prog)
+	if !strings.Contains(dis, "IRStore") || !strings.Contains(dis, "IRPrim") {
+		t.Fatalf("unexpected Disassemble output:\n%s", dis)
+	}
+
+	// Cover EmitGoSource native composite/scalar/prim/loop codegen paths (no slow go build needed)
+	richSrc := []byte(`
+type Rec = { mutable A: int; B: float; C: string }
+type Sum = | TagA of int | TagB
+let rec nativeAll (n: int) (x: float) (b: bool) (s: string) =
+    let mutable acc = 0
+    let mutable fl = x + 1.0 - 0.5 * 2.0 / 1.0
+    let negF = -fl
+    let cmpF = (fl < 10.0) && (fl <= 10.0) && (fl > -10.0) && (fl >= -10.0) && (fl == fl) && (fl != 0.0)
+    let cmpI = (n < 10) || (n <= 10) || (n > 0) || (n >= 0) || (n == 0) || (n != 1)
+    let inv = not b
+    let m = Math.sqrt 4.0 + Math.abs (-1.5) + Math.floor 2.7 + Math.ceil 2.1 + Math.round 2.5 + Math.sin 0.0 + Math.cos 0.0 + Math.pow 2.0 3.0
+    let tup = (n, fl)
+    let t0 = fst tup
+    let t1 = snd tup
+    let rec1 = { A = n; B = fl; C = s }
+    rec1.A <- rec1.A + 1
+    let rec2 = { rec1 with B = 9.0 }
+    let arr = [| 1; 2; 3 |]
+    Array.set arr 1 20
+    let aLen = Array.length arr
+    let aGet = Array.get arr 1
+    let lst = [1; 2; 3]
+    let lLen = List.length lst
+    let lEmpty = List.isEmpty lst
+    let lHd = List.head lst
+    let lTl = List.tail lst
+    let sLen = String.length (s ^ "!")
+    let opt = Some n
+    let res = Ok n
+    let errV = Error "e"
+    for i = 1 to 3 do
+        acc <- acc + i
+    for j = 3 downto 1 do
+        acc <- acc + j
+    for v in lst do
+        acc <- acc + v
+    while acc < 50 do
+        acc <- acc + 1
+    let rng = 1 .. 3
+    let appended = lst @ lst
+    let caught =
+        try
+            if n < 0 then failwith "neg" else acc
+        with
+        | _ -> 0
+        finally
+            acc <- acc + 1
+    let sq = seq {
+        yield 1
+        yield! [2; 3]
+    }
+    let du =
+        match TagA n with
+        | TagA k -> k
+        | TagB -> 0
+    (acc, negF, cmpF, cmpI, inv, m, t0, t1, rec2.A, aLen, aGet, lLen, lEmpty, lHd, lTl, sLen, opt, res, errV, appended, caught, sq, du)
+
+nativeAll 5 2.0 true "hi"
+`)
+	rp, rroot, err := parser.ParseSource(richSrc, nil)
+	if err != nil {
+		t.Fatalf("parse richSrc failed: %v", err)
+	}
+	rchk := types.NewChecker(rp.Arena, nil)
+	if _, err := rchk.Infer(rroot); err != nil {
+		t.Fatalf("infer richSrc failed: %v", err)
+	}
+	rprog := ir.Lower(rp.Arena, rchk.Types, rroot)
+	ir.Optimize(rprog)
+	goOut, err := EmitGoSource(rprog)
+	if err != nil {
+		t.Fatalf("EmitGoSource richSrc failed: %v", err)
+	}
+	if !strings.Contains(string(goOut), "func evalAOT(") {
+		t.Fatalf("expected evalAOT in emitted Go source")
+	}
+
+	// Pure native functions designed to pass analyzeAOTScalars so emitNativeCompositeAssign,
+	// nativeCompositeExprs, emitNativeStmt, and emitNativeBlock are all exercised!
+	nativeCompSrc := []byte(`
+type PairRec = { X: int; Y: float }
+
+let mkPairSwitch (n: int) =
+    let base = n + 1
+    match n with
+    | 0 -> (base, 1.0)
+    | 1 -> (base + 1, 2.0)
+    | _ ->
+        let doubled = base * 2
+        (doubled, 3.0)
+
+let mkPairIf (b: bool) (n: int) =
+    if b then
+        let a = n + 10
+        (a, 1.5)
+    else
+        (n, 2.5)
+
+let mkRecBranch (n: int) =
+    let p = mkPairSwitch n
+    let q = mkPairIf (n > 0) n
+    if n > 5 then
+        let x = fst p + fst q
+        { X = x; Y = snd p + snd q }
+    else
+        { X = fst p; Y = snd q }
+
+let mkOptBranch (n: int) =
+    match n with
+    | 0 -> None
+    | 1 -> Some (n + 10)
+    | _ ->
+        let v = n * 2
+        Some v
+
+let mkResBranch (n: int) =
+    if n >= 0 then
+        let v = n + 1
+        Ok v
+    else
+        Error "neg"
+
+let useAll (n: int) =
+    let r = mkRecBranch n
+    let o = mkOptBranch n
+    let res = mkResBranch n
+    let mutable s = r.X
+    for i = 1 to n do
+        let step = i * 2
+        if step > 2 then
+            s <- s + step
+        else
+            s <- s + 1
+    for j = n downto 1 do
+        match j with
+        | 1 -> s <- s + 1
+        | 2 -> s <- s + 2
+        | _ -> ()
+    while s < 100 do
+        let d = 3
+        s <- s + d
+    let ov = match o with | Some k -> k | None -> 0
+    let rv = match res with | Ok k -> k | Error _ -> -1
+    s + ov + rv
+
+let unitMut (n: int) =
+    let mutable k = 0
+    for i = 1 to n do
+        let inc = i + 1 in k <- k + inc
+    while k < 20 do
+        if k % 2 == 0 then k <- k + 1 else k <- k + 3
+
+let consumePair (p: int * float) =
+    let a = fst p
+    let b = snd p
+    if a > 0 then (a + 1, b + 1.0) else (0, 0.0)
+
+let copyRec (r: PairRec) =
+    let r2 = { r with X = r.X + 1 }
+    if r2.X > 0 then r2 else r
+
+let mkListNative (n: int) =
+    let xs = [1; 2; n]
+    if n > 0 then xs else [0]
+
+let mkArrNative (n: int) =
+    let a = [| 1; 2; n |]
+    if n > 0 then a else [| 0 |]
+
+let passRes (r: Result<int, string>) =
+    match r with
+    | Ok v -> Ok (v + 1)
+    | Error e -> Error e
+
+let boxedLoops (fnBound: int -> int) (xs: int list) =
+    let mutable acc = 0
+    for i = fnBound 1 to fnBound 3 do
+        acc <- acc + i
+    let mutable k = 0
+    while (fnBound k) < 3 do
+        k <- k + 1
+    let useRes =
+        let use res = "r"
+        acc + k + String.length res
+    useRes
+
+(useAll 4, unitMut 3, consumePair (2, 1.5), copyRec { X = 1; Y = 2.0 }, mkListNative 3, mkArrNative 3, passRes (Ok 1), boxedLoops (fn z -> z) [1; 2])
+`)
+	np, nroot, err := parser.ParseSource(nativeCompSrc, nil)
+	if err != nil {
+		t.Fatalf("parse nativeCompSrc failed: %v", err)
+	}
+	nchk := types.NewChecker(np.Arena, nil)
+	if _, err := nchk.Infer(nroot); err != nil {
+		t.Fatalf("infer nativeCompSrc failed: %v", err)
+	}
+	nprog := ir.Lower(np.Arena, nchk.Types, nroot)
+	ir.Optimize(nprog)
+	ngoOut, err := EmitGoSource(nprog)
+	if err != nil {
+		t.Fatalf("EmitGoSource nativeCompSrc failed: %v", err)
+	}
+	if !strings.Contains(string(ngoOut), "func evalAOT(") || !strings.Contains(string(ngoOut), "// Native unboxed Go function for") {
+		t.Fatalf("expected native unboxed Go synthesis in emitted source")
+	}
+
+	// Direct-IR EmitGoSource coverage for fallback PrimForTo (non-Range List/Array) and boxed PrimNeg/PrimNot
+	fbProg := ir.NewProgram(16, token.NewStringTable(256, 32))
+	one := fbProg.Emit(ir.IRInstr{Kind: ir.IRConst, SubOp: ir.ConstInt, Data: 1})
+	st, cnt := fbProg.AddExtra([]ir.InstrID{one})
+	lst := fbProg.Emit(ir.IRInstr{Kind: ir.IRAlloc, SubOp: ir.AllocList, Arg0: st, Arg1: cnt})
+	xSym := fbProg.Strings.InternString("x")
+	unit := fbProg.Emit(ir.IRInstr{Kind: ir.IRConst, SubOp: ir.ConstUnit})
+	forNonRange := fbProg.Emit(ir.IRInstr{Kind: ir.IRPrim, SubOp: ir.PrimForTo, Arg0: uint32(lst), Arg1: uint32(unit), Data: uint64(xSym)})
+	dynSym := fbProg.Strings.InternString("dyn")
+	dynLoad := fbProg.Emit(ir.IRInstr{Kind: ir.IRVar, Data: uint64(dynSym)})
+	boxedNeg := fbProg.Emit(ir.IRInstr{Kind: ir.IRPrim, SubOp: ir.PrimNeg, Arg0: uint32(dynLoad)})
+	boxedNot := fbProg.Emit(ir.IRInstr{Kind: ir.IRPrim, SubOp: ir.PrimNot, Arg0: uint32(dynLoad)})
+	seqSt, seqCnt := fbProg.AddExtra([]ir.InstrID{forNonRange, boxedNeg, boxedNot})
+	fbProg.Root = fbProg.Emit(ir.IRInstr{Kind: ir.IRPrim, SubOp: ir.PrimSeqBlock, Arg0: seqSt, Arg1: seqCnt})
+	fbOut, err := EmitGoSource(fbProg)
+	if err != nil {
+		t.Fatalf("EmitGoSource fallback IR failed: %v", err)
+	}
+	fbStr := string(fbOut)
+	if !strings.Contains(fbStr, "unary negation requires numeric value") || !strings.Contains(fbStr, "not requires bool") {
+		t.Fatalf("expected boxed PrimNeg/PrimNot emission in fallback IR")
+	}
+}
+
+func BenchmarkEmitGoSource(b *testing.B) {
+	src := []byte(`
+let rec sumTo n acc =
+    if n <= 0 then acc else sumTo (n - 1) (acc + n)
+let xs = [1; 2; 3; 4; 5] |> List.map (fn x -> x * 2) |> List.sum
+sumTo 100 0 + xs
+`)
+	p, root, err := parser.ParseSource(src, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	chk := types.NewChecker(p.Arena, nil)
+	if _, err := chk.Infer(root); err != nil {
+		b.Fatal(err)
+	}
+	prog := ir.Lower(p.Arena, chk.Types, root)
+	ir.Optimize(prog)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := EmitGoSource(prog); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

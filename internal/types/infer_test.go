@@ -2,11 +2,14 @@ package types
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"fml/internal/ast"
 	"fml/internal/parser"
+	"fml/internal/token"
 )
 
 func TestAlgorithmW(t *testing.T) {
@@ -860,5 +863,469 @@ takeP2 p1
 				t.Fatalf("expected error containing %q, got: %v", tc.wantSub, err)
 			}
 		})
+	}
+}
+
+func TestOOPProvidersExtMethodsOptionalTypeTestAndParityUnit(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	csvFile := filepath.Join(dir, "sample.csv")
+	envFile := filepath.Join(dir, "sample.env")
+	jsonFile := filepath.Join(dir, "sample.json")
+	if err := os.WriteFile(csvFile, []byte("name,count,rate,active\nalpha,10,2.5,true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(envFile, []byte("# comment\nHOST=localhost\nPORT=8080\nDEBUG=true\nRATIO=1.5\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(jsonFile, []byte(`{"host":"127.0.0.1","port":9000,"ok":true,"ratio":1.25,"tags":["a"],"nested":{"k":1}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	src := `
+type IPrintable =
+    abstract member Format : unit -> string
+
+type Base(id: int) =
+    member this.Id () = id
+
+type Widget(name: string) =
+    inherit Base(1)
+    val mutable count : int
+    static member Widget.DefaultName () = "widget"
+    member this.Label () = name
+    member this.Bump (d: int) = count <- count + d
+
+let obj = { new IPrintable with member _.Format () = "ok" }
+let objStr = obj.Format ()
+
+type System.Int32 with
+    member this.IsEven () = this % 2 == 0
+
+let evenFlag = (42).IsEven ()
+
+type CsvData = CsvProvider<"sample.csv">
+type EnvData = EnvProvider<"sample.env">
+type JsonData = JsonProvider<"sample.json">
+type InlineCsv = CsvProvider<"k,v\na,42">
+type InlineEnv = EnvProvider<"A=1\nB=false\nC=2.5\nD=txt">
+type InlineJson = JsonProvider<"{\"x\":1,\"y\":true}">
+
+let cRows = CsvData.Sample
+let eCfg = EnvData.Sample
+let jCfg = JsonData.Sample
+let _ic = InlineCsv.Sample
+let _ie = InlineEnv.Sample
+let _ij = InlineJson.Sample
+
+// Optional parameter direct, wrapped, and omitted default calls
+let greet (?prefix: string) (name: string) =
+    match prefix with
+    | Some p -> p ^ name
+    | None -> name
+
+let g1 = greet (Some "Dr. ") "Ada"
+let g2 = greet "Ms. " "Grace"
+let g3 = greet () "Alan"
+
+// Type-test patterns (:? exn, :? CustomExn, :? int)
+exception CustomBoom of string
+let handleExn (e: exn) =
+    match e with
+    | :? CustomBoom -> 1
+    | :? exn -> 2
+
+let checkInt (n: int) =
+    match n with
+    | :? int -> 1
+
+// Interpolated string format specifiers
+let fmtStr = $"d={42:d}, x={255:x}, pad={42:0000}, dec={3.14:0.00}, f={3.14:.2f}, s={"hi":%s}"
+
+// Lazy seq with for/while/yield/yield!
+let s = seq {
+    for i = 1 to 3 do
+        yield i
+    yield! [4; 5]
+}
+
+// Mutually recursive types + parameterized active patterns + array patterns + & patterns
+type AstExpr =
+    | ALit of int
+    | ABind of AstBind
+and AstBind = { Name: string; Val: AstExpr }
+
+let (|DivBy|_|) d n = if n % d == 0 then Some (n / d) else None
+let (|PairMatch|_|) pair n = if n == fst pair + snd pair then Some n else None
+let (|ListArg|_|) xs n = if List.length xs == n then Some n else None
+let (|ArrArg|_|) arr n = if Array.length arr == n then Some n else None
+
+let testPats n arr r =
+    let a =
+        match n with
+        | DivBy 3 q -> q
+        | PairMatch (1, 2) v -> v
+        | ListArg [1; 2] v -> v
+        | ArrArg [| 1; 2 |] v -> v
+        | _ -> 0
+    let b =
+        match arr with
+        | [| x; y |] -> x + y
+        | _ -> 0
+    let c =
+        match r with
+        | { Name = n1 } & { Val = ALit v1 } -> String.length n1 + v1
+        | _ -> 0
+    a + b + c
+
+// Large polymorphic tuple (>8 type vars) to exercise smallSubst overflow
+let bigTuple a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 = (a1, a2, a3, a4, a5, a6, a7, a8, a9, a10)
+let bt = bigTuple 1 2 3 4 5 6 7 8 9 10
+
+let w = Widget("demo")
+let res = (w.Label (), Widget.DefaultName (), objStr, evenFlag, cRows, eCfg.PORT, jCfg.port, g1, g2, g3, handleExn, checkInt, fmtStr, s, testPats, bt)
+1
+`
+	p, root, err := parser.ParseSourceInDir([]byte(src), dir, nil)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	chk := NewChecker(p.Arena, nil)
+	chk.BaseDir = dir
+	chk.AttachSource(p.Source(), p.Tokens())
+	if _, err := chk.Infer(root); err != nil {
+		t.Fatalf("infer failed: %v", err)
+	}
+
+	// Verify TypeArena helpers directly (OccursIn, ClampLevel, GetTypeTestKind, GetOptionalCall, GetExtMethodCall)
+	tv1 := chk.Types.FreshVar()
+	listTv1 := chk.Types.Add(TypeNode{Kind: TyList, Left: uint32(tv1)})
+	if !chk.Types.OccursIn(tv1, listTv1) {
+		t.Fatalf("expected OccursIn(tv1, list<tv1>) = true")
+	}
+	chk.Types.ClampLevel(listTv1, 1)
+	if len(chk.Types.TypeTestKinds) == 0 || len(chk.Types.OptionalCalls) == 0 || len(chk.Types.ExtMethodCalls) == 0 {
+		t.Fatalf("expected TypeTestKinds, OptionalCalls, and ExtMethodCalls to be populated")
+	}
+	for nid := range chk.Types.TypeTestKinds {
+		if _, ok := chk.Types.GetTypeTestKind(nid); !ok {
+			t.Fatalf("GetTypeTestKind missing recorded node")
+		}
+	}
+	for nid := range chk.Types.OptionalCalls {
+		_ = chk.Types.GetOptionalCall(nid)
+	}
+	for nid := range chk.Types.ExtMethodCalls {
+		if _, ok := chk.Types.GetExtMethodCall(nid); !ok {
+			t.Fatalf("GetExtMethodCall missing recorded node")
+		}
+	}
+
+	// Verify provider error paths & bad format specifiers
+	badCases := []string{
+		`type MissingCsv = CsvProvider<"no_such.csv">`,
+		`type MissingEnv = EnvProvider<"no_such.env">`,
+		`type MissingJson = JsonProvider<"no_such.json">`,
+		`type BadProv = UnknownProvider<"x">`,
+		`let s = $"{"text":d}"`,
+		`let s = $"{"text":f}"`,
+		`let s = $"{"text":0.00}"`,
+		`let s = $"{"text":0000}"`,
+		`let s = $"{42:z}"`,
+	}
+	for _, bad := range badCases {
+		bp, broot, err := parser.ParseSourceInDir([]byte(bad), dir, nil)
+		if err != nil {
+			t.Fatalf("parse bad case %q failed: %v", bad, err)
+		}
+		bchk := NewChecker(bp.Arena, nil)
+		bchk.BaseDir = dir
+		if _, err := bchk.Infer(broot); err == nil {
+			t.Fatalf("expected error for %q, got nil", bad)
+		}
+	}
+
+	// Direct unit coverage for typesCompatible across all TypeKinds
+	ta := chk.Types
+	lInt := ta.Add(TypeNode{Kind: TyList, Left: uint32(TypeInt)})
+	lStr := ta.Add(TypeNode{Kind: TyList, Left: uint32(TypeString)})
+	arrInt := ta.Add(TypeNode{Kind: TyArrow, Left: uint32(TypeInt), Right: uint32(TypeBool)})
+	arrStr := ta.Add(TypeNode{Kind: TyArrow, Left: uint32(TypeString), Right: uint32(TypeBool)})
+	arrIntStr := ta.Add(TypeNode{Kind: TyArrow, Left: uint32(TypeInt), Right: uint32(TypeString)})
+	ts1, tc1 := ta.AddExtra([]TypeID{TypeInt, TypeBool})
+	ts2, tc2 := ta.AddExtra([]TypeID{TypeInt, TypeString})
+	ts3, tc3 := ta.AddExtra([]TypeID{TypeInt})
+	tup1 := ta.Add(TypeNode{Kind: TyTuple, Left: ts1, Right: tc1})
+	tup2 := ta.Add(TypeNode{Kind: TyTuple, Left: ts2, Right: tc2})
+	tup3 := ta.Add(TypeNode{Kind: TyTuple, Left: ts3, Right: tc3})
+	kgID := ta.AddMeasure([]MeasureTerm{{Unit: p.Arena.Strings.InternString("kg"), Exp: 1}})
+	mFloat := ta.MakeMeasureType(TypeFloat, kgID)
+	mInt := ta.MakeMeasureType(TypeInt, kgID)
+	adtA := ta.Add(TypeNode{Kind: TyADT, Name: p.Arena.Strings.InternString("AdtA"), Left: ts3, Right: tc3})
+	adtB := ta.Add(TypeNode{Kind: TyADT, Name: p.Arena.Strings.InternString("AdtB"), Left: ts3, Right: tc3})
+	adtA2 := ta.Add(TypeNode{Kind: TyADT, Name: p.Arena.Strings.InternString("AdtA"), Left: ts1, Right: tc1})
+	adtAStr := ta.Add(TypeNode{Kind: TyADT, Name: p.Arena.Strings.InternString("AdtA"), Left: ts2, Right: 1})
+	compatPairs := []struct {
+		a, b   TypeID
+		wantOK bool
+	}{
+		{TypeInt, TypeInt, true},
+		{TypeInt, TypeString, false},
+		{TypeInt, ta.FreshVar(), true},
+		{lInt, lInt, true},
+		{lInt, lStr, false},
+		{arrInt, arrInt, true},
+		{arrInt, arrStr, false},
+		{arrInt, arrIntStr, false},
+		{tup1, tup1, true},
+		{tup1, tup2, false},
+		{tup1, tup3, false},
+		{mFloat, mFloat, true},
+		{mFloat, mInt, false},
+		{adtA, adtA, true},
+		{adtA, adtB, false},
+		{adtA, adtA2, false},
+		{adtA, adtAStr, true},
+	}
+	for _, cp := range compatPairs {
+		_, ok := chk.typesCompatible(cp.a, cp.b, 0)
+		if ok != cp.wantOK {
+			t.Fatalf("typesCompatible(%s, %s) = %v, want %v", ta.Format(cp.a), ta.Format(cp.b), ok, cp.wantOK)
+		}
+	}
+	if _, ok := chk.typesCompatible(TypeInt, TypeString, 20); !ok {
+		t.Fatalf("expected depth > 16 to return conservative true")
+	}
+
+	// Direct unit coverage for mergeAndMPat (tuple, record, wildcard, opaque)
+	w := mPat{kind: mpWild}
+	pInt1 := mPat{kind: mpIntLit, val: 1}
+	pInt2 := mPat{kind: mpIntLit, val: 2}
+	if mergeAndMPat(w, pInt1).kind != mpIntLit || mergeAndMPat(pInt1, w).kind != mpIntLit {
+		t.Fatalf("mergeAndMPat wildcard reduction failed")
+	}
+	tMerge := mergeAndMPat(mPat{kind: mpTuple, subs: []mPat{pInt1, w}}, mPat{kind: mpTuple, subs: []mPat{w, pInt2}})
+	if tMerge.kind != mpTuple || tMerge.subs[0].val != 1 || tMerge.subs[1].val != 2 {
+		t.Fatalf("mergeAndMPat tuple merge failed: %+v", tMerge)
+	}
+	if mergeAndMPat(mPat{kind: mpTuple, subs: []mPat{w, w}}, mPat{kind: mpTuple, subs: []mPat{w, w}}).kind != mpWild {
+		t.Fatalf("mergeAndMPat all-wild tuple should reduce to mpWild")
+	}
+	fX := p.Arena.Strings.InternString("X")
+	fY := p.Arena.Strings.InternString("Y")
+	rMerge := mergeAndMPat(
+		mPat{kind: mpRecord, fields: map[token.StringID]mPat{fX: pInt1}},
+		mPat{kind: mpRecord, fields: map[token.StringID]mPat{fX: w, fY: pInt2}},
+	)
+	if rMerge.kind != mpRecord || len(rMerge.fields) != 2 {
+		t.Fatalf("mergeAndMPat record merge failed: %+v", rMerge)
+	}
+	if mergeAndMPat(pInt1, pInt2).kind != mpOpaque {
+		t.Fatalf("mergeAndMPat incompatible patterns should return mpOpaque")
+	}
+
+	// Signature sealing error paths (record/DU/abstract/val mismatches)
+	sigErrorCases := []string{
+		`module type S = sig type t = { X: int; Y: int } end
+module M : S = struct type t = { X: int } end`,
+		`module type S = sig type t = { X: int } end
+module M : S = struct type t = { Y: int } end`,
+		`module type S = sig type t = { mutable X: int } end
+module M : S = struct type t = { X: int } end`,
+		`module type S = sig type t = { X: int } end
+module M : S = struct type t = { X: string } end`,
+		`module type S = sig type t = { X: int } end
+module M : S = struct type t = int end`,
+		`module type S = sig type u = | A of int | B end
+module M : S = struct type u = int end`,
+		`module type S = sig type u = | A of int | B end
+module M : S = struct type u = | A of int end`,
+		`module type S = sig type u = | A of int end
+module M : S = struct type u = | A end`,
+		`module type S = sig type u = | A end
+module M : S = struct type u = | A of int end`,
+		`module type S = sig type u = | A of int end
+module M : S = struct type u = | A of string end`,
+		`module type S = sig val x : int end
+module M : S = struct let y = 1 end`,
+		`module type S = sig val x : int end
+module M : S = struct let x = "no" end`,
+		`module M : UnknownSig = struct let x = 1 end`,
+	}
+	for _, sc := range sigErrorCases {
+		sp, sroot, err := parser.ParseSource([]byte(sc), nil)
+		if err != nil {
+			t.Fatalf("parse sig error case failed: %v\n%s", err, sc)
+		}
+		schk := NewChecker(sp.Arena, nil)
+		if _, err := schk.Infer(sroot); err == nil {
+			t.Fatalf("expected signature error for:\n%s", sc)
+		}
+	}
+
+	// Comprehensive type-error paths across inferNode, bindPattern, and record/control/loop expressions
+	typeErrCases := []string{
+		`if 42 then 1 else 2`,
+		`if true then 1 else "str"`,
+		`while 42 do ()`,
+		`for i = "a" to 10 do ()`,
+		`for i = 1 to "b" do ()`,
+		`let x = 1` + "\n" + `x <- 2`,
+		`type R = { X: int }` + "\n" + `let r = { X = 1 }` + "\n" + `r.X <- 2`,
+		`type R = { X: int }` + "\n" + `let r = { X = 1 }` + "\n" + `{ r with Y = 2 }`,
+		`type R = { X: int }` + "\n" + `let r = { X = 1 }` + "\n" + `match r with | { Y = y } -> y`,
+		`match 42 with | { X = x } -> x`,
+		`match 42 with | (a, b) -> a + b`,
+		`match 42 with | h :: t -> h`,
+		`match 42 with | [a] -> a`,
+		`match 42 with | [| a |] -> a`,
+		`match 42 with | :? NoSuchType -> 1`,
+		`let _ = [1; "two"]`,
+		`let _ = [| 1; "two" |]`,
+		`let _ = 1 :: 2`,
+		`let _ = not 42`,
+		`let _ = -"hi"`,
+		`let _ = "a" + 1`,
+		`let _ = true && 1`,
+		`let _ = 42 1`,
+		`let _ = raise 42`,
+		`let _ = (1 : string)`,
+		`let s = seq { yield 1; yield "bad" }`,
+		`let s = seq { yield 1; yield! ["bad"] }`,
+		`type CycA = CycB` + "\n" + `type CycB = CycA`,
+		`let (|DivBy|_|) d n = if n % d == 0 then Some (n / d) else None` + "\n" + `match 6 with | DivBy -> 1 | _ -> 0`,
+		`let (|DivBy|_|) d n = if n % d == 0 then Some (n / d) else None` + "\n" + `match 6 with | DivBy "bad" q -> q | _ -> 0`,
+		`let (|DivBy|_|) d n = if n % d == 0 then Some (n / d) else None` + "\n" + `match 6 with | DivBy unknownVar q -> q | _ -> 0`,
+		`open MissingStdMod` + "\n" + `1`,
+	}
+	for _, tc := range typeErrCases {
+		tp, troot, err := parser.ParseSource([]byte(tc), nil)
+		if err != nil {
+			continue
+		}
+		tchk := NewChecker(tp.Arena, nil)
+		if _, err := tchk.Infer(troot); err == nil {
+			t.Fatalf("expected type error for:\n%s", tc)
+		}
+	}
+
+	// Open stdlib module (`open Math`) imports unqualified members
+	op, oroot, err := parser.ParseSource([]byte("open Math\nsqrt 16.0\n"), nil)
+	if err != nil {
+		t.Fatalf("parse open Math failed: %v", err)
+	}
+	ochk := NewChecker(op.Arena, nil)
+	if ty, err := ochk.Infer(oroot); err != nil || ochk.Types.Format(ty) != "float" {
+		t.Fatalf("open Math failed: ty=%v err=%v", ty, err)
+	}
+
+	// Class constructor variants: unit, unannotated ident, optional, tuple pattern, abstract & override members
+	classSrc := `
+type Base(x: int) =
+    val mutable Count: int
+    abstract member Label : int -> string
+    member this.Get () = x
+
+type UnitCtor() =
+    member this.Val () = 1
+
+type IdentCtor(x) =
+    member this.Get () = x
+
+type OptCtor(?x: int) =
+    member this.Get () = x
+
+type OptIdentCtor(?x) =
+    member this.Get () = x
+
+type TupleCtor(a, b) =
+    inherit Base(a)
+    member this.Get () = a + b
+
+let u = UnitCtor ()
+let ic = IdentCtor 10
+let oc = OptCtor (Some 5)
+let oic = OptIdentCtor (Some "hi")
+let tc = TupleCtor (1, 2)
+(u.Val (), ic.Get (), oc.Get (), oic.Get (), tc.Get ())
+`
+	cp, croot, err := parser.ParseSource([]byte(classSrc), nil)
+	if err != nil {
+		t.Fatalf("parse classSrc failed: %v", err)
+	}
+	cchk := NewChecker(cp.Arena, nil)
+	if _, err := cchk.Infer(croot); err != nil {
+		t.Fatalf("infer classSrc failed: %v", err)
+	}
+
+	// Module signature validation error branches in validateAndSealModule
+	modSigErrCases := []string{
+		// Missing required type
+		"module type S = sig\n    type t\nend\nmodule M : S = struct\n    let x = 1\nend",
+		// Type alias arity mismatch
+		"module type S = sig\n    type box<'a> = 'a list\nend\nmodule M : S = struct\n    type box<'a, 'b> = 'a * 'b\nend",
+		// Type alias body mismatch
+		"module type S = sig\n    type t = int\nend\nmodule M : S = struct\n    type t = string\nend",
+		// Expected record type, got alias
+		"module type S = sig\n    type r = { X: int }\nend\nmodule M : S = struct\n    type r = int\nend",
+		// Record field count mismatch
+		"module type S = sig\n    type r = { X: int; Y: int }\nend\nmodule M : S = struct\n    type r = { X: int }\nend",
+		// Record missing field
+		"module type S = sig\n    type r = { X: int }\nend\nmodule M : S = struct\n    type r = { Z: int }\nend",
+		// Record mutability mismatch
+		"module type S = sig\n    type r = { mutable X: int }\nend\nmodule M : S = struct\n    type r = { X: int }\nend",
+		// Record field type mismatch
+		"module type S = sig\n    type r = { X: int }\nend\nmodule M : S = struct\n    type r = { X: string }\nend",
+		// Expected DU type, got alias
+		"module type S = sig\n    type d = | A | B of int\nend\nmodule M : S = struct\n    type d = int\nend",
+		// DU missing constructor
+		"module type S = sig\n    type d = | A | B of int\nend\nmodule M : S = struct\n    type d = | A\nend",
+		// DU expected payload, got nullary
+		"module type S = sig\n    type d = | A of int\nend\nmodule M : S = struct\n    type d = | A\nend",
+		// DU payload type mismatch
+		"module type S = sig\n    type d = | A of int\nend\nmodule M : S = struct\n    type d = | A of string\nend",
+		// DU expected nullary, got payload
+		"module type S = sig\n    type d = | A\nend\nmodule M : S = struct\n    type d = | A of int\nend",
+		// Missing required member
+		"module type S = sig\n    val f : int -> int\nend\nmodule M : S = struct\n    let g x = x\nend",
+		// Polymorphic member mismatch (Skolem violation)
+		"module type S = sig\n    val id : 'a -> 'a\nend\nmodule M : S = struct\n    let id (x: int) = x + 1\nend",
+	}
+	for i, ms := range modSigErrCases {
+		mp, mroot, err := parser.ParseSource([]byte(ms), nil)
+		if err != nil {
+			t.Fatalf("modSigErrCases[%d] parse error: %v\n%s", i, err, ms)
+		}
+		mchk := NewChecker(mp.Arena, nil)
+		if _, err := mchk.Infer(mroot); err == nil {
+			t.Fatalf("modSigErrCases[%d] expected signature error, got nil:\n%s", i, ms)
+		}
+	}
+}
+
+func BenchmarkTypeInferProgram(b *testing.B) {
+	src := []byte(`
+type Box<'a> = { Value: 'a }
+type Tree<'a> = | Leaf | Node of 'a * Tree<'a> * Tree<'a>
+let rec sumTree t =
+    match t with
+    | Leaf -> 0
+    | Node (v, l, r) -> v + sumTree l + sumTree r
+let b1 = { Value = 10 }
+let b2 = { Value = "hi" }
+let t = Node (b1.Value, Leaf, Node (20, Leaf, Leaf))
+(sumTree t, String.length b2.Value)
+`)
+	p, root, err := parser.ParseSource(src, nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		chk := NewChecker(p.Arena, nil)
+		if _, err := chk.Infer(root); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

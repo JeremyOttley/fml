@@ -507,3 +507,87 @@ func BenchmarkImmutableStringConcat(b *testing.B) {
 		_ = acc
 	}
 }
+
+func TestMapAndSetAllCombinatorsAndCallbackErrors(t *testing.T) {
+	t.Parallel()
+	src := `
+let m = Map.ofList [("a", 1); ("b", 2); ("c", 3); ("d", 4)]
+let m2 = Map.remove "b" m
+let tf1 = Map.tryFind "a" m2 |> Option.defaultValue 0
+let tf2 = Map.tryFind "b" m2 |> Option.defaultValue 99
+let hasC = Map.containsKey "c" m2
+let cnt = Map.count m2
+let ks = Map.keys m2
+let vs = Map.values m2
+let tl = Map.toList m2
+let mapped = Map.map (fn _ v -> v * 10) m2
+let filt = Map.filter (fn _ v -> v > 1) m2
+let folded = Map.fold (fn acc _ v -> acc + v) 0 m2
+let ex = Map.exists (fn _ v -> v == 4) m2
+let fa = Map.forall (fn _ v -> v > 0) m2
+let fk = Map.findKey (fn _ v -> v == 3) m2
+let tfk = Map.tryFindKey (fn _ v -> v == 4) m2 |> Option.defaultValue ""
+let mp = Map.partition (fn _ v -> v % 2 == 0) m2
+
+let s1 = Set.ofList [1; 2; 3; 4]
+let s2 = Set.remove 2 s1
+let s3 = Set.ofList [3; 4; 5]
+let su = Set.union s2 s3
+let si = Set.intersect s2 s3
+let sd = Set.diff s2 s3
+let sub = Set.isSubset si s2
+let sup = Set.isSuperset s2 si
+let sm = Set.map (fn x -> x * 2) s2
+let sf = Set.filter (fn x -> x > 2) s2
+let sfold = Set.fold (fn a b -> a + b) 0 s2
+let sex = Set.exists (fn x -> x == 4) s2
+let sfa = Set.forall (fn x -> x > 0) s2
+let sp = Set.partition (fn x -> x > 2) s2
+let smin = Set.minElement s2
+let smax = Set.maxElement s2
+let sl = Set.toList su
+
+let okAll = hasC && ex && fa && sub && sup && sex && sfa && fk == "c" && tfk == "d"
+let total = tf1 + tf2 + cnt + List.length ks + List.length vs + List.length tl + Map.count mapped + Map.count filt + folded + Map.count (fst mp) + Set.count su + Set.count si + Set.count sd + Set.count sm + Set.count sf + sfold + Set.count (fst sp) + smin + smax + List.length sl
+(okAll, total)
+`
+	res := runWithAllStdlib(t, src)
+	tup, ok := res.(runtime.TupleVal)
+	if !ok || tup.Elems[0] != (runtime.BoolVal{V: true}) {
+		t.Fatalf("unexpected Map/Set result: %v", res)
+	}
+
+	// Callback error propagation across Map and Set combinators
+	errCases := []string{
+		`Map.map (fn _ _ -> failwith "e") (Map.ofList [("a", 1)])`,
+		`Map.filter (fn _ _ -> failwith "e") (Map.ofList [("a", 1)])`,
+		`Map.fold (fn _ _ _ -> failwith "e") 0 (Map.ofList [("a", 1)])`,
+		`Map.exists (fn _ _ -> failwith "e") (Map.ofList [("a", 1)])`,
+		`Map.forall (fn _ _ -> failwith "e") (Map.ofList [("a", 1)])`,
+		`Map.partition (fn _ _ -> failwith "e") (Map.ofList [("a", 1)])`,
+		`Map.findKey (fn _ _ -> failwith "e") (Map.ofList [("a", 1)])`,
+		`Map.tryFindKey (fn _ _ -> failwith "e") (Map.ofList [("a", 1)])`,
+		`Set.map (fn _ -> failwith "e") (Set.ofList [1])`,
+		`Set.filter (fn _ -> failwith "e") (Set.ofList [1])`,
+		`Set.fold (fn _ _ -> failwith "e") 0 (Set.ofList [1])`,
+		`Set.exists (fn _ -> failwith "e") (Set.ofList [1])`,
+		`Set.forall (fn _ -> failwith "e") (Set.ofList [1])`,
+		`Set.partition (fn _ -> failwith "e") (Set.ofList [1])`,
+	}
+	for _, es := range errCases {
+		p, root, err := parser.ParseSource([]byte(es), nil)
+		if err != nil {
+			t.Fatalf("parse %q failed: %v", es, err)
+		}
+		chk := types.NewChecker(p.Arena, nil)
+		if _, err := chk.Infer(root); err != nil {
+			t.Fatalf("infer %q failed: %v", es, err)
+		}
+		prog := ir.Lower(p.Arena, chk.Types, root)
+		vm := runtime.NewVM(prog)
+		RegisterAll(vm)
+		if _, err := vm.Run(); err == nil {
+			t.Fatalf("expected callback error for %q", es)
+		}
+	}
+}

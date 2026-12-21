@@ -4,7 +4,10 @@ import (
 	"strings"
 	"testing"
 
+	"fml/internal/ir"
+	"fml/internal/parser"
 	"fml/internal/runtime"
+	"fml/internal/types"
 )
 
 func TestSeq(t *testing.T) {
@@ -147,6 +150,57 @@ let fsum = Seq.sum (seq { yield 1.5; yield 2.5 })
 	for i, want := range wants {
 		if got := tup.Elems[i].String(); got != want {
 			t.Fatalf("seq test element %d = %q, want %q", i, got, want)
+		}
+	}
+
+	// Cover Seq callback error propagation & edge combinators
+	seqOk := `
+let a = Seq.init 3 (fn i -> i * 2) |> Seq.toList
+let b = Seq.initInfinite (fn i -> i) |> Seq.skip 2 |> Seq.take 3 |> Seq.toList
+let c = Seq.ofList [1; 2; 3; 4] |> Seq.takeWhile (fn x -> x < 3) |> Seq.toList
+let d = Seq.append (Seq.singleton 10) (Seq.delay (fn () -> Seq.ofSeq (Seq.ofList [20; 30]))) |> Seq.toList
+let e = Seq.collect (fn x -> Seq.ofList [x; x + 1]) (Seq.ofList [1; 3]) |> Seq.toList
+let f = Seq.zip (Seq.ofList [1; 2]) (Seq.ofList ["a"; "b"]) |> Seq.toList
+let g = Seq.fold (fn acc x -> acc + x) 0 (Seq.ofList [1; 2; 3])
+let h = Seq.forTo 3 1 (-1) (fn i -> Seq.singleton i) |> Seq.toList
+let w =
+    let mutable k = 0
+    Seq.whileLoop (fn () -> k < 2) (fn () ->
+        k <- k + 1
+        Seq.singleton k
+    ) |> Seq.toList
+(a, b, c, d, e, f, g, h, w)
+`
+	if _, ok := evalFML(t, seqOk).(runtime.TupleVal); !ok {
+		t.Fatalf("expected tuple from seqOk")
+	}
+	seqErrs := []string{
+		`Seq.init 2 (fn _ -> failwith "e") |> Seq.toList`,
+		`Seq.initInfinite (fn _ -> failwith "e") |> Seq.take 1 |> Seq.toList`,
+		`Seq.map (fn _ -> failwith "e") (Seq.ofList [1]) |> Seq.toList`,
+		`Seq.filter (fn _ -> failwith "e") (Seq.ofList [1]) |> Seq.toList`,
+		`Seq.takeWhile (fn _ -> failwith "e") (Seq.ofList [1]) |> Seq.toList`,
+		`Seq.fold (fn _ _ -> failwith "e") 0 (Seq.ofList [1])`,
+		`Seq.collect (fn _ -> failwith "e") (Seq.ofList [1]) |> Seq.toList`,
+		`Seq.delay (fn () -> failwith "e") |> Seq.toList`,
+		`Seq.forTo 1 2 1 (fn _ -> failwith "e") |> Seq.toList`,
+		`Seq.whileLoop (fn () -> failwith "e") (fn () -> Seq.empty) |> Seq.toList`,
+		`Seq.whileLoop (fn () -> true) (fn () -> failwith "e") |> Seq.toList`,
+	}
+	for _, es := range seqErrs {
+		p, root, err := parser.ParseSource([]byte(es), nil)
+		if err != nil {
+			t.Fatalf("parse %q failed: %v", es, err)
+		}
+		chk := types.NewChecker(p.Arena, nil)
+		if _, err := chk.Infer(root); err != nil {
+			t.Fatalf("infer %q failed: %v", es, err)
+		}
+		prog := ir.Lower(p.Arena, chk.Types, root)
+		vm := runtime.NewVM(prog)
+		RegisterAll(vm)
+		if _, err := vm.Run(); err == nil {
+			t.Fatalf("expected error for %q", es)
 		}
 	}
 }

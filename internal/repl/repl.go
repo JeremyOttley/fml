@@ -599,7 +599,46 @@ func extractComments(src []byte) []sourceComment {
 			i++
 			continue
 		}
-		// Skip normal and interpolated strings so `//` or `(*` inside strings are ignored.
+		// Skip triple-quoted raw strings ("""..."""), verbatim strings (@"..."),
+		// normal/interpolated strings, and char literals so `//` or `(*` inside them are ignored.
+		if b == '"' && i+2 < n && src[i+1] == '"' && src[i+2] == '"' {
+			codeOnLine = true
+			i += 3
+			for i < n {
+				if src[i] == '\n' {
+					line++
+					i++
+					continue
+				}
+				if src[i] == '"' && i+2 < n && src[i+1] == '"' && src[i+2] == '"' {
+					i += 3
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if b == '@' && i+1 < n && src[i+1] == '"' {
+			codeOnLine = true
+			i += 2
+			for i < n {
+				if src[i] == '\n' {
+					line++
+					i++
+					continue
+				}
+				if src[i] == '"' {
+					if i+1 < n && src[i+1] == '"' {
+						i += 2
+						continue
+					}
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
 		if b == '"' || (b == '$' && i+1 < n && src[i+1] == '"') {
 			codeOnLine = true
 			if b == '$' {
@@ -671,12 +710,16 @@ func extractComments(src []byte) []sourceComment {
 				}
 				i++
 			}
+			txt := string(src[start:i])
+			if depth > 0 {
+				txt = strings.TrimRight(txt, "\r\n")
+			}
 			out = append(out, sourceComment{
 				offset:     start,
 				end:        i,
 				line:       startLine,
 				endLine:    line,
-				text:       string(src[start:i]),
+				text:       txt,
 				isTrailing: codeOnLine,
 			})
 			continue
@@ -867,13 +910,29 @@ func (cf *commentFormatter) formatDoc(id ast.NodeID, allowZero bool) *stdlib.Doc
 
 	case ast.KindModule:
 		name := s.String(token.StringID(n.Data))
+		if n.Left == 0 {
+			if n.Right != 0 {
+				return dSeq(dText("module "+name+" : "), astToDoc(cf.arena, ast.NodeID(n.Right)))
+			}
+			return dText("module " + name)
+		}
 		bodyID := ast.NodeID(n.Left)
-		if bodyID != ast.NoNode && cf.arena.Get(bodyID).Kind == ast.KindIdent {
+		bodyNode := *cf.arena.Get(bodyID)
+		if bodyNode.Kind == ast.KindIdent {
 			if n.Right != 0 {
 				sigDoc := astToDoc(cf.arena, ast.NodeID(n.Right))
 				return dSeq(dText("module "+name+" : "), sigDoc, dText(" = "), astToDoc(cf.arena, bodyID))
 			}
 			return dSeq(dText("module "+name+" = "), astToDoc(cf.arena, bodyID))
+		}
+		if bodyNode.Kind == ast.KindApply &&
+			cf.arena.Get(ast.NodeID(bodyNode.Left)).Kind == ast.KindIdent &&
+			cf.arena.Get(ast.NodeID(bodyNode.Right)).Kind == ast.KindIdent {
+			appDoc := dSeq(astToDoc(cf.arena, ast.NodeID(bodyNode.Left)), dText("("), astToDoc(cf.arena, ast.NodeID(bodyNode.Right)), dText(")"))
+			if n.Right != 0 {
+				return dSeq(dText("module "+name+" : "), astToDoc(cf.arena, ast.NodeID(n.Right)), dText(" = "), appDoc)
+			}
+			return dSeq(dText("module "+name+" = "), appDoc)
 		}
 		bodyDoc := cf.formatDoc(bodyID, false)
 		if n.Right != 0 {
@@ -1455,6 +1514,9 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 			}
 			parts = append(parts, astToDoc(arena, ast.NodeID(c)))
 		}
+		if len(ch) == 1 {
+			parts = append(parts, dText(","))
+		}
 		return dSeq(dText("("), dSeq(parts...), dText(")"))
 	case ast.KindPatList:
 		ch := arena.ExtraSlice(n.Left, n.Right)
@@ -1989,7 +2051,9 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 		}
 		bodyID := ast.NodeID(n.Left)
 		bodyNode := *arena.Get(bodyID)
-		if bodyNode.Kind == ast.KindApply {
+		if bodyNode.Kind == ast.KindApply &&
+			arena.Get(ast.NodeID(bodyNode.Left)).Kind == ast.KindIdent &&
+			arena.Get(ast.NodeID(bodyNode.Right)).Kind == ast.KindIdent {
 			appDoc := dSeq(astToDoc(arena, ast.NodeID(bodyNode.Left)), dText("("), astToDoc(arena, ast.NodeID(bodyNode.Right)), dText(")"))
 			if n.Right != 0 {
 				return dSeq(dText("module "+name+" : "), astToDoc(arena, ast.NodeID(n.Right)), dText(" = "), appDoc)

@@ -366,27 +366,116 @@ func TestStdlibWrongArgTypesReturnErrorNotPanic(t *testing.T) {
 		{"Seq.init", []runtime.Value{strVal, intVal}},
 		{"Seq.take", []runtime.Value{strVal, runtime.EmptyList}},
 		{"Seq.skip", []runtime.Value{strVal, runtime.EmptyList}},
+		{"Seq.map", []runtime.Value{intVal, intVal}},
+		{"Seq.filter", []runtime.Value{intVal, intVal}},
+		{"Seq.take", []runtime.Value{intVal, intVal}},
+		{"Seq.ofList", []runtime.Value{intVal}},
+		{"Seq.skip", []runtime.Value{intVal, intVal}},
+		{"Seq.takeWhile", []runtime.Value{intVal, intVal}},
+		{"Seq.append", []runtime.Value{intVal, runtime.EmptyList}},
+		{"Seq.append", []runtime.Value{runtime.EmptyList, intVal}},
+		{"Seq.zip", []runtime.Value{intVal, runtime.EmptyList}},
+		{"Seq.zip", []runtime.Value{runtime.EmptyList, intVal}},
+		{"Seq.fold", []runtime.Value{intVal, intVal, intVal}},
+		{"Seq.toList", []runtime.Value{intVal}},
+		{"Seq.sum", []runtime.Value{intVal}},
 		{"Seq.sum", []runtime.Value{runtime.SliceToList([]runtime.Value{strVal})}},
+		{"Seq.collect", []runtime.Value{intVal, intVal}},
+		{"Seq.forTo", []runtime.Value{strVal, intVal, intVal, intVal}},
+		{"Seq.forTo", []runtime.Value{intVal, strVal, intVal, intVal}},
+		{"Seq.forTo", []runtime.Value{intVal, intVal, strVal, intVal}},
+		{"List.length", []runtime.Value{intVal}},
+		{"List.head", []runtime.Value{intVal}},
+		{"List.tail", []runtime.Value{intVal}},
+		{"List.rev", []runtime.Value{intVal}},
+		{"List.map", []runtime.Value{intVal, intVal}},
+		{"List.filter", []runtime.Value{intVal, intVal}},
+		{"List.fold", []runtime.Value{intVal, intVal, intVal}},
+		{"List.reduce", []runtime.Value{intVal, intVal}},
+		{"List.sortBy", []runtime.Value{intVal, intVal}},
+		{"List.sum", []runtime.Value{intVal}},
 		{"List.sum", []runtime.Value{runtime.SliceToList([]runtime.Value{strVal})}},
+		{"List.tryFind", []runtime.Value{intVal, intVal}},
+		{"List.exists", []runtime.Value{intVal, intVal}},
+		{"List.forall", []runtime.Value{intVal, intVal}},
+		{"List.zip", []runtime.Value{intVal, runtime.EmptyList}},
+		{"List.zip", []runtime.Value{runtime.EmptyList, intVal}},
+		{"List.partition", []runtime.Value{intVal, intVal}},
+		{"List.choose", []runtime.Value{intVal, intVal}},
+		{"List.collect", []runtime.Value{intVal, intVal}},
 		{"List.init", []runtime.Value{strVal, intVal}},
+		{"List.distinct", []runtime.Value{intVal}},
+		{"List.distinctBy", []runtime.Value{intVal, intVal}},
+		{"List.groupBy", []runtime.Value{intVal, intVal}},
 		{"List.chunkBySize", []runtime.Value{strVal, runtime.EmptyList}},
+		{"List.chunkBySize", []runtime.Value{intVal, intVal}},
 		{"List.windowed", []runtime.Value{strVal, runtime.EmptyList}},
+		{"List.windowed", []runtime.Value{intVal, intVal}},
+		{"Array.length", []runtime.Value{intVal}},
+		{"Array.get", []runtime.Value{intVal, intVal}},
 		{"Array.get", []runtime.Value{&runtime.ArrayVal{Elems: []runtime.Value{intVal}}, strVal}},
+		{"Array.set", []runtime.Value{intVal, intVal, intVal}},
 		{"Array.set", []runtime.Value{&runtime.ArrayVal{Elems: []runtime.Value{intVal}}, strVal, intVal}},
+		{"Array.map", []runtime.Value{intVal, intVal}},
+		{"Array.filter", []runtime.Value{intVal, intVal}},
+		{"Array.fold", []runtime.Value{intVal, intVal, intVal}},
+		{"Array.ofList", []runtime.Value{intVal}},
+		{"Array.toList", []runtime.Value{intVal}},
 		{"Array.init", []runtime.Value{strVal, intVal}},
+		{"Array.find", []runtime.Value{intVal, intVal}},
+		{"Array.tryFind", []runtime.Value{intVal, intVal}},
+		{"Array.exists", []runtime.Value{intVal, intVal}},
+		{"Array.forall", []runtime.Value{intVal, intVal}},
+		{"Array.sort", []runtime.Value{intVal}},
+		{"Array.sortBy", []runtime.Value{intVal, intVal}},
+		{"Array.rev", []runtime.Value{intVal}},
+		{"Array.append", []runtime.Value{intVal, &runtime.ArrayVal{}}},
+		{"Array.append", []runtime.Value{&runtime.ArrayVal{}, intVal}},
+		{"Array.sub", []runtime.Value{intVal, intVal, intVal}},
 		{"Array.sub", []runtime.Value{&runtime.ArrayVal{Elems: []runtime.Value{intVal}}, strVal, intVal}},
+		{"Array.sub", []runtime.Value{&runtime.ArrayVal{Elems: []runtime.Value{intVal}}, intVal, strVal}},
 		{"String.length", []runtime.Value{intVal}},
+		{"String.trim", []runtime.Value{intVal}},
+		{"String.split", []runtime.Value{intVal, strVal}},
+		{"String.split", []runtime.Value{strVal, intVal}},
+		{"String.join", []runtime.Value{intVal, runtime.EmptyList}},
+		{"String.join", []runtime.Value{strVal, intVal}},
+		{"String.contains", []runtime.Value{intVal, strVal}},
+		{"String.contains", []runtime.Value{strVal, intVal}},
+		{"String.toUpper", []runtime.Value{intVal}},
+		{"String.toLower", []runtime.Value{intVal}},
+		{"String.startsWith", []runtime.Value{intVal, strVal}},
+		{"String.startsWith", []runtime.Value{strVal, intVal}},
+		{"String.endsWith", []runtime.Value{intVal, strVal}},
+		{"String.endsWith", []runtime.Value{strVal, intVal}},
+		{"String.replace", []runtime.Value{intVal, strVal, strVal}},
+		{"String.replace", []runtime.Value{strVal, intVal, strVal}},
+		{"String.replace", []runtime.Value{strVal, strVal, intVal}},
 		{"String.substring", []runtime.Value{strVal, intVal, strVal}},
 		{"String.substring", []runtime.Value{intVal, intVal, intVal}},
+		{"String.substring", []runtime.Value{intVal, strVal, strVal}},
+		{"String.isEmpty", []runtime.Value{intVal}},
 		{"String.indexOf", []runtime.Value{intVal, strVal}},
+		{"String.indexOf", []runtime.Value{strVal, intVal}},
+		{"String.lastIndexOf", []runtime.Value{intVal, strVal}},
 		{"String.lastIndexOf", []runtime.Value{strVal, intVal}},
 		{"String.padLeft", []runtime.Value{strVal, strVal, strVal}},
+		{"String.padLeft", []runtime.Value{intVal, intVal, strVal}},
+		{"String.padLeft", []runtime.Value{intVal, strVal, intVal}},
+		{"String.padRight", []runtime.Value{strVal, strVal, strVal}},
+		{"String.padRight", []runtime.Value{intVal, intVal, strVal}},
 		{"String.padRight", []runtime.Value{intVal, strVal, intVal}},
 		{"String.repeat", []runtime.Value{strVal, strVal}},
+		{"String.repeat", []runtime.Value{intVal, intVal}},
+		{"String.lines", []runtime.Value{intVal}},
 		{"String.rev", []runtime.Value{intVal}},
+		{"String.forall", []runtime.Value{intVal, intVal}},
+		{"String.exists", []runtime.Value{intVal, intVal}},
 		{"Regex.isMatch", []runtime.Value{intVal, strVal}},
 		{"Regex.find", []runtime.Value{strVal, intVal}},
 		{"Regex.replace", []runtime.Value{intVal, strVal, strVal}},
+		{"Time.parseIso", []runtime.Value{intVal}},
+		{"Time.formatIso", []runtime.Value{strVal}},
 		{"Crypto.randomBytesHex", []runtime.Value{strVal}},
 	}
 
@@ -432,5 +521,76 @@ $"{List.length lines}:{String.join "," entries}:{stillExists}:{okResp}:{errResp}
 	sv, ok := res.(runtime.StringVal)
 	if !ok || sv.V != "2:log.txt:false:PUT:text/plain:payload:true" {
 		t.Fatalf("unexpected File/Http.request result: %v", res)
+	}
+
+	// Cover File/Json/Http/Chan error branches
+	prog := ir.NewProgram(8, token.NewStringTable(256, 32))
+	vm := runtime.NewVM(prog)
+	RegisterAll(vm)
+	call := func(name string, args ...runtime.Value) (runtime.Value, error) {
+		fn := vm.Globals[prog.Strings.InternString(name)]
+		cur := fn
+		var err error
+		for _, a := range args {
+			cur, err = vm.Apply(cur, a)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return cur, nil
+	}
+	missing := runtime.StringVal{V: filepath.Join(dir, "nope_dir", "missing.txt")}
+	for _, tc := range []struct {
+		fn   string
+		args []runtime.Value
+	}{
+		{"File.appendText", []runtime.Value{missing, runtime.StringVal{V: "x"}}},
+		{"File.delete", []runtime.Value{missing}},
+		{"File.readDir", []runtime.Value{missing}},
+		{"File.readLines", []runtime.Value{missing}},
+		{"Chan.create", []runtime.Value{runtime.StringVal{V: "bad"}}},
+		{"Chan.send", []runtime.Value{runtime.IntVal{V: 1}, runtime.IntVal{V: 2}}},
+		{"Chan.trySend", []runtime.Value{runtime.IntVal{V: 1}, runtime.IntVal{V: 2}}},
+		{"Chan.receive", []runtime.Value{runtime.IntVal{V: 1}}},
+		{"Chan.receiveOption", []runtime.Value{runtime.IntVal{V: 1}}},
+		{"Chan.tryReceive", []runtime.Value{runtime.IntVal{V: 1}}},
+		{"Chan.close", []runtime.Value{runtime.IntVal{V: 1}}},
+		{"Chan.isClosed", []runtime.Value{runtime.IntVal{V: 1}}},
+		{"Chan.len", []runtime.Value{runtime.IntVal{V: 1}}},
+		{"Chan.cap", []runtime.Value{runtime.IntVal{V: 1}}},
+		{"Chan.onReceive", []runtime.Value{runtime.IntVal{V: 1}, runtime.IntVal{V: 2}}},
+		{"Chan.onReceiveOption", []runtime.Value{runtime.IntVal{V: 1}, runtime.IntVal{V: 2}}},
+		{"Chan.onSend", []runtime.Value{runtime.IntVal{V: 1}, runtime.IntVal{V: 2}, runtime.IntVal{V: 3}}},
+		{"Chan.onTimeout", []runtime.Value{runtime.StringVal{V: "bad"}, runtime.IntVal{V: 2}}},
+		{"Chan.select", []runtime.Value{runtime.IntVal{V: 1}}},
+	} {
+		if _, err := call(tc.fn, tc.args...); err == nil {
+			t.Fatalf("%s(%v): expected error, got nil", tc.fn, tc.args)
+		}
+	}
+	// Http.request bad URL and connection refused return Error Result
+	for _, url := range []string{"://bad-url", "http://127.0.0.1:1"} {
+		v, err := call("Http.request", runtime.StringVal{V: "GET"}, runtime.StringVal{V: url}, runtime.StringVal{V: ""}, runtime.StringVal{V: ""})
+		if err != nil {
+			t.Fatalf("Http.request %q should return Result Error, not panic/err: %v", url, err)
+		}
+		if adt, ok := v.(runtime.ADTVal); !ok || adt.TagName != "Error" {
+			t.Fatalf("expected Error Result for %q, got %v", url, v)
+		}
+	}
+	// Http.getResult HTTP 400 returns Error Result
+	if v, err := call("Http.getResult", runtime.StringVal{V: srv.URL + "/err"}); err != nil {
+		t.Fatalf("Http.getResult /err failed: %v", err)
+	} else if adt, ok := v.(runtime.ADTVal); !ok || adt.TagName != "Error" {
+		t.Fatalf("expected Error Result for /err, got %v", v)
+	}
+	// Json.tryDecode invalid JSON & non-string
+	if v, err := call("Json.tryDecode", runtime.StringVal{V: "{bad"}); err != nil {
+		t.Fatalf("Json.tryDecode failed: %v", err)
+	} else if adt, ok := v.(runtime.ADTVal); !ok || adt.TagName != "Error" {
+		t.Fatalf("expected Error Result from Json.tryDecode, got %v", v)
+	}
+	if _, err := call("Json.tryDecode", runtime.IntVal{V: 1}); err == nil {
+		t.Fatalf("expected error from Json.tryDecode(int)")
 	}
 }

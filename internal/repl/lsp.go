@@ -837,17 +837,17 @@ func (s *LSPServer) computeDefinition(uri string, pos lspPosition) *lspLocation 
 
 	// 1. Lexical scope index resolution (handles shadowing and exact binding sites)
 	if entry.scopes != nil && tokIdx >= 0 {
-		if d, ok := entry.scopes.declByTok[tokIdx]; ok {
-			return &lspLocation{URI: uri, Range: d.rng}
-		}
-		if d, ok := entry.scopes.refToDecl[tokIdx]; ok {
-			return &lspLocation{URI: uri, Range: d.rng}
-		}
 		// Clicking on `open ModName` navigates to the opened file
 		if modName, ok := entry.scopes.openTokToMod[tokIdx]; ok {
 			if tURI, _ := s.findModuleDocAnalysis(uri, modName); tURI != "" {
 				return &lspLocation{URI: tURI}
 			}
+		}
+		if d, ok := entry.scopes.declByTok[tokIdx]; ok {
+			return &lspLocation{URI: uri, Range: d.rng}
+		}
+		if d, ok := entry.scopes.refToDecl[tokIdx]; ok {
+			return &lspLocation{URI: uri, Range: d.rng}
 		}
 		// Cross-file `open` or qualified `Mod.member` resolution
 		if tURI, tDecl, _ := s.resolveCrossFileDecl(uri, entry, tokIdx, symName); tDecl != nil {

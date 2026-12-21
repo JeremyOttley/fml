@@ -174,7 +174,7 @@ let size  = Set.count s         // 2
 | `Seq.takeWhile` | `('a -> bool) -> 'a seq -> 'a seq` | Yields elements while `predicate` returns `true`. |
 | `Seq.append` | `'a seq -> 'a seq -> 'a seq` | Joins two sequences lazily. |
 | `Seq.zip` | `'a seq -> 'b seq -> ('a * 'b) seq` | Pairs elements from two sequences until one sequence ends. |
-| `Seq.forTo` | `int -> int -> bool -> (int -> 'a seq) -> 'a seq` | Lazily generates and concatenates sequences across an integer range (`to` / `downto`). |
+| `Seq.forTo` | `int -> int -> int -> (int -> 'a seq) -> 'a seq` | Lazily generates and concatenates sequences across an integer range with `step`. |
 | `Seq.whileLoop` | `(unit -> bool) -> (unit -> 'a seq) -> 'a seq` | Lazily repeats a sequence generator while `guard ()` returns `true`. |
 | `Seq.fold` | `('s -> 'a -> 's) -> 's -> 'a seq -> 's` | Consumes the sequence and folds elements into an accumulator. |
 | `Seq.toList` | `'a seq -> 'a list` | Converts a lazy sequence into an immutable singly-linked list. |

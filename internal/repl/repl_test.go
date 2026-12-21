@@ -1558,3 +1558,273 @@ func TestStatefulAndMultilineREPL(t *testing.T) {
 		}
 	})
 }
+
+func TestLSPScopeFullConstructsAndDiskOpen(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	libPath := filepath.Join(dir, "helper_mod.fml")
+	mainPath := filepath.Join(dir, "entry.fml")
+	if err := os.WriteFile(libPath, []byte("let exportedVal x = x + 10\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mainSrc := `open HelperMod
+module Inner =
+    let innerFn a = a * 2
+type IShow =
+    abstract member Show : unit -> string
+type Box(v: int) =
+    member this.Get () = v
+type System.Int32 with
+    member this.Inc () = this + 1
+let (|Pos|_|) n = if n > 0 then Some n else None
+let rec even n = if n == 0 then true else odd (n - 1)
+and odd n = if n == 0 then false else even (n - 1)
+let work xs arr =
+    let (a, b) = (1, 2)
+    let mutable s = a + b
+    for i = 1 to 2 do
+        s <- s + i
+    for x in xs do
+        s <- s + x
+    while s < 10 do
+        s <- s + 1
+    let r =
+        match arr with
+        | [| u; v |] as both -> u + v + Array.length both
+        | _ -> 0
+    let p =
+        match s with
+        | Pos k -> k
+        | _ -> 0
+    let q = option {
+        let! z = Some p
+        return z + 1
+    }
+    (Inner.innerFn s, exportedVal r, even 4, q)
+`
+	if err := os.WriteFile(mainPath, []byte(mainSrc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	srv := &LSPServer{Docs: make(map[string]string), Out: &out}
+	mainURI := localPathToURI(mainPath)
+	srv.Docs[mainURI] = mainSrc
+
+	// Click on `open HelperMod` -> navigates to disk file helper_mod.fml
+	openDef := srv.computeDefinition(mainURI, lspPosition{Line: 0, Character: 7})
+	if openDef == nil || !strings.HasSuffix(openDef.URI, "helper_mod.fml") {
+		t.Fatalf("expected open HelperMod definition to jump to helper_mod.fml, got %+v", openDef)
+	}
+	// Click on `exportedVal` -> resolves from disk file helper_mod.fml
+	extDef := srv.computeDefinition(mainURI, lspPosition{Line: 33, Character: 25})
+	if extDef == nil || !strings.HasSuffix(extDef.URI, "helper_mod.fml") {
+		t.Fatalf("expected exportedVal definition in helper_mod.fml, got %+v", extDef)
+	}
+	// Format a file with comments inside try-with, seq, attr, and let-rec-and
+	commented := `// Top comment
+[<Measure>]
+type kg
+let rec f n =
+    // inside f
+    if n <= 0 then 0 else g (n - 1)
+and g n =
+    if n <= 0 then 1 else f (n - 1)
+let s = seq {
+    // yield one
+    yield 1
+}
+let t =
+    try
+        1
+    with
+    // catch all
+    | _ -> 0
+`
+	f1, err := FormatSource([]byte(commented), 80)
+	if err != nil {
+		t.Fatalf("FormatSource commented failed: %v", err)
+	}
+	for _, want := range []string{"// Top comment", "// inside f", "// yield one", "// catch all"} {
+		if !strings.Contains(f1, want) {
+			t.Fatalf("expected %q preserved, got:\n%s", want, f1)
+		}
+	}
+
+	// Cover isIncompleteREPLInput across all delimiter, comment, string, and continuation-token branches
+	incompleteTrue := []string{
+		"let f x =",
+		"fn x ->",
+		"if a then",
+		"if a then 1 else",
+		"match x with",
+		"for i = 1 to 3 do",
+		"try",
+		"1 +",
+		"xs |>",
+		"(1 + 2",
+		"[1; 2",
+		"{ A = 1",
+		`"unterminated`,
+		"(* open comment",
+		"let x = 1 + // trailing comment",
+	}
+	for _, s := range incompleteTrue {
+		if !isIncompleteREPLInput(s) {
+			t.Fatalf("expected isIncompleteREPLInput(%q) == true", s)
+		}
+	}
+	incompleteFalse := []string{
+		"",
+		":help",
+		"let x = 1;;",
+		"let x = 1",
+		"let = (",
+		`let s = "a\"b" (* (* nested *) *)`,
+	}
+	for _, s := range incompleteFalse {
+		if isIncompleteREPLInput(s) {
+			t.Fatalf("expected isIncompleteREPLInput(%q) == false", s)
+		}
+	}
+
+	// Cover astToDoc across remaining AST node kinds
+	allFmtSrc := `type A = | One of int | Two
+and B = { mutable X: int; Y: string }
+type IAct =
+    abstract member Go : unit -> unit
+type Impl(n: int) =
+    val mutable c : int
+    static member Impl.Make () = 1
+    member this.Run () = c <- c + n
+type System.Int32 with
+    member this.Neg () = -this
+let f = (fn x -> x + 1) >> (fn y -> y * 2)
+let g = (fn x -> x + 1) << (fn y -> y * 2)
+let h = (fn x -> not x) <| true
+let arr = [| 1; 2; 3 |]
+let rng = [1 .. 5]
+let q = <@ 1 + 2 @>
+let o = { new IAct with member _.Go () = () }
+let loops xs =
+    for i = 1 to 3 do printfn i
+    for j = 3 downto 1 do printfn j
+    for x in xs do printfn x
+    while false do ()
+let tf =
+    try
+        1
+    finally
+        ()
+let ce = option {
+    let! a = Some 1
+    do! Some ()
+    use! b = Some 2
+    return! Some (a + b)
+}
+let (|DivBy|_|) d n = if n % d == 0 then Some (n / d) else None
+let m arr =
+    match arr with
+    | [| x; y |] -> x + y
+    | _ -> 0
+let m2 n =
+    match n with
+    | DivBy 2 q -> q
+    | _ -> 0
+`
+	if outAll, err := FormatSource([]byte(allFmtSrc), 80); err != nil || !strings.Contains(outAll, "and B =") {
+		t.Fatalf("FormatSource allFmtSrc failed: err=%v\n%s", err, outAll)
+	}
+	// Regression cases from FuzzFormatterIdempotency + raw/verbatim strings containing comment tokens
+	for _, src := range []string{
+		"(*",
+		"let (A,) = 1\n",
+		"let s1 = @\"http://example.com (* not comment *) \"\"quoted\"\"\"\nlet s2 = \"\"\"line1 // not comment\n(* also not *)\"\"\"\n",
+		"module M : S = F(X)\n",
+		"module Empty\n",
+	} {
+		out1, err := FormatSource([]byte(src), 80)
+		if err != nil {
+			t.Fatalf("FormatSource(%q) failed: %v", src, err)
+		}
+		out2, err := FormatSource([]byte(out1), 80)
+		if err != nil {
+			t.Fatalf("FormatSource second pass(%q) failed: %v", out1, err)
+		}
+		if out1 != out2 {
+			t.Fatalf("FormatSource not idempotent for %q:\nout1=%q\nout2=%q", src, out1, out2)
+		}
+	}
+
+	// Cover LSP code actions for missing Option, Result, bool, and ADT arms + builtin hover/refs
+	caDocs := []string{
+		"let f x = match x with | Some v -> v\n",
+		"let f x = match x with | None -> 0\n",
+		"let f x = match x with | Ok v -> v\n",
+		"let f x = match x with | Error e -> 0\n",
+		"let f b = match b with | true -> 1\n",
+		"let f b = match b with | false -> 0\n",
+		"type C = | R | G | B\nlet f c = match c with | R -> 1\n",
+	}
+	for i, cd := range caDocs {
+		u := fmt.Sprintf("file:///ca_%d.fml", i)
+		srv.Docs[u] = cd
+		acts := srv.computeCodeActions(u, lspRange{Start: lspPosition{Line: 0, Character: 0}, End: lspPosition{Line: 2, Character: 0}})
+		if len(acts) == 0 {
+			t.Fatalf("expected non-exhaustive quickfix code action for %q", cd)
+		}
+	}
+	// Builtin fallback references & hover
+	bu := "file:///builtin_ref.fml"
+	srv.Docs[bu] = "let a = printfn \"hi\"\nlet b = printfn \"bye\"\n"
+	if refs := srv.computeReferences(bu, lspPosition{Line: 0, Character: 10}); len(refs) != 2 {
+		t.Fatalf("expected 2 fallback refs for printfn, got %d", len(refs))
+	}
+	// Scope indexing for let-in, let-rec-in, pattern let-in, and typed lambdas
+	su := "file:///scope_in.fml"
+	srv.Docs[su] = "let res1 = let (p, q) = (1, 2) in p + q\nlet res2 = let x = 10 in x + 1\nlet res3 = let rec loop n = if n <= 0 then 0 else loop (n - 1) in loop 3\nlet res4 = (fn (k: int) -> k + 1) 5\n"
+	if refs := srv.computeReferences(su, lspPosition{Line: 0, Character: 35}); len(refs) < 2 {
+		t.Fatalf("expected >= 2 refs for pattern-bound p, got %d", len(refs))
+	}
+	if refs := srv.computeReferences(su, lspPosition{Line: 1, Character: 25}); len(refs) < 2 {
+		t.Fatalf("expected >= 2 refs for let-in x, got %d", len(refs))
+	}
+	if refs := srv.computeReferences(su, lspPosition{Line: 2, Character: 51}); len(refs) < 3 {
+		t.Fatalf("expected >= 3 refs for let-rec-in loop, got %d", len(refs))
+	}
+	if refs := srv.computeReferences(su, lspPosition{Line: 3, Character: 28}); len(refs) < 2 {
+		t.Fatalf("expected >= 2 refs for typed lambda k, got %d", len(refs))
+	}
+}
+
+func BenchmarkFormatSource(b *testing.B) {
+	src := []byte(`// Sample module
+module Demo =
+    type Tree<'a> = | Leaf | Node of 'a * Tree<'a> * Tree<'a>
+    let rec sum t =
+        match t with
+        | Leaf -> 0
+        | Node (v, l, r) -> v + sum l + sum r
+`)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := FormatSource(src, 80); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkLSPHoverCached(b *testing.B) {
+	var out bytes.Buffer
+	srv := &LSPServer{Docs: make(map[string]string), Out: &out}
+	uri := "file:///bench.fml"
+	srv.Docs[uri] = "let compute x = x * 2 + 1\nlet ans = compute 20\n"
+	// Warm the per-version cache
+	_ = srv.computeHover(uri, lspPosition{Line: 0, Character: 5})
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = srv.computeHover(uri, lspPosition{Line: 0, Character: 5})
+	}
+}

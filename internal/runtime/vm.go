@@ -88,7 +88,9 @@ func NewVM(prog *ir.Program) *VM {
 		Stdout:  os.Stdout,
 	}
 	vm.RefreshProgram()
-	vm.registerCoreBuiltins()
+	if prog != nil {
+		vm.registerCoreBuiltins()
+	}
 	return vm
 }
 

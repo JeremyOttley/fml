@@ -172,3 +172,24 @@ let (|Even|Odd|) n = if n % 2 = 0 then Even else Odd
 		t.Fatalf("expected List to be negatively cached (false, true), got (%v, %v)", val, seen)
 	}
 }
+
+func BenchmarkParseProgram(b *testing.B) {
+	src := []byte(`
+type Tree<'a> = | Leaf | Node of 'a * Tree<'a> * Tree<'a>
+type Point = { X: int; Y: int }
+let rec sumTree t =
+    match t with
+    | Leaf -> 0
+    | Node (v, l, r) -> v + sumTree l + sumTree r
+let pts = [ { X = 1; Y = 2 }; { X = 3; Y = 4 } ]
+let total = pts |> List.map (fn p -> p.X + p.Y) |> List.sum
+total + sumTree (Node (10, Leaf, Node (20, Leaf, Leaf)))
+`)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, err := ParseSource(src, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

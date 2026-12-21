@@ -441,3 +441,140 @@ let jpIdx = String.indexOf "テ" jp
 		t.Fatalf("String.indexOf \"テ\" \"日本語テスト\" = %d, want 3", got)
 	}
 }
+
+func TestStdlibCombinatorsErrorAndEdgePaths(t *testing.T) {
+	t.Parallel()
+	runErr := func(src string) error {
+		p, root, err := parser.ParseSource([]byte(src), nil)
+		if err != nil {
+			return err
+		}
+		chk := types.NewChecker(p.Arena, nil)
+		if _, err := chk.Infer(root); err != nil {
+			return err
+		}
+		prog := ir.Lower(p.Arena, chk.Types, root)
+		vm := runtime.NewVM(prog)
+		RegisterAll(vm)
+		_, err = vm.Run()
+		return err
+	}
+
+	// Runtime error cases across List, Array, String, Option, Map, Set, Regex, Time, Crypto
+	errSrcs := []string{
+		`List.head []`,
+		`List.tail []`,
+		`List.reduce (fn a b -> a + b) []`,
+		`List.chunkBySize 0 [1; 2]`,
+		`List.windowed 0 [1; 2]`,
+		`Array.get [| 1; 2 |] 5`,
+		`Array.get [| 1; 2 |] (-1)`,
+		`Array.set [| 1; 2 |] 5 9`,
+		`Array.find (fn x -> x > 99) [| 1; 2 |]`,
+		`Array.sub [| 1; 2 |] (-1) 1`,
+		`Array.sub [| 1; 2 |] 1 5`,
+		`Option.get None`,
+		`Map.find "missing" Map.empty`,
+		`Map.findKey (fn k v -> v > 99) (Map.ofList [("a", 1)])`,
+		`Set.minElement Set.empty`,
+		`Set.maxElement Set.empty`,
+		`Regex.isMatch "[" "abc"`,
+		`Regex.find "[" "abc"`,
+		`Regex.findAll "[" "abc"`,
+		`Regex.replace "[" "x" "abc"`,
+		`Regex.split "[" "abc"`,
+		`Regex.groups "[" "abc"`,
+	}
+	for _, s := range errSrcs {
+		if err := runErr(s); err == nil {
+			t.Fatalf("expected runtime error for %q, got nil", s)
+		}
+	}
+
+	// Edge cases that return cleanly (empty lists, clamped negative/out-of-range args, etc.)
+	okSrc := `
+let a = List.rev []
+let a2 = List.init (-1) (fn i -> i)
+let a3 = Array.init (-1) (fn i -> i)
+let b = List.sortBy (fn x -> x) []
+let c = List.windowed 5 [1; 2]
+let d = List.chunkBySize 5 []
+let e = List.distinct []
+let f = List.groupBy (fn x -> x) []
+let g = List.zip [] [1; 2]
+let h = List.sum []
+let i = Array.sort [| |]
+let j = Array.rev [| |]
+let k = Array.sub [| 1; 2; 3 |] 1 0
+let l = String.isEmpty "" && not (String.isEmpty "x")
+let m = String.exists (fn c -> c == "z") "abc"
+let n = String.forall (fn c -> c == "a") ""
+let o = String.lines ""
+let p = String.lines "a\r\nb\nc"
+let q = String.padLeft 2 "." "hello"
+let r = String.padRight 2 "." "hello"
+let s = String.repeat 0 "ab"
+let sNeg = String.repeat (-1) "ab"
+let t1 = String.substring 10 5 "abc"
+let t2 = String.substring 1 50 "abc"
+let t3 = String.substring (-1) 2 "abc"
+let t4 = String.substring 0 (-1) "abc"
+let u = String.indexOf "z" "abc"
+let v = String.lastIndexOf "z" "abc"
+let w = Map.isEmpty Map.empty && Set.isEmpty Set.empty
+let x = Option.isNone (Map.tryFindKey (fn _ v -> v > 9) (Map.ofList [("a", 1)]))
+let y = Result.isError (Time.parseIso "not-a-date")
+let z = Result.isError (Crypto.base64Decode "!!!not_base64!!!")
+let ch = Crypto.randomBytesHex (-1)
+let s1 = Seq.toList (Seq.take 0 (Seq.ofList [1; 2]))
+let s2 = Seq.toList (Seq.skip 5 (Seq.ofList [1; 2]))
+let s3 = Seq.toList (Seq.takeWhile (fn v -> v < 0) (Seq.ofList [1; 2]))
+let s4 = Seq.toList (Seq.zip (Seq.ofList [1]) (Seq.ofList [2; 3]))
+let s5 = Seq.sum Seq.empty
+let tup = (a, a2, a3, b, c, d, e, f, g, h, i, j, k, m, o, p, q, r, s, sNeg, t1, t2, t3, t4, u, v, ch, s1, s2, s3, s4, s5)
+l && n && w && x && y && z && (fst (true, tup))
+`
+	if got := evalFML(t, okSrc); got != (runtime.BoolVal{V: true}) {
+		t.Fatalf("expected true from stdlib edge cases, got %v", got)
+	}
+
+	// Callback error propagation across List, Array, and String combinators
+	cbErrSrcs := []string{
+		`List.map (fn _ -> failwith "e") [1]`,
+		`List.filter (fn _ -> failwith "e") [1]`,
+		`List.fold (fn _ _ -> failwith "e") 0 [1]`,
+		`List.reduce (fn _ _ -> failwith "e") [1; 2]`,
+		`List.exists (fn _ -> failwith "e") [1]`,
+		`List.forall (fn _ -> failwith "e") [1]`,
+		`List.tryFind (fn _ -> failwith "e") [1]`,
+		`List.choose (fn _ -> failwith "e") [1]`,
+		`List.collect (fn _ -> failwith "e") [1]`,
+		`List.partition (fn _ -> failwith "e") [1]`,
+		`List.sortBy (fn _ -> failwith "e") [1; 2]`,
+		`List.distinctBy (fn _ -> failwith "e") [1]`,
+		`List.groupBy (fn _ -> failwith "e") [1]`,
+		`List.init 2 (fn _ -> failwith "e")`,
+		`Array.map (fn _ -> failwith "e") [| 1 |]`,
+		`Array.filter (fn _ -> failwith "e") [| 1 |]`,
+		`Array.fold (fn _ _ -> failwith "e") 0 [| 1 |]`,
+		`Array.find (fn _ -> failwith "e") [| 1 |]`,
+		`Array.tryFind (fn _ -> failwith "e") [| 1 |]`,
+		`Array.exists (fn _ -> failwith "e") [| 1 |]`,
+		`Array.forall (fn _ -> failwith "e") [| 1 |]`,
+		`Array.sortBy (fn _ -> failwith "e") [| 1; 2 |]`,
+		`Array.init 2 (fn _ -> failwith "e")`,
+		`String.exists (fn _ -> failwith "e") "a"`,
+		`String.forall (fn _ -> failwith "e") "a"`,
+		`Option.map (fn _ -> failwith "e") (Some 1)`,
+		`Option.bind (fn _ -> failwith "e") (Some 1)`,
+		`Option.filter (fn _ -> failwith "e") (Some 1)`,
+		`Result.map (fn _ -> failwith "e") (Ok 1)`,
+		`Result.mapError (fn _ -> failwith "e") (Error "x")`,
+		`Result.bind (fn _ -> failwith "e") (Ok 1)`,
+	}
+	for _, s := range cbErrSrcs {
+		if err := runErr(s); err == nil {
+			t.Fatalf("expected callback error for %q, got nil", s)
+		}
+	}
+}

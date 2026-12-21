@@ -1584,3 +1584,459 @@ for x in [10; 20; 30] do
 		}
 	})
 }
+
+func TestRuntimeValuesEnvDictChanAndHelpersUnit(t *testing.T) {
+	t.Parallel()
+	st := token.NewStringTable(256, 64)
+	symA := st.InternString("a")
+	symB := st.InternString("b")
+	symC := st.InternString("c")
+
+	// 1. Env snapshots, ClosureVal.BindCapture, CommitToGlobals
+	env := &Env{}
+	env.Bind(symA, IntVal{V: 10})
+	env.Bind(symB, StringVal{V: "hi"})
+	all := env.SnapshotAll()
+	if len(all) < 2 {
+		t.Fatalf("expected SnapshotAll >= 2 bindings, got %d", len(all))
+	}
+	clos := &ClosureVal{Param: symA}
+	clos.BindCapture(symB, StringVal{V: "cap"})
+	if len(clos.Captures) != 1 || clos.Captures[0].Sym != symB {
+		t.Fatalf("unexpected BindCapture result: %+v", clos.Captures)
+	}
+	globals := make(map[token.StringID]Value)
+	env.CommitToGlobals(globals)
+	if globals[symA].(IntVal).V != 10 {
+		t.Fatalf("CommitToGlobals missed symA")
+	}
+
+	// 2. DictVal operations (scalar + compound keys, Entries, Keys, Values, Clear)
+	d := NewDictVal(4)
+	d.Set(IntVal{V: 1}, StringVal{V: "one"})
+	d.Set(TupleVal{Elems: []Value{IntVal{V: 2}, BoolVal{V: true}}}, StringVal{V: "pair"})
+	if d.Count() != 2 || len(d.Keys()) != 2 || len(d.Values()) != 2 || len(d.Entries()) != 2 {
+		t.Fatalf("unexpected DictVal counts: count=%d keys=%d vals=%d entries=%d", d.Count(), len(d.Keys()), len(d.Values()), len(d.Entries()))
+	}
+	if v, ok := d.Get(TupleVal{Elems: []Value{IntVal{V: 2}, BoolVal{V: true}}}); !ok || v.(StringVal).V != "pair" {
+		t.Fatalf("compound DictVal lookup failed: (%v, %v)", v, ok)
+	}
+	d.Clear()
+	if d.Count() != 0 {
+		t.Fatalf("expected DictVal count 0 after Clear, got %d", d.Count())
+	}
+
+	// 3. ChanVal TryReceive (empty, buffered, closed)
+	ch := NewChanVal(1)
+	if _, ok := ch.TryReceive(); ok {
+		t.Fatalf("expected TryReceive on empty open chan -> (_, false)")
+	}
+	if !ch.TrySend(IntVal{V: 77}) {
+		t.Fatalf("expected TrySend to succeed")
+	}
+	if v, ok := ch.TryReceive(); !ok || v.(IntVal).V != 77 {
+		t.Fatalf("expected TryReceive -> (77, true), got (%v, %v)", v, ok)
+	}
+	ch.Close()
+	if _, ok := ch.TryReceive(); ok {
+		t.Fatalf("expected TryReceive on closed empty chan -> (_, false)")
+	}
+
+	// 4. RecordVal mutable fields, CopyFieldsFrom, SnapshotByName, and GetField fallback
+	r1 := NewRecordVal(2, false)
+	r1.PutFieldInit(symA, "a", IntVal{V: 1})
+	r1.PutFieldInit(symB, "b", IntVal{V: 2})
+	if !r1.SetField(symA, "a", IntVal{V: 11}) {
+		t.Fatalf("expected SetField on mutable record to succeed")
+	}
+	snap := r1.SnapshotByName()
+	if snap["a"].(IntVal).V != 11 || snap["b"].(IntVal).V != 2 {
+		t.Fatalf("unexpected SnapshotByName: %v", snap)
+	}
+	r2 := NewRecordVal(2, true)
+	r2.CopyFieldsFrom(r1)
+	if v, ok := r2.GetField(token.NoString, "a"); !ok || v.(IntVal).V != 11 {
+		t.Fatalf("expected copied field a==11, got (%v, %v)", v, ok)
+	}
+	if _, ok := r2.GetField(symC, "c"); ok {
+		t.Fatalf("expected missing field c lookup to fail")
+	}
+
+	// 5. Value.isValue marker and String() coverage
+	vals := []Value{
+		Unit,
+		BoolVal{V: true},
+		IntVal{V: 5},
+		FloatVal{V: 1.5},
+		StringVal{V: "s"},
+		TupleVal{Elems: []Value{IntVal{V: 1}}},
+		&ArrayVal{Elems: []Value{IntVal{V: 2}}},
+		SliceToList([]Value{IntVal{V: 3}}),
+		r1,
+		ADTVal{Tag: symA, TagName: "A", Payload: IntVal{V: 4}},
+		clos,
+		&BuiltinVal{Name: "b"},
+		&RefCell{Val: IntVal{V: 6}},
+		&NativeVal{Kind: "N", Payload: 1},
+		&DisposableVal{Inner: Unit},
+		d,
+		NewStringBuilderVal(16),
+		ch,
+	}
+	for _, v := range vals {
+		v.isValue()
+		_ = v.String()
+	}
+
+	// 6. VM RefreshProgram with nil Prog and CloneForWorker preserving Args
+	vm := NewVM(nil)
+	vm.Args = []string{"x", "y"}
+	vm.RefreshProgram()
+	child := vm.CloneForWorker()
+	if len(child.Args) != 2 || child.Args[0] != "x" {
+		t.Fatalf("expected CloneForWorker to preserve Args, got %v", child.Args)
+	}
+
+	// 7. Direct EvalBinaryPrim coverage across all ops, types, and error paths
+	binCases := []struct {
+		op      uint16
+		a, b    Value
+		wantErr bool
+	}{
+		{ir.PrimAdd, IntVal{V: 2}, IntVal{V: 3}, false},
+		{ir.PrimAdd, FloatVal{V: 1.5}, FloatVal{V: 2.5}, false},
+		{ir.PrimAdd, StringVal{V: "a"}, StringVal{V: "b"}, false},
+		{ir.PrimAdd, IntVal{V: 1}, StringVal{V: "b"}, true},
+		{ir.PrimSub, IntVal{V: 5}, IntVal{V: 3}, false},
+		{ir.PrimSub, FloatVal{V: 5.0}, FloatVal{V: 2.5}, false},
+		{ir.PrimSub, StringVal{V: "a"}, StringVal{V: "b"}, true},
+		{ir.PrimMul, IntVal{V: 4}, IntVal{V: 3}, false},
+		{ir.PrimMul, FloatVal{V: 2.0}, FloatVal{V: 3.5}, false},
+		{ir.PrimMul, BoolVal{V: true}, BoolVal{V: false}, true},
+		{ir.PrimDiv, IntVal{V: 10}, IntVal{V: 2}, false},
+		{ir.PrimDiv, IntVal{V: 10}, IntVal{V: 0}, true},
+		{ir.PrimDiv, FloatVal{V: 10.0}, FloatVal{V: 2.0}, false},
+		{ir.PrimDiv, FloatVal{V: 10.0}, FloatVal{V: 0.0}, false},
+		{ir.PrimDiv, StringVal{V: "a"}, StringVal{V: "b"}, true},
+		{ir.PrimMod, IntVal{V: 10}, IntVal{V: 3}, false},
+		{ir.PrimMod, IntVal{V: 10}, IntVal{V: 0}, true},
+		{ir.PrimMod, FloatVal{V: 1.0}, FloatVal{V: 2.0}, true},
+		{ir.PrimEq, IntVal{V: 1}, IntVal{V: 1}, false},
+		{ir.PrimNeq, IntVal{V: 1}, IntVal{V: 2}, false},
+		{ir.PrimLt, IntVal{V: 1}, IntVal{V: 2}, false},
+		{ir.PrimLt, FloatVal{V: 1.0}, FloatVal{V: 2.0}, false},
+		{ir.PrimLt, StringVal{V: "a"}, StringVal{V: "b"}, false},
+		{ir.PrimLe, IntVal{V: 2}, IntVal{V: 2}, false},
+		{ir.PrimLe, FloatVal{V: 2.0}, FloatVal{V: 2.0}, false},
+		{ir.PrimLe, StringVal{V: "a"}, StringVal{V: "a"}, false},
+		{ir.PrimGt, IntVal{V: 3}, IntVal{V: 2}, false},
+		{ir.PrimGt, FloatVal{V: 3.0}, FloatVal{V: 2.0}, false},
+		{ir.PrimGt, StringVal{V: "b"}, StringVal{V: "a"}, false},
+		{ir.PrimGe, IntVal{V: 3}, IntVal{V: 3}, false},
+		{ir.PrimGe, FloatVal{V: 3.0}, FloatVal{V: 3.0}, false},
+		{ir.PrimGe, StringVal{V: "b"}, StringVal{V: "b"}, false},
+		{ir.PrimAnd, BoolVal{V: true}, BoolVal{V: false}, false},
+		{ir.PrimOr, BoolVal{V: false}, BoolVal{V: true}, false},
+		{ir.PrimCons, IntVal{V: 1}, EmptyList, false},
+		{ir.PrimCons, IntVal{V: 1}, IntVal{V: 2}, false},
+		{ir.PrimAppend, StringVal{V: "hi"}, StringVal{V: "!"}, false},
+		{ir.PrimAppend, SliceToList([]Value{IntVal{V: 1}}), SliceToList([]Value{IntVal{V: 2}}), false},
+		{ir.PrimAppend, IntVal{V: 1}, IntVal{V: 2}, false},
+		{ir.PrimRange, IntVal{V: 1}, IntVal{V: 3}, false},
+		{ir.PrimRange, IntVal{V: 3}, IntVal{V: 1}, false},
+		{ir.PrimRange, StringVal{V: "a"}, StringVal{V: "b"}, true},
+	}
+	for _, tc := range binCases {
+		_, err := EvalBinaryPrim(tc.op, 0, tc.a, tc.b)
+		if (err != nil) != tc.wantErr {
+			t.Fatalf("EvalBinaryPrim(%d, %v, %v): err=%v wantErr=%v", tc.op, tc.a, tc.b, err, tc.wantErr)
+		}
+	}
+
+	// 8. FormatInterpolatedValue across all format specifiers
+	fmtSpecs := []struct {
+		val  Value
+		spec string
+	}{
+		{IntVal{V: 42}, ""},
+		{IntVal{V: 42}, "d"},
+		{IntVal{V: 255}, "x"},
+		{IntVal{V: 255}, "X"},
+		{IntVal{V: 42}, "0000"},
+		{IntVal{V: 42}, "0.00"},
+		{IntVal{V: 42}, "f"},
+		{IntVal{V: 42}, ".2f"},
+		{IntVal{V: 42}, "%04d"},
+		{FloatVal{V: 3.14159}, "0.00"},
+		{FloatVal{V: 3.14159}, "f"},
+		{FloatVal{V: 3.14159}, ".2f"},
+		{FloatVal{V: 3.14159}, "e"},
+		{FloatVal{V: 3.14159}, "g"},
+		{FloatVal{V: 3.14159}, "%.3f"},
+		{StringVal{V: "hi"}, "%s"},
+		{BoolVal{V: true}, "%t"},
+		{IntVal{V: 5}, "b"},
+		{IntVal{V: 8}, "o"},
+	}
+	for _, fc := range fmtSpecs {
+		if s := FormatInterpolatedValue(fc.val, fc.spec); s == "" {
+			t.Fatalf("FormatInterpolatedValue(%v, %q) returned empty", fc.val, fc.spec)
+		}
+	}
+
+	// 9. ApplyN over-application, under-application, closures, and non-callable error
+	prog := ir.NewProgram(16, st)
+	vm2 := NewVM(prog)
+	retFn := &BuiltinVal{
+		Name:  "mkAdd",
+		Arity: 1,
+		Fn: func(_ *VM, a []Value) (Value, error) {
+			x := a[0].(IntVal).V
+			return &BuiltinVal{
+				Name:  "addX",
+				Arity: 1,
+				Fn: func(_ *VM, b []Value) (Value, error) {
+					return IntVal{V: x + b[0].(IntVal).V}, nil
+				},
+			}, nil
+		},
+	}
+	resOver, err := vm2.ApplyN(retFn, []Value{IntVal{V: 10}, IntVal{V: 32}})
+	if err != nil || resOver.(IntVal).V != 42 {
+		t.Fatalf("ApplyN over-application failed: (%v, %v)", resOver, err)
+	}
+	if _, err := vm2.ApplyN(IntVal{V: 1}, []Value{IntVal{V: 2}}); err == nil {
+		t.Fatalf("expected ApplyN on non-callable to fail")
+	}
+	if _, err := vm2.Apply2(IntVal{V: 1}, IntVal{V: 2}, IntVal{V: 3}); err == nil {
+		t.Fatalf("expected Apply2 on non-callable to fail")
+	}
+	resZero, err := vm2.ApplyN(retFn, nil)
+	if err != nil || resZero != retFn {
+		t.Fatalf("ApplyN with 0 args should return fn unchanged")
+	}
+
+	// 10. Direct evalPrim, evalLoad, evalStore error & edge paths
+	runIR := func(build func(p *ir.Program) ir.InstrID) (Value, error) {
+		p := ir.NewProgram(32, token.NewStringTable(256, 32))
+		p.Root = build(p)
+		v := NewVM(p)
+		return v.Run()
+	}
+	errBuilders := []struct {
+		name  string
+		build func(p *ir.Program) ir.InstrID
+	}{
+		{"neg_string", func(p *ir.Program) ir.InstrID {
+			s := p.Emit(ir.IRInstr{Kind: ir.IRConst, SubOp: ir.ConstString, Data: uint64(p.Strings.InternString("x"))})
+			return p.Emit(ir.IRInstr{Kind: ir.IRPrim, SubOp: ir.PrimNeg, Arg0: uint32(s)})
+		}},
+		{"not_int", func(p *ir.Program) ir.InstrID {
+			i := p.Emit(ir.IRInstr{Kind: ir.IRConst, SubOp: ir.ConstInt, Data: 1})
+			return p.Emit(ir.IRInstr{Kind: ir.IRPrim, SubOp: ir.PrimNot, Arg0: uint32(i)})
+		}},
+		{"load_tuple_oob", func(p *ir.Program) ir.InstrID {
+			i := p.Emit(ir.IRInstr{Kind: ir.IRConst, SubOp: ir.ConstInt, Data: 1})
+			st, cnt := p.AddExtra([]ir.InstrID{i})
+			tup := p.Emit(ir.IRInstr{Kind: ir.IRAlloc, SubOp: ir.AllocTuple, Arg0: st, Arg1: cnt})
+			return p.Emit(ir.IRInstr{Kind: ir.IRLoad, SubOp: ir.LoadTupleElem, Arg0: uint32(tup), Arg1: 5})
+		}},
+		{"load_record_non_record", func(p *ir.Program) ir.InstrID {
+			i := p.Emit(ir.IRInstr{Kind: ir.IRConst, SubOp: ir.ConstInt, Data: 1})
+			return p.Emit(ir.IRInstr{Kind: ir.IRLoad, SubOp: ir.LoadRecordField, Arg0: uint32(i), Data: uint64(p.Strings.InternString("f"))})
+		}},
+		{"load_record_missing_field", func(p *ir.Program) ir.InstrID {
+			rec := p.Emit(ir.IRInstr{Kind: ir.IRAlloc, SubOp: ir.AllocRecord})
+			return p.Emit(ir.IRInstr{Kind: ir.IRLoad, SubOp: ir.LoadRecordField, Arg0: uint32(rec), Data: uint64(p.Strings.InternString("nope"))})
+		}},
+		{"store_record_non_record", func(p *ir.Program) ir.InstrID {
+			i := p.Emit(ir.IRInstr{Kind: ir.IRConst, SubOp: ir.ConstInt, Data: 1})
+			return p.Emit(ir.IRInstr{Kind: ir.IRStore, SubOp: ir.StoreRecordField, Arg0: uint32(i), Arg1: uint32(i), Data: uint64(p.Strings.InternString("f"))})
+		}},
+		{"store_record_missing_field", func(p *ir.Program) ir.InstrID {
+			rec := p.Emit(ir.IRInstr{Kind: ir.IRAlloc, SubOp: ir.AllocRecord})
+			i := p.Emit(ir.IRInstr{Kind: ir.IRConst, SubOp: ir.ConstInt, Data: 1})
+			return p.Emit(ir.IRInstr{Kind: ir.IRStore, SubOp: ir.StoreRecordField, Arg0: uint32(rec), Arg1: uint32(i), Data: uint64(p.Strings.InternString("nope"))})
+		}},
+		{"store_array_oob", func(p *ir.Program) ir.InstrID {
+			i := p.Emit(ir.IRInstr{Kind: ir.IRConst, SubOp: ir.ConstInt, Data: 1})
+			st, cnt := p.AddExtra([]ir.InstrID{i})
+			arr := p.Emit(ir.IRInstr{Kind: ir.IRAlloc, SubOp: ir.AllocArray, Arg0: st, Arg1: cnt})
+			idx := p.Emit(ir.IRInstr{Kind: ir.IRConst, SubOp: ir.ConstInt, Data: 9})
+			return p.Emit(ir.IRInstr{Kind: ir.IRStore, SubOp: ir.StoreArrayElem, Arg0: uint32(arr), Arg1: uint32(i), Aux: uint32(idx)})
+		}},
+		{"store_array_bad_type", func(p *ir.Program) ir.InstrID {
+			i := p.Emit(ir.IRInstr{Kind: ir.IRConst, SubOp: ir.ConstInt, Data: 1})
+			return p.Emit(ir.IRInstr{Kind: ir.IRStore, SubOp: ir.StoreArrayElem, Arg0: uint32(i), Arg1: uint32(i), Aux: uint32(i)})
+		}},
+		{"load_list_head_empty", func(p *ir.Program) ir.InstrID {
+			empty := p.Emit(ir.IRInstr{Kind: ir.IRAlloc, SubOp: ir.AllocList})
+			return p.Emit(ir.IRInstr{Kind: ir.IRLoad, SubOp: ir.LoadListHead, Arg0: uint32(empty)})
+		}},
+	}
+	for _, eb := range errBuilders {
+		if _, err := runIR(eb.build); err == nil {
+			t.Fatalf("%s: expected runtime error, got nil", eb.name)
+		}
+	}
+	// Verify float negation and TryFinally error propagation
+	if v, err := runIR(func(p *ir.Program) ir.InstrID {
+		f := p.Emit(ir.IRInstr{Kind: ir.IRConst, SubOp: ir.ConstFloat, Data: math.Float64bits(2.5)})
+		return p.Emit(ir.IRInstr{Kind: ir.IRPrim, SubOp: ir.PrimNeg, Arg0: uint32(f)})
+	}); err != nil || v.(FloatVal).V != -2.5 {
+		t.Fatalf("expected -2.5 from PrimNeg float, got (%v, %v)", v, err)
+	}
+
+	// Cover PrimForIn over ArrayVal, PrimForTo/PrimForIn/PrimWhile body errors and step limits
+	loopSrcs := []struct {
+		src      string
+		maxSteps int64
+		wantErr  bool
+	}{
+		{`let mutable s = 0` + "\n" + `for x in [| 1; 2; 3 |] do s <- s + x` + "\n" + `s`, 0, false},
+		{`for x in [| 1; 2 |] do failwith "boom"`, 0, true},
+		{`for x in [1; 2] do failwith "boom"`, 0, true},
+		{`for i = 1 to 5 do failwith "boom"`, 0, true},
+		{`for i = 5 downto 1 do failwith "boom"`, 0, true},
+		{`while true do failwith "boom"`, 0, true},
+		{`for i = 1 to 100 do ()`, 10, true},
+		{`for i = 100 downto 1 do ()`, 10, true},
+		{`for x in [1; 2; 3; 4; 5; 6; 7; 8; 9; 10] do ()`, 10, true},
+		{`for x in [| 1; 2; 3; 4; 5; 6; 7; 8; 9; 10 |] do ()`, 10, true},
+	}
+	for _, lc := range loopSrcs {
+		lp, lroot, err := parser.ParseSource([]byte(lc.src), nil)
+		if err != nil {
+			t.Fatalf("parse loop src failed: %v", err)
+		}
+		lchk := types.NewChecker(lp.Arena, nil)
+		if _, err := lchk.Infer(lroot); err != nil {
+			t.Fatalf("infer loop src failed: %v", err)
+		}
+		lprog := ir.Lower(lp.Arena, lchk.Types, lroot)
+		lvm := NewVM(lprog)
+		if lc.maxSteps > 0 {
+			lvm.SetStepLimit(lc.maxSteps)
+		}
+		_, err = lvm.Run()
+		if (err != nil) != lc.wantErr {
+			t.Fatalf("loop %q: err=%v wantErr=%v", lc.src, err, lc.wantErr)
+		}
+	}
+
+	// Direct-IR PrimForTo over non-Range ListVal and ArrayVal (success, body error, step limit)
+	for _, isArr := range []bool{false, true} {
+		for _, mode := range []string{"ok", "err", "limit"} {
+			p := ir.NewProgram(16, token.NewStringTable(256, 32))
+			i1 := p.Emit(ir.IRInstr{Kind: ir.IRConst, SubOp: ir.ConstInt, Data: 1})
+			i2 := p.Emit(ir.IRInstr{Kind: ir.IRConst, SubOp: ir.ConstInt, Data: 2})
+			st, cnt := p.AddExtra([]ir.InstrID{i1, i2})
+			sub := ir.AllocList
+			if isArr {
+				sub = ir.AllocArray
+			}
+			coll := p.Emit(ir.IRInstr{Kind: ir.IRAlloc, SubOp: sub, Arg0: st, Arg1: cnt})
+			var body ir.InstrID
+			if mode == "err" {
+				z := p.Emit(ir.IRInstr{Kind: ir.IRConst, SubOp: ir.ConstInt, Data: 0})
+				body = p.Emit(ir.IRInstr{Kind: ir.IRPrim, SubOp: ir.PrimDiv, Arg0: uint32(i1), Arg1: uint32(z)})
+			} else {
+				body = p.Emit(ir.IRInstr{Kind: ir.IRConst, SubOp: ir.ConstUnit})
+			}
+			xSym := p.Strings.InternString("x")
+			p.Root = p.Emit(ir.IRInstr{Kind: ir.IRPrim, SubOp: ir.PrimForTo, Arg0: uint32(coll), Arg1: uint32(body), Data: uint64(xSym)})
+			vm := NewVM(p)
+			if mode == "limit" {
+				vm.SetStepLimit(3)
+			}
+			_, err := vm.Run()
+			wantErr := mode != "ok"
+			if (err != nil) != wantErr {
+				t.Fatalf("PrimForTo non-range (isArr=%v mode=%s): err=%v wantErr=%v", isArr, mode, err, wantErr)
+			}
+		}
+	}
+
+	// Cover Apply / Apply2 / ApplyN for Arity > 4, partial, empty, and over-saturated paths
+	sum5 := &BuiltinVal{
+		Name:  "sum5",
+		Arity: 5,
+		Fn: func(_ *VM, args []Value) (Value, error) {
+			var s int64
+			for _, a := range args {
+				s += Deref(a).(IntVal).V
+			}
+			return IntVal{V: s}, nil
+		},
+	}
+	makeAdder5 := &BuiltinVal{
+		Name:  "makeAdder5",
+		Arity: 5,
+		Fn: func(_ *VM, args []Value) (Value, error) {
+			var s int64
+			for _, a := range args {
+				s += Deref(a).(IntVal).V
+			}
+			return &BuiltinVal{
+				Name:  "add1",
+				Arity: 1,
+				Fn: func(_ *VM, a2 []Value) (Value, error) {
+					return IntVal{V: s + Deref(a2[0]).(IntVal).V}, nil
+				},
+			}, nil
+		},
+	}
+	makeAdder2 := &BuiltinVal{
+		Name:  "makeAdder2",
+		Arity: 2,
+		Fn: func(_ *VM, args []Value) (Value, error) {
+			s := Deref(args[0]).(IntVal).V + Deref(args[1]).(IntVal).V
+			return &BuiltinVal{
+				Name:  "add1",
+				Arity: 1,
+				Fn: func(_ *VM, a2 []Value) (Value, error) {
+					return IntVal{V: s + Deref(a2[0]).(IntVal).V}, nil
+				},
+			}, nil
+		},
+	}
+	avm := NewVM(ir.NewProgram(4, token.NewStringTable(64, 16)))
+	// Apply 5 times (hits total == 5 > 4)
+	cur := Value(sum5)
+	for i := int64(1); i <= 5; i++ {
+		var err error
+		cur, err = avm.Apply(cur, IntVal{V: i})
+		if err != nil {
+			t.Fatalf("Apply step %d failed: %v", i, err)
+		}
+	}
+	if cur.(IntVal).V != 15 {
+		t.Fatalf("expected 15, got %v", cur)
+	}
+	// Apply2 partial (2 < 5), then Apply2 (4 < 5), then Apply (5)
+	p2, err := avm.Apply2(sum5, IntVal{V: 1}, IntVal{V: 2})
+	if err != nil {
+		t.Fatalf("Apply2 partial failed: %v", err)
+	}
+	p3, err := avm.Apply(p2, IntVal{V: 3})
+	if err != nil {
+		t.Fatalf("Apply 3rd failed: %v", err)
+	}
+	s5, err := avm.Apply2(p3, IntVal{V: 4}, IntVal{V: 5})
+	if err != nil || s5.(IntVal).V != 15 {
+		t.Fatalf("Apply2 saturated >4 failed: %v %v", s5, err)
+	}
+	// ApplyN empty, partial, exact >4, over-saturated <=4, over-saturated >4
+	if v, err := avm.ApplyN(sum5, nil); err != nil || v != sum5 {
+		t.Fatalf("ApplyN empty failed: %v %v", v, err)
+	}
+	if v, err := avm.ApplyN(sum5, []Value{IntVal{V: 1}, IntVal{V: 2}, IntVal{V: 3}, IntVal{V: 4}, IntVal{V: 5}}); err != nil || v.(IntVal).V != 15 {
+		t.Fatalf("ApplyN exact >4 failed: %v %v", v, err)
+	}
+	if v, err := avm.ApplyN(makeAdder2, []Value{IntVal{V: 1}, IntVal{V: 2}, IntVal{V: 3}}); err != nil || v.(IntVal).V != 6 {
+		t.Fatalf("ApplyN over-saturated <=4 failed: %v %v", v, err)
+	}
+	if v, err := avm.ApplyN(makeAdder5, []Value{IntVal{V: 1}, IntVal{V: 2}, IntVal{V: 3}, IntVal{V: 4}, IntVal{V: 5}, IntVal{V: 6}}); err != nil || v.(IntVal).V != 21 {
+		t.Fatalf("ApplyN over-saturated >4 failed: %v %v", v, err)
+	}
+}

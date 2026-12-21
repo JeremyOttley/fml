@@ -642,11 +642,15 @@ func (s *LSPServer) findModuleDocAnalysis(fromURI, modName string) (string, *lsp
 	}
 	dir := filepath.Dir(local)
 	relPath := strings.ReplaceAll(modName, ".", string(filepath.Separator))
+	snakeMod := lspToSnakeCase(modName)
+	snakeRel := strings.ReplaceAll(snakeMod, ".", string(filepath.Separator))
 	candidates := []string{
 		filepath.Join(dir, modName+".fml"),
 		filepath.Join(dir, lowerMod+".fml"),
+		filepath.Join(dir, snakeMod+".fml"),
 		filepath.Join(dir, relPath+".fml"),
 		filepath.Join(dir, strings.ToLower(relPath)+".fml"),
+		filepath.Join(dir, snakeRel+".fml"),
 	}
 	for _, cand := range candidates {
 		b, err := os.ReadFile(cand)
@@ -656,6 +660,22 @@ func (s *LSPServer) findModuleDocAnalysis(fromURI, modName string) (string, *lsp
 		}
 	}
 	return "", nil
+}
+
+func lspToSnakeCase(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			if i > 0 && s[i-1] != '.' && s[i-1] != '_' {
+				b.WriteByte('_')
+			}
+			b.WriteByte(c + ('a' - 'A'))
+		} else {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 func (s *LSPServer) resolveCrossFileDecl(uri string, entry *lspDocAnalysis, tokIdx int, symName string) (string, *lexicalDecl, *lspDocAnalysis) {
