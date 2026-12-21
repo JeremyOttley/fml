@@ -680,3 +680,185 @@ B.inc 41
 		})
 	}
 }
+
+func TestPolymorphicRecordsDUsAndSharedFields(t *testing.T) {
+	t.Parallel()
+	validCases := []struct {
+		name     string
+		src      string
+		wantType string
+	}{
+		{
+			name: "generic_record_dual_instantiation",
+			src: `
+type Box<'a> = { Value: 'a }
+let b1 = { Value = 42 }
+let b2 = { Value = "hello" }
+let unbox (b: Box<'a>) : 'a = b.Value
+let unboxPoly b = b.Value
+let b3 = { b1 with Value = 99 }
+let x = unbox b1 + unboxPoly b3
+let y = unbox b2 ^ unboxPoly b2
+(x, y)
+`,
+			wantType: "(int * string)",
+		},
+		{
+			name: "generic_record_pattern_and_recursive",
+			src: `
+type Node<'a> = { Val: 'a; Next: Node<'a> option }
+let n1 = { Val = 1; Next = None }
+let n2 = { Val = 2; Next = Some n1 }
+let s1 = { Val = "hi"; Next = None }
+let v = match n2.Next with
+    | Some { Val = inner } -> inner + n2.Val
+    | None -> 0
+(v, s1.Val)
+`,
+			wantType: "(int * string)",
+		},
+		{
+			name: "generic_du_tree_dual_instantiation",
+			src: `
+type Tree<'a> =
+    | Leaf
+    | Node of 'a * Tree<'a> * Tree<'a>
+let tInt = Node (1, Leaf, Node (2, Leaf, Leaf))
+let tStr = Node ("a", Leaf, Node ("b", Leaf, Leaf))
+let rec size t =
+    match t with
+    | Leaf -> 0
+    | Node (_, l, r) -> 1 + size l + size r
+size tInt + size tStr
+`,
+			wantType: "int",
+		},
+		{
+			name: "generic_du_multi_param_either",
+			src: `
+type Either<'a, 'b> =
+    | Left of 'a
+    | Right of 'b
+let e1 : Either<int, string> = Left 10
+let e2 : Either<int, string> = Right "ok"
+let e3 : Either<bool, float> = Left true
+let f (e: Either<int, string>) =
+    match e with
+    | Left n -> n + 1
+    | Right s -> String.length s
+(f e1 + f e2, match e3 with | Left b -> b | Right _ -> false)
+`,
+			wantType: "(int * bool)",
+		},
+		{
+			name: "shared_record_field_disambiguation",
+			src: `
+type A = { X: int }
+type B = { X: string }
+let a = { X = 1 }
+let b = { X = "hi" }
+let getX r = r.X
+let a2 = { a with X = 2 }
+let b2 = { b with X = "bye" }
+let vA = match a2 with | { X = x } -> x + getX a
+let vB = match b2 with | { X = s } -> s ^ getX b
+(vA, vB)
+`,
+			wantType: "(int * string)",
+		},
+		{
+			name: "shared_record_field_identical_types_annotated",
+			src: `
+type P1 = { X: int }
+type P2 = { X: int }
+let p1 = ({ X = 1 } : P1)
+let p2 = ({ X = 2 } : P2)
+let takeP1 (p: P1) = p.X
+let takeP2 (p: P2) = p.X
+takeP1 p1 + takeP2 p2
+`,
+			wantType: "int",
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			p, root, err := parser.ParseSource([]byte(tc.src), nil)
+			if err != nil {
+				t.Fatalf("parse error: %v", err)
+			}
+			chk := NewChecker(p.Arena, nil)
+			ty, err := chk.Infer(root)
+			if err != nil {
+				t.Fatalf("unexpected type error: %v", err)
+			}
+			got := chk.Types.Format(ty)
+			if got != tc.wantType {
+				t.Fatalf("expected type %s, got %s", tc.wantType, got)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name    string
+		src     string
+		wantSub string
+	}{
+		{
+			name: "generic_record_type_mismatch",
+			src: `
+type Box<'a> = { Value: 'a }
+let b : Box<int> = { Value = "nope" }
+`,
+			wantSub: "cannot unify",
+		},
+		{
+			name: "generic_du_heterogeneous_tree",
+			src: `
+type Tree<'a> =
+    | Leaf
+    | Node of 'a * Tree<'a> * Tree<'a>
+let bad = Node (1, Leaf, Node ("oops", Leaf, Leaf))
+`,
+			wantSub: "cannot unify",
+		},
+		{
+			name: "generic_du_non_exhaustive",
+			src: `
+type Tree<'a> =
+    | Leaf
+    | Node of 'a * Tree<'a> * Tree<'a>
+let t = Node (1, Leaf, Leaf)
+match t with
+| Node (x, _, _) -> x
+`,
+			wantSub: "non-exhaustive",
+		},
+		{
+			name: "shared_record_nominal_mismatch",
+			src: `
+type P1 = { X: int }
+type P2 = { X: int }
+let p1 = ({ X = 1 } : P1)
+let takeP2 (p: P2) = p.X
+takeP2 p1
+`,
+			wantSub: "nominal type mismatch",
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			p, root, err := parser.ParseSource([]byte(tc.src), nil)
+			if err != nil {
+				t.Fatalf("parse error: %v", err)
+			}
+			chk := NewChecker(p.Arena, nil)
+			if _, err := chk.Infer(root); err == nil {
+				t.Fatalf("expected type error containing %q, got nil", tc.wantSub)
+			} else if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("expected error containing %q, got: %v", tc.wantSub, err)
+			}
+		})
+	}
+}

@@ -43,7 +43,7 @@ const (
 	TySeq                  // Left = element TypeID
 	TyOption               // Left = element TypeID
 	TyResult               // Left = Ok TypeID, Right = Error TypeID
-	TyRecord               // Name = record name, Extra[Left : Left+Right] = field TypeIDs
+	TyRecord               // Name = record name, Extra[Left : Left+Right] = type arg TypeIDs
 	TyADT                  // Name = DU type name, Extra[Left : Left+Right] = type arg TypeIDs
 	TyMeasure              // Left = underlying numeric TypeID (TyFloat/TyInt), Right = MeasureID
 	TyMeasureUnit          // Right = MeasureID (pure unit of measure in TypeArena.Measures)
@@ -101,20 +101,21 @@ type MeasureExpr struct {
 // TypeArena manages the contiguous slice of TypeNodes, auxiliary child lists,
 // and reusable worklists for zero-allocation unification.
 type TypeArena struct {
-	Nodes          []TypeNode
-	Extra          []TypeID
-	Measures       []MeasureExpr
-	measureIndex   map[uint64][]uint32
-	Strings        *token.StringTable
-	RowFields      map[TypeID]map[token.StringID]TypeID
-	RowMutable     map[TypeID]map[token.StringID]bool
-	TypeTestKinds  map[ast.NodeID]uint8
-	OptionalCalls  map[ast.NodeID]uint8
-	ExtMethodCalls map[ast.NodeID]token.StringID
-	Level          uint32
-	genEpoch       uint32
-	workPairs      [][2]TypeID
-	workStack      []TypeID
+	Nodes             []TypeNode
+	Extra             []TypeID
+	Measures          []MeasureExpr
+	measureIndex      map[uint64][]uint32
+	Strings           *token.StringTable
+	RowFields         map[TypeID]map[token.StringID]TypeID
+	RowMutable        map[TypeID]map[token.StringID]bool
+	ResolveNominalRow func(TypeID)
+	TypeTestKinds     map[ast.NodeID]uint8
+	OptionalCalls     map[ast.NodeID]uint8
+	ExtMethodCalls    map[ast.NodeID]token.StringID
+	Level             uint32
+	genEpoch          uint32
+	workPairs         [][2]TypeID
+	workStack         []TypeID
 }
 
 // NewTypeArena initializes a flat TypeArena with canonical primitive types at indices 1..5.

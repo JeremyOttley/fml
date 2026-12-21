@@ -987,6 +987,14 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 
 	case ast.KindRecordType:
 		name := s.String(token.StringID(n.Data))
+		if n.Op > 0 {
+			tpNodes := arena.ExtraSlice(n.Left+n.Right, uint32(n.Op))
+			tpStrs := make([]string, len(tpNodes))
+			for i, tpID := range tpNodes {
+				tpStrs[i] = s.String(token.StringID(arena.Get(ast.NodeID(tpID)).Data))
+			}
+			name += "<" + strings.Join(tpStrs, ", ") + ">"
+		}
 		fields := arena.ExtraSlice(n.Left, n.Right)
 		var parts []*stdlib.Doc
 		for i, fID := range fields {
@@ -1011,6 +1019,14 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 
 	case ast.KindDUType:
 		name := s.String(token.StringID(n.Data))
+		if n.Op > 0 {
+			tpNodes := arena.ExtraSlice(n.Left+n.Right, uint32(n.Op))
+			tpStrs := make([]string, len(tpNodes))
+			for i, tpID := range tpNodes {
+				tpStrs[i] = s.String(token.StringID(arena.Get(ast.NodeID(tpID)).Data))
+			}
+			name += "<" + strings.Join(tpStrs, ", ") + ">"
+		}
 		cases := arena.ExtraSlice(n.Left, n.Right)
 		var parts []*stdlib.Doc
 		for i, cID := range cases {

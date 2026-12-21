@@ -95,8 +95,7 @@ type undoRecordEntry struct {
 
 type undoFieldToRecEntry struct {
 	key     token.StringID
-	prev    token.StringID
-	existed bool
+	prevLen int
 }
 
 type undoConstructorEntry struct {
@@ -164,10 +163,10 @@ func (c *Checker) restoreTypeEnv(mark typeEnvMark) {
 
 	for i := len(c.undoFieldToRec) - 1; i >= mark.fieldLogLen; i-- {
 		e := c.undoFieldToRec[i]
-		if e.existed {
-			c.FieldToRec[e.key] = e.prev
-		} else {
+		if e.prevLen == 0 {
 			delete(c.FieldToRec, e.key)
+		} else {
+			c.FieldToRec[e.key] = c.FieldToRec[e.key][:e.prevLen]
 		}
 	}
 	c.undoFieldToRec = c.undoFieldToRec[:mark.fieldLogLen]

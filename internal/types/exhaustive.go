@@ -146,7 +146,7 @@ func (c *Checker) CheckExhaustive(matchNodeID ast.NodeID, scrutTy TypeID) error 
 		return nil
 	case TyADT:
 		var missing []string
-		for _, ctorID := range c.ADTConstructors[scrutTy] {
+		for _, ctorID := range c.getADTConstructors(scrutTy) {
 			if _, ok := seenDU[ctorID]; !ok {
 				missing = append(missing, c.AST.Strings.String(ctorID))
 			}
@@ -262,11 +262,11 @@ func (c *Checker) isLetPatternTotal(patID ast.NodeID, targetTy TypeID) bool {
 			return c.isLetPatternTotal(ast.NodeID(n.Left), NoType)
 		}
 		if ctor, ok := c.Constructors[tagID]; ok {
-			adtRoot := c.Types.Find(ctor.ADTType)
-			if len(c.ADTConstructors[adtRoot]) > 1 {
+			if len(c.getADTConstructors(ctor.ADTType)) > 1 {
 				return false
 			}
-			return c.isLetPatternTotal(ast.NodeID(n.Left), ctor.Payload)
+			_, payTy := c.instantiateConstructor(ctor)
+			return c.isLetPatternTotal(ast.NodeID(n.Left), payTy)
 		}
 		return false
 	case ast.KindPatTypeTest:

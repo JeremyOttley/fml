@@ -161,16 +161,22 @@ func (p *Parser) parseTypeDeclRHS(tokIdx uint32, nameID token.StringID, tpMark, 
 			p.skipSeparators()
 		}
 		p.expect(token.TokenRBrace)
-		start, count := p.Arena.AddExtraRaw(p.scratch[mark:])
+		fieldCount := uint32(len(p.scratch) - mark)
+		paramCount := uint16(tpEnd - tpMark)
+		if paramCount > 0 {
+			p.scratch = append(p.scratch, p.scratch[tpMark:tpEnd]...)
+		}
+		start, _ := p.Arena.AddExtraRaw(p.scratch[mark:])
 		p.scratch = p.scratch[:mark]
 		if indented {
 			p.match(token.TokenDedent)
 		}
 		return p.Arena.Add(ast.Node{
 			Kind:     ast.KindRecordType,
+			Op:       paramCount,
 			TokenIdx: tokIdx,
 			Left:     start,
-			Right:    count,
+			Right:    fieldCount,
 			Data:     uint64(nameID),
 		})
 	}
@@ -267,16 +273,22 @@ func (p *Parser) parseTypeDeclRHS(tokIdx uint32, nameID token.StringID, tpMark, 
 			break
 		}
 	}
-	start, count := p.Arena.AddExtraRaw(p.scratch[mark:])
+	caseCount := uint32(len(p.scratch) - mark)
+	paramCount := uint16(tpEnd - tpMark)
+	if paramCount > 0 {
+		p.scratch = append(p.scratch, p.scratch[tpMark:tpEnd]...)
+	}
+	start, _ := p.Arena.AddExtraRaw(p.scratch[mark:])
 	p.scratch = p.scratch[:mark]
 	if indented {
 		p.match(token.TokenDedent)
 	}
 	return p.Arena.Add(ast.Node{
 		Kind:     ast.KindDUType,
+		Op:       paramCount,
 		TokenIdx: tokIdx,
 		Left:     start,
-		Right:    count,
+		Right:    caseCount,
 		Data:     uint64(nameID),
 	})
 }

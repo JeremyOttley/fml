@@ -140,6 +140,9 @@ func (ta *TypeArena) unifyRowVar(varID, targetID TypeID) error {
 	if nt.Kind != TyRecord {
 		return fmt.Errorf("type mismatch: expected record with fields, got %s", ta.Format(targetID))
 	}
+	if len(ta.RowFields[targetID]) == 0 && nt.Name != 0 && ta.ResolveNominalRow != nil {
+		ta.ResolveNominalRow(targetID)
+	}
 	rowB := ta.RowFields[targetID]
 	for fName, fTyA := range rowA {
 		fTyB, ok := rowB[fName]
@@ -163,6 +166,12 @@ func (ta *TypeArena) unifyRowVar(varID, targetID TypeID) error {
 }
 
 func (ta *TypeArena) unifyRowRecords(ra, rb TypeID) error {
+	if len(ta.RowFields[ra]) == 0 && ta.Nodes[ra].Name != 0 && ta.ResolveNominalRow != nil {
+		ta.ResolveNominalRow(ra)
+	}
+	if len(ta.RowFields[rb]) == 0 && ta.Nodes[rb].Name != 0 && ta.ResolveNominalRow != nil {
+		ta.ResolveNominalRow(rb)
+	}
 	rowA := ta.RowFields[ra]
 	rowB := ta.RowFields[rb]
 	for fName, fTyA := range rowA {
@@ -282,7 +291,18 @@ func (ta *TypeArena) Format(id TypeID) string {
 		return out + ")"
 	case TyRecord:
 		if n.Name != 0 {
-			return ta.Strings.String(n.Name)
+			name := ta.Strings.String(n.Name)
+			if n.Right == 0 {
+				return name
+			}
+			out := name + "<"
+			for i := uint32(0); i < n.Right; i++ {
+				if i > 0 {
+					out += ", "
+				}
+				out += ta.Format(ta.Extra[n.Left+i])
+			}
+			return out + ">"
 		}
 		return "{ .. }"
 	case TyADT:
