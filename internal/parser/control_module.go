@@ -136,12 +136,24 @@ func (p *Parser) parseTry() ast.NodeID {
 
 	p.expect(token.TokenWith)
 	arms := p.parseMatchArms()
-	return p.Arena.Add(ast.Node{
+	tryWith := p.Arena.Add(ast.Node{
 		Kind:     ast.KindTryWith,
 		TokenIdx: tokIdx,
 		Left:     uint32(body),
 		Right:    uint32(arms),
 	})
+	if p.peekAfterSeparators().Kind == token.TokenFinally {
+		p.skipSeparators()
+		p.advance()
+		cleanup := p.parseBlockBody()
+		return p.Arena.Add(ast.Node{
+			Kind:     ast.KindTryFinally,
+			TokenIdx: tokIdx,
+			Left:     uint32(tryWith),
+			Right:    uint32(cleanup),
+		})
+	}
+	return tryWith
 }
 
 // parseComputationExpr parses `seq { ... }`, `async { ... }`, `task { ... }`, or `builder { ... }`.
@@ -292,23 +304,35 @@ func (p *Parser) parseOpen() ast.NodeID {
 			p.LoadedModules = make(map[string]bool, 8)
 		}
 		if _, seen := p.LoadedModules[modName]; !seen {
-			var cands [3]string
-			nCands := 0
-			cands[nCands] = modName
-			nCands++
-			lower := strings.ToLower(modName)
-			if lower != modName {
-				cands[nCands] = lower
-				nCands++
+			cands := make([]string, 0, 8)
+			addCand := func(rel string) {
+				for _, existing := range cands {
+					if existing == rel {
+						return
+					}
+				}
+				cands = append(cands, rel)
 			}
-			snake := toSnakeCase(modName)
-			if snake != modName && snake != lower {
-				cands[nCands] = snake
-				nCands++
+			// Dotted paths map to subdirectories first (e.g. `open Foo.Bar` -> `Foo/Bar.fml`, `foo/bar.fml`)
+			if strings.Contains(modName, ".") {
+				parts := strings.Split(modName, ".")
+				lowerParts := make([]string, len(parts))
+				snakeParts := make([]string, len(parts))
+				for i, seg := range parts {
+					lowerParts[i] = strings.ToLower(seg)
+					snakeParts[i] = toSnakeCase(seg)
+				}
+				addCand(filepath.Join(parts...))
+				addCand(filepath.Join(lowerParts...))
+				addCand(filepath.Join(snakeParts...))
 			}
+			addCand(modName)
+			addCand(strings.ToLower(modName))
+			addCand(toSnakeCase(modName))
+
 			found := false
-			for i := 0; i < nCands; i++ {
-				cand := filepath.Join(p.BaseDir, cands[i]+".fml")
+			for _, rel := range cands {
+				cand := filepath.Join(p.BaseDir, rel+".fml")
 				raw, err := os.ReadFile(cand)
 				if err == nil {
 					found = true

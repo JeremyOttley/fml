@@ -1087,4 +1087,142 @@ score 0 + score 3 + score (-5) + unwrapOrZero (Some 13) + unwrapOrZero None
 			t.Fatalf("fml script -- args: code=%d stdout=%q stderr=%q", code, stdout, stderr)
 		}
 	})
+
+	t.Run("language_parity_literals_mutual_types_try_patterns_open", func(t *testing.T) {
+		src := []byte(`
+// 1. Hex, binary, octal, underscores, scientific, char, verbatim, triple-quoted literals
+let hexVal = 0xFF
+let binVal = 0b1010_0101
+let octVal = 0o755
+let sepVal = 1_000_000
+let sciVal = 1e3
+let ch = 'a'
+let chUni = 'é'
+let verb = @"C:\dir\""ok"""
+let multi = """hello "world"
+line2"""
+
+// Ensure 'a type parameter still parses cleanly next to char literals
+type Wrap<'a> = { Item: 'a }
+let wCh = { Item = ch }
+
+// 2. Mutually recursive types
+type Expr =
+    | Lit of int
+    | Let of Binding
+and Binding = { Name: string; Val: Expr; Body: Expr }
+
+let rec evalExpr e =
+    match e with
+    | Lit n -> n
+    | Let b -> evalExpr b.Val + evalExpr b.Body
+
+let exprRes = evalExpr (Let { Name = "x"; Val = Lit 10; Body = Lit 32 })
+
+// 3. Combined try ... with ... finally ...
+let mutable finCount = 0
+let t1 =
+    try
+        100
+    with
+    | _ -> 0
+    finally
+        finCount <- finCount + 1
+
+let t2 =
+    try
+        failwith "boom"
+    with
+    | _ -> 50
+    finally
+        finCount <- finCount + 10
+
+// 4. Parameterized active patterns (1-param and 2-param)
+let (|DivBy|_|) d n =
+    if n % d == 0 then Some (n / d) else None
+
+let (|Between|_|) lo hi n =
+    if n >= lo && n <= hi then Some n else None
+
+let classifyDiv n =
+    match n with
+    | DivBy 5 q -> q * 10
+    | DivBy 3 q -> q
+    | _ -> -1
+
+let classifyRange n =
+    match n with
+    | Between 10 20 x -> x
+    | _ -> 0
+
+// 5. Array patterns
+let sumArr arr =
+    match arr with
+    | [| |] -> 0
+    | [| x |] -> x
+    | [| x; y |] -> x + y
+    | _ -> -1
+
+let arrRes = sumArr [| |] + sumArr [| 7 |] + sumArr [| 10; 25 |] + sumArr [| 1; 2; 3 |]
+let divRes = classifyDiv 15 + classifyDiv 9 + classifyDiv 7 + classifyRange 14 + classifyRange 99
+let litOk =
+    hexVal == 255 && binVal == 165 && octVal == 493 && sepVal == 1000000 &&
+    sciVal == 1000.0 && wCh.Item == "a" && chUni == "é" &&
+    verb == "C:\\dir\\\"ok\"" && String.contains "\"world\"" multi && String.contains "\n" multi
+
+$"{litOk}:{exprRes}:{t1 + t2}:{finCount}:{divRes}:{arrRes}"
+`)
+		val, err := ExecuteSource(src, nil)
+		if err != nil {
+			t.Fatalf("language parity VM execution failed: %v", err)
+		}
+		// litOk=true, exprRes=42, t1+t2=150, finCount=11, divRes=30+3-1+14+0=46, arrRes=0+7+35-1=41
+		want := "true:42:150:11:46:41"
+		if sv, ok := val.(runtime.StringVal); !ok || sv.V != want {
+			t.Fatalf("expected %q, got %v", want, val)
+		}
+
+		// Also verify AOT parity on the exact same program!
+		parityFile := filepath.Join(tmpDir, "parity.fml")
+		parityBin := filepath.Join(tmpDir, "parity_bin")
+		if err := os.WriteFile(parityFile, src, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if code, _, stderr := runCLI("", "build", parityFile, "-o", parityBin); code != 0 || stderr != "" {
+			t.Fatalf("language parity AOT build failed: code=%d stderr=%q", code, stderr)
+		}
+		if aotOut, err := exec.Command(parityBin).CombinedOutput(); err != nil || strings.TrimSpace(string(aotOut)) != want {
+			t.Fatalf("language parity AOT run failed: err=%v out=%q want=%q", err, string(aotOut), want)
+		}
+		code, stdout, stderr := runCLI("", "run", parityFile)
+		if code != 0 || stderr != "" || strings.TrimSpace(stdout) != want {
+			t.Fatalf("fml run parity: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+
+		// 6. Dotted `open` subdirectory resolution & unknown module rejection
+		subDir := filepath.Join(tmpDir, "nested", "math")
+		if err := os.MkdirAll(subDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(subDir, "ops.fml"), []byte("let triple x = x * 3\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mainOpenFile := filepath.Join(tmpDir, "use_dotted_open.fml")
+		if err := os.WriteFile(mainOpenFile, []byte("open Nested.Math.Ops\ntriple 14\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code, stdout, stderr = runCLI("", "run", mainOpenFile)
+		if code != 0 || stderr != "" || strings.TrimSpace(stdout) != "42" {
+			t.Fatalf("dotted open failed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+
+		badOpenFile := filepath.Join(tmpDir, "bad_open.fml")
+		if err := os.WriteFile(badOpenFile, []byte("open DefinitelyMissingMod\n1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code, _, stderr = runCLI("", "check", badOpenFile)
+		if code != 1 || !strings.Contains(stderr, `unknown module "DefinitelyMissingMod"`) {
+			t.Fatalf("expected unknown module error on missing open, got code=%d stderr=%q", code, stderr)
+		}
+	})
 }

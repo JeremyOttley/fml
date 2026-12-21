@@ -15,18 +15,19 @@ import (
 // It lowers pipelines into direct calls, composition into lambdas, and nested
 // `let` bindings into linear sequences. It also erases units of measure.
 type Lowerer struct {
-	AST               *ast.Arena
-	Types             *types.TypeArena
-	Prog              *Program
-	DUConstructors    map[token.StringID]bool // true if constructor takes a payload
-	ActivePatFns      map[token.StringID]token.StringID
-	PartialActivePats map[token.StringID]token.StringID
-	ModuleExports     map[token.StringID][]token.StringID
-	FunctorExports    map[token.StringID][]token.StringID
-	Signatures        map[token.StringID]map[token.StringID]bool
-	BaseDir           string
-	tempCounter       int
-	inSeqGen          bool
+	AST                 *ast.Arena
+	Types               *types.TypeArena
+	Prog                *Program
+	DUConstructors      map[token.StringID]bool // true if constructor takes a payload
+	ActivePatFns        map[token.StringID]token.StringID
+	PartialActivePats   map[token.StringID]token.StringID
+	ActivePatParamArity map[token.StringID]int
+	ModuleExports       map[token.StringID][]token.StringID
+	FunctorExports      map[token.StringID][]token.StringID
+	Signatures          map[token.StringID]map[token.StringID]bool
+	BaseDir             string
+	tempCounter         int
+	inSeqGen            bool
 }
 
 // Lower lowers the AST rooted at root into a flat ir.Program.
@@ -48,16 +49,17 @@ func LowerFrom(astArena *ast.Arena, typeArena *types.TypeArena, root ast.NodeID,
 	}
 	prog := NewProgram(len(astArena.Nodes)*2+32, astArena.Strings)
 	l := &Lowerer{
-		AST:               astArena,
-		Types:             typeArena,
-		Prog:              prog,
-		DUConstructors:    make(map[token.StringID]bool),
-		ActivePatFns:      make(map[token.StringID]token.StringID),
-		PartialActivePats: make(map[token.StringID]token.StringID),
-		ModuleExports:     make(map[token.StringID][]token.StringID),
-		FunctorExports:    make(map[token.StringID][]token.StringID),
-		Signatures:        make(map[token.StringID]map[token.StringID]bool),
-		BaseDir:           baseDir,
+		AST:                 astArena,
+		Types:               typeArena,
+		Prog:                prog,
+		DUConstructors:      make(map[token.StringID]bool),
+		ActivePatFns:        make(map[token.StringID]token.StringID),
+		PartialActivePats:   make(map[token.StringID]token.StringID),
+		ActivePatParamArity: make(map[token.StringID]int),
+		ModuleExports:       make(map[token.StringID][]token.StringID),
+		FunctorExports:      make(map[token.StringID][]token.StringID),
+		Signatures:          make(map[token.StringID]map[token.StringID]bool),
+		BaseDir:             baseDir,
 	}
 	l.registerBuiltinDUs()
 	if execFrom > 0 && root != ast.NoNode && astArena.Get(root).Kind == ast.KindProgram {
@@ -422,11 +424,20 @@ func (l *Lowerer) lowerNode(id ast.NodeID, tailPos bool) InstrID {
 			return l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstUnit})
 		}
 		fnAstID := ast.NodeID(items[len(items)-1])
+		lambdaCount := 0
+		for cur := fnAstID; cur != ast.NoNode && l.AST.Get(cur).Kind == ast.KindLambda; cur = ast.NodeID(l.AST.Get(cur).Right) {
+			lambdaCount++
+		}
+		paramArity := 0
+		if lambdaCount > 1 {
+			paramArity = lambdaCount - 1
+		}
 		fnSym := l.freshTemp("active_pat")
 		for i := 0; i < len(items)-1; i++ {
 			tn := l.AST.Get(ast.NodeID(items[i]))
 			tName := token.StringID(tn.Data)
 			l.DUConstructors[tName] = false
+			l.ActivePatParamArity[tName] = paramArity
 			if n.Flags&ast.FlagPartialPat != 0 {
 				l.PartialActivePats[tName] = fnSym
 			} else {

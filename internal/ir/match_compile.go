@@ -38,7 +38,8 @@ func (l *Lowerer) compileMatch(n ast.Node, tailPos bool) InstrID {
 			pat = l.AST.Get(ast.NodeID(pat.Left))
 		}
 		if pat.Kind == ast.KindPatDU {
-			if fnSym, ok := l.ActivePatFns[token.StringID(pat.Data)]; ok {
+			tagID := token.StringID(pat.Data)
+			if fnSym, ok := l.ActivePatFns[tagID]; ok && l.ActivePatParamArity[tagID] == 0 && pat.Right == 0 {
 				activeFnSym = fnSym
 				break
 			}
@@ -350,7 +351,11 @@ func (l *Lowerer) extractOuterSwitchTag(pat ast.Node) (tag uint32, isADT bool, i
 	}
 	switch pat.Kind {
 	case ast.KindPatDU:
-		if _, isPartial := l.PartialActivePats[token.StringID(pat.Data)]; isPartial {
+		tagID := token.StringID(pat.Data)
+		if _, isPartial := l.PartialActivePats[tagID]; isPartial {
+			return 0, false, false, false
+		}
+		if l.ActivePatParamArity[tagID] > 0 || pat.Right != 0 {
 			return 0, false, false, false
 		}
 		return uint32(pat.Data), true, false, true
@@ -532,9 +537,15 @@ func (l *Lowerer) emitPatternConditionWithCache(patID ast.NodeID, scrutVar Instr
 		return NoInstr
 
 	case ast.KindPatDU:
-		if pFnSym, isPartial := l.PartialActivePats[token.StringID(pat.Data)]; isPartial {
-			fnVar := l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(pFnSym)})
-			appCall := l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(fnVar), Arg1: uint32(scrutVar)})
+		tagID := token.StringID(pat.Data)
+		if pFnSym, isPartial := l.PartialActivePats[tagID]; isPartial {
+			argNodes, payPat := l.splitActivePatArgs(pat)
+			call := l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(pFnSym)})
+			for _, argID := range argNodes {
+				argInstr := l.lowerPatArgExpr(argID)
+				call = l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(call), Arg1: uint32(argInstr)})
+			}
+			appCall := l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(call), Arg1: uint32(scrutVar)})
 			apSym := l.freshTemp("pap_res")
 			bindAP := l.Prog.Emit(IRInstr{
 				Kind: IRLet,
@@ -550,9 +561,44 @@ func (l *Lowerer) emitPatternConditionWithCache(patID ast.NodeID, scrutVar Instr
 			someTag := l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: uint64(l.AST.Strings.InternString("Some"))})
 			tagEq := l.Prog.Emit(IRInstr{Kind: IRPrim, SubOp: PrimEq, Arg0: uint32(tagLoad), Arg1: uint32(someTag)})
 			cond := tagEq
-			if pat.Left != 0 {
+			if payPat != ast.NoNode {
 				payload := l.Prog.Emit(IRInstr{Kind: IRLoad, SubOp: LoadADTPayload, Arg0: uint32(apVar)})
-				subCond := l.emitPatternConditionWithCache(ast.NodeID(pat.Left), payload, nil, partialCache, false)
+				subCond := l.emitPatternConditionWithCache(payPat, payload, nil, partialCache, false)
+				cond = l.combineConditions(tagEq, subCond)
+			}
+			if allowPreBind && preBindings != nil {
+				*preBindings = append(*preBindings, bindAP)
+				return cond
+			}
+			s, c := l.Prog.AddExtra([]InstrID{bindAP, cond})
+			return l.Prog.Emit(IRInstr{Kind: IRPrim, SubOp: PrimSeqBlock, Arg0: s, Arg1: c})
+		}
+		if aFnSym, isActive := l.ActivePatFns[tagID]; isActive && (l.ActivePatParamArity[tagID] > 0 || pat.Right != 0) {
+			argNodes, payPat := l.splitActivePatArgs(pat)
+			call := l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(aFnSym)})
+			for _, argID := range argNodes {
+				argInstr := l.lowerPatArgExpr(argID)
+				call = l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(call), Arg1: uint32(argInstr)})
+			}
+			appCall := l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(call), Arg1: uint32(scrutVar)})
+			apSym := l.freshTemp("ap_res")
+			bindAP := l.Prog.Emit(IRInstr{
+				Kind: IRLet,
+				Arg0: uint32(appCall),
+				Arg1: uint32(NoInstr),
+				Data: uint64(apSym),
+			})
+			apVar := l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(apSym)})
+			if partialCache != nil {
+				partialCache[patID] = apVar
+			}
+			tagLoad := l.Prog.Emit(IRInstr{Kind: IRLoad, SubOp: LoadADTTag, Arg0: uint32(apVar)})
+			expectedTag := l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: pat.Data})
+			tagEq := l.Prog.Emit(IRInstr{Kind: IRPrim, SubOp: PrimEq, Arg0: uint32(tagLoad), Arg1: uint32(expectedTag)})
+			cond := tagEq
+			if payPat != ast.NoNode {
+				payload := l.Prog.Emit(IRInstr{Kind: IRLoad, SubOp: LoadADTPayload, Arg0: uint32(apVar)})
+				subCond := l.emitPatternConditionWithCache(payPat, payload, nil, partialCache, false)
 				cond = l.combineConditions(tagEq, subCond)
 			}
 			if allowPreBind && preBindings != nil {
@@ -640,6 +686,28 @@ func (l *Lowerer) emitPatternConditionWithCache(patID ast.NodeID, scrutVar Instr
 
 	case ast.KindPatList:
 		return l.emitListPatternCondition(pat, scrutVar, partialCache, false)
+
+	case ast.KindPatArray:
+		subs := l.AST.ExtraSlice(pat.Left, pat.Right)
+		lenFn := l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(l.AST.Strings.InternString("Array.length"))})
+		lenCall := l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(lenFn), Arg1: uint32(scrutVar)})
+		wantLen := l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: uint64(len(subs))})
+		cond := l.Prog.Emit(IRInstr{Kind: IRPrim, SubOp: PrimEq, Arg0: uint32(lenCall), Arg1: uint32(wantLen)})
+		getSym := l.AST.Strings.InternString("Array.get")
+		for i, sub := range subs {
+			subID := ast.NodeID(sub)
+			subPat := *l.AST.Get(subID)
+			if subPat.Kind == ast.KindPatWildcard || subPat.Kind == ast.KindPatVar {
+				continue
+			}
+			getFn := l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(getSym)})
+			appArr := l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(getFn), Arg1: uint32(scrutVar)})
+			idxConst := l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: uint64(i)})
+			elemLoad := l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(appArr), Arg1: uint32(idxConst)})
+			subCond := l.emitPatternConditionWithCache(subID, elemLoad, nil, partialCache, false)
+			cond = l.combineConditions(cond, subCond)
+		}
+		return cond
 
 	case ast.KindPatRecord:
 		fields := l.AST.ExtraSlice(pat.Left, pat.Right)
@@ -789,16 +857,22 @@ func (l *Lowerer) emitPatternBindingsWithCache(patID ast.NodeID, valInstr, dispa
 		out = append(out, l.emitPatternBindingsWithCache(ast.NodeID(pat.Right), tmpVar, tmpVar, partialCache)...)
 		return out
 	case ast.KindPatDU:
-		if pat.Left == 0 {
-			return nil
-		}
-		if pFnSym, isPartial := l.PartialActivePats[token.StringID(pat.Data)]; isPartial {
+		tagID := token.StringID(pat.Data)
+		if pFnSym, isPartial := l.PartialActivePats[tagID]; isPartial {
+			argNodes, payPat := l.splitActivePatArgs(pat)
+			if payPat == ast.NoNode {
+				return nil
+			}
 			var appRes InstrID
 			if cached, ok := partialCache[patID]; ok {
 				appRes = cached
 			} else {
-				fnVar := l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(pFnSym)})
-				appRes = l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(fnVar), Arg1: uint32(valInstr)})
+				call := l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(pFnSym)})
+				for _, argID := range argNodes {
+					argInstr := l.lowerPatArgExpr(argID)
+					call = l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(call), Arg1: uint32(argInstr)})
+				}
+				appRes = l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(call), Arg1: uint32(valInstr)})
 			}
 			payload := l.Prog.Emit(IRInstr{
 				Kind:  IRLoad,
@@ -806,13 +880,23 @@ func (l *Lowerer) emitPatternBindingsWithCache(patID ast.NodeID, valInstr, dispa
 				Arg0:  uint32(appRes),
 				Data:  uint64(l.AST.Strings.InternString("Some")),
 			})
-			return l.emitPatternBindingsWithCache(ast.NodeID(pat.Left), payload, payload, partialCache)
+			return l.emitPatternBindingsWithCache(payPat, payload, payload, partialCache)
 		}
-		if aFnSym, isActive := l.ActivePatFns[token.StringID(pat.Data)]; isActive {
+		if aFnSym, isActive := l.ActivePatFns[tagID]; isActive {
+			argNodes, payPat := l.splitActivePatArgs(pat)
+			if payPat == ast.NoNode {
+				return nil
+			}
 			appRes := dispatchVal
-			if appRes == valInstr {
-				fnVar := l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(aFnSym)})
-				appRes = l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(fnVar), Arg1: uint32(valInstr)})
+			if cached, ok := partialCache[patID]; ok {
+				appRes = cached
+			} else if appRes == valInstr || len(argNodes) > 0 {
+				call := l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(aFnSym)})
+				for _, argID := range argNodes {
+					argInstr := l.lowerPatArgExpr(argID)
+					call = l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(call), Arg1: uint32(argInstr)})
+				}
+				appRes = l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(call), Arg1: uint32(valInstr)})
 			}
 			payload := l.Prog.Emit(IRInstr{
 				Kind:  IRLoad,
@@ -821,7 +905,10 @@ func (l *Lowerer) emitPatternBindingsWithCache(patID ast.NodeID, valInstr, dispa
 				Arg1:  uint32(valInstr),
 				Data:  pat.Data,
 			})
-			return l.emitPatternBindingsWithCache(ast.NodeID(pat.Left), payload, payload, partialCache)
+			return l.emitPatternBindingsWithCache(payPat, payload, payload, partialCache)
+		}
+		if pat.Left == 0 {
+			return nil
 		}
 		payload := l.Prog.Emit(IRInstr{
 			Kind:  IRLoad,
@@ -856,6 +943,18 @@ func (l *Lowerer) emitPatternBindingsWithCache(patID ast.NodeID, valInstr, dispa
 		})
 		out := l.emitPatternBindingsWithCache(ast.NodeID(pat.Left), headLoad, headLoad, partialCache)
 		out = append(out, l.emitPatternBindingsWithCache(ast.NodeID(pat.Right), tailLoad, tailLoad, partialCache)...)
+		return out
+	case ast.KindPatArray:
+		subs := l.AST.ExtraSlice(pat.Left, pat.Right)
+		getSym := l.AST.Strings.InternString("Array.get")
+		var out []InstrID
+		for i, sub := range subs {
+			getFn := l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(getSym)})
+			appArr := l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(getFn), Arg1: uint32(valInstr)})
+			idxConst := l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: uint64(i)})
+			elemLoad := l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(appArr), Arg1: uint32(idxConst)})
+			out = append(out, l.emitPatternBindingsWithCache(ast.NodeID(sub), elemLoad, elemLoad, partialCache)...)
+		}
 		return out
 	case ast.KindPatList:
 		subs := l.AST.ExtraSlice(pat.Left, pat.Right)
@@ -901,5 +1000,70 @@ func (l *Lowerer) emitPatternBindingsWithCache(patID ast.NodeID, valInstr, dispa
 		return out
 	default:
 		return nil
+	}
+}
+
+func (l *Lowerer) splitActivePatArgs(pat ast.Node) ([]ast.NodeID, ast.NodeID) {
+	paramArity := l.ActivePatParamArity[token.StringID(pat.Data)]
+	if paramArity <= 0 && pat.Right == 0 {
+		return nil, ast.NodeID(pat.Left)
+	}
+	var all []ast.NodeID
+	if pat.Right != 0 {
+		ab := l.AST.Get(ast.NodeID(pat.Right))
+		for _, ch := range l.AST.ExtraSlice(ab.Left, ab.Right) {
+			all = append(all, ast.NodeID(ch))
+		}
+	}
+	if pat.Left != 0 {
+		all = append(all, ast.NodeID(pat.Left))
+	}
+	nArgs := paramArity
+	if nArgs > len(all) {
+		nArgs = len(all)
+	}
+	var payPat ast.NodeID
+	if len(all) > nArgs {
+		payPat = all[nArgs]
+	}
+	return all[:nArgs], payPat
+}
+
+func (l *Lowerer) lowerPatArgExpr(argID ast.NodeID) InstrID {
+	n := *l.AST.Get(argID)
+	switch n.Kind {
+	case ast.KindPatConst:
+		if n.Left == 0 {
+			return l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstUnit})
+		}
+		return l.lowerNode(ast.NodeID(n.Left), false)
+	case ast.KindPatVar:
+		return l.Prog.Emit(IRInstr{Kind: IRVar, Data: n.Data})
+	case ast.KindPatTuple:
+		subs := l.AST.ExtraSlice(n.Left, n.Right)
+		elems := make([]InstrID, len(subs))
+		for i, sub := range subs {
+			elems[i] = l.lowerPatArgExpr(ast.NodeID(sub))
+		}
+		start, count := l.Prog.AddExtra(elems)
+		return l.Prog.Emit(IRInstr{Kind: IRAlloc, SubOp: AllocTuple, Arg0: start, Arg1: count})
+	case ast.KindPatList:
+		subs := l.AST.ExtraSlice(n.Left, n.Right)
+		elems := make([]InstrID, len(subs))
+		for i, sub := range subs {
+			elems[i] = l.lowerPatArgExpr(ast.NodeID(sub))
+		}
+		start, count := l.Prog.AddExtra(elems)
+		return l.Prog.Emit(IRInstr{Kind: IRAlloc, SubOp: AllocList, Arg0: start, Arg1: count})
+	case ast.KindPatArray:
+		subs := l.AST.ExtraSlice(n.Left, n.Right)
+		elems := make([]InstrID, len(subs))
+		for i, sub := range subs {
+			elems[i] = l.lowerPatArgExpr(ast.NodeID(sub))
+		}
+		start, count := l.Prog.AddExtra(elems)
+		return l.Prog.Emit(IRInstr{Kind: IRAlloc, SubOp: AllocArray, Arg0: start, Arg1: count})
+	default:
+		return l.lowerNode(argID, false)
 	}
 }

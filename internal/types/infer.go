@@ -126,6 +126,8 @@ type Checker struct {
 	ActivePats          map[token.StringID][]token.StringID
 	ActivePatInputs     map[token.StringID]TypeScheme
 	ActivePatPayloads   map[token.StringID]TypeScheme
+	ActivePatSchemes    map[token.StringID]TypeScheme
+	ActivePatParamArity map[token.StringID]int
 	Functors            *FunctorResolver
 	BaseDir             string
 	ActiveBuilder       token.StringID
@@ -162,25 +164,27 @@ func NewChecker(astArena *ast.Arena, typeArena *TypeArena) *Checker {
 		}
 	}
 	c := &Checker{
-		AST:               astArena,
-		Types:             typeArena,
-		NodeTypes:         make([]TypeID, len(astArena.Nodes)+16),
-		Scopes:            []map[token.StringID]Binding{make(map[token.StringID]Binding, 256)},
-		localTrail:        make([]localEntry, 0, 64),
-		scopeMarks:        make([]int, 0, 32),
-		localActive:       make([]int32, symCap),
-		qualPrefixes:      make(map[token.StringID]bool, 32),
-		Constructors:      make(map[token.StringID]ConstructorInfo),
-		ADTConstructors:   make(map[TypeID][]token.StringID),
-		Records:           make(map[token.StringID]RecordInfo),
-		FieldToRec:        make(map[token.StringID][]token.StringID),
-		NamedTypes:        make(map[token.StringID]TypeID),
-		TypeAliases:       make(map[token.StringID]TypeAliasInfo),
-		ExtensionMethods:  make(map[token.StringID]map[token.StringID]ExtMethodInfo),
-		ActivePats:        make(map[token.StringID][]token.StringID),
-		ActivePatInputs:   make(map[token.StringID]TypeScheme),
-		ActivePatPayloads: make(map[token.StringID]TypeScheme),
-		ProviderSchemas:   make(map[token.StringID]string),
+		AST:                 astArena,
+		Types:               typeArena,
+		NodeTypes:           make([]TypeID, len(astArena.Nodes)+16),
+		Scopes:              []map[token.StringID]Binding{make(map[token.StringID]Binding, 256)},
+		localTrail:          make([]localEntry, 0, 64),
+		scopeMarks:          make([]int, 0, 32),
+		localActive:         make([]int32, symCap),
+		qualPrefixes:        make(map[token.StringID]bool, 32),
+		Constructors:        make(map[token.StringID]ConstructorInfo),
+		ADTConstructors:     make(map[TypeID][]token.StringID),
+		Records:             make(map[token.StringID]RecordInfo),
+		FieldToRec:          make(map[token.StringID][]token.StringID),
+		NamedTypes:          make(map[token.StringID]TypeID),
+		TypeAliases:         make(map[token.StringID]TypeAliasInfo),
+		ExtensionMethods:    make(map[token.StringID]map[token.StringID]ExtMethodInfo),
+		ActivePats:          make(map[token.StringID][]token.StringID),
+		ActivePatInputs:     make(map[token.StringID]TypeScheme),
+		ActivePatPayloads:   make(map[token.StringID]TypeScheme),
+		ActivePatSchemes:    make(map[token.StringID]TypeScheme),
+		ActivePatParamArity: make(map[token.StringID]int),
+		ProviderSchemas:     make(map[token.StringID]string),
 	}
 	c.Functors = NewFunctorResolver(c)
 	c.Types.ResolveNominalRow = c.populateNominalRecordRows
@@ -1251,6 +1255,9 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 	switch n.Kind {
 	case ast.KindProgram, ast.KindBlock:
 		children := c.AST.ExtraSlice(n.Left, n.Right)
+		if n.Kind == ast.KindBlock && n.Flags&ast.FlagRec != 0 {
+			return c.inferMutualTypes(id, children)
+		}
 		if n.Kind == ast.KindBlock {
 			c.pushScope()
 			defer c.popScope()
@@ -1811,16 +1818,35 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 		}
 		if len(items) > 0 {
 			fnNodeID := ast.NodeID(items[len(items)-1])
+			// Count curried lambda parameters to detect parameterized active patterns
+			// like `let (|DivBy|_|) d n = ...` (paramArity = lambdaCount - 1).
+			lambdaCount := 0
+			for cur := fnNodeID; cur != ast.NoNode && c.AST.Get(cur).Kind == ast.KindLambda; cur = ast.NodeID(c.AST.Get(cur).Right) {
+				lambdaCount++
+			}
+			paramArity := 0
+			if lambdaCount > 1 {
+				paramArity = lambdaCount - 1
+			}
 			c.Types.Level++
 			fnTy, err := c.inferNode(fnNodeID)
 			c.Types.Level--
 			if err != nil {
 				return NoType, err
 			}
-			fnRoot := c.Types.Find(fnTy)
-			if c.Types.Nodes[fnRoot].Kind == TyArrow {
-				inScheme := c.Generalize(TypeID(c.Types.Nodes[fnRoot].Left))
-				retRoot := c.Types.Find(TypeID(c.Types.Nodes[fnRoot].Right))
+			fnScheme := c.Generalize(fnTy)
+			// Peel off parameter arrows to locate the scrutinee input type and return type.
+			currTy := c.Types.Find(fnTy)
+			for i := 0; i < paramArity && c.Types.Nodes[currTy].Kind == TyArrow; i++ {
+				currTy = c.Types.Find(TypeID(c.Types.Nodes[currTy].Right))
+			}
+			for _, tName := range tagNames {
+				c.ActivePatParamArity[tName] = paramArity
+				c.ActivePatSchemes[tName] = fnScheme
+			}
+			if c.Types.Nodes[currTy].Kind == TyArrow {
+				inScheme := c.Generalize(TypeID(c.Types.Nodes[currTy].Left))
+				retRoot := c.Types.Find(TypeID(c.Types.Nodes[currTy].Right))
 				for _, tName := range tagNames {
 					c.ActivePatInputs[tName] = inScheme
 					if c.Types.Nodes[retRoot].Kind == TyOption {
@@ -2046,6 +2072,7 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 			}
 		}
 		modName := token.StringID(n.Data)
+		modStr := c.AST.Strings.String(modName)
 		if modDef, ok := c.Functors.Modules[modName]; ok {
 			for sym, scheme := range modDef.Exports {
 				c.define(sym, scheme, false)
@@ -2056,8 +2083,35 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 			for aName, aInfo := range modDef.TypeAliases {
 				c.setTypeAlias(aName, aInfo)
 			}
+			return c.recordNodeType(id, TypeUnit), nil
 		}
-		return c.recordNodeType(id, TypeUnit), nil
+		if c.qualPrefixes[modName] {
+			prefix := modStr + "."
+			var toBind []struct {
+				sym    token.StringID
+				scheme TypeScheme
+			}
+			for symID, b := range c.Scopes[0] {
+				full := c.AST.Strings.String(symID)
+				if strings.HasPrefix(full, prefix) {
+					member := strings.TrimPrefix(full, prefix)
+					if member != "" && !strings.Contains(member, ".") {
+						toBind = append(toBind, struct {
+							sym    token.StringID
+							scheme TypeScheme
+						}{c.AST.Strings.InternString(member), b.Scheme})
+					}
+				}
+			}
+			for _, item := range toBind {
+				c.define(item.sym, item.scheme, false)
+			}
+			return c.recordNodeType(id, TypeUnit), nil
+		}
+		if modName == c.CurrentNamespace || strings.HasPrefix(modStr, "System") {
+			return c.recordNodeType(id, TypeUnit), nil
+		}
+		return NoType, fmt.Errorf("unknown module %q in open declaration", modStr)
 
 	case ast.KindTypeProvider:
 		return c.inferTypeProvider(id, n)
@@ -2910,6 +2964,185 @@ func (c *Checker) containsSeqYield(id ast.NodeID) bool {
 	}
 }
 
+func (c *Checker) inferMutualTypes(id ast.NodeID, children []uint32) (TypeID, error) {
+	type preDecl struct {
+		nodeID    ast.NodeID
+		node      ast.Node
+		name      token.StringID
+		paramVars []TypeID
+		subst     map[token.StringID]TypeID
+		ty        TypeID
+	}
+	decls := make([]preDecl, 0, len(children))
+
+	// Pass 1: allocate and register every type header in the mutually recursive group
+	// so sibling record/DU/alias definitions can reference each other freely.
+	for _, ch := range children {
+		chID := ast.NodeID(ch)
+		cn := *c.AST.Get(chID)
+		name := token.StringID(cn.Data)
+		var paramVars []TypeID
+		var subst map[token.StringID]TypeID
+		if cn.Kind == ast.KindRecordType || cn.Kind == ast.KindDUType {
+			tpNodes := c.AST.ExtraSlice(cn.Left+cn.Right, uint32(cn.Op))
+			if len(tpNodes) > 0 {
+				paramVars = make([]TypeID, len(tpNodes))
+				subst = make(map[token.StringID]TypeID, len(tpNodes))
+				for i, tpID := range tpNodes {
+					sym := token.StringID(c.AST.Get(ast.NodeID(tpID)).Data)
+					tv := c.Types.FreshVar()
+					paramVars[i] = tv
+					subst[sym] = tv
+				}
+			}
+			var start, count uint32
+			if len(paramVars) > 0 {
+				start, count = c.Types.AddExtra(paramVars)
+			}
+			var ty TypeID
+			if cn.Kind == ast.KindRecordType {
+				ty = c.Types.Add(TypeNode{Kind: TyRecord, Name: name, Left: start, Right: count})
+			} else {
+				ty = c.Types.Add(TypeNode{Kind: TyADT, Name: name, Left: start, Right: count})
+			}
+			c.setNamedType(name, ty)
+			if c.functorEnvTypes != nil {
+				c.functorEnvTypes[name] = ty
+			}
+			if c.CurrentModule != token.NoString {
+				qualName := c.AST.Strings.InternString(c.AST.Strings.String(c.CurrentModule) + "." + c.AST.Strings.String(name))
+				c.setNamedType(qualName, ty)
+			}
+			decls = append(decls, preDecl{
+				nodeID:    chID,
+				node:      cn,
+				name:      name,
+				paramVars: paramVars,
+				subst:     subst,
+				ty:        ty,
+			})
+		} else {
+			decls = append(decls, preDecl{nodeID: chID, node: cn, name: name})
+		}
+	}
+
+	// Pass 2: resolve fields, DU cases, and aliases with all sibling types in scope.
+	for _, d := range decls {
+		switch d.node.Kind {
+		case ast.KindRecordType:
+			fields := c.AST.ExtraSlice(d.node.Left, d.node.Right)
+			fNames := make([]token.StringID, len(fields))
+			fTypes := make([]TypeID, len(fields))
+			fMutable := make([]bool, len(fields))
+			for i, fNodeID := range fields {
+				fn := c.AST.Get(ast.NodeID(fNodeID))
+				fNames[i] = token.StringID(fn.Data)
+				if d.subst != nil {
+					fTypes[i] = c.resolveTypeASTWithEnv(ast.NodeID(fn.Left), d.subst, nil, nil)
+				} else {
+					fTypes[i] = c.resolveTypeAST(ast.NodeID(fn.Left))
+				}
+				fMutable[i] = fn.Flags&ast.FlagMutable != 0
+				c.setFieldToRec(fNames[i], d.name)
+			}
+			for i, fName := range fNames {
+				c.Types.SetRowField(d.ty, fName, fTypes[i])
+				if fMutable[i] {
+					c.Types.SetRowMutable(d.ty, fName, true)
+				}
+			}
+			c.setRecord(d.name, RecordInfo{
+				RecordType:   d.ty,
+				TypeParams:   d.paramVars,
+				FieldNames:   fNames,
+				FieldTypes:   fTypes,
+				FieldMutable: fMutable,
+			})
+			c.recordNodeType(d.nodeID, TypeUnit)
+		case ast.KindDUType:
+			cases := c.AST.ExtraSlice(d.node.Left, d.node.Right)
+			for _, cID := range cases {
+				cn := c.AST.Get(ast.NodeID(cID))
+				caseName := token.StringID(cn.Data)
+				var payloadTy TypeID
+				if cn.Left != 0 {
+					if d.subst != nil {
+						payloadTy = c.resolveTypeASTWithEnv(ast.NodeID(cn.Left), d.subst, nil, nil)
+					} else {
+						payloadTy = c.resolveTypeAST(ast.NodeID(cn.Left))
+					}
+				}
+				c.setConstructor(caseName, ConstructorInfo{
+					ADTType:    d.ty,
+					Payload:    payloadTy,
+					TypeParams: d.paramVars,
+				})
+			}
+			c.recordNodeType(d.nodeID, TypeUnit)
+		default:
+			if _, err := c.inferNode(d.nodeID); err != nil {
+				return NoType, err
+			}
+		}
+	}
+	return c.recordNodeType(id, TypeUnit), nil
+}
+
+func (c *Checker) inferPatArgExpr(argID ast.NodeID) (TypeID, error) {
+	n := *c.AST.Get(argID)
+	switch n.Kind {
+	case ast.KindPatConst:
+		if n.Left == 0 {
+			return TypeUnit, nil
+		}
+		return c.inferNode(ast.NodeID(n.Left))
+	case ast.KindPatVar:
+		name := token.StringID(n.Data)
+		if b, ok := c.lookup(name); ok {
+			return c.Instantiate(b.Scheme), nil
+		}
+		return NoType, fmt.Errorf("unbound identifier %q in active pattern argument", c.AST.Strings.String(name))
+	case ast.KindPatTuple:
+		subs := c.AST.ExtraSlice(n.Left, n.Right)
+		elems := make([]TypeID, len(subs))
+		for i, sub := range subs {
+			ty, err := c.inferPatArgExpr(ast.NodeID(sub))
+			if err != nil {
+				return NoType, err
+			}
+			elems[i] = ty
+		}
+		start, count := c.Types.AddExtra(elems)
+		return c.Types.Add(TypeNode{Kind: TyTuple, Left: start, Right: count}), nil
+	case ast.KindPatList:
+		elemTy := c.Types.FreshVar()
+		for _, sub := range c.AST.ExtraSlice(n.Left, n.Right) {
+			ty, err := c.inferPatArgExpr(ast.NodeID(sub))
+			if err != nil {
+				return NoType, err
+			}
+			if err := c.Types.Unify(elemTy, ty); err != nil {
+				return NoType, err
+			}
+		}
+		return c.Types.Add(TypeNode{Kind: TyList, Left: uint32(elemTy)}), nil
+	case ast.KindPatArray:
+		elemTy := c.Types.FreshVar()
+		for _, sub := range c.AST.ExtraSlice(n.Left, n.Right) {
+			ty, err := c.inferPatArgExpr(ast.NodeID(sub))
+			if err != nil {
+				return NoType, err
+			}
+			if err := c.Types.Unify(elemTy, ty); err != nil {
+				return NoType, err
+			}
+		}
+		return c.Types.Add(TypeNode{Kind: TyArray, Left: uint32(elemTy)}), nil
+	default:
+		return c.Types.FreshVar(), nil
+	}
+}
+
 func (c *Checker) inferRecordLit(id ast.NodeID, n ast.Node, expectedRecName token.StringID) (TypeID, error) {
 	fields := c.AST.ExtraSlice(n.Left, n.Right)
 	fNames := make([]token.StringID, len(fields))
@@ -3397,6 +3630,19 @@ func (c *Checker) bindPattern(patID ast.NodeID, targetTy TypeID) error {
 			}
 		}
 		return nil
+	case ast.KindPatArray:
+		elemTy := c.Types.FreshVar()
+		arrTy := c.Types.Add(TypeNode{Kind: TyArray, Left: uint32(elemTy)})
+		if err := c.Types.Unify(targetTy, arrTy); err != nil {
+			return err
+		}
+		subs := c.AST.ExtraSlice(p.Left, p.Right)
+		for _, sub := range subs {
+			if err := c.bindPattern(ast.NodeID(sub), elemTy); err != nil {
+				return err
+			}
+		}
+		return nil
 	case ast.KindPatRecord:
 		fields := c.AST.ExtraSlice(p.Left, p.Right)
 		rootTy := c.Types.Find(targetTy)
@@ -3482,6 +3728,56 @@ func (c *Checker) bindPattern(patID ast.NodeID, targetTy TypeID) error {
 			return nil
 		}
 		if _, isActive := c.ActivePats[tagName]; isActive {
+			paramArity := c.ActivePatParamArity[tagName]
+			if paramArity > 0 || p.Right != 0 {
+				var allItems []ast.NodeID
+				if p.Right != 0 {
+					ab := c.AST.Get(ast.NodeID(p.Right))
+					for _, ch := range c.AST.ExtraSlice(ab.Left, ab.Right) {
+						allItems = append(allItems, ast.NodeID(ch))
+					}
+				}
+				if p.Left != 0 {
+					allItems = append(allItems, ast.NodeID(p.Left))
+				}
+				if len(allItems) < paramArity {
+					return fmt.Errorf("active pattern %q expects %d parameter argument(s), got %d",
+						c.AST.Strings.String(tagName), paramArity, len(allItems))
+				}
+				argItems := allItems[:paramArity]
+				var payPat ast.NodeID
+				if len(allItems) > paramArity {
+					payPat = allItems[paramArity]
+				}
+				fnTy := c.Instantiate(c.ActivePatSchemes[tagName])
+				currTy := c.Types.Find(fnTy)
+				for _, argID := range argItems {
+					argTy, err := c.inferPatArgExpr(argID)
+					if err != nil {
+						return err
+					}
+					nextTy := c.Types.FreshVar()
+					if err := c.Types.Unify(currTy, c.Types.Add(TypeNode{Kind: TyArrow, Left: uint32(argTy), Right: uint32(nextTy)})); err != nil {
+						return err
+					}
+					currTy = c.Types.Find(nextTy)
+				}
+				retTy := c.Types.FreshVar()
+				if err := c.Types.Unify(currTy, c.Types.Add(TypeNode{Kind: TyArrow, Left: uint32(targetTy), Right: uint32(retTy)})); err != nil {
+					return err
+				}
+				if payPat != ast.NoNode {
+					retRoot := c.Types.Find(retTy)
+					payTy := c.Types.FreshVar()
+					if c.Types.Nodes[retRoot].Kind == TyOption {
+						payTy = TypeID(c.Types.Nodes[retRoot].Left)
+					} else if payScheme, hasPay := c.ActivePatPayloads[tagName]; hasPay {
+						payTy = c.Instantiate(payScheme)
+					}
+					return c.bindPattern(payPat, payTy)
+				}
+				return nil
+			}
 			inScheme, hasIn := c.ActivePatInputs[tagName]
 			if hasIn {
 				if err := c.Types.Unify(targetTy, c.Instantiate(inScheme)); err != nil {

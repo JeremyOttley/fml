@@ -257,11 +257,7 @@ func (p *Parser) parseAtomicPattern() ast.NodeID {
 		})
 	case token.TokenString:
 		p.advance()
-		raw := tk.Slice(p.src)
-		if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
-			raw = raw[1 : len(raw)-1]
-		}
-		sid := p.Arena.Strings.Intern(raw)
+		sid := p.decodeStringTok(tk)
 		c := p.Arena.Add(ast.Node{Kind: ast.KindString, Data: uint64(sid)})
 		return p.Arena.Add(ast.Node{
 			Kind:     ast.KindPatConst,
@@ -345,6 +341,24 @@ func (p *Parser) parseAtomicPattern() ast.NodeID {
 		}
 		p.expect(token.TokenRParen)
 		return first
+	case token.TokenLArray:
+		p.advance()
+		mark := len(p.scratch)
+		for !p.isEOF() && p.peek().Kind != token.TokenRArray {
+			p.scratch = append(p.scratch, uint32(p.parsePattern()))
+			if !p.match(token.TokenSemicolon) && !p.match(token.TokenSemi) && !p.match(token.TokenComma) {
+				break
+			}
+		}
+		p.expect(token.TokenRArray)
+		start, count := p.Arena.AddExtraRaw(p.scratch[mark:])
+		p.scratch = p.scratch[:mark]
+		return p.Arena.Add(ast.Node{
+			Kind:     ast.KindPatArray,
+			TokenIdx: tokIdx,
+			Left:     start,
+			Right:    count,
+		})
 	case token.TokenLBrack:
 		p.advance()
 		mark := len(p.scratch)
@@ -397,14 +411,30 @@ func (p *Parser) parseAtomicPattern() ast.NodeID {
 		sid := p.Arena.Strings.Intern(raw)
 		// Uppercase identifier is a DU or Active Pattern constructor
 		if len(raw) > 0 && raw[0] >= 'A' && raw[0] <= 'Z' {
-			var subPat ast.NodeID
-			if p.canStartSubPattern(p.peek().Kind) {
-				subPat = p.parseAtomicPattern()
+			mark := len(p.scratch)
+			for p.canStartSubPattern(p.peek().Kind) {
+				p.scratch = append(p.scratch, uint32(p.parseAtomicPattern()))
 			}
+			count := len(p.scratch) - mark
+			var subPat ast.NodeID
+			var argsBlock ast.NodeID
+			if count == 1 {
+				subPat = ast.NodeID(p.scratch[mark])
+			} else if count >= 2 {
+				start, nArgs := p.Arena.AddExtraRaw(p.scratch[mark : mark+count-1])
+				argsBlock = p.Arena.Add(ast.Node{
+					Kind:  ast.KindBlock,
+					Left:  start,
+					Right: nArgs,
+				})
+				subPat = ast.NodeID(p.scratch[mark+count-1])
+			}
+			p.scratch = p.scratch[:mark]
 			return p.Arena.Add(ast.Node{
 				Kind:     ast.KindPatDU,
 				TokenIdx: tokIdx,
 				Left:     uint32(subPat),
+				Right:    uint32(argsBlock),
 				Data:     uint64(sid),
 			})
 		}
@@ -424,7 +454,7 @@ func (p *Parser) canStartSubPattern(k token.TokenKind) bool {
 	switch k {
 	case token.TokenIdent, token.TokenUnderscore, token.TokenMinus, token.TokenInt, token.TokenFloat,
 		token.TokenString, token.TokenTrue, token.TokenFalse, token.TokenUnit,
-		token.TokenLParen, token.TokenLBrack, token.TokenLBrace, token.TokenSome, token.TokenNone:
+		token.TokenLParen, token.TokenLBrack, token.TokenLArray, token.TokenLBrace, token.TokenSome, token.TokenNone:
 		return true
 	default:
 		return false

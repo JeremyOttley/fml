@@ -622,6 +622,7 @@ func (p *Parser) internTypeVar(tvTok token.Token) token.StringID {
 func (p *Parser) parseIntTok(tok token.Token) int64 {
 	b := tok.Slice(p.src)
 	if len(b) > 0 {
+		// Fast zero-alloc decimal path (no base prefix or underscore separator)
 		const cutoff = 922337203685477580 // math.MaxInt64 / 10
 		var n int64
 		ok := true
@@ -637,7 +638,8 @@ func (p *Parser) parseIntTok(tok token.Token) int64 {
 			return n
 		}
 	}
-	v, err := strconv.ParseInt(string(b), 10, 64)
+	// Go's strconv.ParseInt(..., 0, 64) natively supports 0x, 0b, 0o, and '_' separators!
+	v, err := strconv.ParseInt(string(b), 0, 64)
 	if err != nil {
 		p.errorf(tok, "invalid integer literal: %v", err)
 		return 0
@@ -654,6 +656,41 @@ func (p *Parser) parseFloatTok(tok token.Token) float64 {
 		return 0
 	}
 	return v
+}
+
+func (p *Parser) decodeStringTok(tok token.Token) token.StringID {
+	raw := tok.Slice(p.src)
+	// Triple-quoted raw string: """..."""
+	if len(raw) >= 6 && raw[0] == '"' && raw[1] == '"' && raw[2] == '"' &&
+		raw[len(raw)-1] == '"' && raw[len(raw)-2] == '"' && raw[len(raw)-3] == '"' {
+		return p.Arena.Strings.Intern(raw[3 : len(raw)-3])
+	}
+	// Verbatim string: @"..." (doubled "" -> ")
+	if len(raw) >= 3 && raw[0] == '@' && raw[1] == '"' && raw[len(raw)-1] == '"' {
+		inner := raw[2 : len(raw)-1]
+		out := p.byteBuf[:0]
+		for i := 0; i < len(inner); i++ {
+			if inner[i] == '"' && i+1 < len(inner) && inner[i+1] == '"' {
+				out = append(out, '"')
+				i++
+			} else {
+				out = append(out, inner[i])
+			}
+		}
+		p.byteBuf = out
+		return p.Arena.Strings.Intern(out)
+	}
+	// Char literal: 'a' or '\n'
+	if len(raw) >= 3 && raw[0] == '\'' && raw[len(raw)-1] == '\'' {
+		inner := p.unescapeStringBytes(raw[1 : len(raw)-1])
+		return p.Arena.Strings.Intern(inner)
+	}
+	// Standard string: "..."
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+		raw = raw[1 : len(raw)-1]
+	}
+	raw = p.unescapeStringBytes(raw)
+	return p.Arena.Strings.Intern(raw)
 }
 
 func (p *Parser) errorf(tok token.Token, format string, args ...any) {

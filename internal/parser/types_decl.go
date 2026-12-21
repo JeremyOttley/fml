@@ -36,7 +36,33 @@ func (p *Parser) parseExceptionDecl() ast.NodeID {
 func (p *Parser) parseTypeDecl(isMeasure bool) ast.NodeID {
 	tokIdx := uint32(p.pos)
 	p.expect(token.TokenType)
+	first := p.parseSingleTypeDeclBody(tokIdx, isMeasure)
 
+	// Mutually recursive types: `type A = ... and B = ...`
+	if !isMeasure && p.peekAfterSeparators().Kind == token.TokenAnd {
+		mark := len(p.scratch)
+		p.scratch = append(p.scratch, uint32(first))
+		for p.peekAfterSeparators().Kind == token.TokenAnd {
+			p.skipSeparators()
+			andTokIdx := uint32(p.pos)
+			p.advance() // consume `and`
+			next := p.parseSingleTypeDeclBody(andTokIdx, false)
+			p.scratch = append(p.scratch, uint32(next))
+		}
+		start, count := p.Arena.AddExtraRaw(p.scratch[mark:])
+		p.scratch = p.scratch[:mark]
+		return p.Arena.Add(ast.Node{
+			Kind:     ast.KindBlock,
+			Flags:    ast.FlagRec,
+			TokenIdx: tokIdx,
+			Left:     start,
+			Right:    count,
+		})
+	}
+	return first
+}
+
+func (p *Parser) parseSingleTypeDeclBody(tokIdx uint32, isMeasure bool) ast.NodeID {
 	// Parse qualified type name (e.g., System.Int32 or Person)
 	nameTok := p.expect(token.TokenIdent)
 	nameID := p.internQualifiedFrom(nameTok)

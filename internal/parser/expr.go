@@ -257,12 +257,7 @@ func (p *Parser) parsePrimary() ast.NodeID {
 		return node
 	case token.TokenString:
 		p.advance()
-		raw := tk.Slice(p.src)
-		if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
-			raw = raw[1 : len(raw)-1]
-		}
-		raw = p.unescapeStringBytes(raw)
-		sid := p.Arena.Strings.Intern(raw)
+		sid := p.decodeStringTok(tk)
 		return p.Arena.Add(ast.Node{
 			Kind:     ast.KindString,
 			TokenIdx: tokIdx,

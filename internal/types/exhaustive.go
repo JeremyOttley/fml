@@ -19,6 +19,7 @@ const (
 	mpError
 	mpNil
 	mpCons
+	mpArray
 	mpTuple
 	mpRecord
 	mpDU
@@ -61,6 +62,8 @@ func (p mPat) ctorKey() mpCtorKey {
 		return mpCtorKey{kind: mpNil, arity: 0}
 	case mpCons:
 		return mpCtorKey{kind: mpCons, arity: 2}
+	case mpArray:
+		return mpCtorKey{kind: mpArray, val: p.val, arity: len(p.subs)}
 	case mpDU:
 		return mpCtorKey{kind: mpDU, tag: p.tag, arity: len(p.subs)}
 	case mpActive:
@@ -149,6 +152,13 @@ func (c *Checker) astToMPat(patID ast.NodeID) mPat {
 			}
 		}
 		return res
+	case ast.KindPatArray:
+		elems := c.AST.ExtraSlice(n.Left, n.Right)
+		subs := make([]mPat, len(elems))
+		for i, ch := range elems {
+			subs[i] = c.astToMPat(ast.NodeID(ch))
+		}
+		return mPat{kind: mpArray, val: uint64(len(elems)), subs: subs}
 	case ast.KindPatCons:
 		return mPat{
 			kind: mpCons,
@@ -170,6 +180,9 @@ func (c *Checker) astToMPat(patID ast.NodeID) mPat {
 			return mPat{kind: mpError, subs: []mPat{c.astToMPat(ast.NodeID(n.Left))}}
 		}
 		if _, isActive := c.ActivePats[tagID]; isActive {
+			if n.Right != 0 || c.ActivePatParamArity[tagID] > 0 {
+				return mPat{kind: mpOpaque}
+			}
 			_, hasPay := c.ActivePatPayloads[tagID]
 			if hasPay || n.Left != 0 {
 				return mPat{kind: mpActive, tag: tagID, subs: []mPat{c.astToMPat(ast.NodeID(n.Left))}}
@@ -659,6 +672,13 @@ func (c *Checker) ctorSubTypes(ck mpCtorKey, colTy TypeID) []TypeID {
 		if n.Kind == TyList {
 			sub[0] = TypeID(n.Left)
 			sub[1] = colTy
+		}
+	case mpArray:
+		if n.Kind == TyArray {
+			elemTy := TypeID(n.Left)
+			for i := range sub {
+				sub[i] = elemTy
+			}
 		}
 	case mpDU:
 		if info, ok := c.Constructors[ck.tag]; ok && info.Payload != NoType {

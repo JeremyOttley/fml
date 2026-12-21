@@ -79,6 +79,7 @@ const (
 	KindPatTuple      // (p1, p2)
 	KindPatCons       // h :: t
 	KindPatList       // [p1; p2]
+	KindPatArray      // [| p1; p2 |]
 	KindPatRecord     // { Field = p }
 	KindPatDU         // Tag p
 	KindPatAs         // pat as alias (Left = inner pat, Data = alias StringID)

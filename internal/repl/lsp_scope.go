@@ -271,7 +271,7 @@ func (sb *scopeBuilder) bindPattern(patID ast.NodeID, isTop bool) {
 	case ast.KindPatAnd:
 		sb.bindPattern(ast.NodeID(n.Left), isTop)
 		sb.bindPattern(ast.NodeID(n.Right), isTop)
-	case ast.KindPatTuple, ast.KindPatList:
+	case ast.KindPatTuple, ast.KindPatList, ast.KindPatArray:
 		for _, ch := range sb.p.Arena.ExtraSlice(n.Left, n.Right) {
 			sb.bindPattern(ast.NodeID(ch), isTop)
 		}

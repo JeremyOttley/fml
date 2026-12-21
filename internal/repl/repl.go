@@ -1226,7 +1226,14 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 			if i > 0 {
 				parts = append(parts, dLine())
 			}
-			parts = append(parts, astToDoc(arena, ast.NodeID(c)))
+			d := astToDoc(arena, ast.NodeID(c))
+			if n.Kind == ast.KindBlock && n.Flags&ast.FlagRec != 0 && i > 0 {
+				rendered := stdlib.Pretty(1000, d)
+				if strings.HasPrefix(rendered, "type ") {
+					d = dText("and " + strings.TrimPrefix(rendered, "type "))
+				}
+			}
+			parts = append(parts, d)
 		}
 		return dSeq(parts...)
 
@@ -1459,6 +1466,16 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 			parts = append(parts, astToDoc(arena, ast.NodeID(c)))
 		}
 		return dSeq(dText("["), dSeq(parts...), dText("]"))
+	case ast.KindPatArray:
+		ch := arena.ExtraSlice(n.Left, n.Right)
+		var parts []*stdlib.Doc
+		for i, c := range ch {
+			if i > 0 {
+				parts = append(parts, dText("; "))
+			}
+			parts = append(parts, astToDoc(arena, ast.NodeID(c)))
+		}
+		return dSeq(dText("[| "), dSeq(parts...), dText(" |]"))
 	case ast.KindPatCons:
 		lID := ast.NodeID(n.Left)
 		lNode := arena.Get(lID)
@@ -1487,17 +1504,25 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 		return dSeq(dText("{ "), dSeq(parts...), dText(" }"))
 	case ast.KindPatDU:
 		ctor := s.String(token.StringID(n.Data))
-		if n.Left == 0 {
-			return dText(ctor)
+		var parts []*stdlib.Doc
+		parts = append(parts, dText(ctor))
+		if n.Right != 0 {
+			ab := arena.Get(ast.NodeID(n.Right))
+			for _, aID := range arena.ExtraSlice(ab.Left, ab.Right) {
+				parts = append(parts, dText(" "), astToDoc(arena, ast.NodeID(aID)))
+			}
 		}
-		subID := ast.NodeID(n.Left)
-		subNode := arena.Get(subID)
-		subDoc := astToDoc(arena, subID)
-		if (subNode.Kind == ast.KindPatDU && subNode.Left != 0) ||
-			subNode.Kind == ast.KindPatCons || subNode.Kind == ast.KindPatAs || subNode.Kind == ast.KindPatAnd {
-			subDoc = dSeq(dText("("), subDoc, dText(")"))
+		if n.Left != 0 {
+			subID := ast.NodeID(n.Left)
+			subNode := arena.Get(subID)
+			subDoc := astToDoc(arena, subID)
+			if (subNode.Kind == ast.KindPatDU && subNode.Left != 0) ||
+				subNode.Kind == ast.KindPatCons || subNode.Kind == ast.KindPatAs || subNode.Kind == ast.KindPatAnd {
+				subDoc = dSeq(dText("("), subDoc, dText(")"))
+			}
+			parts = append(parts, dText(" "), subDoc)
 		}
-		return dSeq(dText(ctor+" "), subDoc)
+		return dSeq(parts...)
 	case ast.KindPatAs:
 		innerID := ast.NodeID(n.Left)
 		innerNode := arena.Get(innerID)

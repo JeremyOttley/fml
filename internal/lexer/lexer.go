@@ -4,7 +4,11 @@
 // instead of allocating strings for each identifier.
 package lexer
 
-import "fml/internal/token"
+import (
+	"unicode/utf8"
+
+	"fml/internal/token"
+)
 
 const (
 	clsIdentStart uint8 = 1 << 0
@@ -156,6 +160,10 @@ func (l *Lexer) scanLoop() []token.Token {
 			tok = l.scanNumber(startPos, startLine, startCol)
 		} else if ch == '"' {
 			tok = l.scanString(startPos, startLine, startCol)
+		} else if ch == '@' && startPos+1 < n && src[startPos+1] == '"' {
+			tok = l.scanVerbatimString(startPos, startLine, startCol)
+		} else if ch == '\'' && l.looksLikeCharLiteral(startPos) {
+			tok = l.scanCharLiteral(startPos, startLine, startCol)
 		} else {
 			tok = l.scanOperatorOrDelim(startPos, startLine, startCol)
 		}
@@ -322,27 +330,72 @@ func (l *Lexer) scanIdentOrKeyword(startPos int, startLine, startCol uint16) tok
 	return makeTok(kind, startLine, startCol, startPos, pos)
 }
 
+func isHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
 func (l *Lexer) scanNumber(startPos int, startLine, startCol uint16) token.Token {
 	src := l.src
 	n := len(src)
 	pos := startPos + 1
 	kind := token.TokenInt
-	for pos < n && (charClass[src[pos]]&clsDigit) != 0 {
+
+	// Base-prefixed integer literals: 0xFF, 0b1010, 0o755 (with optional '_' separators)
+	if src[startPos] == '0' && pos < n {
+		switch src[pos] {
+		case 'x', 'X':
+			if pos+1 < n && (isHexDigit(src[pos+1]) || src[pos+1] == '_') {
+				pos++
+				for pos < n && (isHexDigit(src[pos]) || src[pos] == '_') {
+					pos++
+				}
+				l.pos = pos
+				l.col = startCol + uint16(pos-startPos)
+				return makeTok(token.TokenInt, startLine, startCol, startPos, pos)
+			}
+		case 'b', 'B':
+			if pos+1 < n && (src[pos+1] == '0' || src[pos+1] == '1' || src[pos+1] == '_') {
+				pos++
+				for pos < n && (src[pos] == '0' || src[pos] == '1' || src[pos] == '_') {
+					pos++
+				}
+				l.pos = pos
+				l.col = startCol + uint16(pos-startPos)
+				return makeTok(token.TokenInt, startLine, startCol, startPos, pos)
+			}
+		case 'o', 'O':
+			if pos+1 < n && ((src[pos+1] >= '0' && src[pos+1] <= '7') || src[pos+1] == '_') {
+				pos++
+				for pos < n && ((src[pos] >= '0' && src[pos] <= '7') || src[pos] == '_') {
+					pos++
+				}
+				l.pos = pos
+				l.col = startCol + uint16(pos-startPos)
+				return makeTok(token.TokenInt, startLine, startCol, startPos, pos)
+			}
+		}
+	}
+
+	for pos < n && ((charClass[src[pos]]&clsDigit) != 0 || src[pos] == '_') {
 		pos++
 	}
 	// Check for a fractional part and make sure it is not the '..' range operator.
 	if pos+1 < n && src[pos] == '.' && (charClass[src[pos+1]]&clsDigit) != 0 {
 		kind = token.TokenFloat
 		pos += 2
-		for pos < n && (charClass[src[pos]]&clsDigit) != 0 {
+		for pos < n && ((charClass[src[pos]]&clsDigit) != 0 || src[pos] == '_') {
 			pos++
 		}
-		if pos < n && (src[pos] == 'e' || src[pos] == 'E') {
-			pos++
-			if pos < n && (src[pos] == '+' || src[pos] == '-') {
-				pos++
-			}
-			for pos < n && (charClass[src[pos]]&clsDigit) != 0 {
+	}
+	if pos < n && (src[pos] == 'e' || src[pos] == 'E') {
+		expPos := pos + 1
+		if expPos < n && (src[expPos] == '+' || src[expPos] == '-') {
+			expPos++
+		}
+		if expPos < n && (charClass[src[expPos]]&clsDigit) != 0 {
+			kind = token.TokenFloat
+			pos = expPos + 1
+			for pos < n && ((charClass[src[pos]]&clsDigit) != 0 || src[pos] == '_') {
 				pos++
 			}
 		}
@@ -355,6 +408,30 @@ func (l *Lexer) scanNumber(startPos int, startLine, startCol uint16) token.Token
 func (l *Lexer) scanString(startPos int, startLine, startCol uint16) token.Token {
 	src := l.src
 	n := len(src)
+	// Triple-quoted multiline raw string: """..."""
+	if startPos+2 < n && src[startPos+1] == '"' && src[startPos+2] == '"' {
+		pos := startPos + 3
+		line := startLine
+		col := startCol + 3
+		for pos < n {
+			if src[pos] == '"' && pos+2 < n && src[pos+1] == '"' && src[pos+2] == '"' {
+				pos += 3
+				col += 3
+				break
+			}
+			if src[pos] == '\n' {
+				line++
+				col = 1
+			} else {
+				col++
+			}
+			pos++
+		}
+		l.pos = pos
+		l.line = line
+		l.col = col
+		return makeTok(token.TokenString, startLine, startCol, startPos, pos)
+	}
 	pos := startPos + 1 // skip opening '"'
 	line := startLine
 	col := startCol + 1
@@ -381,6 +458,68 @@ func (l *Lexer) scanString(startPos int, startLine, startCol uint16) token.Token
 	l.pos = pos
 	l.line = line
 	l.col = col
+	return makeTok(token.TokenString, startLine, startCol, startPos, pos)
+}
+
+func (l *Lexer) scanVerbatimString(startPos int, startLine, startCol uint16) token.Token {
+	src := l.src
+	n := len(src)
+	pos := startPos + 2 // skip @"
+	line := startLine
+	col := startCol + 2
+	for pos < n {
+		ch := src[pos]
+		if ch == '"' {
+			if pos+1 < n && src[pos+1] == '"' {
+				pos += 2
+				col += 2
+				continue
+			}
+			pos++
+			col++
+			break
+		}
+		if ch == '\n' {
+			line++
+			col = 1
+		} else {
+			col++
+		}
+		pos++
+	}
+	l.pos = pos
+	l.line = line
+	l.col = col
+	return makeTok(token.TokenString, startLine, startCol, startPos, pos)
+}
+
+func (l *Lexer) looksLikeCharLiteral(startPos int) bool {
+	src := l.src
+	n := len(src)
+	if startPos+2 >= n {
+		return false
+	}
+	if src[startPos+1] == '\\' {
+		return startPos+3 < n && src[startPos+3] == '\''
+	}
+	if src[startPos+1] == '\'' || src[startPos+1] == '\n' || src[startPos+1] == '\r' {
+		return false
+	}
+	_, size := utf8.DecodeRune(src[startPos+1:])
+	return size > 0 && startPos+1+size < n && src[startPos+1+size] == '\''
+}
+
+func (l *Lexer) scanCharLiteral(startPos int, startLine, startCol uint16) token.Token {
+	src := l.src
+	pos := startPos + 1
+	if src[pos] == '\\' {
+		pos += 3 // '\x'
+	} else {
+		_, size := utf8.DecodeRune(src[pos:])
+		pos += size + 1
+	}
+	l.pos = pos
+	l.col = startCol + uint16(pos-startPos)
 	return makeTok(token.TokenString, startLine, startCol, startPos, pos)
 }
 
