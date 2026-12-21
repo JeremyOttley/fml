@@ -36,6 +36,13 @@ func Lower(astArena *ast.Arena, typeArena *types.TypeArena, root ast.NodeID) *Pr
 
 // LowerInDir lowers the AST rooted at root with baseDir for relative type provider schemas.
 func LowerInDir(astArena *ast.Arena, typeArena *types.TypeArena, root ast.NodeID, baseDir string) *Program {
+	return LowerFrom(astArena, typeArena, root, baseDir, 0)
+}
+
+// LowerFrom lowers the AST rooted at root, populating compile-time tables from
+// the first execFrom top-level statements while setting Program.Root to execute
+// only statements from execFrom onward (used by stateful incremental REPL).
+func LowerFrom(astArena *ast.Arena, typeArena *types.TypeArena, root ast.NodeID, baseDir string, execFrom int) *Program {
 	if typeArena != nil {
 		typeArena.EraseMeasures()
 	}
@@ -53,7 +60,19 @@ func LowerInDir(astArena *ast.Arena, typeArena *types.TypeArena, root ast.NodeID
 		BaseDir:           baseDir,
 	}
 	l.registerBuiltinDUs()
-	prog.Root = l.lowerNode(root, false)
+	if execFrom > 0 && root != ast.NoNode && astArena.Get(root).Kind == ast.KindProgram {
+		n := *astArena.Get(root)
+		children := astArena.ExtraSlice(n.Left, n.Right)
+		if execFrom > len(children) {
+			execFrom = len(children)
+		}
+		for _, ch := range children[:execFrom] {
+			_ = l.lowerNode(ast.NodeID(ch), false)
+		}
+		prog.Root = l.lowerBlockSlice(children[execFrom:], false)
+	} else {
+		prog.Root = l.lowerNode(root, false)
+	}
 	ConvertClosures(prog)
 	return prog
 }

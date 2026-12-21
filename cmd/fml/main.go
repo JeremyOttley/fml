@@ -25,10 +25,15 @@ import (
 	"fml/internal/types"
 )
 
-// ExecOptions configures optional VM runtime safety limits and diagnostic output.
+// Version is the semantic version reported by `fml --version`.
+var Version = "0.1.0"
+
+// ExecOptions configures optional VM runtime safety limits, program arguments,
+// and diagnostic output.
 type ExecOptions struct {
 	MaxSteps int64
 	Timeout  time.Duration
+	Args     []string
 	Stderr   io.Writer
 }
 
@@ -65,6 +70,9 @@ func ExecuteSourceWithOptions(src []byte, stdout io.Writer, opts ExecOptions) (r
 	if stdout != nil {
 		vm.Stdout = stdout
 	}
+	if opts.Args != nil {
+		vm.Args = opts.Args
+	}
 	if opts.MaxSteps > 0 {
 		vm.SetStepLimit(opts.MaxSteps)
 	}
@@ -94,6 +102,9 @@ func ExecuteFileWithOptions(path string, stdout io.Writer, opts ExecOptions) (ru
 	if stdout != nil {
 		vm.Stdout = stdout
 	}
+	if opts.Args != nil {
+		vm.Args = opts.Args
+	}
 	if opts.MaxSteps > 0 {
 		vm.SetStepLimit(opts.MaxSteps)
 	}
@@ -116,6 +127,14 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	}
 
 	switch args[0] {
+	case "-h", "--help", "help":
+		printHelp(stdout)
+		return 0
+
+	case "-v", "--version", "version":
+		fmt.Fprintf(stdout, "fml version %s\n", Version)
+		return 0
+
 	case "test":
 		target := "."
 		if len(args) >= 2 {
@@ -224,7 +243,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	case "run":
 		if len(args) < 2 {
-			fmt.Fprintln(stderr, "usage: fml run [--max-steps N] [--timeout 5s] <file.fml>")
+			fmt.Fprintln(stderr, "usage: fml run [--max-steps N] [--timeout 5s] <file.fml> [-- args...]")
 			return 1
 		}
 		path, opts, err := parseRunArgs(args[1:])
@@ -235,9 +254,42 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runCLIFile(path, stdout, stderr, opts)
 
 	default:
-		return runCLIFile(args[0], stdout, stderr, ExecOptions{})
+		path, opts, err := parseRunArgs(args)
+		if err != nil {
+			fmt.Fprintf(stderr, "fml error: %v\n", err)
+			return 1
+		}
+		return runCLIFile(path, stdout, stderr, opts)
 	}
 	return 0
+}
+
+func printHelp(out io.Writer) {
+	fmt.Fprint(out, `fml - Functional ML compiler, VM, and AOT toolchain
+
+Usage:
+  fml <file.fml> [-- args...]
+  fml <command> [flags] [args]
+
+Commands:
+  run      Type-check and execute an FML file on the VM
+  build    Compile an FML file to a standalone native binary (-o <binary>)
+  emit-go  Emit generated AOT Go source for an FML file
+  check    Type-check an FML file without executing it
+  fmt      Format FML source files (-w, --check, -l, --width N, or '-' for stdin)
+  doc      Show stdlib or file type signatures
+  test     Run *_test.fml test suites
+  bench    Run FML benchmark suites
+  repl     Start the interactive multiline REPL
+  lsp      Start the JSON-RPC 2.0 Language Server
+
+Flags:
+  -h, --help      Show this help message
+  -v, --version   Show fml version
+  --max-steps N   Abort execution after N VM/AOT steps
+  --timeout DUR   Abort execution after duration (e.g. 5s)
+  --              Pass remaining arguments to Sys.args ()
+`)
 }
 
 func parseRunArgs(args []string) (string, ExecOptions, error) {
@@ -245,6 +297,10 @@ func parseRunArgs(args []string) (string, ExecOptions, error) {
 	var filePath string
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
+		if arg == "--" {
+			opts.Args = append([]string{}, args[i+1:]...)
+			break
+		}
 		switch {
 		case arg == "--max-steps":
 			if i+1 >= len(args) {

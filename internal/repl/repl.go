@@ -68,11 +68,17 @@ func CheckFile(path string) (string, error) {
 	return buf.String(), nil
 }
 
-// Session maintains persistent declaration history for an interactive REPL session.
+// Session maintains persistent declaration history and live VM state for an
+// interactive REPL session so prior bindings and side effects are not re-run.
 type Session struct {
-	History      []string
-	Stdout       io.Writer
-	LastWarnings []string
+	History          []string
+	Stdout           io.Writer
+	LastWarnings     []string
+	strings          *token.StringTable
+	prog             *ir.Program
+	vm               *runtime.VM
+	historyStmtCount int
+	historyEntries   int
 }
 
 // NewSession creates a new interactive REPL Session.
@@ -82,9 +88,29 @@ func NewSession(stdout io.Writer) *Session {
 	}
 }
 
-// EvalLine evaluates a single REPL input or meta-command (`:type`, `:ir`, `:quote`, `:help`).
+func (s *Session) ensureVM() {
+	if s.strings == nil || len(s.History) != s.historyEntries {
+		s.strings = token.NewStringTable(4096, 512)
+		s.prog = ir.NewProgram(256, s.strings)
+		s.vm = runtime.NewVM(s.prog)
+		if s.Stdout != nil {
+			s.vm.Stdout = s.Stdout
+		}
+		stdlib.RegisterAll(s.vm)
+		s.historyStmtCount = 0
+		s.historyEntries = 0
+	}
+	if s.Stdout != nil {
+		s.vm.Stdout = s.Stdout
+	}
+}
+
+// EvalLine evaluates a single or multiline REPL input or meta-command (`:type`, `:ir`, `:quote`, `:help`).
 func (s *Session) EvalLine(line string) (string, error) {
 	trimmed := strings.TrimSpace(line)
+	if strings.HasSuffix(trimmed, ";;") {
+		trimmed = strings.TrimSpace(strings.TrimSuffix(trimmed, ";;"))
+	}
 	if trimmed == "" {
 		return "", nil
 	}
@@ -114,8 +140,10 @@ func (s *Session) EvalLine(line string) (string, error) {
 		return s.EvalLine("<@ " + expr + " @>")
 	}
 
+	s.ensureVM()
 	fullSrc := s.buildSource(trimmed)
-	p, root, err := parser.ParseSource([]byte(fullSrc), nil)
+	arena := ast.NewArena(256, 256, s.strings)
+	p, root, err := parser.ParseSource([]byte(fullSrc), arena)
 	if err != nil {
 		return "", err
 	}
@@ -146,13 +174,12 @@ func (s *Session) EvalLine(line string) (string, error) {
 	// Format inferred type before Lower erases units of measure!
 	tyStr := chk.Types.Format(ty)
 
-	prog := ir.Lower(p.Arena, chk.Types, root)
-	vm := runtime.NewVM(prog)
-	if s.Stdout != nil {
-		vm.Stdout = s.Stdout
-	}
-	stdlib.RegisterAll(vm)
-	val, err := vm.Run()
+	deltaProg := ir.LowerFrom(p.Arena, chk.Types, root, "", s.historyStmtCount)
+	deltaRoot := ir.AppendProgram(s.prog, deltaProg)
+	s.prog.Root = deltaRoot
+	s.vm.Prog = s.prog
+	s.vm.RefreshProgram()
+	val, err := s.vm.Run()
 	if err != nil {
 		return "", err
 	}
@@ -171,6 +198,8 @@ func (s *Session) EvalLine(line string) (string, error) {
 
 	if isPersistentDecl(trimmed) {
 		s.History = append(s.History, trimmed)
+		s.historyStmtCount = len(children)
+		s.historyEntries = len(s.History)
 	}
 
 	valStr := "()"
@@ -353,7 +382,7 @@ func (s *Session) buildSource(current string) string {
 }
 
 func isPersistentDecl(line string) bool {
-	for _, prefix := range []string{"let ", "type ", "module ", "open ", "[<"} {
+	for _, prefix := range []string{"let ", "type ", "module ", "open ", "exception ", "[<"} {
 		if strings.HasPrefix(line, prefix) {
 			return true
 		}
@@ -361,28 +390,173 @@ func isPersistentDecl(line string) bool {
 	return false
 }
 
-// RunInteractive runs an interactive line-by-line REPL loop over in and out.
+func isIncompleteREPLInput(buf string) bool {
+	trimmed := strings.TrimSpace(buf)
+	if trimmed == "" || strings.HasPrefix(trimmed, ":") {
+		return false
+	}
+	if strings.HasSuffix(trimmed, ";;") {
+		return false
+	}
+	// Track delimiter balance outside string literals and comments.
+	parens, brackets, braces := 0, 0, 0
+	inStr := false
+	blockComment := 0
+	for i := 0; i < len(buf); i++ {
+		c := buf[i]
+		if blockComment > 0 {
+			if c == '(' && i+1 < len(buf) && buf[i+1] == '*' {
+				blockComment++
+				i++
+			} else if c == '*' && i+1 < len(buf) && buf[i+1] == ')' {
+				blockComment--
+				i++
+			}
+			continue
+		}
+		if inStr {
+			if c == '\\' && i+1 < len(buf) {
+				i++
+				continue
+			}
+			if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if c == '/' && i+1 < len(buf) && buf[i+1] == '/' {
+			for i < len(buf) && buf[i] != '\n' {
+				i++
+			}
+			continue
+		}
+		if c == '(' && i+1 < len(buf) && buf[i+1] == '*' {
+			blockComment++
+			i++
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '(':
+			parens++
+		case ')':
+			parens--
+		case '[':
+			brackets++
+		case ']':
+			brackets--
+		case '{':
+			braces++
+		case '}':
+			braces--
+		}
+	}
+	if inStr || blockComment > 0 || parens > 0 || brackets > 0 || braces > 0 {
+		// If parsing fails BEFORE EOF (a hard syntax error like `let = (`), do not
+		// hold the buffer open for multiline continuation; report the error immediately.
+		if _, _, err := parser.ParseSource([]byte(buf), nil); err != nil {
+			msg := err.Error()
+			if !strings.Contains(msg, "EOF") && !strings.Contains(msg, "unterminated") {
+				return false
+			}
+		}
+		return true
+	}
+	// Check if last non-empty line ends with a continuation token/keyword.
+	lines := strings.Split(buf, "\n")
+	lastLine := ""
+	for i := len(lines) - 1; i >= 0; i-- {
+		t := strings.TrimSpace(lines[i])
+		if t != "" {
+			lastLine = t
+			break
+		}
+	}
+	if idx := strings.Index(lastLine, "//"); idx >= 0 {
+		lastLine = strings.TrimSpace(lastLine[:idx])
+	}
+	for _, suf := range []string{"=", "->", "|>", "<|", ">>", "<<", "&&", "||", "::", "+", "-", "*", "/", "^", "|", "\\"} {
+		if strings.HasSuffix(lastLine, suf) {
+			return true
+		}
+	}
+	fields := strings.Fields(lastLine)
+	if len(fields) > 0 {
+		switch fields[len(fields)-1] {
+		case "then", "else", "with", "do", "in", "try", "finally", "of":
+			return true
+		}
+	}
+	return false
+}
+
+// RunInteractive runs a stateful, multiline interactive REPL loop over in and out.
 func RunInteractive(in io.Reader, out io.Writer) error {
 	sess := NewSession(out)
 	scanner := bufio.NewScanner(in)
 	fmt.Fprintln(out, "FML Interactive REPL (type :help for commands, :quit to exit)")
-	for {
-		fmt.Fprint(out, "fml> ")
-		if !scanner.Scan() {
-			fmt.Fprintln(out)
-			return scanner.Err()
+	var pending []string
+	flushPending := func() {
+		if len(pending) == 0 {
+			return
 		}
-		line := strings.TrimSpace(scanner.Text())
-		if line == ":quit" || line == ":q" || line == "exit" {
-			return nil
-		}
-		res, err := sess.EvalLine(line)
+		src := strings.Join(pending, "\n")
+		pending = pending[:0]
+		res, err := sess.EvalLine(src)
 		if err != nil {
 			fmt.Fprintf(out, "error: %v\n", err)
-			continue
+			return
 		}
 		if res != "" {
 			fmt.Fprintln(out, res)
+		}
+	}
+
+	for {
+		if len(pending) == 0 {
+			fmt.Fprint(out, "fml> ")
+		} else {
+			fmt.Fprint(out, "   | ")
+		}
+		if !scanner.Scan() {
+			flushPending()
+			fmt.Fprintln(out)
+			return scanner.Err()
+		}
+		rawLine := scanner.Text()
+		trimmed := strings.TrimSpace(rawLine)
+		if len(pending) == 0 {
+			if trimmed == ":quit" || trimmed == ":q" || trimmed == "exit" {
+				return nil
+			}
+			if trimmed == "" {
+				continue
+			}
+			if isIncompleteREPLInput(rawLine) {
+				pending = append(pending, rawLine)
+				continue
+			}
+			res, err := sess.EvalLine(rawLine)
+			if err != nil {
+				fmt.Fprintf(out, "error: %v\n", err)
+				continue
+			}
+			if res != "" {
+				fmt.Fprintln(out, res)
+			}
+			continue
+		}
+
+		// Accumulating a multiline block:
+		// An empty line or a line ending with `;;` submits the accumulated block.
+		if trimmed == "" {
+			flushPending()
+			continue
+		}
+		pending = append(pending, rawLine)
+		if strings.HasSuffix(trimmed, ";;") {
+			flushPending()
 		}
 	}
 }

@@ -91,8 +91,13 @@ func computeCompilationDigest(srcPath string) ([32]byte, error) {
 	if entries, err := os.ReadDir(baseDir); err == nil {
 		var names []string
 		for _, e := range entries {
-			if !e.IsDir() && (filepath.Ext(e.Name()) == ".fml" || filepath.Ext(e.Name()) == ".json") {
-				names = append(names, e.Name())
+			if e.IsDir() {
+				continue
+			}
+			name := e.Name()
+			ext := filepath.Ext(name)
+			if ext == ".fml" || ext == ".json" || ext == ".csv" || ext == ".env" || name == ".env" || strings.HasPrefix(name, ".env.") {
+				names = append(names, name)
 			}
 		}
 		sort.Strings(names)
@@ -316,46 +321,48 @@ func EmitGoSourceWithOptions(prog *ir.Program, opts AOTOptions) ([]byte, error) 
 	buf.WriteString("\t}\n")
 	buf.WriteString("}\n\n")
 
-	buf.WriteString("func parseAOTGuardFlags(args []string, defaultMaxSteps int64, defaultTimeout time.Duration) (int64, time.Duration, error) {\n")
+	buf.WriteString("func parseAOTGuardFlags(args []string, defaultMaxSteps int64, defaultTimeout time.Duration) (int64, time.Duration, []string, error) {\n")
 	buf.WriteString("\tmaxSteps := defaultMaxSteps\n")
 	buf.WriteString("\ttimeout := defaultTimeout\n")
+	buf.WriteString("\tvar userArgs []string\n")
 	buf.WriteString("\tfor i := 0; i < len(args); i++ {\n")
 	buf.WriteString("\t\targ := args[i]\n")
-	buf.WriteString("\t\tif arg == \"--\" {\n\t\t\tbreak\n\t\t}\n")
+	buf.WriteString("\t\tif arg == \"--\" {\n\t\t\tuserArgs = append([]string{}, args[i+1:]...)\n\t\t\tbreak\n\t\t}\n")
 	buf.WriteString("\t\tswitch {\n")
 	buf.WriteString("\t\tcase arg == \"--max-steps\":\n")
-	buf.WriteString("\t\t\tif i+1 >= len(args) {\n\t\t\t\treturn 0, 0, fmt.Errorf(\"missing value for --max-steps\")\n\t\t\t}\n")
+	buf.WriteString("\t\t\tif i+1 >= len(args) {\n\t\t\t\treturn 0, 0, nil, fmt.Errorf(\"missing value for --max-steps\")\n\t\t\t}\n")
 	buf.WriteString("\t\t\tn, err := strconv.ParseInt(args[i+1], 10, 64)\n")
-	buf.WriteString("\t\t\tif err != nil || n < 0 {\n\t\t\t\treturn 0, 0, fmt.Errorf(\"invalid --max-steps value %q\", args[i+1])\n\t\t\t}\n")
+	buf.WriteString("\t\t\tif err != nil || n < 0 {\n\t\t\t\treturn 0, 0, nil, fmt.Errorf(\"invalid --max-steps value %q\", args[i+1])\n\t\t\t}\n")
 	buf.WriteString("\t\t\tmaxSteps = n\n\t\t\ti++\n")
 	buf.WriteString("\t\tcase strings.HasPrefix(arg, \"--max-steps=\"):\n")
 	buf.WriteString("\t\t\traw := strings.TrimPrefix(arg, \"--max-steps=\")\n")
 	buf.WriteString("\t\t\tn, err := strconv.ParseInt(raw, 10, 64)\n")
-	buf.WriteString("\t\t\tif err != nil || n < 0 {\n\t\t\t\treturn 0, 0, fmt.Errorf(\"invalid --max-steps value %q\", raw)\n\t\t\t}\n")
+	buf.WriteString("\t\t\tif err != nil || n < 0 {\n\t\t\t\treturn 0, 0, nil, fmt.Errorf(\"invalid --max-steps value %q\", raw)\n\t\t\t}\n")
 	buf.WriteString("\t\t\tmaxSteps = n\n")
 	buf.WriteString("\t\tcase arg == \"--timeout\":\n")
-	buf.WriteString("\t\t\tif i+1 >= len(args) {\n\t\t\t\treturn 0, 0, fmt.Errorf(\"missing value for --timeout\")\n\t\t\t}\n")
+	buf.WriteString("\t\t\tif i+1 >= len(args) {\n\t\t\t\treturn 0, 0, nil, fmt.Errorf(\"missing value for --timeout\")\n\t\t\t}\n")
 	buf.WriteString("\t\t\td, err := time.ParseDuration(args[i+1])\n")
-	buf.WriteString("\t\t\tif err != nil || d < 0 {\n\t\t\t\treturn 0, 0, fmt.Errorf(\"invalid --timeout value %q\", args[i+1])\n\t\t\t}\n")
+	buf.WriteString("\t\t\tif err != nil || d < 0 {\n\t\t\t\treturn 0, 0, nil, fmt.Errorf(\"invalid --timeout value %q\", args[i+1])\n\t\t\t}\n")
 	buf.WriteString("\t\t\ttimeout = d\n\t\t\ti++\n")
 	buf.WriteString("\t\tcase strings.HasPrefix(arg, \"--timeout=\"):\n")
 	buf.WriteString("\t\t\traw := strings.TrimPrefix(arg, \"--timeout=\")\n")
 	buf.WriteString("\t\t\td, err := time.ParseDuration(raw)\n")
-	buf.WriteString("\t\t\tif err != nil || d < 0 {\n\t\t\t\treturn 0, 0, fmt.Errorf(\"invalid --timeout value %q\", raw)\n\t\t\t}\n")
+	buf.WriteString("\t\t\tif err != nil || d < 0 {\n\t\t\t\treturn 0, 0, nil, fmt.Errorf(\"invalid --timeout value %q\", raw)\n\t\t\t}\n")
 	buf.WriteString("\t\t\ttimeout = d\n")
 	buf.WriteString("\t\t}\n")
 	buf.WriteString("\t}\n")
-	buf.WriteString("\treturn maxSteps, timeout, nil\n")
+	buf.WriteString("\treturn maxSteps, timeout, userArgs, nil\n")
 	buf.WriteString("}\n\n")
 
 	buf.WriteString("func main() {\n")
-	fmt.Fprintf(&buf, "\tmaxSteps, timeout, err := parseAOTGuardFlags(os.Args[1:], %d, time.Duration(%d))\n", opts.MaxSteps, int64(opts.Timeout))
+	fmt.Fprintf(&buf, "\tmaxSteps, timeout, userArgs, err := parseAOTGuardFlags(os.Args[1:], %d, time.Duration(%d))\n", opts.MaxSteps, int64(opts.Timeout))
 	buf.WriteString("\tif err != nil {\n")
 	buf.WriteString("\t\tfmt.Fprintf(os.Stderr, \"argument error: %v\\n\", err)\n")
 	buf.WriteString("\t\tos.Exit(1)\n")
 	buf.WriteString("\t}\n")
 	buf.WriteString("\tprog := buildProgram()\n")
 	buf.WriteString("\tvm := runtime.NewVM(prog)\n")
+	buf.WriteString("\tif userArgs != nil {\n\t\tvm.Args = userArgs\n\t}\n")
 	buf.WriteString("\tvm.CustomEval = evalAOT\n")
 	buf.WriteString("\tif maxSteps > 0 {\n\t\tvm.SetStepLimit(maxSteps)\n\t\taotMaxSteps = maxSteps\n\t\tif maxSteps < 64 {\n\t\t\taotBatchMask = 0\n\t\t}\n\t}\n")
 	buf.WriteString("\tif timeout > 0 {\n\t\tcancel := vm.SetTimeout(timeout)\n\t\tdefer cancel()\n\t\taotCtx = vm.Ctx\n\t\tstop := context.AfterFunc(vm.Ctx, func() { aotTimedOut.Store(true) })\n\t\tdefer stop()\n\t}\n")
@@ -4691,12 +4698,29 @@ func BuildBinaryWithOptions(srcPath, outBinPath string, opts AOTOptions) error {
 		return err
 	}
 
-	modRoot := findModuleRoot()
-	tmpDir, err := os.MkdirTemp(modRoot, ".fml-aot-*")
+	modRoot, err := resolveModuleRoot()
+	if err != nil {
+		return err
+	}
+	tmpDir, err := os.MkdirTemp("", "fml-aot-*")
 	if err != nil {
 		return fmt.Errorf("create temp build dir: %w", err)
 	}
 	defer os.RemoveAll(tmpDir)
+
+	// Stage a temporary `module fml` workspace in os.TempDir() that symlinks
+	// `<modRoot>/internal`, so `go build` can import `fml/internal/*` without
+	// writing temporary files into a potentially read-only source tree.
+	goModBytes, err := os.ReadFile(filepath.Join(modRoot, "go.mod"))
+	if err != nil {
+		goModBytes = []byte("module fml\n\ngo 1.24\n")
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), goModBytes, 0600); err != nil {
+		return fmt.Errorf("write temp go.mod: %w", err)
+	}
+	if err := os.Symlink(filepath.Join(modRoot, "internal"), filepath.Join(tmpDir, "internal")); err != nil {
+		return fmt.Errorf("link fml internal packages: %w", err)
+	}
 
 	mainGoPath := filepath.Join(tmpDir, "main.go")
 	if err := os.WriteFile(mainGoPath, goSrc, 0600); err != nil {
@@ -4704,23 +4728,81 @@ func BuildBinaryWithOptions(srcPath, outBinPath string, opts AOTOptions) error {
 	}
 
 	cmd := exec.Command("go", "build", "-o", absOut, mainGoPath)
-	cmd.Dir = modRoot
+	cmd.Dir = tmpDir
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("go build failed: %w\n%s", err, string(out))
 	}
 	return nil
 }
 
-func findModuleRoot() string {
-	if _, file, _, ok := runtime.Caller(0); ok {
-		dir := filepath.Dir(file)
-		for i := 0; i < 5; i++ {
-			if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
-				return dir
-			}
-			dir = filepath.Dir(dir)
+func isFMLModuleDir(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "go.mod"))
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.TrimSpace(line) == "module fml" {
+			return true
 		}
+	}
+	return false
+}
+
+func findModuleRoot() string {
+	if root, err := resolveModuleRoot(); err == nil {
+		return root
 	}
 	wd, _ := os.Getwd()
 	return wd
+}
+
+func resolveModuleRoot() (string, error) {
+	if envRoot := strings.TrimSpace(os.Getenv("FML_ROOT")); envRoot != "" {
+		if abs, err := filepath.Abs(envRoot); err == nil && isFMLModuleDir(abs) {
+			return abs, nil
+		}
+		return "", fmt.Errorf("FML_ROOT=%q does not contain the fml go.mod module", envRoot)
+	}
+	searchFrom := func(start string) string {
+		if start == "" {
+			return ""
+		}
+		dir := start
+		for i := 0; i < 6; i++ {
+			if isFMLModuleDir(dir) {
+				if abs, err := filepath.Abs(dir); err == nil {
+					return abs
+				}
+				return dir
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+		return ""
+	}
+	if _, file, _, ok := runtime.Caller(0); ok {
+		if root := searchFrom(filepath.Dir(file)); root != "" {
+			return root, nil
+		}
+	}
+	if exe, err := os.Executable(); err == nil {
+		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = resolved
+		}
+		if root := searchFrom(filepath.Dir(exe)); root != "" {
+			return root, nil
+		}
+	}
+	if wd, err := os.Getwd(); err == nil {
+		if root := searchFrom(wd); root != "" {
+			return root, nil
+		}
+	}
+	return "", fmt.Errorf("cannot locate fml module root (go.mod); run from the fml source tree or set FML_ROOT=/path/to/fml")
 }

@@ -2177,9 +2177,13 @@ func registerSysModule(vm *runtime.VM) {
 	sysArgs := &runtime.BuiltinVal{
 		Name:  "Sys.args",
 		Arity: 1,
-		Fn: func(_ *runtime.VM, _ []runtime.Value) (runtime.Value, error) {
-			elems := make([]runtime.Value, len(os.Args))
-			for i, a := range os.Args {
+		Fn: func(vm *runtime.VM, _ []runtime.Value) (runtime.Value, error) {
+			raw := os.Args
+			if vm != nil && vm.Args != nil {
+				raw = vm.Args
+			}
+			elems := make([]runtime.Value, len(raw))
+			for i, a := range raw {
 				elems[i] = runtime.StringVal{V: a}
 			}
 			return runtime.SliceToList(elems), nil

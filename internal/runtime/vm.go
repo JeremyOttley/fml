@@ -33,6 +33,7 @@ type VM struct {
 	Prog          *ir.Program
 	Globals       map[token.StringID]Value
 	Stdout        io.Writer
+	Args          []string
 	CustomEval    func(vm *VM, id ir.InstrID, env *Env) (Value, error)
 	Steps         int64
 	Allocs        int64
@@ -86,37 +87,46 @@ func NewVM(prog *ir.Program) *VM {
 		Globals: make(map[token.StringID]Value),
 		Stdout:  os.Stdout,
 	}
-	if prog != nil {
-		vm.mutatedFields = prog.ComputeMutatedFields()
-		// Pre-cache record field names once for zero-alloc AllocRecord in VM.
-		var maxFID token.StringID
+	vm.RefreshProgram()
+	vm.registerCoreBuiltins()
+	return vm
+}
+
+// RefreshProgram recomputes mutated-field metadata and record field name caches
+// from vm.Prog. Call after appending new IR instructions to an existing VM (e.g. REPL).
+func (vm *VM) RefreshProgram() {
+	prog := vm.Prog
+	if prog == nil {
+		vm.mutatedFields = nil
+		vm.symNames = nil
+		return
+	}
+	vm.mutatedFields = prog.ComputeMutatedFields()
+	var maxFID token.StringID
+	for _, ins := range prog.Instrs {
+		if ins.Kind == ir.IRAlloc && ins.SubOp == ir.AllocRecord {
+			for i := uint32(0); i < ins.Arg1; i += 2 {
+				fID := token.StringID(prog.Extra[ins.Arg0+i])
+				if fID > maxFID {
+					maxFID = fID
+				}
+			}
+		}
+	}
+	if maxFID > 0 && prog.Strings != nil {
+		names := make([]string, maxFID+1)
 		for _, ins := range prog.Instrs {
 			if ins.Kind == ir.IRAlloc && ins.SubOp == ir.AllocRecord {
 				for i := uint32(0); i < ins.Arg1; i += 2 {
 					fID := token.StringID(prog.Extra[ins.Arg0+i])
-					if fID > maxFID {
-						maxFID = fID
+					if names[fID] == "" {
+						names[fID] = prog.Strings.String(fID)
 					}
 				}
 			}
 		}
-		if maxFID > 0 && prog.Strings != nil {
-			names := make([]string, maxFID+1)
-			for _, ins := range prog.Instrs {
-				if ins.Kind == ir.IRAlloc && ins.SubOp == ir.AllocRecord {
-					for i := uint32(0); i < ins.Arg1; i += 2 {
-						fID := token.StringID(prog.Extra[ins.Arg0+i])
-						if names[fID] == "" {
-							names[fID] = prog.Strings.String(fID)
-						}
-					}
-				}
-			}
-			vm.symNames = names
-		}
+		vm.symNames = names
 	}
-	vm.registerCoreBuiltins()
-	return vm
 }
 
 // CloneForWorker creates a goroutine-local worker VM sharing immutable program
@@ -126,6 +136,7 @@ func (vm *VM) CloneForWorker() *VM {
 		Prog:          vm.Prog,
 		Globals:       make(map[token.StringID]Value, len(vm.Globals)),
 		Stdout:        vm.Stdout,
+		Args:          vm.Args,
 		CustomEval:    vm.CustomEval,
 		MaxSteps:      vm.MaxSteps,
 		Ctx:           vm.Ctx,

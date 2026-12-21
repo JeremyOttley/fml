@@ -1676,3 +1676,66 @@ printfn $"{r1}:{r2}:{r3}:{r4}:{r5}"
 		t.Fatalf("expected \"500500:5050:1275:15:true\", got %q", got)
 	}
 }
+
+func TestAOTCacheInvalidatesCsvAndEnvAndUserArgs(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	csvPath := filepath.Join(dir, "data.csv")
+	envPath := filepath.Join(dir, ".env")
+	srcPath := filepath.Join(dir, "app.fml")
+
+	if err := os.WriteFile(csvPath, []byte("name,val\na,1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(envPath, []byte("PORT=8080\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	src := `
+type Data = CsvProvider<"data.csv">
+type Cfg = EnvProvider<".env">
+let rows = Data.Sample
+let cfg = Cfg.Sample
+String.join ":" (Sys.args ())
+`
+	if err := os.WriteFile(srcPath, []byte(src), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	d1, err := computeCompilationDigest(srcPath)
+	if err != nil {
+		t.Fatalf("digest 1 failed: %v", err)
+	}
+	if err := os.WriteFile(csvPath, []byte("name,val\na,2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d2, err := computeCompilationDigest(srcPath)
+	if err != nil {
+		t.Fatalf("digest 2 failed: %v", err)
+	}
+	if d1 == d2 {
+		t.Fatalf("expected compilation digest to change when .csv schema changes")
+	}
+	if err := os.WriteFile(envPath, []byte("PORT=9090\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	d3, err := computeCompilationDigest(srcPath)
+	if err != nil {
+		t.Fatalf("digest 3 failed: %v", err)
+	}
+	if d2 == d3 {
+		t.Fatalf("expected compilation digest to change when .env schema changes")
+	}
+
+	// Build AOT binary (staged outside repo tree) and verify `--` user args passthrough
+	binPath := filepath.Join(dir, "app_bin")
+	if err := BuildBinary(srcPath, binPath); err != nil {
+		t.Fatalf("BuildBinary failed: %v", err)
+	}
+	out, err := exec.Command(binPath, "--", "x", "y", "z").CombinedOutput()
+	if err != nil {
+		t.Fatalf("AOT binary run failed: %v\n%s", err, string(out))
+	}
+	if got := strings.TrimSpace(string(out)); got != "x:y:z" {
+		t.Fatalf("expected \"x:y:z\", got %q", got)
+	}
+}

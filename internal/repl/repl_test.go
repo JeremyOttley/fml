@@ -1493,3 +1493,68 @@ func TestLSPLifecycleCacheLexicalScopeAndCrossFile(t *testing.T) {
 		}
 	})
 }
+
+func TestStatefulAndMultilineREPL(t *testing.T) {
+	t.Parallel()
+
+	t.Run("stateful_no_reexecution_of_side_effects_and_mutable_state", func(t *testing.T) {
+		var stdout bytes.Buffer
+		sess := NewSession(&stdout)
+
+		res, err := sess.EvalLine("let x =\n    printfn \"INIT_ONCE\"\n    10")
+		if err != nil || !strings.Contains(res, "10") {
+			t.Fatalf("line 1 failed: res=%q err=%v", res, err)
+		}
+		if got := strings.Count(stdout.String(), "INIT_ONCE"); got != 1 {
+			t.Fatalf("expected INIT_ONCE printed once after line 1, got %d", got)
+		}
+
+		res, err = sess.EvalLine(`x + 32`)
+		if err != nil || !strings.Contains(res, "42") {
+			t.Fatalf("line 2 failed: res=%q err=%v", res, err)
+		}
+		if got := strings.Count(stdout.String(), "INIT_ONCE"); got != 1 {
+			t.Fatalf("expected INIT_ONCE NOT re-executed on line 2, got %d prints", got)
+		}
+
+		// Mutable variable persists across separate REPL lines
+		if _, err := sess.EvalLine(`let mutable counter = 0`); err != nil {
+			t.Fatalf("mutable decl failed: %v", err)
+		}
+		if _, err := sess.EvalLine(`counter <- counter + 7`); err != nil {
+			t.Fatalf("mutation failed: %v", err)
+		}
+		res, err = sess.EvalLine(`counter`)
+		if err != nil || !strings.Contains(res, "= 7") {
+			t.Fatalf("expected counter = 7, got res=%q err=%v", res, err)
+		}
+	})
+
+	t.Run("multiline_block_and_double_semi_terminator", func(t *testing.T) {
+		input := strings.Join([]string{
+			"let compute x =",
+			"    let y = x + 1",
+			"    y * 2",
+			"",
+			"compute 20",
+			"let tri a =",
+			"    a * 3;;",
+			"tri 5",
+			":quit",
+		}, "\n") + "\n"
+		var out bytes.Buffer
+		if err := RunInteractive(strings.NewReader(input), &out); err != nil {
+			t.Fatalf("RunInteractive multiline failed: %v", err)
+		}
+		got := out.String()
+		if !strings.Contains(got, "   | ") {
+			t.Fatalf("expected multiline continuation prompt, got:\n%s", got)
+		}
+		if !strings.Contains(got, "val it : int = 42") {
+			t.Fatalf("expected compute 20 = 42, got:\n%s", got)
+		}
+		if !strings.Contains(got, "val it : int = 15") {
+			t.Fatalf("expected tri 5 = 15, got:\n%s", got)
+		}
+	})
+}

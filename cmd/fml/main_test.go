@@ -1059,4 +1059,32 @@ score 0 + score 3 + score (-5) + unwrapOrZero (Some 13) + unwrapOrZero None
 			}
 		}
 	})
+
+	t.Run("help_version_and_user_args_passthrough", func(t *testing.T) {
+		for _, flag := range []string{"--help", "-h", "help"} {
+			code, stdout, stderr := runCLI("", flag)
+			if code != 0 || stderr != "" || !strings.Contains(stdout, "Usage:") || !strings.Contains(stdout, "Commands:") {
+				t.Fatalf("fml %s: code=%d stdout=%q stderr=%q", flag, code, stdout, stderr)
+			}
+		}
+		for _, flag := range []string{"--version", "-v", "version"} {
+			code, stdout, stderr := runCLI("", flag)
+			if code != 0 || stderr != "" || !strings.Contains(stdout, "fml version ") {
+				t.Fatalf("fml %s: code=%d stdout=%q stderr=%q", flag, code, stdout, stderr)
+			}
+		}
+
+		argsScript := filepath.Join(tmpDir, "show_args.fml")
+		if err := os.WriteFile(argsScript, []byte("String.join \",\" (Sys.args ())\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code, stdout, stderr := runCLI("", "run", argsScript, "--", "alpha", "beta", "gamma")
+		if code != 0 || stderr != "" || strings.TrimSpace(stdout) != "alpha,beta,gamma" {
+			t.Fatalf("fml run -- args: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		code, stdout, stderr = runCLI("", argsScript, "--", "one", "two")
+		if code != 0 || stderr != "" || strings.TrimSpace(stdout) != "one,two" {
+			t.Fatalf("fml script -- args: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+	})
 }

@@ -160,6 +160,103 @@ func NewProgram(instrCap int, strings *token.StringTable) *Program {
 	}
 }
 
+// AppendProgram relocates all instructions and Extra entries from src onto dst
+// (which must share the same StringTable) and returns the relocated root InstrID.
+func AppendProgram(dst, src *Program) InstrID {
+	if src == nil || src.Root == NoInstr {
+		return NoInstr
+	}
+	baseInstr := uint32(len(dst.Instrs))
+	baseExtra := uint32(len(dst.Extra))
+	shift := func(id uint32) uint32 {
+		if InstrID(id) == NoInstr {
+			return id
+		}
+		return id + baseInstr
+	}
+
+	dst.Extra = append(dst.Extra, src.Extra...)
+	dst.Instrs = append(dst.Instrs, src.Instrs...)
+
+	for i := range src.Instrs {
+		ins := &dst.Instrs[baseInstr+uint32(i)]
+		switch ins.Kind {
+		case IRConst, IRVar:
+			// No InstrID or Extra references
+		case IRLet, IRApp:
+			ins.Arg0 = shift(ins.Arg0)
+			ins.Arg1 = shift(ins.Arg1)
+		case IRFn:
+			ins.Arg0 = shift(ins.Arg0)
+			if ins.Aux > 0 {
+				ins.Arg1 += baseExtra
+			}
+		case IRSwitch:
+			ins.Arg0 = shift(ins.Arg0)
+			ins.Aux = shift(ins.Aux)
+			count := uint32(ins.Data)
+			if count > 0 {
+				ins.Arg1 += baseExtra
+				for c := uint32(0); c < count; c++ {
+					dst.Extra[ins.Arg1+c*2+1] = shift(dst.Extra[ins.Arg1+c*2+1])
+				}
+			}
+		case IRPrim:
+			switch ins.SubOp {
+			case PrimSeqBlock:
+				ins.Arg0 += baseExtra
+				for k := uint32(0); k < ins.Arg1; k++ {
+					dst.Extra[ins.Arg0+k] = shift(dst.Extra[ins.Arg0+k])
+				}
+			case PrimSprintf:
+				ins.Arg0 += baseExtra
+				for k := uint32(0); k < ins.Arg1; k += 2 {
+					dst.Extra[ins.Arg0+k] = shift(dst.Extra[ins.Arg0+k])
+				}
+			case PrimNeg, PrimNot, PrimRaise, PrimSeqGen:
+				ins.Arg0 = shift(ins.Arg0)
+			default:
+				ins.Arg0 = shift(ins.Arg0)
+				ins.Arg1 = shift(ins.Arg1)
+			}
+		case IRAlloc:
+			switch ins.SubOp {
+			case AllocTuple, AllocArray, AllocList:
+				ins.Arg0 += baseExtra
+				for k := uint32(0); k < ins.Arg1; k++ {
+					dst.Extra[ins.Arg0+k] = shift(dst.Extra[ins.Arg0+k])
+				}
+			case AllocRecord:
+				ins.Arg0 += baseExtra
+				for k := uint32(0); k+1 < ins.Arg1; k += 2 {
+					dst.Extra[ins.Arg0+k+1] = shift(dst.Extra[ins.Arg0+k+1])
+				}
+				if ins.Flags != 0 {
+					ins.Aux = shift(ins.Aux)
+				}
+			case AllocADT, AllocRef:
+				ins.Arg0 = shift(ins.Arg0)
+			}
+		case IRLoad:
+			ins.Arg0 = shift(ins.Arg0)
+		case IRStore:
+			switch ins.SubOp {
+			case StoreVar:
+				ins.Arg1 = shift(ins.Arg1)
+			case StoreArrayElem:
+				ins.Arg0 = shift(ins.Arg0)
+				ins.Arg1 = shift(ins.Arg1)
+				ins.Aux = shift(ins.Aux)
+			default:
+				ins.Arg0 = shift(ins.Arg0)
+				ins.Arg1 = shift(ins.Arg1)
+			}
+		}
+	}
+	dst.mutatedFields = nil
+	return InstrID(shift(uint32(src.Root)))
+}
+
 // ComputeMutatedFields returns the set of record field StringIDs targeted by
 // any IRStore(StoreRecordField) instruction in p, or nil if none exist.
 func (p *Program) ComputeMutatedFields() map[token.StringID]bool {
