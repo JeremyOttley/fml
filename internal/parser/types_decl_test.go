@@ -8,6 +8,7 @@ import (
 )
 
 func TestParseDataTypes(t *testing.T) {
+	t.Parallel()
 	src := []byte(`
 let t = (1, "hello")
 type Person = { Name: string; Age: int }
@@ -62,6 +63,7 @@ let w = 5.0<kg>
 }
 
 func TestParseTypeAliasesAndDisambiguation(t *testing.T) {
+	t.Parallel()
 	src := []byte(`
 type UserID = string
 type Point = float * float
@@ -90,6 +92,7 @@ type Status = Active
 }
 
 func TestParseExceptionDeclarations(t *testing.T) {
+	t.Parallel()
 	src := []byte(`
 exception EmptyStack
 exception NotFound of string
@@ -137,5 +140,53 @@ exception ValidationFailed of string list
 		} else if n.Left != 0 {
 			t.Fatalf("item %d (%s): expected nil payload for nullary exception", i, w.name)
 		}
+	}
+}
+
+func TestParseMutuallyRecursiveTypesAndTypeParams(t *testing.T) {
+	t.Parallel()
+	src := []byte(`
+type Expr =
+    | Lit of int
+    | Add of Term * Term
+and Term =
+    | Num of int
+    | Group of Expr
+
+type Box 'a = { Val: 'a }
+type Pair<T, 'b> = { First: T; Second: 'b }
+type Opaque
+type Empty() =
+    member _.IsOk = true
+type Nested = int list option
+`)
+	p, root, err := ParseSource(src, nil)
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	prog := p.Arena.Get(root)
+	items := p.Arena.ExtraSlice(prog.Left, prog.Right)
+	if len(items) != 6 {
+		t.Fatalf("expected 6 top-level type items, got %d", len(items))
+	}
+	// Mutually recursive type group is wrapped in KindBlock with FlagRec.
+	recGroup := p.Arena.Get(ast.NodeID(items[0]))
+	if recGroup.Kind != ast.KindBlock || recGroup.Flags&ast.FlagRec == 0 || recGroup.Right != 2 {
+		t.Fatalf("expected recursive KindBlock with 2 types, got kind=%v flags=%d count=%d", recGroup.Kind, recGroup.Flags, recGroup.Right)
+	}
+	if got := p.Arena.Get(ast.NodeID(items[1])).Kind; got != ast.KindRecordType {
+		t.Fatalf("item[1]: expected KindRecordType for Box 'a, got %v", got)
+	}
+	if got := p.Arena.Get(ast.NodeID(items[2])).Kind; got != ast.KindRecordType {
+		t.Fatalf("item[2]: expected KindRecordType for Pair<T, 'b>, got %v", got)
+	}
+	if got := p.Arena.Get(ast.NodeID(items[3])).Kind; got != ast.KindMeasure {
+		t.Fatalf("item[3]: expected KindMeasure for bare abstract type Opaque, got %v", got)
+	}
+	if got := p.Arena.Get(ast.NodeID(items[4])).Kind; got != ast.KindClass {
+		t.Fatalf("item[4]: expected KindClass for Empty(), got %v", got)
+	}
+	if got := p.Arena.Get(ast.NodeID(items[5])).Kind; got != ast.KindTypeAlias {
+		t.Fatalf("item[5]: expected KindTypeAlias for Nested, got %v", got)
 	}
 }

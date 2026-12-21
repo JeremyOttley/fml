@@ -1,12 +1,16 @@
 package parser
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"fml/internal/ast"
+	"fml/internal/token"
 )
 
 func TestParseBindingsAndExprs(t *testing.T) {
+	t.Parallel()
 	src := []byte(`
 let x = 10
 let mutable m = 10
@@ -65,6 +69,7 @@ let backPiped = inc <| 42
 }
 
 func TestGeneralizedPatternDestructuring(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name        string
 		src         string
@@ -87,6 +92,7 @@ func TestGeneralizedPatternDestructuring(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			p, root, err := ParseSource([]byte(tc.src), nil)
 			if err != nil {
 				t.Fatalf("parse error on %q: %v", tc.src, err)
@@ -129,6 +135,7 @@ func TestGeneralizedPatternDestructuring(t *testing.T) {
 }
 
 func TestParserOptimizationsInvariants(t *testing.T) {
+	t.Parallel()
 	src := []byte(`
 open List
 type AliasA = ForwardB
@@ -170,6 +177,145 @@ let (|Even|Odd|) n = if n % 2 = 0 then Even else Odd
 	val, seen := p2.LoadedModules["List"]
 	if !seen || val {
 		t.Fatalf("expected List to be negatively cached (false, true), got (%v, %v)", val, seen)
+	}
+}
+
+func TestParseFileAndAccessors(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	subDir := filepath.Join(dir, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	helperPath := filepath.Join(subDir, "my_helper.fml")
+	if err := os.WriteFile(helperPath, []byte("let helperVal = 42\n"), 0o644); err != nil {
+		t.Fatalf("write helper: %v", err)
+	}
+	mainPath := filepath.Join(dir, "main.fml")
+	mainSrc := "open Sub.MyHelper\nopen MissingMod\nlet res = helperVal\n"
+	if err := os.WriteFile(mainPath, []byte(mainSrc), 0o644); err != nil {
+		t.Fatalf("write main: %v", err)
+	}
+
+	p, root, err := ParseFile(mainPath, nil)
+	if err != nil {
+		t.Fatalf("unexpected ParseFile error: %v", err)
+	}
+	if string(p.Source()) != mainSrc {
+		t.Fatalf("Source() mismatch: got %q", string(p.Source()))
+	}
+	if len(p.Tokens()) == 0 {
+		t.Fatalf("expected non-empty Tokens()")
+	}
+	if !p.LoadedModules["main"] || !p.LoadedModules["Sub.MyHelper"] {
+		t.Fatalf("expected main and Sub.MyHelper loaded, got %v", p.LoadedModules)
+	}
+	if val, seen := p.LoadedModules["MissingMod"]; !seen || val {
+		t.Fatalf("expected MissingMod negatively cached, got (%v, %v)", val, seen)
+	}
+	prog := p.Arena.Get(root)
+	items := p.Arena.ExtraSlice(prog.Left, prog.Right)
+	if len(items) != 3 {
+		t.Fatalf("expected 3 top-level items, got %d", len(items))
+	}
+	openNode := p.Arena.Get(ast.NodeID(items[0]))
+	if openNode.Kind != ast.KindOpen || openNode.Left == 0 {
+		t.Fatalf("expected KindOpen with loaded module node, got kind=%v left=%d", openNode.Kind, openNode.Left)
+	}
+
+	// Missing file returns os error.
+	if _, _, err := ParseFile(filepath.Join(dir, "does_not_exist.fml"), nil); err == nil {
+		t.Fatalf("expected error for missing file")
+	}
+
+	// File with syntax error returns parse error.
+	badPath := filepath.Join(dir, "bad.fml")
+	if err := os.WriteFile(badPath, []byte("let = 1\n"), 0o644); err != nil {
+		t.Fatalf("write bad: %v", err)
+	}
+	if _, _, err := ParseFile(badPath, nil); err == nil {
+		t.Fatalf("expected parse error for invalid file")
+	}
+}
+
+func TestParseMutuallyRecursiveLetAndParams(t *testing.T) {
+	t.Parallel()
+	src := []byte(`
+let rec even n = if n == 0 then true else odd (n - 1)
+and odd (n: int) : bool = if n == 0 then false else even (n - 1)
+and helper _ = 0
+in even 4
+
+let f ?opt (?named: int) (?bare) (plain) () ( ) _ = 1
+`)
+	p, root, err := ParseSource(src, nil)
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	prog := p.Arena.Get(root)
+	items := p.Arena.ExtraSlice(prog.Left, prog.Right)
+	if len(items) != 2 {
+		t.Fatalf("expected 2 top-level bindings, got %d", len(items))
+	}
+	recNode := p.Arena.Get(ast.NodeID(items[0]))
+	if recNode.Kind != ast.KindLetRec || recNode.Right == 0 {
+		t.Fatalf("expected mutually recursive KindLetRec with and-chain, got kind=%v right=%d", recNode.Kind, recNode.Right)
+	}
+	oddNode := p.Arena.Get(ast.NodeID(recNode.Right))
+	if oddNode.Kind != ast.KindLetRec || p.Arena.Strings.String(token.StringID(oddNode.Data)) != "odd" {
+		t.Fatalf("expected chained KindLetRec odd, got kind=%v name=%q", oddNode.Kind, p.Arena.Strings.String(token.StringID(oddNode.Data)))
+	}
+	helperNode := p.Arena.Get(ast.NodeID(oddNode.Right))
+	if helperNode.Kind != ast.KindLetRec || helperNode.Right == 0 {
+		t.Fatalf("expected chained KindLetRec helper with in-body, got kind=%v right=%d", helperNode.Kind, helperNode.Right)
+	}
+}
+
+func TestParseNumbersStringsAndLiteralErrors(t *testing.T) {
+	t.Parallel()
+	src := []byte("let a = 0xFF\nlet b = 0b1010\nlet c = 0o755\nlet d = 1_000\nlet s1 = \"\"\"raw\n\"quoted\" text\"\"\"\nlet s2 = @\"v \"\"q\"\" s\"\nlet ch = '\\n'\nlet esc = \"a\\nb\\tc\\rd\\\"e\\\\f\\z\"\n")
+	p, root, err := ParseSource(src, nil)
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	prog := p.Arena.Get(root)
+	items := p.Arena.ExtraSlice(prog.Left, prog.Right)
+	if len(items) != 8 {
+		t.Fatalf("expected 8 items, got %d", len(items))
+	}
+	checkInt := func(idx int, want int64) {
+		t.Helper()
+		letN := p.Arena.Get(ast.NodeID(items[idx]))
+		valN := p.Arena.Get(ast.NodeID(letN.Left))
+		if valN.Kind != ast.KindInt || int64(valN.Data) != want {
+			t.Fatalf("item[%d]: got (%v, %d), want (KindInt, %d)", idx, valN.Kind, int64(valN.Data), want)
+		}
+	}
+	checkInt(0, 255)
+	checkInt(1, 10)
+	checkInt(2, 493)
+	checkInt(3, 1000)
+
+	checkStr := func(idx int, want string) {
+		t.Helper()
+		letN := p.Arena.Get(ast.NodeID(items[idx]))
+		valN := p.Arena.Get(ast.NodeID(letN.Left))
+		got := p.Arena.Strings.String(token.StringID(valN.Data))
+		if valN.Kind != ast.KindString || got != want {
+			t.Fatalf("item[%d]: got (%v, %q), want (KindString, %q)", idx, valN.Kind, got, want)
+		}
+	}
+	checkStr(4, "raw\n\"quoted\" text")
+	checkStr(5, "v \"q\" s")
+	checkStr(6, "\n")
+	checkStr(7, "a\nb\tc\rd\"e\\fz")
+
+	// Overflow integer and float literals produce parse errors.
+	if _, _, err := ParseSource([]byte("let x = 99999999999999999999999999999"), nil); err == nil {
+		t.Fatalf("expected parse error for overflowing integer literal")
+	}
+	if _, _, err := ParseSource([]byte("let x = 1.0e99999"), nil); err == nil {
+		t.Fatalf("expected parse error for overflowing float literal")
 	}
 }
 

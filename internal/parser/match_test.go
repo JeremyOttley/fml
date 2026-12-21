@@ -118,6 +118,7 @@ let both p =
 func TestParseFunctionMatchLambdaAndMalformedPatterns(t *testing.T) {
 	t.Parallel()
 	t.Run("function_match_lambda_valid", func(t *testing.T) {
+		t.Parallel()
 		src := []byte(`
 let describe = function
     | 0 -> "zero"
@@ -149,6 +150,7 @@ let inlineFn = function | Some x -> x | None -> 0
 	})
 
 	t.Run("malformed_match_and_function_errors", func(t *testing.T) {
+		t.Parallel()
 		badCases := []struct {
 			name string
 			src  string
@@ -165,10 +167,62 @@ let inlineFn = function | Some x -> x | None -> 0
 		}
 		for _, tc := range badCases {
 			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
 				if _, _, err := ParseSource([]byte(tc.src), nil); err == nil {
 					t.Fatalf("expected parse error for %s (%q)", tc.name, tc.src)
 				}
 			})
 		}
 	})
+}
+
+func TestParseAllAtomicAndActivePatterns(t *testing.T) {
+	t.Parallel()
+	src := []byte(`
+let (|Positive|_|) n = if n > 0 then Some n else None
+let matchAll x =
+    match x with
+    | 3.14 -> 1
+    | "hello" -> 2
+    | true -> 3
+    | false -> 4
+    | () -> 5
+    | ( ) -> 6
+    | None -> 7
+    | Some v -> 8
+    | Ok v -> 9
+    | Error e -> 10
+    | :? System.Exception -> 11
+    | [| a; b |] -> 12
+    | [c; d] -> 13
+    | { X = rx; Y = ry } -> 14
+    | (p, q, r) -> 15
+    | (single) -> 16
+    | _ -> 0
+`)
+	p, root, err := ParseSource(src, nil)
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	prog := p.Arena.Get(root)
+	items := p.Arena.ExtraSlice(prog.Left, prog.Right)
+	if len(items) != 2 {
+		t.Fatalf("expected 2 items, got %d", len(items))
+	}
+	if p.Arena.Get(ast.NodeID(items[0])).Kind != ast.KindActivePattern {
+		t.Fatalf("expected KindActivePattern, got %v", p.Arena.Get(ast.NodeID(items[0])).Kind)
+	}
+	fnLet := p.Arena.Get(ast.NodeID(items[1]))
+	lam := p.Arena.Get(ast.NodeID(fnLet.Left))
+	matchN := p.Arena.Get(ast.NodeID(lam.Right))
+	armBlock := p.Arena.Get(ast.NodeID(matchN.Right))
+	arms := p.Arena.ExtraSlice(armBlock.Left, armBlock.Right)
+	if len(arms) != 17 {
+		t.Fatalf("expected 17 match arms, got %d", len(arms))
+	}
+	// Spot-check array pattern at arm index 11.
+	arrArm := p.Arena.Get(ast.NodeID(arms[11]))
+	if got := p.Arena.Get(ast.NodeID(arrArm.Left)).Kind; got != ast.KindPatArray {
+		t.Fatalf("arm[11]: expected KindPatArray, got %v", got)
+	}
 }

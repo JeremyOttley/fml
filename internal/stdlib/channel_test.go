@@ -12,6 +12,7 @@ import (
 )
 
 func TestChannelBasicSendReceiveAndClose(t *testing.T) {
+	t.Parallel()
 	src := `
 let ch = Chan.create 2
 let capVal = Chan.cap ch
@@ -66,6 +67,7 @@ else
 }
 
 func TestChannelSelectMultiplexing(t *testing.T) {
+	t.Parallel()
 	src := `
 let jobs = Chan.create 4
 let results = Chan.create 4
@@ -132,6 +134,7 @@ $"{sendStatus}|{recvVal}|{timedOut}|{defVal}|{closedRes}"
 }
 
 func TestChannelSelectErrorGuards(t *testing.T) {
+	t.Parallel()
 	// Empty case list must fail cleanly (not deadlock)
 	emptySrc := `
 try
@@ -160,6 +163,7 @@ with
 }
 
 func TestChannelContextCancellation(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name string
 		src  string
@@ -178,6 +182,7 @@ func TestChannelContextCancellation(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			p, root, err := parser.ParseSource([]byte(tc.src), nil)
 			if err != nil {
 				t.Fatalf("parse error: %v", err)
@@ -205,6 +210,7 @@ func TestChannelContextCancellation(t *testing.T) {
 }
 
 func TestChannelHighConcurrencyStress(t *testing.T) {
+	t.Parallel()
 	// Fan-out / fan-in worker pool across 4 producers, 4 workers, and a multiplexing
 	// collector accumulating into shared thread-safe Dict and StringBuilder.
 	src := `

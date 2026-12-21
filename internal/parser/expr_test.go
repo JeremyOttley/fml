@@ -35,6 +35,7 @@ func assertASTArenaEquivalent(t *testing.T, shorthandSrc, explicitSrc string) {
 }
 
 func TestLambdaShorthandASTEquivalence(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		shorthand string
 		explicit  string
@@ -55,6 +56,7 @@ func TestLambdaShorthandASTEquivalence(t *testing.T) {
 }
 
 func TestBareUnderscoreInExpressionErrors(t *testing.T) {
+	t.Parallel()
 	_, _, err := ParseSource([]byte("let x = _"), nil)
 	if err == nil {
 		t.Fatalf("expected parse error for bare '_' in expression position")
@@ -62,6 +64,7 @@ func TestBareUnderscoreInExpressionErrors(t *testing.T) {
 }
 
 func TestParseInterpolatedStrings(t *testing.T) {
+	t.Parallel()
 	src := `
 let a = $"Hello, {name}! Total: ${price:0.00}"
 let b = $"{{\"status\": 200, \"data\": \"{result}\"}}"
@@ -102,6 +105,7 @@ let e = $"Nested {$"inner {x}"}"
 }
 
 func TestFnLambdaAndFunIdentifier(t *testing.T) {
+	t.Parallel()
 	p, root, err := ParseSource([]byte("let fun = fn x -> x + 1"), nil)
 	if err != nil {
 		t.Fatalf("expected 'let fun = fn x -> x + 1' to parse cleanly, got: %v", err)
@@ -121,5 +125,66 @@ func TestFnLambdaAndFunIdentifier(t *testing.T) {
 
 	if _, _, err := ParseSource([]byte("let inc = fun x -> x + 1"), nil); err == nil {
 		t.Fatalf("expected parse error for legacy 'fun x -> ...' syntax")
+	}
+}
+
+func TestParseExprOperatorsMeasuresResultsAndEscapes(t *testing.T) {
+	t.Parallel()
+	src := []byte(`
+let thunk = fn -> 42
+let neg = -x
+let inv = not flag
+let boom () = raise (Fail "err")
+let kwIdents = seq + async + task
+let logic = a || b && c <> d != e < f <= g > h >= i
+let listOps = 1 :: xs @ ys
+let mathOps = (a / b) % c ^ 2
+let compLeft = f << g
+let okVal = Ok 123
+let errVal = Error "nope"
+let noneArg = f None
+let unitParen = ( )
+let annotated = (x : int)
+let mInt = 10<m/s^2>
+let mFloat = 5.0<kg*m/s^2>
+let mInv = 2<1/s>
+let notMeasure1 = 10 < y
+let notMeasure2 = 10 < (a + b)
+let interpEsc = $"a\nb\tc\rd\"e\\f\z {x}"
+`)
+	p, root, err := ParseSource(src, nil)
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	prog := p.Arena.Get(root)
+	items := p.Arena.ExtraSlice(prog.Left, prog.Right)
+	if len(items) != 20 {
+		t.Fatalf("expected 20 top-level items, got %d", len(items))
+	}
+
+	// Verify Ok and Error parsed as KindResult with tag 1 and 0.
+	okNode := p.Arena.Get(ast.NodeID(p.Arena.Get(ast.NodeID(items[9])).Left))
+	if okNode.Kind != ast.KindResult || okNode.Data != 1 {
+		t.Fatalf("expected KindResult(1) for Ok 123, got %v(%d)", okNode.Kind, okNode.Data)
+	}
+	errNode := p.Arena.Get(ast.NodeID(p.Arena.Get(ast.NodeID(items[10])).Left))
+	if errNode.Kind != ast.KindResult || errNode.Data != 0 {
+		t.Fatalf("expected KindResult(0) for Error, got %v(%d)", errNode.Kind, errNode.Data)
+	}
+	// Verify annotated expression and unit paren.
+	unitN := p.Arena.Get(ast.NodeID(p.Arena.Get(ast.NodeID(items[12])).Left))
+	if unitN.Kind != ast.KindUnit {
+		t.Fatalf("expected KindUnit for ( ), got %v", unitN.Kind)
+	}
+	annN := p.Arena.Get(ast.NodeID(p.Arena.Get(ast.NodeID(items[13])).Left))
+	if annN.Kind != ast.KindTypeAnnot {
+		t.Fatalf("expected KindTypeAnnot for (x : int), got %v", annN.Kind)
+	}
+	// Verify measures.
+	for _, idx := range []int{14, 15, 16} {
+		mN := p.Arena.Get(ast.NodeID(p.Arena.Get(ast.NodeID(items[idx])).Left))
+		if mN.Kind != ast.KindMeasure {
+			t.Fatalf("item[%d]: expected KindMeasure, got %v", idx, mN.Kind)
+		}
 	}
 }

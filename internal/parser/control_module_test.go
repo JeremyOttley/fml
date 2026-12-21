@@ -8,6 +8,7 @@ import (
 )
 
 func TestParseControlModulesAndMetaprogramming(t *testing.T) {
+	t.Parallel()
 	src := []byte(`
 namespace MyCompany.Project
 module MyModule
@@ -85,6 +86,7 @@ type Row = { Id: int }
 }
 
 func TestParseStructModuleInheritValAndOptionalParam(t *testing.T) {
+	t.Parallel()
 	src := []byte(`
 module MathStruct = struct
     let double x = x * 2
@@ -124,6 +126,7 @@ type Child(x: int) =
 }
 
 func TestParseModuleSignaturesAndConstraints(t *testing.T) {
+	t.Parallel()
 	src := []byte(`
 module type COUNTER = sig
     type t
@@ -239,6 +242,7 @@ end
 }
 
 func TestParseFunctorExpressionSyntax(t *testing.T) {
+	t.Parallel()
 	src := []byte(`
 module MakeEq = functor (Ord: COMPARABLE) -> struct
     let eq a b = (Ord.compare a b) == 0
@@ -267,5 +271,90 @@ module MakeSealed = functor (Ord: COMPARABLE) : EQ ->
 	f2 := p.Arena.Get(ast.NodeID(items[1]))
 	if f2.Kind != ast.KindFunctor || p.Arena.Get(ast.NodeID(f2.Left)).Right == 0 {
 		t.Fatalf("expected sealed KindFunctor MakeSealed with output signature")
+	}
+}
+
+func TestParseElifTryFinallyBuildersAndFunctorApp(t *testing.T) {
+	t.Parallel()
+	src := []byte(`
+let grade x =
+    if x >= 90 then "A"
+    elif x >= 80 then "B"
+    elif x >= 70 then "C"
+    else "F"
+
+let safeOp () =
+    try risky ()
+    with | _ -> 0
+    finally cleanup ()
+
+for i = 10 downto 1 do step i
+
+let custom = myBuilder {
+    let! a = getA ()
+    yield a
+    yield! more ()
+    return! finish a
+}
+
+let recArg = apply { X = 1; Y = 2 }
+let recUpd = apply { r with X = 3 }
+let objArg = apply { new IPrintable with member _.Print() = () }
+
+module type INDENTED =
+    sig
+        val mutable count : int
+        exception BadArg of string
+    end
+
+module IntMap = MakeMap(IntOrd)
+`)
+	p, root, err := ParseSource(src, nil)
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	prog := p.Arena.Get(root)
+	items := p.Arena.ExtraSlice(prog.Left, prog.Right)
+	if len(items) != 9 {
+		t.Fatalf("expected 9 top-level items, got %d", len(items))
+	}
+
+	// Verify try ... with ... finally wraps KindTryWith inside KindTryFinally.
+	safeLet := p.Arena.Get(ast.NodeID(items[1]))
+	safeLam := p.Arena.Get(ast.NodeID(safeLet.Left))
+	tryFin := p.Arena.Get(ast.NodeID(safeLam.Right))
+	if tryFin.Kind != ast.KindTryFinally || p.Arena.Get(ast.NodeID(tryFin.Left)).Kind != ast.KindTryWith {
+		t.Fatalf("expected KindTryFinally(KindTryWith), got %v(%v)", tryFin.Kind, p.Arena.Get(ast.NodeID(tryFin.Left)).Kind)
+	}
+
+	// Verify custom computation expression parsed as KindCompExpr.
+	customLet := p.Arena.Get(ast.NodeID(items[3]))
+	if p.Arena.Get(ast.NodeID(customLet.Left)).Kind != ast.KindCompExpr {
+		t.Fatalf("expected KindCompExpr for myBuilder { ... }, got %v", p.Arena.Get(ast.NodeID(customLet.Left)).Kind)
+	}
+
+	// Verify record/update/object args after identifier parsed as KindApply, not KindCompExpr.
+	for _, idx := range []int{4, 5, 6} {
+		letN := p.Arena.Get(ast.NodeID(items[idx]))
+		if p.Arena.Get(ast.NodeID(letN.Left)).Kind != ast.KindApply {
+			t.Fatalf("item[%d]: expected KindApply, got %v", idx, p.Arena.Get(ast.NodeID(letN.Left)).Kind)
+		}
+	}
+
+	// Verify indented signature with val mutable and exception.
+	sigN := p.Arena.Get(ast.NodeID(items[7]))
+	if sigN.Kind != ast.KindSig || sigN.Right != 2 {
+		t.Fatalf("expected KindSig with 2 specs, got kind=%v count=%d", sigN.Kind, sigN.Right)
+	}
+
+	// Verify functor application `module IntMap = MakeMap(IntOrd)`.
+	appMod := p.Arena.Get(ast.NodeID(items[8]))
+	if appMod.Kind != ast.KindModule || p.Arena.Get(ast.NodeID(appMod.Left)).Kind != ast.KindApply {
+		t.Fatalf("expected KindModule wrapping KindApply, got %v(%v)", appMod.Kind, p.Arena.Get(ast.NodeID(appMod.Left)).Kind)
+	}
+
+	// Error recovery inside signature block with unexpected token.
+	if _, _, err := ParseSource([]byte("module type Bad = sig 123 val x : int end"), nil); err == nil {
+		t.Fatalf("expected parse error for unexpected token in module signature")
 	}
 }
