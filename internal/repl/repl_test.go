@@ -1338,3 +1338,158 @@ type Tree<'a> = | Leaf | Node of 'a * Tree<'a> * Tree<'a>
 		})
 	}
 }
+
+func TestLSPLifecycleCacheLexicalScopeAndCrossFile(t *testing.T) {
+	t.Parallel()
+
+	t.Run("didClose_didSave_and_cache_hits", func(t *testing.T) {
+		var out bytes.Buffer
+		srv := &LSPServer{
+			Docs: make(map[string]string),
+			Out:  &out,
+		}
+		uri := "file:///cache_test.fml"
+		docV1 := "let x = 40 + 2\nlet y = x + 1\n"
+		srv.HandleJSONRPC([]byte(fmt.Sprintf(
+			`{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":%q,"version":1,"text":%q}}}`,
+			uri, docV1)))
+		if srv.CacheMisses != 1 || srv.CacheHits != 0 {
+			t.Fatalf("expected 1 miss / 0 hits after didOpen, got misses=%d hits=%d", srv.CacheMisses, srv.CacheHits)
+		}
+
+		// Repeated queries at same version must hit cache without re-parsing/re-checking.
+		if h := srv.computeHover(uri, lspPosition{Line: 0, Character: 4}); !strings.Contains(h, "int") {
+			t.Fatalf("expected hover int, got %q", h)
+		}
+		if def := srv.computeDefinition(uri, lspPosition{Line: 1, Character: 8}); def == nil || def.Range.Start.Line != 0 {
+			t.Fatalf("expected definition at line 0, got %+v", def)
+		}
+		if refs := srv.computeReferences(uri, lspPosition{Line: 1, Character: 8}); len(refs) != 2 {
+			t.Fatalf("expected 2 refs, got %+v", refs)
+		}
+		if syms := srv.computeDocumentSymbols(uri); len(syms) != 2 {
+			t.Fatalf("expected 2 symbols, got %+v", syms)
+		}
+		if srv.CacheMisses != 1 || srv.CacheHits != 4 {
+			t.Fatalf("expected 1 miss / 4 hits after cached queries, got misses=%d hits=%d", srv.CacheMisses, srv.CacheHits)
+		}
+
+		// didSave with updated text invalidates cache and re-publishes diagnostics.
+		docV2 := "let bad = 1 + \"oops\"\n"
+		out.Reset()
+		srv.HandleJSONRPC([]byte(fmt.Sprintf(
+			`{"jsonrpc":"2.0","method":"textDocument/didSave","params":{"textDocument":{"uri":%q},"text":%q}}`,
+			uri, docV2)))
+		if !strings.Contains(out.String(), `"severity":1`) {
+			t.Fatalf("expected error diagnostic on didSave with type error, got:\n%s", out.String())
+		}
+		if srv.CacheMisses != 2 {
+			t.Fatalf("expected cache miss on didSave, got misses=%d", srv.CacheMisses)
+		}
+
+		// didClose frees Docs/cache and publishes empty diagnostics to clear squiggles.
+		out.Reset()
+		srv.HandleJSONRPC([]byte(fmt.Sprintf(
+			`{"jsonrpc":"2.0","method":"textDocument/didClose","params":{"textDocument":{"uri":%q}}}`,
+			uri)))
+		if _, exists := srv.Docs[uri]; exists {
+			t.Fatalf("expected didClose to remove %s from Docs", uri)
+		}
+		if _, exists := srv.cache[uri]; exists {
+			t.Fatalf("expected didClose to remove %s from cache", uri)
+		}
+		if !strings.Contains(out.String(), `"diagnostics":[]`) {
+			t.Fatalf("expected didClose to publish empty diagnostics, got:\n%s", out.String())
+		}
+	})
+
+	t.Run("lexical_scope_shadowing_def_refs_rename", func(t *testing.T) {
+		var out bytes.Buffer
+		srv := &LSPServer{
+			Docs: make(map[string]string),
+			Out:  &out,
+		}
+		uri := "file:///shadow.fml"
+		doc := strings.Join([]string{
+			"let x = 10",
+			"let f x = x + 1",
+			"let y = x + 2",
+		}, "\n") + "\n"
+		srv.Docs[uri] = doc
+
+		// Definition of `x` in `f`'s body (line 1, col 10) -> parameter `x` (line 1, col 6)
+		innerDef := srv.computeDefinition(uri, lspPosition{Line: 1, Character: 10})
+		if innerDef == nil || innerDef.Range.Start.Line != 1 || innerDef.Range.Start.Character != 6 {
+			t.Fatalf("expected inner x definition at 1:6, got %+v", innerDef)
+		}
+
+		// Definition of `x` in `let y = x + 2` (line 2, col 8) -> outer `x` (line 0, col 4)
+		outerDef := srv.computeDefinition(uri, lspPosition{Line: 2, Character: 8})
+		if outerDef == nil || outerDef.Range.Start.Line != 0 || outerDef.Range.Start.Character != 4 {
+			t.Fatalf("expected outer x definition at 0:4, got %+v", outerDef)
+		}
+
+		// References of inner param `x` -> ONLY line 1 (2 occurrences)
+		innerRefs := srv.computeReferences(uri, lspPosition{Line: 1, Character: 10})
+		if len(innerRefs) != 2 {
+			t.Fatalf("expected 2 inner refs on line 1, got %+v", innerRefs)
+		}
+		for _, r := range innerRefs {
+			if r.Range.Start.Line != 1 {
+				t.Fatalf("inner x reference leaked outside line 1: %+v", r)
+			}
+		}
+
+		// References of outer `x` -> ONLY lines 0 and 2 (2 occurrences)
+		outerRefs := srv.computeReferences(uri, lspPosition{Line: 0, Character: 4})
+		if len(outerRefs) != 2 {
+			t.Fatalf("expected 2 outer refs on lines 0 and 2, got %+v", outerRefs)
+		}
+		for _, r := range outerRefs {
+			if r.Range.Start.Line == 1 {
+				t.Fatalf("outer x reference leaked into shadowed line 1: %+v", r)
+			}
+		}
+
+		// Rename inner param `x` to `n` -> ONLY touches line 1
+		edit := srv.computeRename(uri, lspPosition{Line: 1, Character: 10}, "n")
+		if edit == nil || len(edit.Changes[uri]) != 2 {
+			t.Fatalf("expected 2 rename edits for inner param x, got %+v", edit)
+		}
+		for _, e := range edit.Changes[uri] {
+			if e.Range.Start.Line != 1 || e.NewText != "n" {
+				t.Fatalf("unexpected rename edit: %+v", e)
+			}
+		}
+	})
+
+	t.Run("cross_file_open_definition_references_rename", func(t *testing.T) {
+		var out bytes.Buffer
+		srv := &LSPServer{
+			Docs: make(map[string]string),
+			Out:  &out,
+		}
+		utilsURI := "file:///proj/utils.fml"
+		mainURI := "file:///proj/main.fml"
+		srv.Docs[utilsURI] = "let helper a = a + 1\nlet local = helper 5\n"
+		srv.Docs[mainURI] = "open Utils\nlet out = helper 41\n"
+
+		// Go-to-definition from main.fml `helper` -> utils.fml line 0 col 4
+		def := srv.computeDefinition(mainURI, lspPosition{Line: 1, Character: 12})
+		if def == nil || def.URI != utilsURI || def.Range.Start.Line != 0 || def.Range.Start.Character != 4 {
+			t.Fatalf("expected cross-file definition in %s at 0:4, got %+v", utilsURI, def)
+		}
+
+		// Cross-file references of `helper` include both utils.fml (2) and main.fml (1)
+		refs := srv.computeReferences(mainURI, lspPosition{Line: 1, Character: 12})
+		if len(refs) != 3 {
+			t.Fatalf("expected 3 cross-file references, got %d: %+v", len(refs), refs)
+		}
+
+		// Cross-file rename updates both utils.fml and main.fml
+		edit := srv.computeRename(utilsURI, lspPosition{Line: 0, Character: 5}, "inc")
+		if edit == nil || len(edit.Changes[utilsURI]) != 2 || len(edit.Changes[mainURI]) != 1 {
+			t.Fatalf("expected multi-file rename edits (2 in utils, 1 in main), got %+v", edit)
+		}
+	})
+}

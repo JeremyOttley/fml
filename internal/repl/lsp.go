@@ -23,8 +23,12 @@ import (
 // The server reads Content-Length frames, parses the buffer into a flat Arena,
 // checks types, and maps cursor positions to the 16-byte Token slice.
 type LSPServer struct {
-	Docs map[string]string
-	Out  io.Writer
+	Docs        map[string]string
+	Versions    map[string]int
+	cache       map[string]*lspDocAnalysis
+	CacheHits   int
+	CacheMisses int
+	Out         io.Writer
 }
 
 type rpcMessage struct {
@@ -315,19 +319,26 @@ func (s *LSPServer) HandleJSONRPC(payload []byte) bool {
 	case "textDocument/didOpen":
 		var params struct {
 			TextDocument struct {
-				URI  string `json:"uri"`
-				Text string `json:"text"`
+				URI     string `json:"uri"`
+				Version int    `json:"version"`
+				Text    string `json:"text"`
 			} `json:"textDocument"`
 		}
 		if json.Unmarshal(msg.Params, &params) == nil {
 			s.Docs[params.TextDocument.URI] = params.TextDocument.Text
+			if s.Versions == nil {
+				s.Versions = make(map[string]int)
+			}
+			s.Versions[params.TextDocument.URI] = params.TextDocument.Version
+			delete(s.cache, params.TextDocument.URI)
 			s.analyzeAndPublishDiagnostics(params.TextDocument.URI, params.TextDocument.Text)
 		}
 
 	case "textDocument/didChange":
 		var params struct {
 			TextDocument struct {
-				URI string `json:"uri"`
+				URI     string `json:"uri"`
+				Version int    `json:"version"`
 			} `json:"textDocument"`
 			ContentChanges []struct {
 				Text string `json:"text"`
@@ -336,7 +347,45 @@ func (s *LSPServer) HandleJSONRPC(payload []byte) bool {
 		if json.Unmarshal(msg.Params, &params) == nil && len(params.ContentChanges) > 0 {
 			latest := params.ContentChanges[len(params.ContentChanges)-1].Text
 			s.Docs[params.TextDocument.URI] = latest
+			if s.Versions == nil {
+				s.Versions = make(map[string]int)
+			}
+			s.Versions[params.TextDocument.URI] = params.TextDocument.Version
+			delete(s.cache, params.TextDocument.URI)
 			s.analyzeAndPublishDiagnostics(params.TextDocument.URI, latest)
+		}
+
+	case "textDocument/didSave":
+		var params struct {
+			TextDocument struct {
+				URI string `json:"uri"`
+			} `json:"textDocument"`
+			Text *string `json:"text,omitempty"`
+		}
+		if json.Unmarshal(msg.Params, &params) == nil && params.TextDocument.URI != "" {
+			if params.Text != nil {
+				s.Docs[params.TextDocument.URI] = *params.Text
+			}
+			delete(s.cache, params.TextDocument.URI)
+			if text, ok := s.Docs[params.TextDocument.URI]; ok {
+				s.analyzeAndPublishDiagnostics(params.TextDocument.URI, text)
+			}
+		}
+
+	case "textDocument/didClose":
+		var params struct {
+			TextDocument struct {
+				URI string `json:"uri"`
+			} `json:"textDocument"`
+		}
+		if json.Unmarshal(msg.Params, &params) == nil && params.TextDocument.URI != "" {
+			delete(s.Docs, params.TextDocument.URI)
+			delete(s.Versions, params.TextDocument.URI)
+			delete(s.cache, params.TextDocument.URI)
+			s.sendNotification("textDocument/publishDiagnostics", map[string]any{
+				"uri":         params.TextDocument.URI,
+				"diagnostics": make([]lspDiagnostic, 0),
+			})
 		}
 
 	case "textDocument/hover":
@@ -599,13 +648,17 @@ var diagLineColRe = regexp.MustCompile(`line (\d+), col (\d+)`)
 
 func (s *LSPServer) analyzeAndPublishDiagnostics(uri, text string) {
 	diags := make([]lspDiagnostic, 0)
+	s.Docs[uri] = text
+	entry := s.getDocAnalysis(uri)
+	var err error
 	var warnings []string
-	p, root, err := parser.ParseSource([]byte(text), nil)
-	if err == nil {
-		chk := types.NewChecker(p.Arena, nil)
-		chk.AttachSource(p.Source(), p.Tokens())
-		_, err = chk.Infer(root)
-		warnings = chk.Warnings
+	if entry != nil {
+		if entry.parseErr != nil {
+			err = entry.parseErr
+		} else {
+			err = entry.inferErr
+			warnings = entry.warnings
+		}
 	}
 	if err != nil {
 		lineIdx, colIdx := 0, 0
@@ -685,19 +738,12 @@ func tokenAtPosition(p *parser.Parser, pos lspPosition) (int, string) {
 }
 
 func (s *LSPServer) computeHover(uri string, pos lspPosition) string {
-	text, ok := s.Docs[uri]
-	if !ok {
+	entry := s.getDocAnalysis(uri)
+	if entry == nil || entry.parseErr != nil || entry.inferErr != nil || entry.checker == nil {
 		return ""
 	}
-	p, root, err := parser.ParseSource([]byte(text), nil)
-	if err != nil {
-		return ""
-	}
-	chk := types.NewChecker(p.Arena, nil)
-	chk.AttachSource(p.Source(), p.Tokens())
-	if _, err := chk.Infer(root); err != nil {
-		return ""
-	}
+	p := entry.parser
+	chk := entry.checker
 
 	tokIdx, symName := tokenAtPosition(p, pos)
 
@@ -778,21 +824,39 @@ func isDeclarationNode(k ast.NodeKind) bool {
 }
 
 func (s *LSPServer) computeDefinition(uri string, pos lspPosition) *lspLocation {
-	text, ok := s.Docs[uri]
-	if !ok {
+	entry := s.getDocAnalysis(uri)
+	if entry == nil || entry.parseErr != nil || entry.parser == nil {
 		return nil
 	}
-	p, _, err := parser.ParseSource([]byte(text), nil)
-	if err != nil {
-		return nil
-	}
+	p := entry.parser
 
 	tokIdx, symName := tokenAtPosition(p, pos)
 	if symName == "" {
 		return nil
 	}
-	symID := p.Arena.Strings.InternString(symName)
 
+	// 1. Lexical scope index resolution (handles shadowing and exact binding sites)
+	if entry.scopes != nil && tokIdx >= 0 {
+		if d, ok := entry.scopes.declByTok[tokIdx]; ok {
+			return &lspLocation{URI: uri, Range: d.rng}
+		}
+		if d, ok := entry.scopes.refToDecl[tokIdx]; ok {
+			return &lspLocation{URI: uri, Range: d.rng}
+		}
+		// Clicking on `open ModName` navigates to the opened file
+		if modName, ok := entry.scopes.openTokToMod[tokIdx]; ok {
+			if tURI, _ := s.findModuleDocAnalysis(uri, modName); tURI != "" {
+				return &lspLocation{URI: tURI}
+			}
+		}
+		// Cross-file `open` or qualified `Mod.member` resolution
+		if tURI, tDecl, _ := s.resolveCrossFileDecl(uri, entry, tokIdx, symName); tDecl != nil {
+			return &lspLocation{URI: tURI, Range: tDecl.rng}
+		}
+	}
+
+	// 2. Fallback AST declaration search for non-lexical constructs
+	symID := p.Arena.Strings.InternString(symName)
 	bestNodeIdx := -1
 	bestTokIdx := -1
 	fallbackNodeIdx := -1
@@ -823,14 +887,11 @@ func (s *LSPServer) computeDefinition(uri string, pos lspPosition) *lspLocation 
 }
 
 func (s *LSPServer) computeDocumentSymbols(uri string) []lspDocumentSymbol {
-	text, ok := s.Docs[uri]
-	if !ok {
+	entry := s.getDocAnalysis(uri)
+	if entry == nil || entry.parseErr != nil || entry.parser == nil {
 		return nil
 	}
-	p, root, err := parser.ParseSource([]byte(text), nil)
-	if err != nil {
-		return nil
-	}
+	p, root := entry.parser, entry.root
 	chk := types.NewChecker(p.Arena, nil)
 	chk.AttachSource(p.Source(), p.Tokens())
 	_, _ = chk.Infer(root)
@@ -1013,20 +1074,91 @@ func (s *LSPServer) computeCompletion(uri string, pos lspPosition) []lspCompleti
 }
 
 func (s *LSPServer) computeReferences(uri string, pos lspPosition) []lspLocation {
-	text, ok := s.Docs[uri]
-	if !ok {
+	entry := s.getDocAnalysis(uri)
+	if entry == nil || entry.parseErr != nil || entry.parser == nil {
 		return nil
 	}
-	p, _, err := parser.ParseSource([]byte(text), nil)
-	if err != nil {
-		return nil
-	}
+	p := entry.parser
 
-	_, symName := tokenAtPosition(p, pos)
+	tokIdx, symName := tokenAtPosition(p, pos)
 	if symName == "" {
 		return nil
 	}
 
+	// 1. Lexically-scoped references (plus cross-file references for exported symbols)
+	if entry.scopes != nil && tokIdx >= 0 {
+		var ownerURI string
+		var ownerDecl *lexicalDecl
+		var ownerEntry *lspDocAnalysis
+
+		if d, ok := entry.scopes.declByTok[tokIdx]; ok {
+			ownerURI, ownerDecl, ownerEntry = uri, d, entry
+		} else if d, ok := entry.scopes.refToDecl[tokIdx]; ok {
+			ownerURI, ownerDecl, ownerEntry = uri, d, entry
+		} else if tURI, tDecl, tEntry := s.resolveCrossFileDecl(uri, entry, tokIdx, symName); tDecl != nil {
+			ownerURI, ownerDecl, ownerEntry = tURI, tDecl, tEntry
+		}
+
+		if ownerDecl != nil && ownerEntry != nil && ownerEntry.scopes != nil {
+			var locs []lspLocation
+			ownerToks := ownerEntry.parser.Tokens()
+			for _, ti := range ownerEntry.scopes.refsByDecl[ownerDecl.id] {
+				locs = append(locs, lspLocation{
+					URI:   ownerURI,
+					Range: tokenIdxRange(ownerToks, ti, len(ownerDecl.name)),
+				})
+			}
+			// If symbol is top-level or inside a module, also gather cross-file references
+			// from other open workspace documents that `open` or qualify this module.
+			if ownerDecl.isTopLevel || ownerDecl.moduleName != "" {
+				ownerStem := strings.ToLower(docURIModuleStem(ownerURI))
+				var otherURIs []string
+				for u := range s.Docs {
+					if u != ownerURI {
+						otherURIs = append(otherURIs, u)
+					}
+				}
+				sort.Strings(otherURIs)
+				for _, otherURI := range otherURIs {
+					other := s.getDocAnalysis(otherURI)
+					if other == nil || other.parseErr != nil || other.scopes == nil {
+						continue
+					}
+					otherToks := other.parser.Tokens()
+					opened := false
+					for _, mod := range other.scopes.opens {
+						if strings.ToLower(mod) == ownerStem || (ownerDecl.moduleName != "" && mod == ownerDecl.moduleName) {
+							opened = true
+							break
+						}
+					}
+					if opened {
+						for _, ti := range other.scopes.unresolvedRefs[ownerDecl.name] {
+							locs = append(locs, lspLocation{
+								URI:   otherURI,
+								Range: tokenIdxRange(otherToks, ti, len(ownerDecl.name)),
+							})
+						}
+					}
+					for qual, tokIdxs := range other.scopes.qualRefs {
+						parts := strings.SplitN(qual, ".", 2)
+						if len(parts) == 2 && parts[1] == ownerDecl.name &&
+							(strings.ToLower(parts[0]) == ownerStem || (ownerDecl.moduleName != "" && parts[0] == ownerDecl.moduleName)) {
+							for _, ti := range tokIdxs {
+								locs = append(locs, lspLocation{
+									URI:   otherURI,
+									Range: tokenIdxRange(otherToks, ti, len(ownerDecl.name)),
+								})
+							}
+						}
+					}
+				}
+			}
+			return locs
+		}
+	}
+
+	// 2. Fallback token scan for builtins or non-lexical tokens
 	var locs []lspLocation
 	for _, tk := range p.Tokens() {
 		if tk.Kind != token.TokenIdent {
@@ -1067,17 +1199,15 @@ func (s *LSPServer) computeRename(uri string, pos lspPosition, newName string) *
 	if len(locs) == 0 {
 		return nil
 	}
-	edits := make([]lspTextEdit, len(locs))
-	for i, loc := range locs {
-		edits[i] = lspTextEdit{
+	changes := make(map[string][]lspTextEdit)
+	for _, loc := range locs {
+		changes[loc.URI] = append(changes[loc.URI], lspTextEdit{
 			Range:   loc.Range,
 			NewText: newName,
-		}
+		})
 	}
 	return &lspWorkspaceEdit{
-		Changes: map[string][]lspTextEdit{
-			uri: edits,
-		},
+		Changes: changes,
 	}
 }
 
