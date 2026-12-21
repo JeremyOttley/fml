@@ -150,10 +150,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	case "fmt":
 		if len(args) < 2 {
-			fmt.Fprintln(stderr, "usage: fml fmt [-w] <file_or_dir>")
+			fmt.Fprintln(stderr, "usage: fml fmt [-w] [--check] [-l] [--width N] <file_or_dir|->")
 			return 1
 		}
-		if err := runFmt(args[1:], stdout); err != nil {
+		if err := runFmtWithStdin(args[1:], stdin, stdout); err != nil {
 			fmt.Fprintf(stderr, "fml fmt error: %v\n", err)
 			return 1
 		}
@@ -465,12 +465,43 @@ func runBenchSuite(target string, out io.Writer) error {
 }
 
 func runFmt(args []string, out io.Writer) error {
+	return runFmtWithStdin(args, os.Stdin, out)
+}
+
+func runFmtWithStdin(args []string, in io.Reader, out io.Writer) error {
 	writeInPlace := false
+	checkOnly := false
+	listDiff := false
+	width := 80
 	var targets []string
-	for _, a := range args {
-		if a == "-w" {
+
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case a == "-w":
 			writeInPlace = true
-		} else {
+		case a == "--check":
+			checkOnly = true
+		case a == "-l" || a == "--list":
+			listDiff = true
+		case a == "--width":
+			if i+1 >= len(args) {
+				return fmt.Errorf("--width requires a positive integer argument")
+			}
+			i++
+			n, err := strconv.Atoi(args[i])
+			if err != nil || n <= 0 {
+				return fmt.Errorf("invalid --width %q: must be a positive integer", args[i])
+			}
+			width = n
+		case strings.HasPrefix(a, "--width="):
+			val := strings.TrimPrefix(a, "--width=")
+			n, err := strconv.Atoi(val)
+			if err != nil || n <= 0 {
+				return fmt.Errorf("invalid --width %q: must be a positive integer", val)
+			}
+			width = n
+		default:
 			targets = append(targets, a)
 		}
 	}
@@ -480,6 +511,10 @@ func runFmt(args []string, out io.Writer) error {
 
 	var files []string
 	for _, t := range targets {
+		if t == "-" {
+			files = append(files, "-")
+			continue
+		}
 		clean := strings.TrimSuffix(t, "/...")
 		if clean == "" || clean == "." && strings.HasSuffix(t, "...") {
 			clean = "."
@@ -512,18 +547,67 @@ func runFmt(args []string, out io.Writer) error {
 		}
 	}
 
+	var unformatted []string
 	for _, f := range files {
-		formatted, err := repl.FormatFile(f, 80)
+		if f == "-" {
+			if writeInPlace {
+				return fmt.Errorf("cannot use -w with stdin '-'")
+			}
+			src, err := io.ReadAll(in)
+			if err != nil {
+				return err
+			}
+			formatted, err := repl.FormatSource(src, width)
+			if err != nil {
+				return err
+			}
+			if string(src) != formatted {
+				unformatted = append(unformatted, "<stdin>")
+				if listDiff {
+					fmt.Fprintln(out, "<stdin>")
+				}
+			}
+			if !checkOnly && !listDiff {
+				fmt.Fprint(out, formatted)
+			}
+			continue
+		}
+
+		info, err := os.Stat(f)
 		if err != nil {
 			return err
 		}
-		if writeInPlace {
-			if err := os.WriteFile(f, []byte(formatted), 0600); err != nil {
-				return err
+		origBytes, err := os.ReadFile(f)
+		if err != nil {
+			return err
+		}
+		formatted, err := repl.FormatSource(origBytes, width)
+		if err != nil {
+			return err
+		}
+		changed := string(origBytes) != formatted
+		if changed {
+			unformatted = append(unformatted, f)
+			if listDiff {
+				fmt.Fprintln(out, f)
 			}
-		} else {
+		}
+		if writeInPlace {
+			if changed {
+				perm := info.Mode().Perm()
+				if perm == 0 {
+					perm = 0o644
+				}
+				if err := os.WriteFile(f, []byte(formatted), perm); err != nil {
+					return err
+				}
+			}
+		} else if !checkOnly && !listDiff {
 			fmt.Fprint(out, formatted)
 		}
+	}
+	if checkOnly && len(unformatted) > 0 {
+		return fmt.Errorf("%d file(s) need formatting: %s", len(unformatted), strings.Join(unformatted, ", "))
 	}
 	return nil
 }

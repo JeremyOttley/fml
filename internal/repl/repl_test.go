@@ -1253,3 +1253,88 @@ func TestLSPAndREPLNegativeAndEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestFormatPreservesCommentsAndIdempotency(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name         string
+		src          string
+		wantComments []string
+	}{
+		{
+			name: "leading_trailing_block_and_eof",
+			src: `// File header comment
+(* outer (* nested *) block comment *)
+let   x   =   1 + 2 // inline trailing
+// Before y
+let y = x * 3
+// EOF comment
+`,
+			wantComments: []string{
+				"// File header comment",
+				"(* outer (* nested *) block comment *)",
+				"// inline trailing",
+				"// Before y",
+				"// EOF comment",
+			},
+		},
+		{
+			name: "inside_module_let_and_match",
+			src: `module Math =
+    // helper doc
+    let compute n =
+        // check sign
+        match n with
+        // positive branch
+        | 0 -> 1
+        | _ -> n * 2
+`,
+			wantComments: []string{
+				"// helper doc",
+				"// check sign",
+				"// positive branch",
+			},
+		},
+		{
+			name: "comment_only_file",
+			src:  "// standalone comment\n(* block only *)\n",
+			wantComments: []string{
+				"// standalone comment",
+				"(* block only *)",
+			},
+		},
+		{
+			name: "generic_record_and_du_preserve_type_params",
+			src: `// Generic box
+type Box<'a> = { Value: 'a }
+type Tree<'a> = | Leaf | Node of 'a * Tree<'a> * Tree<'a>
+`,
+			wantComments: []string{
+				"// Generic box",
+				"type Box<'a>",
+				"type Tree<'a>",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out1, err := FormatSource([]byte(tc.src), 80)
+			if err != nil {
+				t.Fatalf("FormatSource pass 1 failed: %v", err)
+			}
+			for _, want := range tc.wantComments {
+				if !strings.Contains(out1, want) {
+					t.Fatalf("expected %q in formatted output, got:\n%s", want, out1)
+				}
+			}
+			out2, err := FormatSource([]byte(out1), 80)
+			if err != nil {
+				t.Fatalf("FormatSource pass 2 failed: %v\npass 1:\n%s", err, out1)
+			}
+			if out2 != out1 {
+				t.Fatalf("FormatSource is not idempotent:\n--- pass 1 ---\n%s\n--- pass 2 ---\n%s", out1, out2)
+			}
+		})
+	}
+}

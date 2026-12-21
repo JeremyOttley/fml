@@ -14,6 +14,7 @@ const (
 	DocNil DocKind = iota
 	DocText
 	DocLine
+	DocHardLine
 	DocCat
 	DocNest
 	DocGroup
@@ -66,6 +67,12 @@ func Pretty(maxWidth int, doc *Doc) string {
 				}
 				col = curr.indent
 			}
+		case DocHardLine:
+			out.WriteByte('\n')
+			for i := 0; i < curr.indent; i++ {
+				out.WriteByte(' ')
+			}
+			col = curr.indent
 		case DocCat:
 			work = append(work,
 				layoutPair{indent: curr.indent, mode: curr.mode, doc: curr.doc.Right},
@@ -120,6 +127,11 @@ func fits(remaining int, stack []layoutPair) bool {
 			} else {
 				return true
 			}
+		case DocHardLine:
+			if curr.mode {
+				return false
+			}
+			return true
 		case DocCat:
 			stack = append(stack,
 				layoutPair{indent: curr.indent, mode: curr.mode, doc: curr.doc.Right},

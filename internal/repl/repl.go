@@ -396,8 +396,400 @@ func FormatFile(path string, maxWidth int) (string, error) {
 	return FormatSource(b, maxWidth)
 }
 
+type sourceComment struct {
+	offset     int
+	end        int
+	line       int
+	endLine    int
+	text       string
+	isTrailing bool
+}
+
+// extractComments scans FML source bytes and returns all `//` line comments and
+// nested `(* ... *)` block comments with their byte offsets and line positions.
+func extractComments(src []byte) []sourceComment {
+	var out []sourceComment
+	n := len(src)
+	line := 1
+	codeOnLine := false
+
+	for i := 0; i < n; {
+		b := src[i]
+		if b == '\n' {
+			line++
+			codeOnLine = false
+			i++
+			continue
+		}
+		if b == ' ' || b == '\t' || b == '\r' {
+			i++
+			continue
+		}
+		// Skip normal and interpolated strings so `//` or `(*` inside strings are ignored.
+		if b == '"' || (b == '$' && i+1 < n && src[i+1] == '"') {
+			codeOnLine = true
+			if b == '$' {
+				i += 2
+			} else {
+				i++
+			}
+			for i < n {
+				c := src[i]
+				if c == '\\' && i+1 < n {
+					if src[i+1] == '\n' {
+						line++
+					}
+					i += 2
+					continue
+				}
+				if c == '\n' {
+					line++
+				}
+				if c == '"' {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		// Line comment: // ...
+		if b == '/' && i+1 < n && src[i+1] == '/' {
+			start := i
+			startLine := line
+			i += 2
+			for i < n && src[i] != '\n' {
+				i++
+			}
+			end := i
+			txt := strings.TrimRight(string(src[start:end]), "\r")
+			out = append(out, sourceComment{
+				offset:     start,
+				end:        end,
+				line:       startLine,
+				endLine:    startLine,
+				text:       txt,
+				isTrailing: codeOnLine,
+			})
+			continue
+		}
+		// Nested block comment: (* ... *)
+		if b == '(' && i+1 < n && src[i+1] == '*' {
+			start := i
+			startLine := line
+			depth := 1
+			i += 2
+			for i < n && depth > 0 {
+				if src[i] == '\n' {
+					line++
+					i++
+					continue
+				}
+				if src[i] == '(' && i+1 < n && src[i+1] == '*' {
+					depth++
+					i += 2
+					continue
+				}
+				if src[i] == '*' && i+1 < n && src[i+1] == ')' {
+					depth--
+					i += 2
+					continue
+				}
+				i++
+			}
+			out = append(out, sourceComment{
+				offset:     start,
+				end:        i,
+				line:       startLine,
+				endLine:    line,
+				text:       string(src[start:i]),
+				isTrailing: codeOnLine,
+			})
+			continue
+		}
+		codeOnLine = true
+		i++
+	}
+	return out
+}
+
+type commentFormatter struct {
+	arena    *ast.Arena
+	tokens   []token.Token
+	comments []sourceComment
+	next     int
+}
+
+func (cf *commentFormatter) nodeStartToken(id ast.NodeID, allowZero bool) (token.Token, bool) {
+	if id == ast.NoNode || int(id) >= len(cf.arena.Nodes) {
+		return token.Token{}, false
+	}
+	n := cf.arena.Get(id)
+	if n.Kind == ast.KindMatchArm {
+		if tk, ok := cf.nodeStartToken(ast.NodeID(n.Left), false); ok {
+			// Walk back to the preceding `|` token on the same line if present.
+			for idx := int(cf.arena.Get(ast.NodeID(n.Left)).TokenIdx) - 1; idx >= 0; idx-- {
+				if cf.tokens[idx].Line != tk.Line {
+					break
+				}
+				if cf.tokens[idx].Kind == token.TokenPipe {
+					return cf.tokens[idx], true
+				}
+			}
+			return tk, true
+		}
+	}
+	if int(n.TokenIdx) < len(cf.tokens) && (n.TokenIdx > 0 || allowZero) {
+		return cf.tokens[n.TokenIdx], true
+	}
+	switch n.Kind {
+	case ast.KindProgram, ast.KindBlock, ast.KindTuple, ast.KindList, ast.KindArray,
+		ast.KindRecordLit, ast.KindPatTuple, ast.KindPatList, ast.KindPatRecord, ast.KindSig:
+		if ch := cf.arena.ExtraSlice(n.Left, n.Right); len(ch) > 0 {
+			return cf.nodeStartToken(ast.NodeID(ch[0]), allowZero)
+		}
+	default:
+		if n.Left != 0 {
+			if tk, ok := cf.nodeStartToken(ast.NodeID(n.Left), allowZero); ok {
+				return tk, true
+			}
+		}
+		if n.Right != 0 {
+			if tk, ok := cf.nodeStartToken(ast.NodeID(n.Right), allowZero); ok {
+				return tk, true
+			}
+		}
+	}
+	if allowZero && len(cf.tokens) > 0 {
+		return cf.tokens[0], true
+	}
+	return token.Token{}, false
+}
+
+func (cf *commentFormatter) takeLeadingDocs(beforeOffset int) []*stdlib.Doc {
+	var docs []*stdlib.Doc
+	for cf.next < len(cf.comments) && cf.comments[cf.next].offset < beforeOffset {
+		c := cf.comments[cf.next]
+		cf.next++
+		docs = append(docs, dText(c.text), dHardLine())
+	}
+	return docs
+}
+
+func (cf *commentFormatter) takeTrailingDoc(line int, nextOffset int) *stdlib.Doc {
+	if cf.next < len(cf.comments) {
+		c := cf.comments[cf.next]
+		if c.isTrailing && c.line == line && (nextOffset < 0 || c.offset < nextOffset) {
+			cf.next++
+			return dSeq(dText(" "), dText(c.text))
+		}
+	}
+	return nil
+}
+
+func (cf *commentFormatter) formatStmtList(children []uint32, allowZeroFirst bool) *stdlib.Doc {
+	var parts []*stdlib.Doc
+	for i, chID := range children {
+		id := ast.NodeID(chID)
+		tk, hasTok := cf.nodeStartToken(id, allowZeroFirst && i == 0)
+		nextOff := -1
+		if i+1 < len(children) {
+			if ntk, ok := cf.nodeStartToken(ast.NodeID(children[i+1]), false); ok {
+				nextOff = int(ntk.Start)
+			}
+		}
+		if i > 0 {
+			parts = append(parts, dHardLine())
+		}
+		if hasTok {
+			parts = append(parts, cf.takeLeadingDocs(int(tk.Start))...)
+		}
+		stmtDoc := cf.formatDoc(id, allowZeroFirst && i == 0)
+		parts = append(parts, stmtDoc)
+		if hasTok && !isMultilineNode(cf.arena, id) {
+			if trail := cf.takeTrailingDoc(int(tk.Line), nextOff); trail != nil {
+				parts = append(parts, trail)
+			}
+		}
+	}
+	return dSeq(parts...)
+}
+
+func (cf *commentFormatter) formatDoc(id ast.NodeID, allowZero bool) *stdlib.Doc {
+	if id == ast.NoNode {
+		return dText("()")
+	}
+	n := *cf.arena.Get(id)
+	s := cf.arena.Strings
+	switch n.Kind {
+	case ast.KindProgram, ast.KindBlock:
+		return cf.formatStmtList(cf.arena.ExtraSlice(n.Left, n.Right), allowZero)
+
+	case ast.KindLet, ast.KindLetMutable, ast.KindLetRec, ast.KindUse:
+		kw := "let "
+		if n.Kind == ast.KindLetMutable {
+			kw = "let mutable "
+		} else if n.Kind == ast.KindLetRec {
+			kw = "let rec "
+		} else if n.Kind == ast.KindUse || n.Flags&ast.FlagUse != 0 {
+			kw = "let use "
+		}
+		if n.Op == 1 {
+			extra := cf.arena.ExtraSlice(n.Left, 3)
+			patID := ast.NodeID(extra[0])
+			patNode := cf.arena.Get(patID)
+			patDoc := astToDoc(cf.arena, patID)
+			switch patNode.Kind {
+			case ast.KindPatConst, ast.KindPatTypeTest, ast.KindPatCons, ast.KindPatAs, ast.KindPatAnd:
+				patDoc = dSeq(dText("("), patDoc, dText(")"))
+			}
+			rhsID := ast.NodeID(extra[1])
+			inBodyID := ast.NodeID(extra[2])
+			rhsDoc := cf.formatDoc(rhsID, false)
+			letDoc := dSeq(dText(kw), patDoc, dText(" ="), dNest(4, dSeq(dLine(), rhsDoc)))
+			if !isMultilineNode(cf.arena, rhsID) {
+				letDoc = dGroup(letDoc)
+			}
+			if inBodyID != ast.NoNode {
+				inDoc := cf.formatDoc(inBodyID, false)
+				return dGroup(dSeq(letDoc, dText(" in"), dLine(), inDoc))
+			}
+			return letDoc
+		}
+		name := s.String(token.StringID(n.Data))
+		var params []string
+		rhsID := ast.NodeID(n.Left)
+		for rhsID != ast.NoNode {
+			rn := *cf.arena.Get(rhsID)
+			if rn.Kind == ast.KindLambda {
+				pStr, nextRHS := formatLambdaParam(cf.arena, rn)
+				params = append(params, pStr)
+				rhsID = nextRHS
+			} else {
+				break
+			}
+		}
+		header := kw + name
+		if len(params) > 0 {
+			header += " " + strings.Join(params, " ")
+		}
+		header += " ="
+		rhsDoc := cf.formatDoc(rhsID, false)
+		letDoc := dSeq(dText(header), dNest(4, dSeq(dLine(), rhsDoc)))
+		if !isMultilineNode(cf.arena, rhsID) {
+			letDoc = dGroup(letDoc)
+		}
+		if n.Right != 0 {
+			inNode := cf.arena.Get(ast.NodeID(n.Right))
+			inDoc := cf.formatDoc(ast.NodeID(n.Right), false)
+			if n.Kind == ast.KindLetRec && inNode.Kind == ast.KindLetRec {
+				andStr := stdlib.Pretty(80, inDoc)
+				andStr = strings.TrimPrefix(andStr, "let rec ")
+				return dSeq(letDoc, dHardLine(), dText("and "+andStr))
+			}
+			return dGroup(dSeq(letDoc, dText(" in"), dLine(), inDoc))
+		}
+		return letDoc
+
+	case ast.KindModule:
+		name := s.String(token.StringID(n.Data))
+		bodyID := ast.NodeID(n.Left)
+		if bodyID != ast.NoNode && cf.arena.Get(bodyID).Kind == ast.KindIdent {
+			if n.Right != 0 {
+				sigDoc := astToDoc(cf.arena, ast.NodeID(n.Right))
+				return dSeq(dText("module "+name+" : "), sigDoc, dText(" = "), astToDoc(cf.arena, bodyID))
+			}
+			return dSeq(dText("module "+name+" = "), astToDoc(cf.arena, bodyID))
+		}
+		bodyDoc := cf.formatDoc(bodyID, false)
+		if n.Right != 0 {
+			sigDoc := astToDoc(cf.arena, ast.NodeID(n.Right))
+			return dSeq(dText("module "+name+" : "), sigDoc, dText(" ="), dNest(4, dSeq(dHardLine(), bodyDoc)))
+		}
+		return dSeq(dText("module "+name+" ="), dNest(4, dSeq(dHardLine(), bodyDoc)))
+
+	case ast.KindMatch:
+		scrutDoc := astToDoc(cf.arena, ast.NodeID(n.Left))
+		armsBlock := cf.arena.Get(ast.NodeID(n.Right))
+		arms := cf.arena.ExtraSlice(armsBlock.Left, armsBlock.Right)
+		var armDocs []*stdlib.Doc
+		for i, armID := range arms {
+			aid := ast.NodeID(armID)
+			tk, hasTok := cf.nodeStartToken(aid, false)
+			nextOff := -1
+			if i+1 < len(arms) {
+				if ntk, ok := cf.nodeStartToken(ast.NodeID(arms[i+1]), false); ok {
+					nextOff = int(ntk.Start)
+				}
+			}
+			armDocs = append(armDocs, dHardLine())
+			if hasTok {
+				armDocs = append(armDocs, cf.takeLeadingDocs(int(tk.Start))...)
+			}
+			armDoc := cf.formatDoc(aid, false)
+			armDocs = append(armDocs, armDoc)
+			if hasTok && !isMultilineNode(cf.arena, ast.NodeID(cf.arena.Get(aid).Right)) {
+				if trail := cf.takeTrailingDoc(int(tk.Line), nextOff); trail != nil {
+					armDocs = append(armDocs, trail)
+				}
+			}
+		}
+		return dSeq(append([]*stdlib.Doc{dText("match "), scrutDoc, dText(" with")}, armDocs...)...)
+
+	case ast.KindMatchArm:
+		patDoc := astToDoc(cf.arena, ast.NodeID(n.Left))
+		var guardDoc *stdlib.Doc
+		if n.Data != 0 {
+			gn := cf.arena.Get(ast.NodeID(n.Data))
+			guardDoc = dSeq(dText(" when "), astToDoc(cf.arena, ast.NodeID(gn.Left)))
+		}
+		bodyID := ast.NodeID(n.Right)
+		bodyDoc := cf.formatDoc(bodyID, false)
+		armDoc := dSeq(dText("| "), patDoc, guardDoc, dText(" ->"), dNest(4, dSeq(dLine(), bodyDoc)))
+		if !isMultilineNode(cf.arena, bodyID) {
+			return dGroup(armDoc)
+		}
+		return armDoc
+
+	case ast.KindTryWith:
+		bodyDoc := cf.formatDoc(ast.NodeID(n.Left), false)
+		armsBlock := cf.arena.Get(ast.NodeID(n.Right))
+		arms := cf.arena.ExtraSlice(armsBlock.Left, armsBlock.Right)
+		var armDocs []*stdlib.Doc
+		for _, armID := range arms {
+			aid := ast.NodeID(armID)
+			armDocs = append(armDocs, dHardLine())
+			if tk, ok := cf.nodeStartToken(aid, false); ok {
+				armDocs = append(armDocs, cf.takeLeadingDocs(int(tk.Start))...)
+			}
+			armDocs = append(armDocs, cf.formatDoc(aid, false))
+		}
+		return dSeq(append([]*stdlib.Doc{
+			dText("try"),
+			dNest(4, dSeq(dHardLine(), bodyDoc)),
+			dHardLine(), dText("with"),
+		}, armDocs...)...)
+
+	case ast.KindCompExpr, ast.KindSeq:
+		bName := s.String(token.StringID(n.Data))
+		bodyDoc := cf.formatDoc(ast.NodeID(n.Left), false)
+		return dSeq(dText(bName+" {"), dNest(4, dSeq(dHardLine(), bodyDoc)), dHardLine(), dText("}"))
+
+	case ast.KindAttr:
+		attrDoc := dText("[<" + s.String(token.StringID(n.Data)) + ">]")
+		if n.Left != 0 {
+			return dSeq(attrDoc, dHardLine(), cf.formatDoc(ast.NodeID(n.Left), false))
+		}
+		return attrDoc
+
+	default:
+		return astToDoc(cf.arena, id)
+	}
+}
+
 // FormatSource parses src into an ast.Arena and pretty-prints it within maxWidth columns
-// using the Wadler algebraic document layout engine (stdlib.Doc / stdlib.Pretty).
+// using the Wadler algebraic document layout engine (stdlib.Doc / stdlib.Pretty),
+// preserving `//` and `(* ... *)` comments.
 func FormatSource(src []byte, maxWidth int) (string, error) {
 	if maxWidth <= 0 {
 		maxWidth = 80
@@ -408,10 +800,53 @@ func FormatSource(src []byte, maxWidth int) (string, error) {
 	}
 	prog := p.Arena.Get(root)
 	children := p.Arena.ExtraSlice(prog.Left, prog.Right)
+	comments := extractComments(src)
+	if len(comments) == 0 {
+		var lines []string
+		for _, chID := range children {
+			doc := astToDoc(p.Arena, ast.NodeID(chID))
+			lines = append(lines, stdlib.Pretty(maxWidth, doc))
+		}
+		return strings.Join(lines, "\n") + "\n", nil
+	}
+
+	cf := &commentFormatter{
+		arena:    p.Arena,
+		tokens:   p.Tokens(),
+		comments: comments,
+	}
 	var lines []string
-	for _, chID := range children {
-		doc := astToDoc(p.Arena, ast.NodeID(chID))
-		lines = append(lines, stdlib.Pretty(maxWidth, doc))
+	for i, chID := range children {
+		id := ast.NodeID(chID)
+		tk, hasTok := cf.nodeStartToken(id, i == 0)
+		nextOff := -1
+		if i+1 < len(children) {
+			if ntk, ok := cf.nodeStartToken(ast.NodeID(children[i+1]), false); ok {
+				nextOff = int(ntk.Start)
+			}
+		}
+		if hasTok {
+			for cf.next < len(cf.comments) && cf.comments[cf.next].offset < int(tk.Start) {
+				lines = append(lines, cf.comments[cf.next].text)
+				cf.next++
+			}
+		}
+		doc := cf.formatDoc(id, i == 0)
+		rendered := stdlib.Pretty(maxWidth, doc)
+		if hasTok && !strings.Contains(rendered, "\n") {
+			if cf.next < len(cf.comments) {
+				c := cf.comments[cf.next]
+				if c.isTrailing && c.line == int(tk.Line) && (nextOff < 0 || c.offset < nextOff) {
+					rendered += " " + c.text
+					cf.next++
+				}
+			}
+		}
+		lines = append(lines, rendered)
+	}
+	for cf.next < len(cf.comments) {
+		lines = append(lines, cf.comments[cf.next].text)
+		cf.next++
 	}
 	return strings.Join(lines, "\n") + "\n", nil
 }
@@ -422,6 +857,10 @@ func dText(s string) *stdlib.Doc {
 
 func dLine() *stdlib.Doc {
 	return &stdlib.Doc{Kind: stdlib.DocLine}
+}
+
+func dHardLine() *stdlib.Doc {
+	return &stdlib.Doc{Kind: stdlib.DocHardLine}
 }
 
 func dCat(a, b *stdlib.Doc) *stdlib.Doc {

@@ -936,6 +936,54 @@ func TestCLIDispatchAndSubcommands(t *testing.T) {
 		if code != 1 || !strings.Contains(stderr, "fml fmt error") {
 			t.Fatalf("fmt syntax error: code=%d stderr=%q", code, stderr)
 		}
+
+		// Preserve file permissions on -w (0644 stays 0644, not 0600)
+		permFile := filepath.Join(tmpDir, "perm_check.fml")
+		if err := os.WriteFile(permFile, []byte("// keep me\nlet   z  =  1+2\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(permFile, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// --check fails on unformatted file, -l lists it
+		code, stdout, stderr = runCLI("", "fmt", "--check", "-l", permFile)
+		if code != 1 || !strings.Contains(stdout, permFile) || !strings.Contains(stderr, "need formatting") {
+			t.Fatalf("fmt --check -l unformatted: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		// -w formats in place preserving 0644 mode and comments
+		code, _, stderr = runCLI("", "fmt", "-w", permFile)
+		if code != 0 || stderr != "" {
+			t.Fatalf("fmt -w permFile: code=%d stderr=%q", code, stderr)
+		}
+		info, err := os.Stat(permFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o644 {
+			t.Fatalf("expected mode 0644 preserved, got %o", info.Mode().Perm())
+		}
+		formattedData, err := os.ReadFile(permFile)
+		if err != nil || !strings.Contains(string(formattedData), "// keep me") || !strings.Contains(string(formattedData), "let z = 1 + 2") {
+			t.Fatalf("expected comment and formatted let, got:\n%s", string(formattedData))
+		}
+		// --check succeeds once formatted
+		code, stdout, stderr = runCLI("", "fmt", "--check", permFile)
+		if code != 0 || stdout != "" || stderr != "" {
+			t.Fatalf("fmt --check formatted: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		// Stdin `-` and `--width`
+		code, stdout, stderr = runCLI("// hdr\nlet   k =  40 + 2\n", "fmt", "--width", "60", "-")
+		if code != 0 || stderr != "" || !strings.Contains(stdout, "// hdr\nlet k = 40 + 2\n") {
+			t.Fatalf("fmt stdin: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		code, _, stderr = runCLI("let   k =  1\n", "fmt", "--check", "-")
+		if code != 1 || !strings.Contains(stderr, "need formatting") {
+			t.Fatalf("fmt --check stdin unformatted: code=%d stderr=%q", code, stderr)
+		}
+		code, _, stderr = runCLI("", "fmt", "--width=0", permFile)
+		if code != 1 || !strings.Contains(stderr, "invalid --width") {
+			t.Fatalf("fmt invalid width: code=%d stderr=%q", code, stderr)
+		}
 	})
 
 	t.Run("doc_subcommand", func(t *testing.T) {
