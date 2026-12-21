@@ -3910,16 +3910,16 @@ func emitCompiledCase(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 	case ir.IRVar:
 		symName := prog.Strings.String(token.StringID(ins.Data))
 		fmt.Fprintf(buf, "\t\t\tif v, ok := env.Get(token.StringID(%d)); ok {\n", ins.Data)
-		buf.WriteString("\t\t\t\treturn runtime.Deref(v), nil\n")
+		buf.WriteString("\t\t\t\treturn runtime.DerefCell(v), nil\n")
 		buf.WriteString("\t\t\t}\n")
 		fmt.Fprintf(buf, "\t\t\tif v, ok := vm.Globals[token.StringID(%d)]; ok {\n", ins.Data)
-		buf.WriteString("\t\t\t\treturn runtime.Deref(v), nil\n")
+		buf.WriteString("\t\t\t\treturn runtime.DerefCell(v), nil\n")
 		buf.WriteString("\t\t\t}\n")
 		fmt.Fprintf(buf, "\t\t\treturn nil, fmt.Errorf(\"unbound identifier %%q\", %q)\n", symName)
 
 	case ir.IRLet:
 		sym := token.StringID(ins.Data)
-		if ins.Flags&ir.IRFlagRec == 0 {
+		if ins.Flags&(ir.IRFlagRec|ir.IRFlagDispose) == 0 {
 			if uVal, ok := unboxedValueExpr(prog, ir.InstrID(ins.Arg0), scalars); ok {
 				fmt.Fprintf(buf, "\t\t\tval := runtime.Value(%s)\n", uVal)
 				if ins.Flags&ir.IRFlagMutable != 0 {
@@ -3931,7 +3931,7 @@ func emitCompiledCase(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 				if ir.InstrID(ins.Arg1) != ir.NoInstr {
 					fmt.Fprintf(buf, "\t\t\tid = %d\n\t\t\tcontinue tcoLoop\n", ins.Arg1)
 				} else {
-					buf.WriteString("\t\t\treturn runtime.Deref(val), nil\n")
+					buf.WriteString("\t\t\treturn runtime.DerefCell(val), nil\n")
 				}
 				return
 			}
@@ -3945,7 +3945,7 @@ func emitCompiledCase(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 			buf.WriteString("\t\t\t}\n")
 		}
 		if ins.Flags&ir.IRFlagMutable != 0 {
-			buf.WriteString("\t\t\tval = &runtime.RefCell{Val: runtime.Deref(val)}\n")
+			buf.WriteString("\t\t\tval = &runtime.RefCell{Val: runtime.DerefCell(val)}\n")
 		}
 		if sym != token.NoString {
 			fmt.Fprintf(buf, "\t\t\tenv.Bind(token.StringID(%d), val)\n", sym)
@@ -3959,7 +3959,7 @@ func emitCompiledCase(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 				fmt.Fprintf(buf, "\t\t\tid = %d\n\t\t\tcontinue tcoLoop\n", ins.Arg1)
 			}
 		} else {
-			buf.WriteString("\t\t\treturn runtime.Deref(val), nil\n")
+			buf.WriteString("\t\t\treturn runtime.DerefCell(val), nil\n")
 		}
 
 	case ir.IRFn:
@@ -4019,14 +4019,14 @@ func emitCompiledCase(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 			if tc.inPlaceEnv {
 				for i, p := range tc.params {
 					if p != token.NoString {
-						fmt.Fprintf(buf, "\t\t\tenv.Bind(token.StringID(%d), runtime.Deref(argVal_%d))\n", p, i)
+						fmt.Fprintf(buf, "\t\t\tenv.Bind(token.StringID(%d), runtime.DerefCell(argVal_%d))\n", p, i)
 					}
 				}
 			} else {
 				buf.WriteString("\t\t\tnextEnv := env.Clone()\n")
 				for i, p := range tc.params {
 					if p != token.NoString {
-						fmt.Fprintf(buf, "\t\t\tnextEnv.Bind(token.StringID(%d), runtime.Deref(argVal_%d))\n", p, i)
+						fmt.Fprintf(buf, "\t\t\tnextEnv.Bind(token.StringID(%d), runtime.DerefCell(argVal_%d))\n", p, i)
 					}
 				}
 				buf.WriteString("\t\t\tenv = nextEnv\n")
@@ -4062,7 +4062,7 @@ func emitCompiledCase(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 			for i := 0; i < nArgs; i++ {
 				fmt.Fprintf(buf, "\t\t\t\tav_%d, err := evalAOTInner(vm, %d, env)\n", i, argIDs[i])
 				buf.WriteString("\t\t\t\tif err != nil {\n\t\t\t\t\treturn nil, err\n\t\t\t\t}\n")
-				fmt.Fprintf(buf, "\t\t\t\targVals[%d] = runtime.Deref(av_%d)\n", i, i)
+				fmt.Fprintf(buf, "\t\t\t\targVals[%d] = runtime.DerefCell(av_%d)\n", i, i)
 			}
 			buf.WriteString("\t\t\t\treturn vm.ApplyN(b, argVals[:])\n")
 			buf.WriteString("\t\t\t}\n")
@@ -4082,7 +4082,7 @@ func emitCompiledCase(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 		buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
 		if ins.Flags&ir.IRFlagTailCall != 0 {
 			buf.WriteString("\t\t\tfnVal = runtime.Deref(fnVal)\n")
-			buf.WriteString("\t\t\targVal = runtime.Deref(argVal)\n")
+			buf.WriteString("\t\t\targVal = runtime.DerefCell(argVal)\n")
 			buf.WriteString("\t\t\tif clos, ok := fnVal.(*runtime.ClosureVal); ok {\n")
 			buf.WriteString("\t\t\t\tif env.Escaped {\n\t\t\t\t\tenv = &runtime.Env{}\n\t\t\t\t} else {\n\t\t\t\t\tenv.N = 0\n\t\t\t\t\tenv.Extra = env.Extra[:0]\n\t\t\t\t}\n")
 			buf.WriteString("\t\t\t\tenv.Captures = clos.Captures\n")
@@ -4613,7 +4613,7 @@ func emitCompiledAlloc(buf *bytes.Buffer, prog *ir.Program, ins ir.IRInstr, scal
 			} else {
 				fmt.Fprintf(buf, "\t\t\tv, err := evalAOTInner(vm, %d, env)\n", ins.Arg0)
 				buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
-				fmt.Fprintf(buf, "\t\t\treturn runtime.ADTVal{Tag: token.StringID(%d), TagName: %q, Payload: runtime.Deref(v)}, nil\n", tag, tagName)
+				fmt.Fprintf(buf, "\t\t\treturn runtime.ADTVal{Tag: token.StringID(%d), TagName: %q, Payload: runtime.DerefCell(v)}, nil\n", tag, tagName)
 			}
 		} else {
 			fmt.Fprintf(buf, "\t\t\treturn runtime.ADTVal{Tag: token.StringID(%d), TagName: %q}, nil\n", tag, tagName)

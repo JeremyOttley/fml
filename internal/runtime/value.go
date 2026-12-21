@@ -1282,6 +1282,19 @@ func Deref(v Value) Value {
 	}
 }
 
+// DerefCell unwraps mutable RefCell slots while preserving DisposableVal
+// wrappers so resources passed through closures, ADTs, or computation
+// expression builders can still be deterministically disposed.
+func DerefCell(v Value) Value {
+	for {
+		cell, ok := v.(*RefCell)
+		if !ok {
+			return v
+		}
+		v = cell.Get()
+	}
+}
+
 // RaisedException wraps a raised FML exception Value (ADTVal or StringVal) so
 // `try...with` handlers can pattern-match on its constructor tag and payload.
 type RaisedException struct {

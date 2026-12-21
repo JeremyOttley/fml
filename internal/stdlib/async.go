@@ -24,8 +24,8 @@ func wrapAsync(task AsyncTask) *runtime.NativeVal {
 }
 
 func runAsyncVal(vm *runtime.VM, v runtime.Value) (runtime.Value, error) {
-	v = runtime.Deref(v)
-	if nv, ok := v.(*runtime.NativeVal); ok && nv.Kind == "Async" {
+	v = runtime.DerefCell(v)
+	if nv, ok := runtime.Deref(v).(*runtime.NativeVal); ok && nv.Kind == "Async" {
 		if task, ok := nv.Payload.(AsyncTask); ok {
 			return task(vm)
 		}
@@ -64,7 +64,7 @@ func RegisterAsync(vm *runtime.VM) {
 		Name:  "async.Return",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			val := runtime.Deref(args[0])
+			val := runtime.DerefCell(args[0])
 			return wrapAsync(func(_ *runtime.VM) (runtime.Value, error) {
 				return val, nil
 			}), nil
@@ -74,7 +74,7 @@ func RegisterAsync(vm *runtime.VM) {
 		Name:  "async.ReturnFrom",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			m := runtime.Deref(args[0])
+			m := runtime.DerefCell(args[0])
 			return wrapAsync(func(execVM *runtime.VM) (runtime.Value, error) {
 				return runAsyncVal(execVM, m)
 			}), nil

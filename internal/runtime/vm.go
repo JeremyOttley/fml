@@ -247,7 +247,7 @@ func (vm *VM) Run() (Value, error) {
 // Apply invokes a callable Value (ClosureVal or BuiltinVal) with arg.
 func (vm *VM) Apply(fnVal, argVal Value) (Value, error) {
 	fnVal = Deref(fnVal)
-	argVal = Deref(argVal)
+	argVal = DerefCell(argVal)
 
 	switch fn := fnVal.(type) {
 	case *ClosureVal:
@@ -296,8 +296,8 @@ func (vm *VM) Apply(fnVal, argVal Value) (Value, error) {
 // without allocating an intermediate partial BuiltinVal.
 func (vm *VM) Apply2(fnVal, arg1, arg2 Value) (Value, error) {
 	fnVal = Deref(fnVal)
-	arg1 = Deref(arg1)
-	arg2 = Deref(arg2)
+	arg1 = DerefCell(arg1)
+	arg2 = DerefCell(arg2)
 	if b, ok := fnVal.(*BuiltinVal); ok {
 		total := len(b.Args) + 2
 		if total == b.Arity {
@@ -348,14 +348,14 @@ func (vm *VM) ApplyN(fnVal Value, args []Value) (Value, error) {
 				var stackArgs [4]Value
 				n := copy(stackArgs[:], b.Args)
 				for i, a := range args {
-					stackArgs[n+i] = Deref(a)
+					stackArgs[n+i] = DerefCell(a)
 				}
 				return b.Fn(vm, stackArgs[:total])
 			}
 			callArgs := make([]Value, total)
 			n := copy(callArgs, b.Args)
 			for i, a := range args {
-				callArgs[n+i] = Deref(a)
+				callArgs[n+i] = DerefCell(a)
 			}
 			return b.Fn(vm, callArgs)
 		}
@@ -363,7 +363,7 @@ func (vm *VM) ApplyN(fnVal Value, args []Value) (Value, error) {
 			nextArgs := make([]Value, total)
 			n := copy(nextArgs, b.Args)
 			for i, a := range args {
-				nextArgs[n+i] = Deref(a)
+				nextArgs[n+i] = DerefCell(a)
 			}
 			return &BuiltinVal{
 				Name:  b.Name,
@@ -379,14 +379,14 @@ func (vm *VM) ApplyN(fnVal Value, args []Value) (Value, error) {
 			var stackArgs [4]Value
 			n := copy(stackArgs[:], b.Args)
 			for i := 0; i < need; i++ {
-				stackArgs[n+i] = Deref(args[i])
+				stackArgs[n+i] = DerefCell(args[i])
 			}
 			res, err = b.Fn(vm, stackArgs[:b.Arity])
 		} else {
 			callArgs := make([]Value, b.Arity)
 			n := copy(callArgs, b.Args)
 			for i := 0; i < need; i++ {
-				callArgs[n+i] = Deref(args[i])
+				callArgs[n+i] = DerefCell(args[i])
 			}
 			res, err = b.Fn(vm, callArgs)
 		}
@@ -441,10 +441,10 @@ tcoLoop:
 		case ir.IRVar:
 			sym := token.StringID(ins.Data)
 			if v, ok := env.Get(sym); ok {
-				return Deref(v), nil
+				return DerefCell(v), nil
 			}
 			if v, ok := vm.Globals[sym]; ok {
-				return Deref(v), nil
+				return DerefCell(v), nil
 			}
 			return nil, fmt.Errorf("unbound identifier %q", vm.Prog.Strings.String(sym))
 
@@ -461,7 +461,7 @@ tcoLoop:
 				}
 			}
 			if ins.Flags&ir.IRFlagMutable != 0 {
-				val = &RefCell{Val: Deref(val)}
+				val = &RefCell{Val: DerefCell(val)}
 			}
 			if sym != token.NoString {
 				env.Bind(sym, val)
@@ -475,7 +475,7 @@ tcoLoop:
 				id = ir.InstrID(ins.Arg1)
 				continue tcoLoop
 			}
-			return Deref(val), nil
+			return DerefCell(val), nil
 
 		case ir.IRFn:
 			param := token.StringID(ins.Data)
@@ -536,7 +536,7 @@ tcoLoop:
 						if err != nil {
 							return nil, err
 						}
-						argVals[i] = Deref(v)
+						argVals[i] = DerefCell(v)
 					}
 					return vm.ApplyN(b, argVals[:nArgs])
 				}
@@ -556,7 +556,7 @@ tcoLoop:
 					return nil, err
 				}
 				cur = Deref(cur)
-				lastArg = Deref(lastArg)
+				lastArg = DerefCell(lastArg)
 				if ins.Flags&ir.IRFlagTailCall != 0 {
 					if clos, ok := cur.(*ClosureVal); ok {
 						if env.Escaped {
@@ -588,7 +588,7 @@ tcoLoop:
 				return nil, err
 			}
 			fnVal = Deref(fnVal)
-			argVal = Deref(argVal)
+			argVal = DerefCell(argVal)
 
 			// Tail-call optimization for ClosureVal (0 heap allocs when !env.Escaped)
 			if ins.Flags&ir.IRFlagTailCall != 0 {
@@ -1124,7 +1124,7 @@ func (vm *VM) evalAlloc(ins ir.IRInstr, env *Env) (Value, error) {
 			if err != nil {
 				return nil, err
 			}
-			payload = Deref(v)
+			payload = DerefCell(v)
 		}
 		return ADTVal{
 			Tag:     tag,

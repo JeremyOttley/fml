@@ -2,11 +2,14 @@ package stdlib
 
 import (
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"fml/internal/ir"
+	"fml/internal/parser"
 	"fml/internal/runtime"
 	"fml/internal/token"
+	"fml/internal/types"
 )
 
 func newMinimalStdlibVM() *runtime.VM {
@@ -290,6 +293,243 @@ $"{s}={v}"
 		sv, ok := res.(runtime.StringVal)
 		if !ok || !strings.HasSuffix(sv.V, "=32") || !strings.Contains(sv.V, "let a = 6") {
 			t.Fatalf("unexpected quotation result: %v", res)
+		}
+	})
+}
+
+func runCompWithDisposableBuiltins(t *testing.T, src string, disposed *atomic.Int32) (runtime.Value, error) {
+	t.Helper()
+	p, root, err := parser.ParseSource([]byte(src), nil)
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	chk := types.NewChecker(p.Arena, nil)
+	s := p.Arena.Strings
+	arrow := func(a, b types.TypeID) types.TypeID {
+		return chk.Types.Add(types.TypeNode{Kind: types.TyArrow, Left: uint32(a), Right: uint32(b)})
+	}
+	optStr := chk.Types.Add(types.TypeNode{Kind: types.TyOption, Left: uint32(types.TypeString)})
+	chk.Scopes[0][s.InternString("makeHandle")] = types.Binding{
+		Scheme: types.TypeScheme{Body: arrow(types.TypeUnit, types.TypeString)},
+	}
+	chk.Scopes[0][s.InternString("openOptHandle")] = types.Binding{
+		Scheme: types.TypeScheme{Body: arrow(types.TypeUnit, optStr)},
+	}
+	chk.Scopes[0][s.InternString("openAsyncHandle")] = types.Binding{
+		Scheme: types.TypeScheme{Body: arrow(types.TypeUnit, types.TypeString)},
+	}
+	if _, err := chk.Infer(root); err != nil {
+		t.Fatalf("type error: %v", err)
+	}
+	prog := ir.Lower(p.Arena, chk.Types, root)
+	vm := runtime.NewVM(prog)
+	RegisterAll(vm)
+	someID := prog.Strings.InternString("Some")
+	newDisp := func() *runtime.DisposableVal {
+		return &runtime.DisposableVal{
+			Inner:     runtime.StringVal{V: "res"},
+			OnDispose: func() { disposed.Add(1) },
+		}
+	}
+	vm.DefineGlobal("makeHandle", &runtime.BuiltinVal{
+		Name:  "makeHandle",
+		Arity: 1,
+		Fn: func(_ *runtime.VM, _ []runtime.Value) (runtime.Value, error) {
+			return newDisp(), nil
+		},
+	})
+	vm.DefineGlobal("openOptHandle", &runtime.BuiltinVal{
+		Name:  "openOptHandle",
+		Arity: 1,
+		Fn: func(_ *runtime.VM, _ []runtime.Value) (runtime.Value, error) {
+			return runtime.ADTVal{Tag: someID, TagName: "Some", Payload: newDisp()}, nil
+		},
+	})
+	vm.DefineGlobal("openAsyncHandle", &runtime.BuiltinVal{
+		Name:  "openAsyncHandle",
+		Arity: 1,
+		Fn: func(_ *runtime.VM, _ []runtime.Value) (runtime.Value, error) {
+			return wrapAsync(func(_ *runtime.VM) (runtime.Value, error) {
+				return newDisp(), nil
+			}), nil
+		},
+	})
+	return vm.Run()
+}
+
+func TestUseBangDisposalInComputationExpressions(t *testing.T) {
+	t.Parallel()
+
+	t.Run("option_use_bang_normal_exit", func(t *testing.T) {
+		var disposed atomic.Int32
+		src := `
+let res = option {
+    use! h = openOptHandle ()
+    return h + "-ok"
+}
+Option.defaultValue "" res
+`
+		val, err := runCompWithDisposableBuiltins(t, src, &disposed)
+		if err != nil {
+			t.Fatalf("runtime error: %v", err)
+		}
+		if sv, ok := val.(runtime.StringVal); !ok || sv.V != "res-ok" {
+			t.Fatalf("expected 'res-ok', got %v", val)
+		}
+		if disposed.Load() != 1 {
+			t.Fatalf("expected option use! to dispose once on normal exit, got %d", disposed.Load())
+		}
+	})
+
+	t.Run("option_use_bang_exception_unwind", func(t *testing.T) {
+		var disposed atomic.Int32
+		src := `
+exception Boom of string
+let out =
+    try
+        let _opt = option {
+            use! h = openOptHandle ()
+            raise (Boom (h + "-boom"))
+            return h
+        }
+        "unreachable"
+    with
+    | Boom msg -> msg
+out
+`
+		val, err := runCompWithDisposableBuiltins(t, src, &disposed)
+		if err != nil {
+			t.Fatalf("runtime error: %v", err)
+		}
+		if sv, ok := val.(runtime.StringVal); !ok || sv.V != "res-boom" {
+			t.Fatalf("expected 'res-boom', got %v", val)
+		}
+		if disposed.Load() != 1 {
+			t.Fatalf("expected option use! to dispose once on exception, got %d", disposed.Load())
+		}
+	})
+
+	t.Run("async_use_bang_normal_and_exception", func(t *testing.T) {
+		var disposedNormal atomic.Int32
+		normalSrc := `
+let wf = async {
+    use! h = openAsyncHandle ()
+    return h + "-async"
+}
+Async.RunSynchronously wf
+`
+		val, err := runCompWithDisposableBuiltins(t, normalSrc, &disposedNormal)
+		if err != nil {
+			t.Fatalf("runtime error: %v", err)
+		}
+		if sv, ok := val.(runtime.StringVal); !ok || sv.V != "res-async" {
+			t.Fatalf("expected 'res-async', got %v", val)
+		}
+		if disposedNormal.Load() != 1 {
+			t.Fatalf("expected async use! to dispose once on normal exit, got %d", disposedNormal.Load())
+		}
+
+		var disposedExn atomic.Int32
+		exnSrc := `
+exception AsyncBoom of string
+let wf = async {
+    use! h = openAsyncHandle ()
+    raise (AsyncBoom (h + "-fail"))
+    return h
+}
+try
+    Async.RunSynchronously wf
+with
+| AsyncBoom msg -> msg
+`
+		val, err = runCompWithDisposableBuiltins(t, exnSrc, &disposedExn)
+		if err != nil {
+			t.Fatalf("runtime error: %v", err)
+		}
+		if sv, ok := val.(runtime.StringVal); !ok || sv.V != "res-fail" {
+			t.Fatalf("expected 'res-fail', got %v", val)
+		}
+		if disposedExn.Load() != 1 {
+			t.Fatalf("expected async use! to dispose once on exception, got %d", disposedExn.Load())
+		}
+	})
+
+	t.Run("custom_builder_use_bang_normal_and_exception", func(t *testing.T) {
+		var disposedNormal atomic.Int32
+		normalSrc := `
+let idBuilder = { Bind = fn m f -> f m; Return = fn x -> x; ReturnFrom = fn x -> x; Zero = fn () -> "" }
+idBuilder {
+    use! h = makeHandle ()
+    return h + "-custom"
+}
+`
+		val, err := runCompWithDisposableBuiltins(t, normalSrc, &disposedNormal)
+		if err != nil {
+			t.Fatalf("runtime error: %v", err)
+		}
+		if sv, ok := val.(runtime.StringVal); !ok || sv.V != "res-custom" {
+			t.Fatalf("expected 'res-custom', got %v", val)
+		}
+		if disposedNormal.Load() != 1 {
+			t.Fatalf("expected custom builder use! to dispose once on normal exit, got %d", disposedNormal.Load())
+		}
+
+		var disposedExn atomic.Int32
+		exnSrc := `
+exception CustomBoom of string
+let idBuilder = { Bind = fn m f -> f m; Return = fn x -> x; ReturnFrom = fn x -> x; Zero = fn () -> "" }
+try
+    idBuilder {
+        use! h = makeHandle ()
+        raise (CustomBoom (h + "-err"))
+        return h
+    }
+with
+| CustomBoom msg -> msg
+`
+		val, err = runCompWithDisposableBuiltins(t, exnSrc, &disposedExn)
+		if err != nil {
+			t.Fatalf("runtime error: %v", err)
+		}
+		if sv, ok := val.(runtime.StringVal); !ok || sv.V != "res-err" {
+			t.Fatalf("expected 'res-err', got %v", val)
+		}
+		if disposedExn.Load() != 1 {
+			t.Fatalf("expected custom builder use! to dispose once on exception, got %d", disposedExn.Load())
+		}
+	})
+
+	t.Run("seq_and_comp_plain_use_disposal", func(t *testing.T) {
+		var disposed atomic.Int32
+		src := `
+let s1 = seq {
+    use h1 = makeHandle ()
+    yield h1 + "-seq-block"
+}
+let s2 = seq {
+    use h2 = makeHandle () in yield (h2 + "-seq-in")
+}
+let opt = option {
+    use h3 = makeHandle ()
+    return h3 + "-opt-use"
+}
+let xs = Seq.toList s1
+let ys = Seq.toList s2
+let a = List.head xs
+let b = List.head ys
+let c = Option.defaultValue "" opt
+a + "|" + b + "|" + c
+`
+		val, err := runCompWithDisposableBuiltins(t, src, &disposed)
+		if err != nil {
+			t.Fatalf("runtime error: %v", err)
+		}
+		want := "res-seq-block|res-seq-in|res-opt-use"
+		if sv, ok := val.(runtime.StringVal); !ok || sv.V != want {
+			t.Fatalf("expected %q, got %v", want, val)
+		}
+		if disposed.Load() != 3 {
+			t.Fatalf("expected all 3 handles disposed, got %d", disposed.Load())
 		}
 	})
 }

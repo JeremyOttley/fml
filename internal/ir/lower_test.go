@@ -356,4 +356,83 @@ lz ()
 			t.Fatalf("expected at least one IRFn with captured free variables")
 		}
 	})
+
+	t.Run("use_bang_comp_expr_and_seq_disposal_ir", func(t *testing.T) {
+		src := `
+let optUse = option {
+    use! res = Some "handle"
+    return res
+}
+let asyncUse = async {
+    use! ares = async { return "async-handle" }
+    return ares
+}
+let letBangNoDispose = option {
+    let! plain = Some 10
+    return plain
+}
+let seqUseBlock = seq {
+    use s1 = "block-handle"
+    yield s1
+}
+let seqUseIn = seq {
+    use s2 = "in-handle" in yield s2
+}
+(optUse, asyncUse, letBangNoDispose, seqUseBlock, seqUseIn)
+`
+		prog := lowerChecked(t, src, "")
+
+		// Verify `use!` inside option and async emits an IRFn with a fresh
+		// `use_bang` temp parameter whose body is an IRLet with IRFlagDispose
+		// binding the user variable (`res` / `ares`) from IRVar(use_bang).
+		foundDisposeFor := map[string]bool{}
+		foundPlainDispose := false
+		foundSeqTryFinallyDispose := false
+		for _, ins := range prog.Instrs {
+			if ins.Kind == IRFn {
+				fnParamName := prog.Strings.String(token.StringID(ins.Data))
+				bodyID := InstrID(ins.Arg0)
+				if bodyID != NoInstr && int(bodyID) < len(prog.Instrs) {
+					body := prog.Instrs[bodyID]
+					if body.Kind == IRLet && body.Flags&IRFlagDispose != 0 && InstrID(body.Arg1) != NoInstr {
+						arg0ID := InstrID(body.Arg0)
+						if arg0ID != NoInstr && int(arg0ID) < len(prog.Instrs) {
+							arg0 := prog.Instrs[arg0ID]
+							if arg0.Kind == IRVar && arg0.Data == ins.Data && strings.HasPrefix(fnParamName, "__use_bang_") {
+								foundDisposeFor[prog.Strings.String(token.StringID(body.Data))] = true
+							}
+						}
+					}
+				}
+			}
+			if ins.Kind == IRLet && ins.Flags&IRFlagDispose != 0 {
+				name := prog.Strings.String(token.StringID(ins.Data))
+				if name == "plain" {
+					foundPlainDispose = true
+				}
+				if name == "s2" && InstrID(ins.Arg1) != NoInstr {
+					foundDisposeFor["s2"] = true
+				}
+			}
+			if ins.Kind == IRPrim && ins.SubOp == PrimTryFinally && ins.Flags&IRFlagDispose != 0 {
+				arg1ID := InstrID(ins.Arg1)
+				if arg1ID != NoInstr && int(arg1ID) < len(prog.Instrs) {
+					if prog.Strings.String(token.StringID(prog.Instrs[arg1ID].Data)) == "s1" {
+						foundSeqTryFinallyDispose = true
+					}
+				}
+			}
+		}
+		for _, want := range []string{"res", "ares", "s2"} {
+			if !foundDisposeFor[want] {
+				t.Fatalf("expected IRFlagDispose lowering for %q, found=%v", want, foundDisposeFor)
+			}
+		}
+		if foundPlainDispose {
+			t.Fatalf("let! binding 'plain' must not emit IRFlagDispose")
+		}
+		if !foundSeqTryFinallyDispose {
+			t.Fatalf("expected PrimTryFinally with IRFlagDispose for block-style `use s1` inside seq")
+		}
+	})
 }

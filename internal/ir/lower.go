@@ -683,6 +683,8 @@ func (l *Lowerer) containsSeqYield(id ast.NodeID) bool {
 			return l.containsSeqYield(ast.NodeID(extra[2]))
 		}
 		return l.containsSeqYield(ast.NodeID(n.Right))
+	case ast.KindBindBang:
+		return l.containsSeqYield(ast.NodeID(n.Right))
 	case ast.KindTryFinally:
 		return l.containsSeqYield(ast.NodeID(n.Left))
 	case ast.KindTryWith:
@@ -735,6 +737,7 @@ func (l *Lowerer) lowerSeqStmts(stmts []uint32) InstrID {
 		return l.emitSeqHelper("empty")
 	}
 	firstID := ast.NodeID(stmts[0])
+	firstNode := *l.AST.Get(firstID)
 	rest := stmts[1:]
 	if !l.containsSeqYield(firstID) {
 		prevSeq := l.inSeqGen
@@ -746,6 +749,16 @@ func (l *Lowerer) lowerSeqStmts(stmts []uint32) InstrID {
 			restInstr = l.emitSeqHelper("empty")
 		} else {
 			restInstr = l.lowerSeqStmts(rest)
+		}
+		if (firstNode.Kind == ast.KindUse || firstNode.Flags&ast.FlagUse != 0) && firstNode.Right == 0 && firstNode.Data != 0 {
+			disposeVar := l.Prog.Emit(IRInstr{Kind: IRVar, Data: firstNode.Data})
+			restInstr = l.Prog.Emit(IRInstr{
+				Kind:  IRPrim,
+				Flags: IRFlagDispose,
+				SubOp: PrimTryFinally,
+				Arg0:  uint32(restInstr),
+				Arg1:  uint32(disposeVar),
+			})
 		}
 		start, count := l.Prog.AddExtra([]InstrID{firstInstr, restInstr})
 		return l.Prog.Emit(IRInstr{
@@ -881,6 +894,27 @@ func (l *Lowerer) lowerSeqNode(id ast.NodeID) InstrID {
 		l.inSeqGen = prevSeq
 		return res
 
+	case ast.KindBindBang:
+		prevSeq := l.inSeqGen
+		l.inSeqGen = false
+		valID := l.lowerNode(ast.NodeID(n.Left), false)
+		l.inSeqGen = prevSeq
+		var bodyID InstrID = NoInstr
+		if n.Right != 0 {
+			bodyID = l.lowerSeqNode(ast.NodeID(n.Right))
+		}
+		var flags uint8
+		if n.Flags&ast.FlagUse != 0 {
+			flags |= IRFlagDispose
+		}
+		return l.Prog.Emit(IRInstr{
+			Kind:  IRLet,
+			Flags: flags,
+			Arg0:  uint32(valID),
+			Arg1:  uint32(bodyID),
+			Data:  n.Data,
+		})
+
 	default:
 		prevSeq := l.inSeqGen
 		l.inSeqGen = false
@@ -957,12 +991,29 @@ func (l *Lowerer) lowerCompStmts(builderSym token.StringID, stmts []uint32, tail
 		if paramSym == token.NoString {
 			paramSym = l.freshTemp("do_bang")
 		}
-		contBody := l.lowerCompStmts(builderSym, rest, true)
+		isUse := first.Flags&ast.FlagUse != 0
+		contBody := l.lowerCompStmts(builderSym, rest, !isUse)
+		fnParam := paramSym
+		if isUse {
+			rawParam := l.freshTemp("use_bang")
+			rawVar := l.Prog.Emit(IRInstr{
+				Kind: IRVar,
+				Data: uint64(rawParam),
+			})
+			contBody = l.Prog.Emit(IRInstr{
+				Kind:  IRLet,
+				Flags: IRFlagDispose,
+				Arg0:  uint32(rawVar),
+				Arg1:  uint32(contBody),
+				Data:  uint64(paramSym),
+			})
+			fnParam = rawParam
+		}
 		contFn := l.Prog.Emit(IRInstr{
 			Kind: IRFn,
 			Arg0: uint32(contBody),
 			Arg1: uint32(NoInstr),
-			Data: uint64(paramSym),
+			Data: uint64(fnParam),
 		})
 		bindFn := l.emitBuilderMethod(builderSym, "Bind")
 		app1 := l.Prog.Emit(IRInstr{
@@ -996,7 +1047,18 @@ func (l *Lowerer) lowerCompStmts(builderSym token.StringID, stmts []uint32, tail
 		if len(rest) == 0 {
 			return letInstr
 		}
-		restInstr := l.lowerCompStmts(builderSym, rest, tailPos)
+		isUse := (first.Kind == ast.KindUse || first.Flags&ast.FlagUse != 0) && first.Right == 0 && first.Data != 0
+		restInstr := l.lowerCompStmts(builderSym, rest, tailPos && !isUse)
+		if isUse {
+			disposeVar := l.Prog.Emit(IRInstr{Kind: IRVar, Data: first.Data})
+			restInstr = l.Prog.Emit(IRInstr{
+				Kind:  IRPrim,
+				Flags: IRFlagDispose,
+				SubOp: PrimTryFinally,
+				Arg0:  uint32(restInstr),
+				Arg1:  uint32(disposeVar),
+			})
+		}
 		start, count := l.Prog.AddExtra([]InstrID{letInstr, restInstr})
 		return l.Prog.Emit(IRInstr{
 			Kind:  IRPrim,

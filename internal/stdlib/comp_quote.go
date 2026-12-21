@@ -36,14 +36,14 @@ func RegisterCompAndQuotes(vm *runtime.VM) {
 		Name:  "option.Return",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			return runtime.ADTVal{Tag: someID, TagName: "Some", Payload: runtime.Deref(args[0])}, nil
+			return runtime.ADTVal{Tag: someID, TagName: "Some", Payload: runtime.DerefCell(args[0])}, nil
 		},
 	}
 	optReturnFrom := &runtime.BuiltinVal{
 		Name:  "option.ReturnFrom",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			return runtime.Deref(args[0]), nil
+			return runtime.DerefCell(args[0]), nil
 		},
 	}
 	optZero := &runtime.BuiltinVal{
@@ -79,14 +79,14 @@ func RegisterCompAndQuotes(vm *runtime.VM) {
 		Name:  "result.Return",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			return runtime.ADTVal{Tag: okID, TagName: "Ok", Payload: runtime.Deref(args[0])}, nil
+			return runtime.ADTVal{Tag: okID, TagName: "Ok", Payload: runtime.DerefCell(args[0])}, nil
 		},
 	}
 	resReturnFrom := &runtime.BuiltinVal{
 		Name:  "result.ReturnFrom",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			return runtime.Deref(args[0]), nil
+			return runtime.DerefCell(args[0]), nil
 		},
 	}
 	resZero := &runtime.BuiltinVal{

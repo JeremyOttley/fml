@@ -1308,6 +1308,135 @@ let tc = TupleCtor (1, 2)
 	}
 }
 
+func TestAsyncAndTaskBuilderStaticTypes(t *testing.T) {
+	validCases := []struct {
+		name   string
+		src    string
+		wantTy string
+	}{
+		{
+			name:   "async_return_pipe_run_sync",
+			src:    `async.Return 42 |> Async.RunSynchronously`,
+			wantTy: "int",
+		},
+		{
+			name:   "async_bind_chain",
+			src:    `async.Bind (async.Return 10) (fn x -> async.Return (x + 32)) |> Async.RunSynchronously`,
+			wantTy: "int",
+		},
+		{
+			name:   "async_delay_and_return_from",
+			src:    `async.Delay (fn () -> async.ReturnFrom (async { return "ok" })) |> Async.RunSynchronously`,
+			wantTy: "string",
+		},
+		{
+			name:   "async_zero",
+			src:    `async.Zero () |> Async.RunSynchronously`,
+			wantTy: "unit",
+		},
+		{
+			name:   "task_return_and_bind",
+			src:    `task.Bind (task.Return "fml") (fn s -> task.Return (String.length s)) |> Async.RunSynchronously`,
+			wantTy: "int",
+		},
+		{
+			name:   "task_delay_and_return_from",
+			src:    `task.Delay (fn () -> task.ReturnFrom (task { return true })) |> Async.RunSynchronously`,
+			wantTy: "bool",
+		},
+		{
+			name:   "task_zero",
+			src:    `task.Zero () |> Async.RunSynchronously`,
+			wantTy: "unit",
+		},
+		{
+			name:   "async_parallel_with_direct_builder_calls",
+			src:    `Async.Parallel [async.Return 1; task.Return 2; async { return 3 }] |> Async.RunSynchronously`,
+			wantTy: "int list",
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			p, root, err := parser.ParseSource([]byte(tc.src), nil)
+			if err != nil {
+				t.Fatalf("parse error: %v", err)
+			}
+			chk := NewChecker(p.Arena, nil)
+			ty, err := chk.Infer(root)
+			if err != nil {
+				t.Fatalf("expected valid inference, got error: %v", err)
+			}
+			if got := chk.Types.Format(ty); got != tc.wantTy {
+				t.Fatalf("type mismatch: got %q, want %q", got, tc.wantTy)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "async_return_result_type_mismatch",
+			src:  `(async.Return "hi" |> Async.RunSynchronously) + 1`,
+		},
+		{
+			name: "async_bind_non_function_cont",
+			src:  `async.Bind (async.Return 1) 42`,
+		},
+		{
+			name: "async_bind_cont_param_mismatch",
+			src:  `async.Bind (async.Return "abc") (fn n -> async.Return (n + 1))`,
+		},
+		{
+			name: "async_delay_non_thunk",
+			src:  `async.Delay 42`,
+		},
+		{
+			name: "async_delay_wrong_thunk_arg",
+			src:  `async.Delay (fn x -> x + 1)`,
+		},
+		{
+			name: "async_zero_non_unit_arg",
+			src:  `async.Zero 42`,
+		},
+		{
+			name: "task_return_result_type_mismatch",
+			src:  `(task.Return false |> Async.RunSynchronously) + 1`,
+		},
+		{
+			name: "task_bind_cont_param_mismatch",
+			src:  `task.Bind (task.Return 5) (fn s -> task.Return (String.length s))`,
+		},
+		{
+			name: "task_delay_wrong_thunk_arg",
+			src:  `task.Delay (fn x -> x + 1)`,
+		},
+		{
+			name: "task_zero_non_unit_arg",
+			src:  `task.Zero "bad"`,
+		},
+		{
+			name: "task_return_from_type_mismatch",
+			src:  `(task.ReturnFrom (task { return "no" }) |> Async.RunSynchronously) + 1`,
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			p, root, err := parser.ParseSource([]byte(tc.src), nil)
+			if err != nil {
+				t.Fatalf("parse error: %v", err)
+			}
+			chk := NewChecker(p.Arena, nil)
+			if ty, err := chk.Infer(root); err == nil {
+				t.Fatalf("expected type error for %q, got type %s", tc.src, chk.Types.Format(ty))
+			}
+		})
+	}
+}
+
 func BenchmarkTypeInferProgram(b *testing.B) {
 	src := []byte(`
 type Box<'a> = { Value: 'a }

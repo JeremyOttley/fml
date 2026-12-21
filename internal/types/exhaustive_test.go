@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"fml/internal/ast"
 	"fml/internal/parser"
 	"fml/internal/token"
 )
@@ -342,6 +343,343 @@ let dupGuard o =
 				t.Fatalf("expected error containing %q, got nil", tc.wantSub)
 			} else if !strings.Contains(err.Error(), tc.wantSub) {
 				t.Fatalf("expected error containing %q, got: %v", tc.wantSub, err)
+			}
+		})
+	}
+}
+
+func TestExhaustiveFlatFastPathAndBailout(t *testing.T) {
+	validCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "bool_both_ctors",
+			src: `
+let f b =
+    match b with
+    | true -> 1
+    | false -> 0
+`,
+		},
+		{
+			name: "bool_guarded_then_both_ctors",
+			src: `
+let f b =
+    match b with
+    | true when b -> 1
+    | true -> 2
+    | false -> 3
+`,
+		},
+		{
+			name: "bool_as_pattern",
+			src: `
+let f b =
+    match b with
+    | true as t -> t
+    | false as fl -> fl
+`,
+		},
+		{
+			name: "option_flat_some_none",
+			src: `
+let f o =
+    match o with
+    | Some x -> x
+    | None -> 0
+`,
+		},
+		{
+			name: "option_guarded_then_wildcard",
+			src: `
+let f o =
+    match o with
+    | Some x when x > 0 -> x
+    | _ -> 0
+`,
+		},
+		{
+			name: "result_flat_ok_error",
+			src: `
+let f r =
+    match r with
+    | Ok v -> v
+    | Error _ -> 0
+`,
+		},
+		{
+			name: "result_guarded_then_ok_error",
+			src: `
+let f r =
+    match r with
+    | Ok v when v > 10 -> v
+    | Ok v -> v + 1
+    | Error e -> String.length e
+`,
+		},
+		{
+			name: "list_flat_nil_cons",
+			src: `
+let f xs =
+    match xs with
+    | [] -> 0
+    | h :: _ -> h
+`,
+		},
+		{
+			name: "list_guarded_cons_then_cons_nil",
+			src: `
+let f xs =
+    match xs with
+    | h :: t when h > 0 -> h
+    | h :: t -> 0 - h
+    | [] -> 0
+`,
+		},
+		{
+			name: "bailout_nested_result_bool_payload",
+			src: `
+let f r =
+    match r with
+    | Ok true -> 1
+    | Ok false -> 2
+    | Error _ -> 0
+`,
+		},
+		{
+			name: "bailout_active_pattern_on_bool",
+			src: `
+let (|Yes|No|) b = if b then Yes else No
+let f b =
+    match b with
+    | Yes -> 1
+    | No -> 0
+`,
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			p, root, err := parser.ParseSource([]byte(tc.src), nil)
+			if err != nil {
+				t.Fatalf("parse error: %v", err)
+			}
+			chk := NewChecker(p.Arena, nil)
+			if _, err := chk.Infer(root); err != nil {
+				t.Fatalf("expected valid match, got: %v", err)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name    string
+		src     string
+		wantSub string
+	}{
+		{
+			name: "bool_missing_false",
+			src: `
+let f b =
+    match b with
+    | true -> 1
+`,
+			wantSub: "non-exhaustive boolean match: must cover both true and false",
+		},
+		{
+			name: "bool_guarded_only_not_exhaustive",
+			src: `
+let f b =
+    match b with
+    | true -> 1
+    | false when b -> 0
+`,
+			wantSub: "non-exhaustive boolean match: must cover both true and false",
+		},
+		{
+			name: "bool_redundant_duplicate",
+			src: `
+let f b =
+    match b with
+    | true -> 1
+    | true -> 2
+    | false -> 0
+`,
+			wantSub: "redundant pattern match arm at index 1",
+		},
+		{
+			name: "bool_redundant_wildcard_after_both",
+			src: `
+let f b =
+    match b with
+    | true -> 1
+    | false -> 0
+    | _ -> 2
+`,
+			wantSub: "redundant pattern match arm at index 2",
+		},
+		{
+			name: "option_missing_none",
+			src: `
+let f o =
+    match o with
+    | Some x -> x
+`,
+			wantSub: "non-exhaustive option match: missing Some or None case",
+		},
+		{
+			name: "option_redundant_after_wildcard",
+			src: `
+let f o =
+    match o with
+    | _ -> 0
+    | None -> 1
+`,
+			wantSub: "redundant pattern match arm at index 1",
+		},
+		{
+			name: "result_missing_error",
+			src: `
+let f r =
+    match r with
+    | Ok x -> x
+`,
+			wantSub: "non-exhaustive Result match: missing Ok or Error case",
+		},
+		{
+			name: "result_redundant_guarded_after_unguarded",
+			src: `
+let f r =
+    match r with
+    | Ok x -> x
+    | Ok x when x > 0 -> x + 1
+    | Error _ -> 0
+`,
+			wantSub: "redundant pattern match arm at index 1",
+		},
+		{
+			name: "list_missing_cons",
+			src: `
+let f xs =
+    match xs with
+    | [] -> 0
+`,
+			wantSub: "non-exhaustive list match: missing [] or h :: t case",
+		},
+		{
+			name: "list_redundant_cons_duplicate",
+			src: `
+let f xs =
+    match xs with
+    | [] -> 0
+    | h :: t -> h
+    | a :: b -> a + 1
+`,
+			wantSub: "redundant pattern match arm at index 2",
+		},
+		{
+			name: "bailout_nested_option_missing_some_false",
+			src: `
+let f o =
+    match o with
+    | Some true -> 1
+    | None -> 0
+`,
+			wantSub: "non-exhaustive option match",
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			p, root, err := parser.ParseSource([]byte(tc.src), nil)
+			if err != nil {
+				t.Fatalf("parse error: %v", err)
+			}
+			chk := NewChecker(p.Arena, nil)
+			if _, err := chk.Infer(root); err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantSub)
+			} else if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("expected error containing %q, got: %v", tc.wantSub, err)
+			}
+		})
+	}
+}
+
+func findFirstMatchNode(arena *ast.Arena) ast.NodeID {
+	for i := 1; i < len(arena.Nodes); i++ {
+		if arena.Nodes[i].Kind == ast.KindMatch {
+			return ast.NodeID(i)
+		}
+	}
+	return ast.NoNode
+}
+
+func BenchmarkCheckExhaustiveFlat(b *testing.B) {
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "bool",
+			src: `
+let f (x: bool) =
+    match x with
+    | true -> 1
+    | false -> 0
+`,
+		},
+		{
+			name: "option",
+			src: `
+let f (x: int option) =
+    match x with
+    | Some v -> v
+    | None -> 0
+`,
+		},
+		{
+			name: "result",
+			src: `
+let f (x: Result<int, string>) =
+    match x with
+    | Ok v -> v
+    | Error _ -> 0
+`,
+		},
+		{
+			name: "list",
+			src: `
+let f (xs: int list) =
+    match xs with
+    | [] -> 0
+    | h :: _ -> h
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			p, root, err := parser.ParseSource([]byte(tc.src), nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			chk := NewChecker(p.Arena, nil)
+			if _, err := chk.Infer(root); err != nil {
+				b.Fatal(err)
+			}
+			matchID := findFirstMatchNode(p.Arena)
+			if matchID == ast.NoNode {
+				b.Fatalf("match node not found")
+			}
+			scrutID := ast.NodeID(p.Arena.Get(matchID).Left)
+			scrutTy := chk.NodeTypes[scrutID]
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := chk.CheckExhaustive(matchID, scrutTy); err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 	}

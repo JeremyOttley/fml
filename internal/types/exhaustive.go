@@ -246,9 +246,116 @@ func mergeAndMPat(a, b mPat) mPat {
 	return mPat{kind: mpOpaque}
 }
 
+// isFlatWild reports whether patID is a flat catch-all pattern (wildcard,
+// variable, or nested `as` wrapping one) without allocating.
+func (c *Checker) isFlatWild(patID ast.NodeID) bool {
+	for patID != ast.NoNode {
+		n := c.AST.Get(patID)
+		switch n.Kind {
+		case ast.KindPatWildcard, ast.KindPatVar:
+			return true
+		case ast.KindPatAs:
+			patID = ast.NodeID(n.Left)
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// flatArmMask returns the 2-bit constructor coverage mask for a simple flat
+// pattern over TyBool, TyOption, TyResult, or TyList. It returns (0, false)
+// for any nested, active, or complex pattern so the caller falls back to the
+// full Maranget matrix algorithm.
+func (c *Checker) flatArmMask(scrutKind TypeKind, patID ast.NodeID) (uint8, bool) {
+	for patID != ast.NoNode {
+		n := c.AST.Get(patID)
+		switch n.Kind {
+		case ast.KindPatWildcard, ast.KindPatVar:
+			return 0b11, true
+		case ast.KindPatAs:
+			patID = ast.NodeID(n.Left)
+			continue
+		}
+		switch scrutKind {
+		case TyBool:
+			if n.Kind == ast.KindPatConst && n.Left != 0 {
+				lit := c.AST.Get(ast.NodeID(n.Left))
+				if lit.Kind == ast.KindBool {
+					if lit.Data == 0 {
+						return 0b01, true
+					}
+					return 0b10, true
+				}
+			}
+		case TyOption:
+			if n.Kind == ast.KindPatDU {
+				switch token.StringID(n.Data) {
+				case c.symNone:
+					return 0b01, true
+				case c.symSome:
+					if c.isFlatWild(ast.NodeID(n.Left)) {
+						return 0b10, true
+					}
+				}
+			}
+		case TyResult:
+			if n.Kind == ast.KindPatDU {
+				switch token.StringID(n.Data) {
+				case c.symOk:
+					if c.isFlatWild(ast.NodeID(n.Left)) {
+						return 0b01, true
+					}
+				case c.symError:
+					if c.isFlatWild(ast.NodeID(n.Left)) {
+						return 0b10, true
+					}
+				}
+			}
+		case TyList:
+			if n.Kind == ast.KindPatList && n.Right == 0 {
+				return 0b01, true
+			}
+			if n.Kind == ast.KindPatCons &&
+				c.isFlatWild(ast.NodeID(n.Left)) &&
+				c.isFlatWild(ast.NodeID(n.Right)) {
+				return 0b10, true
+			}
+		}
+		return 0, false
+	}
+	return 0b11, true
+}
+
+// checkExhaustiveFlat runs the OPT-SEM-05 zero-allocation bitmask fast path for
+// simple flat matches over two-constructor built-in types. It returns (err, true)
+// when all arms up to a decision are flat, or (nil, false) to bail out to the
+// full Maranget matrix.
+func (c *Checker) checkExhaustiveFlat(scrutTy TypeID, scrutKind TypeKind, arms []uint32) (error, bool) {
+	var covered uint8
+	for i, armID := range arms {
+		arm := c.AST.Get(ast.NodeID(armID))
+		mask, ok := c.flatArmMask(scrutKind, ast.NodeID(arm.Left))
+		if !ok {
+			return nil, false
+		}
+		if mask&^covered == 0 {
+			return fmt.Errorf("redundant pattern match arm at index %d", i), true
+		}
+		if arm.Data == 0 {
+			covered |= mask
+		}
+	}
+	if covered == 0b11 {
+		return nil, true
+	}
+	return c.formatNonExhaustiveError(scrutTy, nil, nil, nil), true
+}
+
 // CheckExhaustive checks pattern match exhaustiveness and redundancy for a
-// KindMatch AST node against the inferred scrutinee type using Maranget's
-// pattern-matrix usefulness algorithm.
+// KindMatch AST node against the inferred scrutinee type using a zero-alloc
+// bitmask fast path for simple flat matches and Maranget's pattern-matrix
+// usefulness algorithm for general patterns.
 func (c *Checker) CheckExhaustive(matchNodeID ast.NodeID, scrutTy TypeID) error {
 	matchNode := c.AST.Get(matchNodeID)
 	armsBlock := c.AST.Get(ast.NodeID(matchNode.Right))
@@ -258,10 +365,17 @@ func (c *Checker) CheckExhaustive(matchNodeID ast.NodeID, scrutTy TypeID) error 
 	}
 
 	scrutTy = c.Types.Find(scrutTy)
+	switch scrutKind := c.Types.Nodes[scrutTy].Kind; scrutKind {
+	case TyBool, TyOption, TyResult, TyList:
+		if err, handled := c.checkExhaustiveFlat(scrutTy, scrutKind, arms); handled {
+			return err
+		}
+	}
+
 	matrix := make([][]mPat, 0, len(arms))
 	colTypes := []TypeID{scrutTy}
 	var activeGroup []token.StringID
-	seenActive := make(map[token.StringID]bool)
+	var seenActive map[token.StringID]bool
 
 	for i, armID := range arms {
 		arm := c.AST.Get(ast.NodeID(armID))
@@ -273,6 +387,9 @@ func (c *Checker) CheckExhaustive(matchNodeID ast.NodeID, scrutTy TypeID) error 
 				activeGroup = group
 			}
 			if !isGuarded {
+				if seenActive == nil {
+					seenActive = make(map[token.StringID]bool, len(activeGroup))
+				}
 				seenActive[pat.tag] = true
 			}
 		}
@@ -582,7 +699,7 @@ func (c *Checker) completeSignature(matrix [][]mPat, colTy TypeID) ([]mpCtorKey,
 			}
 			sig := make([]mpCtorKey, 0, len(group))
 			for _, tag := range group {
-				if c.AST.Strings.String(tag) == "_" {
+				if tag == c.symWild {
 					return nil, false // partial active pattern
 				}
 				arity := 0

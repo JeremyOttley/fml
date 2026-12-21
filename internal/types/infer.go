@@ -143,6 +143,7 @@ type Checker struct {
 	symNone             token.StringID
 	symOk               token.StringID
 	symError            token.StringID
+	symWild             token.StringID
 	typeEnvUndoDepth    int
 	undoNamedTypes      []undoNamedTypeEntry
 	undoTypeAliases     []undoTypeAliasEntry
@@ -208,6 +209,7 @@ func (c *Checker) registerBuiltins() {
 	c.symNone = s.InternString("None")
 	c.symOk = s.InternString("Ok")
 	c.symError = s.InternString("Error")
+	c.symWild = s.InternString("_")
 
 	c.NamedTypes[s.InternString("unit")] = TypeUnit
 	c.NamedTypes[s.InternString("bool")] = TypeBool
@@ -664,6 +666,19 @@ func (c *Checker) registerCombinatorTypes() {
 	c.define(s.InternString("result.Return"), TypeScheme{Vars: []TypeID{a, e}, Body: arrow(a, resOf(a, e))}, false)
 	c.define(s.InternString("result.ReturnFrom"), TypeScheme{Vars: []TypeID{a, e}, Body: arrow(resOf(a, e), resOf(a, e))}, false)
 	c.define(s.InternString("result.Zero"), TypeScheme{Vars: []TypeID{e}, Body: arrow(TypeUnit, resOf(TypeUnit, e))}, false)
+
+	// Async and task computation expression builder modules
+	c.define(s.InternString("async.Bind"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(a, arrow(arrow(a, b), b))}, false)
+	c.define(s.InternString("async.Delay"), TypeScheme{Vars: []TypeID{a}, Body: arrow(arrow(TypeUnit, a), a)}, false)
+	c.define(s.InternString("async.Return"), TypeScheme{Vars: []TypeID{a}, Body: arrow(a, a)}, false)
+	c.define(s.InternString("async.ReturnFrom"), TypeScheme{Vars: []TypeID{a}, Body: arrow(a, a)}, false)
+	c.define(s.InternString("async.Zero"), TypeScheme{Body: arrow(TypeUnit, TypeUnit)}, false)
+
+	c.define(s.InternString("task.Bind"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(a, arrow(arrow(a, b), b))}, false)
+	c.define(s.InternString("task.Delay"), TypeScheme{Vars: []TypeID{a}, Body: arrow(arrow(TypeUnit, a), a)}, false)
+	c.define(s.InternString("task.Return"), TypeScheme{Vars: []TypeID{a}, Body: arrow(a, a)}, false)
+	c.define(s.InternString("task.ReturnFrom"), TypeScheme{Vars: []TypeID{a}, Body: arrow(a, a)}, false)
+	c.define(s.InternString("task.Zero"), TypeScheme{Body: arrow(TypeUnit, TypeUnit)}, false)
 }
 
 func (c *Checker) setNamedType(k token.StringID, v TypeID) {
