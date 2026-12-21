@@ -61,7 +61,7 @@ let f x =
     | _ -> 0
 let g b = match b with | true -> 1 | false -> 0
 let h s = match s with | "a" -> 1 | "b" -> 2 | _ -> 3
-let k u = match u with | () -> 1 | _ -> 0
+let k u = match u with | () -> 1
 let m fl = match fl with | -3.14 -> 1 | 2.5 -> 2 | _ -> 0
 `,
 			wantKinds: []IRKind{IRSwitch, IRPrim},

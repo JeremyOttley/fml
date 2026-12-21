@@ -1,6 +1,7 @@
 package types
 
 import (
+	"strings"
 	"testing"
 
 	"fml/internal/parser"
@@ -171,5 +172,177 @@ let badNeg n =
 	c9 := NewChecker(p9.Arena, nil)
 	if _, err := c9.Infer(r9); err == nil {
 		t.Fatalf("expected non-exhaustive error for negative int match without wildcard")
+	}
+}
+
+func TestExhaustiveTuplesAndRedundantArms(t *testing.T) {
+	t.Parallel()
+	validCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "bool_pair_all_4_cases",
+			src: `
+let xor a b =
+    match (a, b) with
+    | (true, true) -> false
+    | (true, false) -> true
+    | (false, true) -> true
+    | (false, false) -> false
+`,
+		},
+		{
+			name: "option_pair_all_4_cases",
+			src: `
+let mergeOpt a b =
+    match (a, b) with
+    | (Some x, Some y) -> x + y
+    | (Some x, None) -> x
+    | (None, Some y) -> y
+    | (None, None) -> 0
+`,
+		},
+		{
+			name: "nested_option_of_bool",
+			src: `
+let optBool o =
+    match o with
+    | Some true -> 1
+    | Some false -> 2
+    | None -> 0
+`,
+		},
+		{
+			name: "record_of_bool_fields",
+			src: `
+type Switch = { On: bool }
+let checkSwitch (s: Switch) =
+    match s with
+    | { On = true } -> 1
+    | { On = false } -> 0
+`,
+		},
+		{
+			name: "list_nil_singleton_and_two_plus",
+			src: `
+let classify xs =
+    match xs with
+    | [] -> 0
+    | [_] -> 1
+    | _ :: _ :: _ -> 2
+`,
+		},
+		{
+			name: "guarded_arm_before_unguarded_same_ctor",
+			src: `
+let absOpt o =
+    match o with
+    | Some x when x > 0 -> x
+    | Some x -> 0 - x
+    | None -> 0
+`,
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			p, root, err := parser.ParseSource([]byte(tc.src), nil)
+			if err != nil {
+				t.Fatalf("parse error: %v", err)
+			}
+			chk := NewChecker(p.Arena, nil)
+			if _, err := chk.Infer(root); err != nil {
+				t.Fatalf("expected exhaustive/valid match, got: %v", err)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name    string
+		src     string
+		wantSub string
+	}{
+		{
+			name: "bool_pair_missing_one_case",
+			src: `
+let bad a b =
+    match (a, b) with
+    | (true, true) -> 1
+    | (true, false) -> 2
+    | (false, false) -> 3
+`,
+			wantSub: "non-exhaustive",
+		},
+		{
+			name: "option_pair_missing_none_some",
+			src: `
+let bad a b =
+    match (a, b) with
+    | (Some x, Some y) -> x + y
+    | (Some x, None) -> x
+    | (None, None) -> 0
+`,
+			wantSub: "non-exhaustive",
+		},
+		{
+			name: "redundant_non_catchall_option_arm",
+			src: `
+let dup o =
+    match o with
+    | Some x -> x
+    | Some y -> y + 1
+    | None -> 0
+`,
+			wantSub: "redundant pattern match arm at index 1",
+		},
+		{
+			name: "redundant_nested_tuple_arm",
+			src: `
+let dupTuple a b =
+    match (a, b) with
+    | (true, _) -> 1
+    | (true, false) -> 2
+    | (false, _) -> 3
+`,
+			wantSub: "redundant pattern match arm at index 1",
+		},
+		{
+			name: "redundant_duplicate_literal_arm",
+			src: `
+let dupLit n =
+    match n with
+    | 1 -> "one"
+    | 1 -> "still one"
+    | _ -> "other"
+`,
+			wantSub: "redundant pattern match arm at index 1",
+		},
+		{
+			name: "redundant_guarded_arm_after_unguarded",
+			src: `
+let dupGuard o =
+    match o with
+    | Some x -> x
+    | Some x when x > 0 -> x + 1
+    | None -> 0
+`,
+			wantSub: "redundant pattern match arm at index 1",
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			p, root, err := parser.ParseSource([]byte(tc.src), nil)
+			if err != nil {
+				t.Fatalf("parse error: %v", err)
+			}
+			chk := NewChecker(p.Arena, nil)
+			if _, err := chk.Infer(root); err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantSub)
+			} else if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("expected error containing %q, got: %v", tc.wantSub, err)
+			}
+		})
 	}
 }
