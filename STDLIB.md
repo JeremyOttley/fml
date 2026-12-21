@@ -62,10 +62,13 @@ printfn "%d" n
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
 | `Map.empty` | `Map<'k, 'v>` | Returns an empty persistent map. |
+| `Map.isEmpty` | `Map<'k, 'v> -> bool` | Returns `true` if the map has zero entries. |
 | `Map.add` | `'k -> 'v -> Map<'k, 'v> -> Map<'k, 'v>` | Returns a new map with `(key, value)` inserted or updated. |
 | `Map.remove` | `'k -> Map<'k, 'v> -> Map<'k, 'v>` | Returns a new map without `key` in $O(\log N)$ time. |
 | `Map.find` | `'k -> Map<'k, 'v> -> 'v` | Finds `key` in $O(\log N)$ time. Raises a runtime error if `key` is absent. |
 | `Map.tryFind` | `'k -> Map<'k, 'v> -> 'v option` | Finds `key` and returns `Some value`, or `None` if `key` is absent. |
+| `Map.findKey` | `('k -> 'v -> bool) -> Map<'k, 'v> -> 'k` | Returns the first key matching `predicate`, or raises a runtime error if none matches. |
+| `Map.tryFindKey` | `('k -> 'v -> bool) -> Map<'k, 'v> -> 'k option` | Returns `Some key` for the first entry matching `predicate`, or `None`. |
 | `Map.containsKey` | `'k -> Map<'k, 'v> -> bool` | Returns `true` if `key` exists in the map, or `false` otherwise. |
 | `Map.count` | `Map<'k, 'v> -> int` | Returns the total number of key-value pairs in the map. |
 | `Map.keys` | `Map<'k, 'v> -> 'k list` | Returns all keys in ascending order as a list. |
@@ -75,6 +78,9 @@ printfn "%d" n
 | `Map.map` | `('k -> 'v -> 'u) -> Map<'k, 'v> -> Map<'k, 'u>` | Applies a function to every `(key, value)` pair and returns a new map. |
 | `Map.filter` | `('k -> 'v -> bool) -> Map<'k, 'v> -> Map<'k, 'v>` | Keeps only `(key, value)` pairs that satisfy the predicate. |
 | `Map.fold` | `('s -> 'k -> 'v -> 's) -> 's -> Map<'k, 'v> -> 's` | Folds over `(key, value)` pairs in ascending key order. |
+| `Map.exists` | `('k -> 'v -> bool) -> Map<'k, 'v> -> bool` | Returns `true` if at least one `(key, value)` pair satisfies `predicate`. |
+| `Map.forall` | `('k -> 'v -> bool) -> Map<'k, 'v> -> bool` | Returns `true` if every `(key, value)` pair satisfies `predicate`. |
+| `Map.partition` | `('k -> 'v -> bool) -> Map<'k, 'v> -> (Map<'k, 'v> * Map<'k, 'v>)` | Splits the map into `(matching, nonMatching)` persistent maps. |
 
 ### Example
 
@@ -107,6 +113,7 @@ let lookupUnknown =
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
 | `Set.empty` | `Set<'a>` | Returns an empty persistent set. |
+| `Set.isEmpty` | `Set<'a> -> bool` | Returns `true` if the set has zero elements. |
 | `Set.add` | `'a -> Set<'a> -> Set<'a>` | Returns a new set that contains the element. |
 | `Set.remove` | `'a -> Set<'a> -> Set<'a>` | Returns a new set without the element in $O(\log N)$ time. |
 | `Set.contains` | `'a -> Set<'a> -> bool` | Returns `true` if the element is in the set. |
@@ -115,11 +122,17 @@ let lookupUnknown =
 | `Set.intersect` | `Set<'a> -> Set<'a> -> Set<'a>` | Returns the intersection of two sets. |
 | `Set.diff` | `Set<'a> -> Set<'a> -> Set<'a>` | Returns elements in the first set that are absent from the second set. |
 | `Set.isSubset` | `Set<'a> -> Set<'a> -> bool` | Returns `true` if every element of the first set exists in the second set. |
+| `Set.isSuperset` | `Set<'a> -> Set<'a> -> bool` | Returns `true` if the first set contains every element of the second set. |
 | `Set.toList` | `Set<'a> -> 'a list` | Converts the set into a list sorted in ascending order. |
 | `Set.ofList` | `'a list -> Set<'a>` | Builds a persistent ordered set from a list. |
 | `Set.map` | `('a -> 'b) -> Set<'a> -> Set<'b>` | Applies a function to each element and returns a new ordered set. |
 | `Set.filter` | `('a -> bool) -> Set<'a> -> Set<'a>` | Keeps only elements that satisfy the predicate. |
 | `Set.fold` | `('s -> 'a -> 's) -> 's -> Set<'a> -> 's` | Folds over set elements in ascending order. |
+| `Set.exists` | `('a -> bool) -> Set<'a> -> bool` | Returns `true` if at least one element satisfies `predicate`. |
+| `Set.forall` | `('a -> bool) -> Set<'a> -> bool` | Returns `true` if every element satisfies `predicate`. |
+| `Set.partition` | `('a -> bool) -> Set<'a> -> (Set<'a> * Set<'a>)` | Splits the set into `(matching, nonMatching)` persistent sets. |
+| `Set.minElement` | `Set<'a> -> 'a` | Returns the smallest element in the set, or raises a runtime error if empty. |
+| `Set.maxElement` | `Set<'a> -> 'a` | Returns the largest element in the set, or raises a runtime error if empty. |
 
 ### Example
 
@@ -147,16 +160,22 @@ let size  = Set.count s         // 2
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
 | `Seq.empty` | `'a seq` | Returns an empty lazy sequence with zero elements. |
+| `Seq.singleton` | `'a -> 'a seq` | Returns a lazy sequence containing a single element. |
+| `Seq.delay` | `(unit -> 'a seq) -> 'a seq` | Defers sequence construction until iteration begins. |
 | `Seq.ofList` | `'a list -> 'a seq` | Wraps an immutable list as a lazy pull-based sequence. |
+| `Seq.ofSeq` | `'a seq -> 'a seq` | Coerces a sequence or collection into a lazy sequence iterator. |
 | `Seq.init` | `int -> (int -> 'a) -> 'a seq` | Creates a lazy sequence of `count` elements from `f index`. |
 | `Seq.initInfinite` | `(int -> 'a) -> 'a seq` | Creates an unbounded lazy sequence `f 0, f 1, f 2, ...`. |
 | `Seq.map` | `('a -> 'b) -> 'a seq -> 'b seq` | Applies `f` to each element lazily. |
+| `Seq.collect` | `('a -> 'b seq) -> 'a seq -> 'b seq` | Maps each element to a sequence and concatenates the results lazily. |
 | `Seq.filter` | `('a -> bool) -> 'a seq -> 'a seq` | Yields only elements that satisfy `predicate`. |
 | `Seq.take` | `int -> 'a seq -> 'a seq` | Limits a sequence to at most `n` elements. |
 | `Seq.skip` | `int -> 'a seq -> 'a seq` | Skips the first `n` elements of a sequence. |
 | `Seq.takeWhile` | `('a -> bool) -> 'a seq -> 'a seq` | Yields elements while `predicate` returns `true`. |
 | `Seq.append` | `'a seq -> 'a seq -> 'a seq` | Joins two sequences lazily. |
 | `Seq.zip` | `'a seq -> 'b seq -> ('a * 'b) seq` | Pairs elements from two sequences until one sequence ends. |
+| `Seq.forTo` | `int -> int -> bool -> (int -> 'a seq) -> 'a seq` | Lazily generates and concatenates sequences across an integer range (`to` / `downto`). |
+| `Seq.whileLoop` | `(unit -> bool) -> (unit -> 'a seq) -> 'a seq` | Lazily repeats a sequence generator while `guard ()` returns `true`. |
 | `Seq.fold` | `('s -> 'a -> 's) -> 's -> 'a seq -> 's` | Consumes the sequence and folds elements into an accumulator. |
 | `Seq.toList` | `'a seq -> 'a list` | Converts a lazy sequence into an immutable singly-linked list. |
 | `Seq.sum` | `'a seq -> 'a` | Consumes the sequence and returns the sum of its integer elements. |
@@ -188,7 +207,7 @@ let total =
 | `Format.empty` | `Doc` | Returns an empty document node (`DocNil`). |
 | `Format.line` | `Doc` | Returns a breakable newline (`' '` in flat mode, or `'\n'` plus indentation in break mode). |
 | `Format.text` / `Format.doc` | `string -> Doc` | Returns a literal text node. |
-| `Format.cat` | `Doc -> Doc -> Doc` | Joins two documents in order. |
+| `Format.cat` / `Format.concat` | `Doc -> Doc -> Doc` | Joins two documents in order. |
 | `Format.nest` | `int -> Doc -> Doc` | Increases indentation for breaks inside `Doc` by `n` columns. |
 | `Format.group` | `Doc -> Doc` | Flattens a sub-document onto one line if it fits the remaining page width. |
 | `Format.pretty` | `int -> Doc -> string` | Renders `Doc` for a maximum column width of `maxWidth`. |
@@ -221,6 +240,7 @@ let multiLine = Format.pretty 12 doc   // "begin\n    let x = 42\nend"
 | `Mailbox.Post` | `Mailbox<'msg> -> 'msg -> unit` | Sends a fire-and-forget message to the actor inbox without blocking. |
 | `Mailbox.Receive` | `Mailbox<'msg> -> 'msg` | Blocks the actor until the next message arrives. Returns `(msg, replyFn)` for `PostAndAsyncReply`. |
 | `Mailbox.PostAndAsyncReply` | `Mailbox<'msg> -> 'msg -> 'reply` | Sends a message with a one-shot reply channel and waits for the response. |
+| `ReplyChannel.Reply` | `('reply -> unit) -> 'reply -> unit` | Sends a reply value through a `Mailbox.PostAndAsyncReply` reply channel. |
 
 ### Example
 
@@ -253,6 +273,10 @@ let total = Mailbox.PostAndAsyncReply counterActor 7   // 42
 | :--- | :--- | :--- |
 | `File.readText` | `string -> string` | Reads the entire file at `path` into a UTF-8 string. |
 | `File.writeText` | `string -> string -> unit` | Writes `content` to `path` with permissions `0600`. |
+| `File.appendText` | `string -> string -> unit` | Appends `content` to `path` (creating the file if needed with mode `0600`). |
+| `File.delete` | `string -> unit` | Removes the file or empty directory at `path`. |
+| `File.readDir` | `string -> string list` | Returns the sorted entry names inside directory `path`. |
+| `File.readLines` | `string -> string list` | Reads `path` and splits its contents into a list of lines. |
 | `File.exists` | `string -> bool` | Returns `true` if `path` exists on disk. |
 | `File.openReader` | `string -> string` | Opens `path` as a `DisposableVal` that closes its file descriptor on `use` or `let use` exit. |
 
@@ -313,6 +337,7 @@ let port = parsed.Port                 // 9000
 | `Http.get` | `string -> string` | Sends an HTTP `GET` request to `url` and returns the response body. |
 | `Http.getResult` | `string -> Result<string, string>` | Sends an HTTP `GET` request and returns `Ok body`, or `Error msg` on failure. |
 | `Http.post` | `string -> string -> string -> string` | Sends an HTTP `POST` to `url` with `contentType` and `body`, then returns the body. |
+| `Http.request` | `string -> string -> string -> string -> Result<string, string>` | Sends an HTTP request with custom `method`, `url`, `contentType`, and `body`, returning `Ok body` or `Error msg`. |
 | `Http.serveOnce` | `string -> ({ Method: string; Path: string; Body: string } -> { Status: int; Body: string }) -> string` | Binds a local listener on `addr`, serves one request with the handler, and returns the URL. |
 
 ### Example
@@ -353,10 +378,10 @@ Code quotations `<@ expr @>` convert FML expressions into the built-in `Expr` al
 
 | Module | Functions |
 | :--- | :--- |
-| `List` | `List.empty`, `List.isEmpty`, `List.length`, `List.head`, `List.tail`, `List.rev`, `List.map`, `List.filter`, `List.fold`, `List.sortBy`, `List.sum`, `List.tryFind`, `List.exists`, `List.forall`, `List.zip`, `List.partition`, `List.choose`, `List.collect`, `List.init`, `List.distinct`, `List.distinctBy`, `List.groupBy`, `List.chunkBySize`, `List.windowed` |
+| `List` | `List.empty`, `List.isEmpty`, `List.length`, `List.head`, `List.tail`, `List.rev`, `List.map`, `List.filter`, `List.fold`, `List.reduce`, `List.sortBy`, `List.sum`, `List.tryFind`, `List.exists`, `List.forall`, `List.zip`, `List.partition`, `List.choose`, `List.collect`, `List.init`, `List.distinct`, `List.distinctBy`, `List.groupBy`, `List.chunkBySize`, `List.windowed` |
 | `Array` | `Array.length`, `Array.get`, `Array.set`, `Array.map`, `Array.filter`, `Array.fold`, `Array.ofList`, `Array.toList`, `Array.init`, `Array.find`, `Array.tryFind`, `Array.exists`, `Array.forall`, `Array.sort`, `Array.sortBy`, `Array.rev`, `Array.append`, `Array.sub` |
-| `String` | `String.length`, `String.trim`, `String.split`, `String.join`, `String.contains`, `String.toUpper`, `String.toLower`, `String.startsWith`, `String.endsWith`, `String.replace`, `String.indexOf`, `String.substring` |
-| `Option` | `Option.isSome`, `Option.isNone`, `Option.defaultValue`, `Option.map`, `Option.bind`, `Option.filter`, `Option.orElse`, `Option.toList`, `Option.toResult` |
+| `String` | `String.length`, `String.isEmpty`, `String.trim`, `String.split`, `String.lines`, `String.join`, `String.contains`, `String.toUpper`, `String.toLower`, `String.startsWith`, `String.endsWith`, `String.replace`, `String.indexOf`, `String.lastIndexOf`, `String.substring`, `String.padLeft`, `String.padRight`, `String.repeat`, `String.rev`, `String.exists`, `String.forall` |
+| `Option` | `Option.isSome`, `Option.isNone`, `Option.get`, `Option.defaultValue`, `Option.map`, `Option.bind`, `Option.filter`, `Option.orElse`, `Option.toList`, `Option.toResult` |
 | `Result` | `Result.isOk`, `Result.isError`, `Result.defaultValue`, `Result.map`, `Result.mapError`, `Result.bind`, `Result.toOption`, `Result.orElse` |
 | `Regex` | `Regex.isMatch`, `Regex.find`, `Regex.findAll`, `Regex.replace`, `Regex.split`, `Regex.groups` |
 | `Math` | `Math.pi`, `Math.abs`, `Math.min`, `Math.max`, `Math.sqrt`, `Math.pow`, `Math.sin`, `Math.cos`, `Math.floor`, `Math.ceil`, `Math.round` |

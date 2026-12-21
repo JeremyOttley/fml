@@ -3,6 +3,7 @@ package stdlib
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -342,6 +343,10 @@ func TestStdlibWrongArgTypesReturnErrorNotPanic(t *testing.T) {
 	}{
 		{"File.readText", []runtime.Value{intVal}},
 		{"File.writeText", []runtime.Value{intVal, strVal}},
+		{"File.appendText", []runtime.Value{intVal, strVal}},
+		{"File.delete", []runtime.Value{intVal}},
+		{"File.readDir", []runtime.Value{intVal}},
+		{"File.readLines", []runtime.Value{intVal}},
 		{"File.exists", []runtime.Value{intVal}},
 		{"File.openReader", []runtime.Value{intVal}},
 		{"Json.decode", []runtime.Value{intVal}},
@@ -349,6 +354,9 @@ func TestStdlibWrongArgTypesReturnErrorNotPanic(t *testing.T) {
 		{"Http.getResult", []runtime.Value{intVal}},
 		{"Http.post", []runtime.Value{intVal, strVal, strVal}},
 		{"Http.post", []runtime.Value{strVal, intVal, strVal}},
+		{"Http.request", []runtime.Value{intVal, strVal, strVal, strVal}},
+		{"Http.request", []runtime.Value{strVal, intVal, strVal, strVal}},
+		{"Http.request", []runtime.Value{strVal, strVal, intVal, strVal}},
 		{"Http.serveOnce", []runtime.Value{intVal, strVal}},
 		{"Csv.decode", []runtime.Value{intVal}},
 		{"Env.decode", []runtime.Value{intVal}},
@@ -386,5 +394,43 @@ func TestStdlibWrongArgTypesReturnErrorNotPanic(t *testing.T) {
 		if err := callBuiltin(tc.name, tc.args...); err == nil {
 			t.Fatalf("%s(%v): expected type error, got nil", tc.name, tc.args)
 		}
+	}
+}
+
+func TestFileAndHttpRequestAdditions(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "log.txt")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.URL.Path == "/err" {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte("bad"))
+			return
+		}
+		_, _ = fmt.Fprintf(w, "%s:%s:%s", r.Method, r.Header.Get("Content-Type"), string(body))
+	}))
+	defer srv.Close()
+
+	src := fmt.Sprintf(`
+File.writeText %q "line1\n"
+File.appendText %q "line2\n"
+let lines = File.readLines %q
+let entries = File.readDir %q
+File.delete %q
+let stillExists = File.exists %q
+let okResp =
+    match Http.request "PUT" %q "text/plain" "payload" with
+    | Ok body -> body
+    | Error e -> "ERR:" ^ e
+let errResp = Result.isError (Http.request "GET" %q "" "")
+$"{List.length lines}:{String.join "," entries}:{stillExists}:{okResp}:{errResp}"
+`, path, path, path, dir, path, path, srv.URL+"/ok", srv.URL+"/err")
+
+	res := runWithAllStdlib(t, src)
+	sv, ok := res.(runtime.StringVal)
+	if !ok || sv.V != "2:log.txt:false:PUT:text/plain:payload:true" {
+		t.Fatalf("unexpected File/Http.request result: %v", res)
 	}
 }

@@ -147,9 +147,99 @@ func RegisterIONetJSON(vm *runtime.VM) {
 		},
 	}
 
+	fileAppendText := &runtime.BuiltinVal{
+		Name:  "File.appendText",
+		Arity: 2,
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			path, err := expectString("File.appendText", args[0])
+			if err != nil {
+				return nil, err
+			}
+			content := runtime.Deref(args[1]).String()
+			f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+			if err != nil {
+				return nil, fmt.Errorf("File.appendText: %w", err)
+			}
+			_, werr := f.WriteString(content)
+			cerr := f.Close()
+			if werr != nil {
+				return nil, fmt.Errorf("File.appendText: %w", werr)
+			}
+			if cerr != nil {
+				return nil, fmt.Errorf("File.appendText: %w", cerr)
+			}
+			return runtime.Unit, nil
+		},
+	}
+
+	fileDelete := &runtime.BuiltinVal{
+		Name:  "File.delete",
+		Arity: 1,
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			path, err := expectString("File.delete", args[0])
+			if err != nil {
+				return nil, err
+			}
+			if err := os.Remove(path); err != nil {
+				return nil, fmt.Errorf("File.delete: %w", err)
+			}
+			return runtime.Unit, nil
+		},
+	}
+
+	fileReadDir := &runtime.BuiltinVal{
+		Name:  "File.readDir",
+		Arity: 1,
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			path, err := expectString("File.readDir", args[0])
+			if err != nil {
+				return nil, err
+			}
+			entries, err := os.ReadDir(path)
+			if err != nil {
+				return nil, fmt.Errorf("File.readDir: %w", err)
+			}
+			elems := make([]runtime.Value, len(entries))
+			for i, e := range entries {
+				elems[i] = runtime.StringVal{V: e.Name()}
+			}
+			return runtime.SliceToList(elems), nil
+		},
+	}
+
+	fileReadLines := &runtime.BuiltinVal{
+		Name:  "File.readLines",
+		Arity: 1,
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			path, err := expectString("File.readLines", args[0])
+			if err != nil {
+				return nil, err
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return nil, fmt.Errorf("File.readLines: %w", err)
+			}
+			text := strings.ReplaceAll(string(data), "\r\n", "\n")
+			text = strings.TrimSuffix(text, "\n")
+			if text == "" {
+				return runtime.EmptyList, nil
+			}
+			parts := strings.Split(text, "\n")
+			elems := make([]runtime.Value, len(parts))
+			for i, line := range parts {
+				elems[i] = runtime.StringVal{V: line}
+			}
+			return runtime.SliceToList(elems), nil
+		},
+	}
+
 	defineModuleRecord(vm, "File", map[string]runtime.Value{
 		"readText":   fileReadText,
 		"writeText":  fileWriteText,
+		"appendText": fileAppendText,
+		"delete":     fileDelete,
+		"readDir":    fileReadDir,
+		"readLines":  fileReadLines,
 		"exists":     fileExists,
 		"openReader": fileOpenReader,
 	})
@@ -422,10 +512,75 @@ func RegisterIONetJSON(vm *runtime.VM) {
 		},
 	}
 
+	httpRequest := &runtime.BuiltinVal{
+		Name:  "Http.request",
+		Arity: 4,
+		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			method, err := expectString("Http.request", args[0])
+			if err != nil {
+				return nil, err
+			}
+			url, err := expectString("Http.request", args[1])
+			if err != nil {
+				return nil, err
+			}
+			contentType, err := expectString("Http.request", args[2])
+			if err != nil {
+				return nil, err
+			}
+			payload := runtime.Deref(args[3]).String()
+			var bodyReader io.Reader
+			if payload != "" {
+				bodyReader = bytes.NewReader([]byte(payload))
+			}
+			req, err := http.NewRequestWithContext(httpContext(v), method, url, bodyReader)
+			if err != nil {
+				return runtime.ADTVal{
+					Tag:     errTag,
+					TagName: "Error",
+					Payload: runtime.StringVal{V: err.Error()},
+				}, nil
+			}
+			if contentType != "" {
+				req.Header.Set("Content-Type", contentType)
+			}
+			resp, err := defaultHTTPClient.Do(req)
+			if err != nil {
+				return runtime.ADTVal{
+					Tag:     errTag,
+					TagName: "Error",
+					Payload: runtime.StringVal{V: err.Error()},
+				}, nil
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPBodyBytes))
+			if err != nil {
+				return runtime.ADTVal{
+					Tag:     errTag,
+					TagName: "Error",
+					Payload: runtime.StringVal{V: err.Error()},
+				}, nil
+			}
+			if resp.StatusCode >= 400 {
+				return runtime.ADTVal{
+					Tag:     errTag,
+					TagName: "Error",
+					Payload: runtime.StringVal{V: fmt.Sprintf("HTTP %d: %s", resp.StatusCode, string(body))},
+				}, nil
+			}
+			return runtime.ADTVal{
+				Tag:     okTag,
+				TagName: "Ok",
+				Payload: runtime.StringVal{V: string(body)},
+			}, nil
+		},
+	}
+
 	defineModuleRecord(vm, "Http", map[string]runtime.Value{
 		"get":       httpGet,
 		"getResult": httpGetResult,
 		"post":      httpPost,
+		"request":   httpRequest,
 		"serveOnce": httpServeOnce,
 	})
 

@@ -554,6 +554,10 @@ func (c *Checker) registerCombinatorTypes() {
 	// File, Json, and Http combinators
 	c.define(s.InternString("File.readText"), TypeScheme{Body: arrow(TypeString, TypeString)}, false)
 	c.define(s.InternString("File.writeText"), TypeScheme{Body: arrow(TypeString, arrow(TypeString, TypeUnit))}, false)
+	c.define(s.InternString("File.appendText"), TypeScheme{Body: arrow(TypeString, arrow(TypeString, TypeUnit))}, false)
+	c.define(s.InternString("File.delete"), TypeScheme{Body: arrow(TypeString, TypeUnit)}, false)
+	c.define(s.InternString("File.readDir"), TypeScheme{Body: arrow(TypeString, listOf(TypeString))}, false)
+	c.define(s.InternString("File.readLines"), TypeScheme{Body: arrow(TypeString, listOf(TypeString))}, false)
 	c.define(s.InternString("File.exists"), TypeScheme{Body: arrow(TypeString, TypeBool)}, false)
 	c.define(s.InternString("File.openReader"), TypeScheme{Body: arrow(TypeString, TypeString)}, false)
 
@@ -564,6 +568,7 @@ func (c *Checker) registerCombinatorTypes() {
 	c.define(s.InternString("Http.get"), TypeScheme{Body: arrow(TypeString, TypeString)}, false)
 	c.define(s.InternString("Http.getResult"), TypeScheme{Body: arrow(TypeString, resOf(TypeString, TypeString))}, false)
 	c.define(s.InternString("Http.post"), TypeScheme{Body: arrow(TypeString, arrow(TypeString, arrow(TypeString, TypeString)))}, false)
+	c.define(s.InternString("Http.request"), TypeScheme{Body: arrow(TypeString, arrow(TypeString, arrow(TypeString, arrow(TypeString, resOf(TypeString, TypeString)))))}, false)
 	c.define(s.InternString("Http.serveOnce"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(TypeString, arrow(arrow(a, b), TypeString))}, false)
 
 	// Mutable Dict combinators (F05)
