@@ -34,7 +34,7 @@ FML is a statically typed functional programming language. The compiler and runt
    * The standard library provides persistent AVL `Map` and `Set` structures that recycle nodes with `sync.Pool`.
    * It includes thread-safe mutable $O(1)$ `Dict` and `StringBuilder` types and lazy pull-based `Seq` generators.
    * It also provides Wadler `Format` pretty-printing, `Mailbox` actors, `Chan` channels with `Chan.select`, and `Async` workflows.
-   * Native `File`, `Json`, and `Http` modules handle file I/O, JSON, and networking.
+   * Native `File`, `Json`, `Csv`, `Env`, `Sys`, `Crypto`, and `Http` (client and persistent `Http.serve` server) modules handle I/O, encoding, and networking.
    * Read [STDLIB.md](./STDLIB.md) for the complete Standard Library Reference Manual.
 
 ---
@@ -98,12 +98,22 @@ Force (N):
 
 ## Language Tour
 
-### 1. Bindings, Destructuring, Mutability, and Scoped Disposal (`use`)
+### 1. Bindings, Literals, Destructuring, Mutability, and Scoped Disposal (`use`)
 
 ```fsharp
 let x = 10                        // Immutable binding
 let mutable counter = 0           // Mutable binding (monomorphic by Value Restriction)
 counter <- counter + 1            // In-place mutation
+
+// Numeric, char, verbatim, and triple-quoted raw literals
+let hex = 0xFF
+let bits = 0b1010_0101
+let mode = 0o755
+let big = 1_000_000
+let eps = 1.5e-3
+let ch = 'a'
+let path = @"C:\logs\app.log"
+let raw = """raw "quoted" text"""
 
 type Stats = { mutable hits: int; label: string }
 let stats = { hits = 0; label = "api" }
@@ -117,7 +127,7 @@ let first :: rest = [10; 20; 30]
 let rec fact n =                  // Recursive function
     if n <= 1 then 1 else n * fact (n - 1)
 
-let use content = File.openReader "config.json" // Close the file at scope exit
+let use content = File.openReader "config.json" // Dispose resource at scope exit
 ```
 
 ### 2. Lambdas (`fn`), Shorthand, Optional Parameters, Interpolation, and Pipelines
@@ -154,13 +164,21 @@ let transform = add 5 >> double         // Left-to-right composition
 let result = transform 10               // 30
 ```
 
-### 3. Algebraic Data Types, Type Aliases, Records, and Pattern Matching
+### 3. Algebraic Data Types, Mutually Recursive Types, Pattern Matching, and Active Patterns
 
 ```fsharp
 type UserID = int                       // Transparent type alias
 type Pair<'a> = 'a * 'a                 // Parameterized type alias
 type Person = { Name: string; Age: int }
 type Shape = Circle of float | Rect of float * float | Point
+
+// Mutually recursive algebraic data types and records (`type ... and ...`)
+type CalcExpr =
+    | Lit of int
+    | Add of CalcTerm * CalcTerm
+and CalcTerm =
+    | Num of int
+    | Group of CalcExpr
 
 let describe s =
     match s with
@@ -170,10 +188,19 @@ let describe s =
     | Rect (w, h) -> "rectangle"
     | Point -> "point"
 
-// Negative number patterns, `as` aliases, and `&` conjunction patterns
+// Parameterized active patterns and array patterns
+let (|DivBy|_|) d n = if n % d == 0 then Some (n / d) else None
+
+let pairSum arr =
+    match arr with
+    | [| a; b |] -> a + b
+    | _ -> 0
+
+// Negative number patterns, `as` aliases, `&` conjunctions, and active patterns
 let classify n =
     match n with
     | -1 -> "minus one"
+    | DivBy 5 q -> $"5 * {q}"
     | x & y when x > 0 -> $"positive {y}"
     | _ -> "other"
 ```
@@ -195,7 +222,8 @@ let f = m1 * (d / (t * t))        // Type is float<kg*m*s^-2>
 ### 5. Module Signatures (`sig ... end`), Parametric Functors, and Multi-File `open`
 
 ```fsharp
-// Load `math_utils.fml` from the same directory if the file exists
+// Dotted module paths resolve to subdirectories first (Foo.Bar -> Foo/Bar.fml).
+// The type checker raises an error if an opened module does not exist.
 open MathUtils
 
 // Abstract module signature with information hiding
@@ -234,12 +262,14 @@ let elem : IntChecker.Item = 42
 let ok = IntChecker.isSame elem 42  // true
 ```
 
-### 6. Typed Exceptions, Type-Test Patterns (`:?`), Classes, Interfaces, and Type Extensions
+### 6. Typed Exceptions, `try ... with ... finally`, Classes, Interfaces, and Type Extensions
 
 ```fsharp
 namespace Demo.Core
 
 exception NotFound of string
+
+let mutable cleanupRuns = 0
 
 let safeLookup id =
     try
@@ -250,6 +280,8 @@ let safeLookup id =
         | NotFound msg -> msg
         | _ -> "unknown"
     | :? System.Exception -> "error"
+    finally
+        cleanupRuns <- cleanupRuns + 1
 
 type IFormat =
     abstract member Format : int -> string
@@ -273,7 +305,7 @@ let label = fmt.Format (t.Total ())  // "total=15"
 let even = (4).IsEven                // true
 ```
 
-### 7. Computation Expressions, Mutable Collections (`Dict`, `StringBuilder`), and CSP Channels (`Chan`)
+### 7. Computation Expressions, Lazy `seq`, Mutable Collections, CSP Channels, and I/O
 
 ```fsharp
 let safeDiv a b = if b == 0 then Error "div_by_zero" else Ok (a / b)
@@ -282,6 +314,18 @@ let calc = result {
     let! x = safeDiv 100 5
     let! y = safeDiv x 2
     return y + 7
+}
+
+// Lazy pull-based sequence expressions with `yield` and `yield!`
+let nums = seq {
+    yield 10
+    yield! [20; 30]
+}
+
+// Scoped disposal inside computation expressions with `use!`
+let readAsync path = async {
+    use! text = async { return File.openReader path }
+    return String.trim text
 }
 
 // Thread-safe O(1) mutable hash map and string builder
@@ -301,6 +345,19 @@ let received =
         Chan.onReceive ch (fn v -> v * 2);
         Chan.onTimeout 1000 (fn () -> -1)
     ]
+
+// Persistent HTTP server (`let use` stops the server at scope exit) and custom HTTP requests
+let use srv = Http.serve "127.0.0.1:0" (fn req ->
+    { Status = 200; Body = $"{req.Method} {req.Path}" }
+)
+let resp = Http.request "PUT" $"{srv.url}/items" "application/json" "{}"
+srv.stop ()
+
+// File helpers: writeText, appendText, readLines, readDir, exists, and delete
+File.writeText "/tmp/demo.log" "start\n"
+File.appendText "/tmp/demo.log" "ready\n"
+let lines = File.readLines "/tmp/demo.log"
+File.delete "/tmp/demo.log"
 ```
 
 ### 8. AST Quotations and Compile-Time Type Providers (`JsonProvider`, `CsvProvider`, `EnvProvider`)
@@ -321,13 +378,20 @@ let code = Quote.toString expr    // "(20 + 22)"
 let ans  = Quote.eval expr        // 42
 ```
 
-### 9. Ahead-of-Time Compilation, Execution Guards, Formatter, LSP, Test Runner, and REPL
+### 9. CLI Commands, Flags, AOT Compilation, Formatter, Doc, Bench, LSP, and REPL
 
 ```bash
-# Run a program on the VM with optional step-limit and timeout guards
-./fml run --max-steps 100000 --timeout 5s program.fml
+# Show CLI help or compiler version
+./fml -h
+./fml --help
+./fml -v
+./fml --version
 
-# Compile an FML program into a standalone native binary (with optional baked guard defaults)
+# Run a program on the VM with optional guards and `--` argument passthrough to `Sys.args ()`
+./fml run --max-steps 100000 --timeout 5s program.fml -- --port 8080
+
+# Compile a portable standalone native binary (`go build -trimpath`).
+# Falls back to the embedded runtime in `embed.go` when run outside the repository tree.
 ./fml build --max-steps 100000 --timeout 5s program.fml -o program_bin
 ./program_bin
 
@@ -340,16 +404,27 @@ let ans  = Quote.eval expr        // 42
 # Type-check a program and print inferred top-level signatures
 ./fml check program.fml
 
-# Format an FML source file with the Wadler layout engine
-./fml fmt program.fml
+# Inspect stdlib module signatures, a single symbol, or an FML source file
+./fml doc List
+./fml doc Http.serve
+./fml doc program.fml
 
-# Run all *_test.fml unit and property test suites in a directory
+# Format FML source files or stdin (`-`) with the Wadler layout engine
+./fml fmt program.fml
+./fml fmt -w --width 100 examples
+./fml fmt --check -l ./...
+cat program.fml | ./fml fmt -
+
+# Run all *_test.fml unit and property test suites (supports `./...` recursion)
 ./fml test examples
+
+# Run FML benchmark suites (measures ns/op, steps/op, and allocs/op)
+./fml bench examples
 
 # Start the JSON-RPC 2.0 Language Server Protocol server
 ./fml lsp
 
-# Start the interactive REPL (:type, :ir, :quote, :fmt, :help)
+# Start the interactive multiline REPL (:type, :ir, :quote, :fmt, :bench, :help, :quit)
 ./fml repl
 ```
 
@@ -376,21 +451,20 @@ go test -bench=. -benchmem ./internal/token ./internal/lexer ./cmd/fml
 
 ```text
 .
-├── cmd/fml/                 # Standalone CLI entry point (`fml run`, `fml build`, `fml emit-go`, `fml check`, `fml fmt`, `fml test`, `fml lsp`, `fml repl`)
-├── examples/                # End-to-end FML example programs, schemas, and `core_suite_test.fml`
+├── cmd/fml/                 # Standalone CLI entry point (`run`, `build`, `emit-go`, `check`, `fmt`, `doc`, `test`, `bench`, `lsp`, `repl`)
+├── embed.go                 # Embedded `go.mod` and runtime packages used by portable `fml build` outside the repository tree
+├── examples/                # End-to-end FML example programs, schemas, and `*_test.fml` suites
 ├── internal/
 │   ├── token/               # 16-byte Token definitions and contiguous []byte StringTable interner
 │   ├── ast/                 # 24-byte indexed AST Node and flat Arena allocator
 │   ├── lexer/               # Zero-allocation state-machine lexer and off-side indentation stack
-│   ├── parser/              # Recursive descent parser, Pratt expression parser, and multi-file module loader
+│   ├── parser/              # Recursive descent parser, Pratt expression parser, and dotted-path module loader
 │   ├── types/               # Union-Find TypeArena, Algorithm W, Units of Measure, Functors, TypeProviders, Diagnostics
 │   ├── ir/                  # 10-opcode flat IR, AST lowering, IRSwitch decision trees, optimizer, and closure conversion
-│   ├── codegen/             # Ahead-of-Time Go jump-table emitter, unboxed scalar specializer, and binary builder
-│   ├── repl/                # Interactive REPL session, :type/:ir/:quote/:fmt inspectors, LSP server, and file checker
+│   ├── codegen/             # Ahead-of-Time Go jump-table emitter, unboxed scalar specializer, and `-trimpath` binary builder
+│   ├── repl/                # Interactive multiline REPL, :type/:ir/:quote/:fmt/:bench inspectors, LSP server, and file checker
 │   ├── runtime/             # Closed Value sum-type interface and tail-call-optimized VM
-│   └── stdlib/              # Map, Set, Dict, StringBuilder, List, Array, String, Option, Result, Seq, Format, Mailbox, Chan, Async, File, Json, Http, Quote, Regex, Math, Time, Test
+│   └── stdlib/              # Map, Set, Dict, StringBuilder, List, Array, String, Option, Result, Seq, Format, Mailbox, Chan, Async, File, Json, Http, Quote, Regex, Math, Time, Sys, Crypto, Csv, Env, Test
 ├── STDLIB.md                # Standard Library Reference Manual
-├── f_language_elements.md   # F# Core Language Elements Reference
-├── PLAN.md                  # Requirements Synthesis and Work Breakdown Structure
-└── AGENTS.md                # Repository engineering and token-economy rules
+└── README.md                # Project overview, language tour, and CLI reference
 ```

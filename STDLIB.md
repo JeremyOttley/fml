@@ -14,10 +14,10 @@ The FML standard library takes inspiration from OCaml `Stdlib`, the Standard ML 
 6. [`Mailbox`: Erlang and F# Actor Concurrency](#6-mailbox-erlang-and-f-actor-concurrency)
 7. [`File`: File System I/O and Scoped Resources](#7-file-file-system-io-and-scoped-resources)
 8. [`Json`: Native JSON Serialization](#8-json-native-json-serialization)
-9. [`Http`: Native HTTP Client](#9-http-native-http-client)
+9. [`Http`: Native HTTP Client & Server](#9-http-native-http-client--server)
 10. [`option`, `result`, and `Quote`: Computation Builders and AST Quotations](#10-option-result-and-quote-computation-builders-and-ast-quotations)
 11. [`List`, `Array`, `String`, `Option`, and `Result`: Core Combinators](#11-list-array-string-option-and-result-core-combinators)
-12. [`Async`: Concurrent Goroutine Workflows](#12-async-concurrent-goroutine-workflows)
+12. [`Async`, `async`, and `task`: Concurrent Goroutine Workflows](#12-async-async-and-task-concurrent-goroutine-workflows)
 13. [`Dict`: Mutable O(1) Thread-Safe Hash Dictionaries](#13-dict-mutable-o1-thread-safe-hash-dictionaries)
 14. [`StringBuilder`: Mutable Linear-Time String Assembly](#14-stringbuilder-mutable-linear-time-string-assembly)
 15. [`Chan`: First-Class CSP Channels and `select` Multiplexing](#15-chan-first-class-csp-channels-and-select-multiplexing)
@@ -32,10 +32,13 @@ Every FML program can call these functions and constructors without a module pre
 | :--- | :--- | :--- |
 | `id` | `'a -> 'a` | Returns the argument unchanged. |
 | `ignore` | `'a -> unit` | Discards the argument and returns `()`. |
+| `string` | `'a -> string` | Converts any value to its string representation. |
 | `fst` | `'a * 'b -> 'a` | Returns the first element of a 2-tuple. |
 | `snd` | `'a * 'b -> 'b` | Returns the second element of a 2-tuple. |
 | `print` | `'a -> unit` | Formats and writes a value to standard output without a trailing newline. |
 | `printfn` | `'a -> unit` | Writes a value or formatted string (`"%d"`, `"%s"`, `"%v"`) to standard output with a newline. |
+| `failwith` | `string -> 'a` | Raises a `Failure` exception with the given message string. |
+| `Failure` | `string -> exn` | Built-in exception constructor raised by `failwith` and standard library runtime errors. |
 | `Some` / `None` | `'a -> 'a option` / `'a option` | Built-in `Option` constructors. |
 | `Ok` / `Error` | `'a -> Result<'a, 'e>` / `'e -> Result<'a, 'e>` | Built-in `Result` constructors. |
 
@@ -53,7 +56,7 @@ printfn "%d" n
 
 ## 2. `Map`: Persistent AVL Key-Value Maps
 
-**Implementation:** [`internal/stdlib/collections.go`](file:///home/jottley/.projects/go/fml/internal/stdlib/collections.go)
+**Implementation:** [`internal/stdlib/collections.go`](internal/stdlib/collections.go)
 
 `Map` is an immutable, height-balanced AVL binary search tree. It uses Go `sync.Pool` to recycle internal nodes. `Map.add` returns a new map root in $O(\log N)$ time. The new map shares unchanged subtrees and keeps all earlier map bindings intact.
 
@@ -104,7 +107,7 @@ let lookupUnknown =
 
 ## 3. `Set`: Persistent AVL Ordered Sets
 
-**Implementation:** [`internal/stdlib/collections.go`](file:///home/jottley/.projects/go/fml/internal/stdlib/collections.go)
+**Implementation:** [`internal/stdlib/collections.go`](internal/stdlib/collections.go)
 
 `Set` is an immutable, height-balanced AVL tree. It stores unique ordered elements in $O(\log N)$ time.
 
@@ -151,7 +154,7 @@ let size  = Set.count s         // 2
 
 ## 4. `Seq`: Lazy Pull-Based Sequences
 
-**Implementation:** [`internal/stdlib/seq.go`](file:///home/jottley/.projects/go/fml/internal/stdlib/seq.go)
+**Implementation:** [`internal/stdlib/seq.go`](internal/stdlib/seq.go)
 
 `Seq` provides pull-based sequence iterators (`SeqIter` state machines). Functions such as `Seq.map`, `Seq.filter`, and `Seq.take` avoid intermediate list allocations. They also work on infinite streams from `Seq.initInfinite`.
 
@@ -196,7 +199,7 @@ let total =
 
 ## 5. `Format`: Wadler Pretty-Printing Engine
 
-**Implementation:** [`internal/stdlib/format.go`](file:///home/jottley/.projects/go/fml/internal/stdlib/format.go)
+**Implementation:** [`internal/stdlib/format.go`](internal/stdlib/format.go)
 
 `Format` implements Philip Wadler's layout algorithm and follows OCaml `Format`. It builds algebraic layout documents (`Doc`). If a `Format.group` fits in the target width, it renders each inner `Format.line` as a space. If the group exceeds the target width, it breaks each `Format.line` into an indented newline.
 
@@ -228,7 +231,7 @@ let multiLine = Format.pretty 12 doc   // "begin\n    let x = 42\nend"
 
 ## 6. `Mailbox`: Erlang and F# Actor Concurrency
 
-**Implementation:** [`internal/stdlib/mailbox.go`](file:///home/jottley/.projects/go/fml/internal/stdlib/mailbox.go)
+**Implementation:** [`internal/stdlib/mailbox.go`](internal/stdlib/mailbox.go)
 
 `Mailbox` implements the F# `MailboxProcessor` actor model on Go goroutines and buffered channels. It recycles message envelopes with `sync.Pool`. Each actor runs with an isolated VM state snapshot for race-free execution. Actors implement `DisposableVal`, so `use` or `let use` stops the mailbox when the scope ends.
 
@@ -263,9 +266,9 @@ let total = Mailbox.PostAndAsyncReply counterActor 7   // 42
 
 ## 7. `File`: File System I/O and Scoped Resources
 
-**Implementation:** [`internal/stdlib/io_net_json.go`](file:///home/jottley/.projects/go/fml/internal/stdlib/io_net_json.go)
+**Implementation:** [`internal/stdlib/io_net_json.go`](internal/stdlib/io_net_json.go)
 
-`File` exposes Go `os` and `io` file operations to FML. Binding a reader with `use` or `let use` closes the file deterministically at scope exit.
+`File` exposes Go `os` and `io` file operations to FML. `File.openReader` returns a disposable string value that works with `use` and `let use` bindings.
 
 ### Functions
 
@@ -278,7 +281,7 @@ let total = Mailbox.PostAndAsyncReply counterActor 7   // 42
 | `File.readDir` | `string -> string list` | Returns the sorted entry names inside directory `path`. |
 | `File.readLines` | `string -> string list` | Reads `path` and splits its contents into a list of lines. |
 | `File.exists` | `string -> bool` | Returns `true` if `path` exists on disk. |
-| `File.openReader` | `string -> string` | Opens `path` as a `DisposableVal` that closes its file descriptor on `use` or `let use` exit. |
+| `File.openReader` | `string -> string` | Reads the file text at `path`, closes the OS file descriptor immediately, and returns a disposable string compatible with `use` and `let use`. |
 
 ### Example
 
@@ -296,7 +299,7 @@ else
 
 ## 8. `Json`: Native JSON Serialization
 
-**Implementation:** [`internal/stdlib/io_net_json.go`](file:///home/jottley/.projects/go/fml/internal/stdlib/io_net_json.go)
+**Implementation:** [`internal/stdlib/io_net_json.go`](internal/stdlib/io_net_json.go)
 
 `Json` connects FML values (`RecordVal`, `ListVal`, `ArrayVal`, `TupleVal`, `IntVal`, `FloatVal`, `BoolVal`, `StringVal`, `UnitVal`) to Go `encoding/json`.
 
@@ -324,11 +327,11 @@ let port = parsed.Port                 // 9000
 
 ---
 
-## 9. `Http`: Native HTTP Client
+## 9. `Http`: Native HTTP Client & Server
 
-**Implementation:** [`internal/stdlib/io_net_json.go`](file:///home/jottley/.projects/go/fml/internal/stdlib/io_net_json.go)
+**Implementation:** [`internal/stdlib/io_net_json.go`](internal/stdlib/io_net_json.go)
 
-`Http` exposes the Go `net/http` client for synchronous HTTP requests.
+`Http` exposes the Go `net/http` client and server for synchronous HTTP requests and local HTTP handlers.
 
 ### Functions
 
@@ -339,23 +342,30 @@ let port = parsed.Port                 // 9000
 | `Http.post` | `string -> string -> string -> string` | Sends an HTTP `POST` to `url` with `contentType` and `body`, then returns the body. |
 | `Http.request` | `string -> string -> string -> string -> Result<string, string>` | Sends an HTTP request with custom `method`, `url`, `contentType`, and `body`, returning `Ok body` or `Error msg`. |
 | `Http.serveOnce` | `string -> ({ Method: string; Path: string; Body: string } -> { Status: int; Body: string }) -> string` | Binds a local listener on `addr`, serves one request with the handler, and returns the URL. |
+| `Http.serve` | `string -> (req -> resp) -> { url: string; stop: unit -> unit }` | Starts a persistent HTTP server on `addr` and returns a disposable `{ url; stop }` record. Supports `let use srv = Http.serve ...` for automatic shutdown at scope exit and `srv.stop ()` for explicit shutdown. |
 
 ### Example
 
 ```fsharp
-let payload = Json.encode { Service = "worker"; Ready = true }
-let responseText = Http.post "http://localhost:8080/status" "application/json" payload
-let responseObj = Json.decode responseText
-printfn responseObj.status
+let use srv = Http.serve "127.0.0.1:0" (fn req ->
+    if req.Path == "/health" then
+        { Status = 200; Body = "ok" }
+    else
+        { Status = 404; Body = "not found" }
+)
+
+let body = Http.get $"{srv.url}/health"
+printfn body
+srv.stop ()
 ```
 
 ---
 
 ## 10. `option`, `result`, and `Quote`: Computation Builders and AST Quotations
 
-**Implementation:** [`internal/stdlib/comp_quote.go`](file:///home/jottley/.projects/go/fml/internal/stdlib/comp_quote.go)
+**Implementation:** [`internal/stdlib/comp_quote.go`](internal/stdlib/comp_quote.go)
 
-FML desugars `builder { let! x = m; return expr }` into calls to `builder.Bind`, `builder.Return`, `builder.ReturnFrom`, and `builder.Zero`. FML supports built-in (`option`, `result`) and user-defined builder records.
+FML desugars `builder { let! x = m; return expr }` into calls to `builder.Bind`, `builder.Return`, `builder.ReturnFrom`, `builder.Zero`, and `builder.Delay`. FML supports built-in (`option`, `result`, `async`, `task`) and user-defined builder records. See [Section 12](#12-async-async-and-task-concurrent-goroutine-workflows) for the `async` and `task` builder modules.
 
 Code quotations `<@ expr @>` convert FML expressions into the built-in `Expr` algebraic data type. The constructors are `QInt`, `QFloat`, `QBool`, `QString`, `QVar`, `QInfix`, `QApp`, `QLambda`, `QLet`, and `QUnit`.
 
@@ -365,8 +375,12 @@ Code quotations `<@ expr @>` convert FML expressions into the built-in `Expr` al
 | :--- | :--- | :--- |
 | `option.Bind` | `'a option -> ('a -> 'b option) -> 'b option` | Runs monadic bind over `Some` and `None` with short-circuiting. |
 | `option.Return` | `'a -> 'a option` | Wraps a value in `Some`. |
+| `option.ReturnFrom` | `'a option -> 'a option` | Returns an existing option value directly for `return!`. |
+| `option.Zero` | `unit -> 'a option` | Returns `None` for empty branches inside an `option { ... }` block. |
 | `result.Bind` | `Result<'a, 'e> -> ('a -> Result<'b, 'e>) -> Result<'b, 'e>` | Runs monadic bind over `Ok` and `Error` with short-circuiting. |
 | `result.Return` | `'a -> Result<'a, 'e>` | Wraps a value in `Ok`. |
+| `result.ReturnFrom` | `Result<'a, 'e> -> Result<'a, 'e>` | Returns an existing result value directly for `return!`. |
+| `result.Zero` | `unit -> Result<unit, 'e>` | Returns `Ok ()` for empty branches inside a `result { ... }` block. |
 | `Quote.toString` | `Expr -> string` | Formats a quoted `Expr` AST into FML syntax. |
 | `Quote.eval` | `Expr -> 'a` | Evaluates a quoted `Expr` AST at runtime. |
 
@@ -374,7 +388,7 @@ Code quotations `<@ expr @>` convert FML expressions into the built-in `Expr` al
 
 ## 11. `List`, `Array`, `String`, `Option`, and `Result`: Core Combinators
 
-**Implementation:** [`internal/stdlib/combinators.go`](file:///home/jottley/.projects/go/fml/internal/stdlib/combinators.go)
+**Implementation:** [`internal/stdlib/combinators.go`](internal/stdlib/combinators.go)
 
 | Module | Functions |
 | :--- | :--- |
@@ -393,9 +407,13 @@ Code quotations `<@ expr @>` convert FML expressions into the built-in `Expr` al
 
 ---
 
-## 12. `Async`: Concurrent Goroutine Workflows
+## 12. `Async`, `async`, and `task`: Concurrent Goroutine Workflows
 
-**Implementation:** [`internal/stdlib/async.go`](file:///home/jottley/.projects/go/fml/internal/stdlib/async.go)
+**Implementation:** [`internal/stdlib/async.go`](internal/stdlib/async.go)
+
+`Async` runs lazy workflows on Go goroutines with isolated VM snapshots. The `async` and `task` builder modules back `async { ... }` and `task { ... }` computation expressions, including `let!`, `do!`, `use!`, `return`, and `return!`.
+
+### `Async` Module Functions
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
@@ -405,11 +423,26 @@ Code quotations `<@ expr @>` convert FML expressions into the built-in `Expr` al
 | `Async.Start` | `Async<unit> -> unit` | Starts a workflow in a background goroutine and returns `()` immediately. |
 | `Async.Return` | `'a -> Async<'a>` | Wraps a value in an `Async<'a>` workflow. |
 
+### `async` and `task` Computation Builder Modules
+
+| Symbol | Signature | Description |
+| :--- | :--- | :--- |
+| `async.Bind` | `'a -> ('a -> 'b) -> 'b` | Evaluates an async workflow and passes its unwrapped result to the continuation. |
+| `async.Delay` | `(unit -> 'a) -> 'a` | Wraps a thunk so an `async { ... }` block stays lazy until execution. |
+| `async.Return` | `'a -> 'a` | Wraps a value in a lazy async workflow. |
+| `async.ReturnFrom` | `'a -> 'a` | Returns an inner async workflow directly for `return!`. |
+| `async.Zero` | `unit -> unit` | Returns a lazy workflow that evaluates to `()` for empty branches. |
+| `task.Bind` | `'a -> ('a -> 'b) -> 'b` | Evaluates a task workflow and passes its unwrapped result to the continuation. |
+| `task.Delay` | `(unit -> 'a) -> 'a` | Wraps a thunk so a `task { ... }` block stays lazy until execution. |
+| `task.Return` | `'a -> 'a` | Wraps a value in a lazy task workflow. |
+| `task.ReturnFrom` | `'a -> 'a` | Returns an inner task workflow directly for `return!`. |
+| `task.Zero` | `unit -> unit` | Returns a lazy workflow that evaluates to `()` for empty branches. |
+
 ---
 
 ## 13. `Dict`: Mutable O(1) Thread-Safe Hash Dictionaries
 
-**Implementation:** [`internal/stdlib/dict.go`](file:///home/jottley/.projects/go/fml/internal/stdlib/dict.go)
+**Implementation:** [`internal/stdlib/dict.go`](internal/stdlib/dict.go)
 
 `Dict<'k, 'v>` is an $O(1)$ amortized mutable hash table built on a Go map. A `sync.RWMutex` protects concurrent access from goroutines and actors. Scalar keys (`int`, `string`, `bool`, `float`, `unit`) use the Go map directly. Compound keys (tuples, lists, records, ADTs) use structural FNV-1a bucketing with `ValuesEqual`.
 
@@ -447,7 +480,7 @@ let countFrequencies (tokens: string list) =
 
 ## 14. `StringBuilder`: Mutable Linear-Time String Assembly
 
-**Implementation:** [`internal/stdlib/string_builder.go`](file:///home/jottley/.projects/go/fml/internal/stdlib/string_builder.go)
+**Implementation:** [`internal/stdlib/string_builder.go`](internal/stdlib/string_builder.go)
 
 `StringBuilder` wraps Go `strings.Builder` with a mutex. It builds strings in $O(N)$ amortized time without intermediate string allocations.
 
@@ -459,7 +492,7 @@ let countFrequencies (tokens: string list) =
 | `StringBuilder.append` | `StringBuilder -> string -> unit` | Appends a string to the buffer. |
 | `StringBuilder.appendLine` | `StringBuilder -> string -> unit` | Appends a string and `\n` to the buffer. |
 | `StringBuilder.clear` | `StringBuilder -> unit` | Resets the buffer to empty. |
-| `StringBuilder.length` | `StringBuilder -> int` | Returns the current byte length of the buffer. |
+| `StringBuilder.length` | `StringBuilder -> int` | Returns the current UTF-8 rune count in O(1), matching `String.length`. |
 | `StringBuilder.toString` | `StringBuilder -> string` | Returns the accumulated string. |
 
 ### Example
@@ -475,7 +508,7 @@ let report = StringBuilder.toString sb
 
 ## 15. `Chan`: First-Class CSP Channels and `select` Multiplexing
 
-**Implementation:** [`internal/stdlib/channel.go`](file:///home/jottley/.projects/go/fml/internal/stdlib/channel.go)
+**Implementation:** [`internal/stdlib/channel.go`](internal/stdlib/channel.go)
 
 `Chan<'a>` exposes Go CSP channels and dynamic `reflect.Select` multiplexing to FML. It guards against double-close errors with atomic state, stops unused timers, and respects VM context cancellation.
 
