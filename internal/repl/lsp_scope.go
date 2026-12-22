@@ -9,6 +9,7 @@ import (
 
 	"fml/internal/ast"
 	"fml/internal/parser"
+	"fml/internal/project"
 	"fml/internal/token"
 	"fml/internal/types"
 )
@@ -635,26 +636,22 @@ func (s *LSPServer) findModuleDocAnalysis(fromURI, modName string) (string, *lsp
 		}
 	}
 
-	// 2. Fallback to disk relative to fromURI's directory.
+	// 2. Fallback to disk via fml.toml manifest paths and fromURI's directory.
 	local := uriToLocalPath(fromURI)
 	if local == "" {
 		return "", nil
 	}
 	dir := filepath.Dir(local)
-	relPath := strings.ReplaceAll(modName, ".", string(filepath.Separator))
-	snakeMod := lspToSnakeCase(modName)
-	snakeRel := strings.ReplaceAll(snakeMod, ".", string(filepath.Separator))
-	candidates := []string{
-		filepath.Join(dir, modName+".fml"),
-		filepath.Join(dir, lowerMod+".fml"),
-		filepath.Join(dir, snakeMod+".fml"),
-		filepath.Join(dir, relPath+".fml"),
-		filepath.Join(dir, strings.ToLower(relPath)+".fml"),
-		filepath.Join(dir, snakeRel+".fml"),
+	var searchDirs []string
+	var depDirs map[string][]string
+	if manifest, err := project.Discover(local); err == nil && manifest != nil {
+		if paths, err := manifest.ResolvePaths(); err == nil && paths != nil {
+			searchDirs = paths.SearchDirs
+			depDirs = paths.DepDirs
+		}
 	}
-	for _, cand := range candidates {
-		b, err := os.ReadFile(cand)
-		if err == nil {
+	if cand, ok := project.ResolveModuleFile(modName, dir, searchDirs, depDirs); ok {
+		if b, err := os.ReadFile(cand); err == nil {
 			targetURI := localPathToURI(cand)
 			return targetURI, analyzeDocumentText(targetURI, string(b), 0)
 		}
