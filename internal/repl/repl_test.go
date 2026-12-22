@@ -1797,6 +1797,42 @@ let m2 n =
 	}
 }
 
+func TestFormatCompExprAndLiteralFieldAccessIdempotent(t *testing.T) {
+	t.Parallel()
+	src := `let run chJobs chDone =
+    Async.Start (async {
+        let v = Chan.receive chJobs
+        Chan.send chDone (v + 100)
+    })
+
+type System.Int32 with
+    member this.IsEven = this % 2 == 0
+
+let ok = Test.assert "even" ((8).IsEven)
+`
+	pass1, err := FormatSource([]byte(src), 80)
+	if err != nil {
+		t.Fatalf("pass1 format failed: %v", err)
+	}
+	if !strings.Contains(pass1, "((8).IsEven)") {
+		t.Fatalf("expected parenthesized literal receiver in apply arg, got:\n%s", pass1)
+	}
+	if strings.Contains(pass1, "let v = Chan.receive chJobs Chan.send") {
+		t.Fatalf("multi-statement async block must not collapse onto one line:\n%s", pass1)
+	}
+	pass2, err := FormatSource([]byte(pass1), 80)
+	if err != nil {
+		t.Fatalf("pass2 format failed: %v\npass1:\n%s", err, pass1)
+	}
+	if pass1 != pass2 {
+		t.Fatalf("formatter not idempotent:\n--- pass1 ---\n%s\n--- pass2 ---\n%s", pass1, pass2)
+	}
+	emptyMod, err := FormatSource([]byte("module A = struct end\n"), 80)
+	if err != nil || strings.TrimSpace(emptyMod) != "module A = struct end" {
+		t.Fatalf("expected empty module struct end to format cleanly, got %q err=%v", emptyMod, err)
+	}
+}
+
 func BenchmarkFormatSource(b *testing.B) {
 	src := []byte(`// Sample module
 module Demo =

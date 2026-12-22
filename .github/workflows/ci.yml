@@ -63,6 +63,7 @@ jobs:
       - name: Build CLI and verify examples (VM + AOT + standalone)
         run: |
           go build -trimpath -o /tmp/fml ./cmd/fml
+          /tmp/fml fmt --check examples/*.fml
           /tmp/fml test examples/core_suite_test.fml
           for f in examples/*.fml; do
             /tmp/fml run "$f"

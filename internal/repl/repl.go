@@ -934,6 +934,13 @@ func (cf *commentFormatter) formatDoc(id ast.NodeID, allowZero bool) *stdlib.Doc
 			}
 			return dSeq(dText("module "+name+" = "), appDoc)
 		}
+		if bodyNode.Kind == ast.KindBlock && bodyNode.Right == 0 {
+			if n.Right != 0 {
+				sigDoc := astToDoc(cf.arena, ast.NodeID(n.Right))
+				return dSeq(dText("module "+name+" : "), sigDoc, dText(" = struct end"))
+			}
+			return dText("module " + name + " = struct end")
+		}
 		bodyDoc := cf.formatDoc(bodyID, false)
 		if n.Right != 0 {
 			sigDoc := astToDoc(cf.arena, ast.NodeID(n.Right))
@@ -1141,7 +1148,21 @@ func isMultilineNode(arena *ast.Arena, id ast.NodeID) bool {
 	}
 }
 
-func needsApplyArgParens(argNode *ast.Node) bool {
+func fieldRecvNeedsParens(arena *ast.Arena, recvID ast.NodeID) bool {
+	if recvID == ast.NoNode {
+		return false
+	}
+	switch arena.Get(recvID).Kind {
+	case ast.KindInt, ast.KindFloat, ast.KindApply, ast.KindInfix, ast.KindPrefix,
+		ast.KindLambda, ast.KindIf, ast.KindMatch, ast.KindLet, ast.KindLetMutable,
+		ast.KindLetRec, ast.KindPipeRight, ast.KindPipeLeft, ast.KindCompose:
+		return true
+	default:
+		return false
+	}
+}
+
+func needsApplyArgParens(arena *ast.Arena, argNode *ast.Node) bool {
 	switch argNode.Kind {
 	case ast.KindApply, ast.KindInfix, ast.KindPrefix, ast.KindLambda,
 		ast.KindPipeRight, ast.KindPipeLeft, ast.KindCompose, ast.KindRange,
@@ -1150,6 +1171,8 @@ func needsApplyArgParens(argNode *ast.Node) bool {
 		ast.KindCompExpr, ast.KindSeq, ast.KindWhile, ast.KindForIn, ast.KindForTo,
 		ast.KindResult:
 		return true
+	case ast.KindFieldAccess:
+		return fieldRecvNeedsParens(arena, ast.NodeID(argNode.Left))
 	case ast.KindOption:
 		return argNode.Left != 0
 	default:
@@ -1283,7 +1306,7 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 		var parts []*stdlib.Doc
 		for i, c := range ch {
 			if i > 0 {
-				parts = append(parts, dLine())
+				parts = append(parts, dHardLine())
 			}
 			d := astToDoc(arena, ast.NodeID(c))
 			if n.Kind == ast.KindBlock && n.Flags&ast.FlagRec != 0 && i > 0 {
@@ -1424,7 +1447,7 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 		}
 		argNode := arena.Get(ast.NodeID(n.Right))
 		argDoc := astToDoc(arena, ast.NodeID(n.Right))
-		if needsApplyArgParens(argNode) {
+		if needsApplyArgParens(arena, argNode) {
 			argDoc = dSeq(dText("("), argDoc, dText(")"))
 		}
 		return dGroup(dSeq(fnDoc, dText(" "), argDoc))
@@ -1436,7 +1459,7 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 		argID := ast.NodeID(n.Left)
 		argNode := arena.Get(argID)
 		argDoc := astToDoc(arena, argID)
-		if needsApplyArgParens(argNode) {
+		if needsApplyArgParens(arena, argNode) {
 			argDoc = dSeq(dText("("), argDoc, dText(")"))
 		}
 		return dSeq(dText("Some "), argDoc)
@@ -1449,7 +1472,7 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 		argID := ast.NodeID(n.Left)
 		argNode := arena.Get(argID)
 		argDoc := astToDoc(arena, argID)
-		if needsApplyArgParens(argNode) {
+		if needsApplyArgParens(arena, argNode) {
 			argDoc = dSeq(dText("("), argDoc, dText(")"))
 		}
 		return dSeq(dText(ctor), argDoc)
@@ -1669,7 +1692,11 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 		return dSeq(dText(fName+" = "), astToDoc(arena, ast.NodeID(n.Left)))
 
 	case ast.KindFieldAccess:
-		recvDoc := astToDoc(arena, ast.NodeID(n.Left))
+		recvID := ast.NodeID(n.Left)
+		recvDoc := astToDoc(arena, recvID)
+		if fieldRecvNeedsParens(arena, recvID) {
+			recvDoc = dSeq(dText("("), recvDoc, dText(")"))
+		}
 		return dSeq(recvDoc, dText("."+s.String(token.StringID(n.Data))))
 
 	case ast.KindMeasure:
@@ -1810,7 +1837,7 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 	case ast.KindCompExpr, ast.KindSeq:
 		bName := s.String(token.StringID(n.Data))
 		bodyDoc := astToDoc(arena, ast.NodeID(n.Left))
-		return dSeq(dText(bName+" {"), dNest(4, dSeq(dLine(), bodyDoc)), dLine(), dText("}"))
+		return dSeq(dText(bName+" {"), dNest(4, dSeq(dHardLine(), bodyDoc)), dHardLine(), dText("}"))
 
 	case ast.KindBindBang:
 		kw := "let! "
@@ -1874,7 +1901,7 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 		argID := ast.NodeID(n.Left)
 		argNode := arena.Get(argID)
 		argDoc := astToDoc(arena, argID)
-		if needsApplyArgParens(argNode) {
+		if needsApplyArgParens(arena, argNode) {
 			argDoc = dSeq(dText("("), argDoc, dText(")"))
 		}
 		return dSeq(dText("raise "), argDoc)
@@ -2059,6 +2086,13 @@ func astToDoc(arena *ast.Arena, id ast.NodeID) *stdlib.Doc {
 				return dSeq(dText("module "+name+" : "), astToDoc(arena, ast.NodeID(n.Right)), dText(" = "), appDoc)
 			}
 			return dSeq(dText("module "+name+" = "), appDoc)
+		}
+		if bodyNode.Kind == ast.KindBlock && bodyNode.Right == 0 {
+			if n.Right != 0 {
+				sigDoc := astToDoc(arena, ast.NodeID(n.Right))
+				return dSeq(dText("module "+name+" : "), sigDoc, dText(" = struct end"))
+			}
+			return dText("module " + name + " = struct end")
 		}
 		bodyDoc := astToDoc(arena, bodyID)
 		if n.Right != 0 {
