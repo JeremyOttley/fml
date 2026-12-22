@@ -1291,3 +1291,136 @@ $"fact(6)={fact 6}"
 		t.Fatalf("expected FML_ROOT error message, got: %s", string(badOut))
 	}
 }
+
+func TestProjectManifestMultiFileAndDeps(t *testing.T) {
+	runCLI := func(stdinText string, args ...string) (int, string, string) {
+		var outBuf, errBuf bytes.Buffer
+		code := run(args, strings.NewReader(stdinText), &outBuf, &errBuf)
+		return code, outBuf.String(), errBuf.String()
+	}
+	tmp := t.TempDir()
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+
+	// 1. Test `fml init` scaffolding.
+	initDir := filepath.Join(tmp, "scaffolded")
+	if err := os.MkdirAll(initDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(initDir); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr := runCLI("", "init", "demo_pkg")
+	if code != 0 || !strings.Contains(stdout, "fml.toml") || stderr != "" {
+		t.Fatalf("fml init failed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	// Duplicate init fails cleanly.
+	code, _, stderr = runCLI("", "init", "demo_pkg")
+	if code != 1 || !strings.Contains(stderr, "fml init error") {
+		t.Fatalf("expected duplicate fml init error, got code=%d stderr=%q", code, stderr)
+	}
+	// Zero-arg `fml run` executes src/main.fml from fml.toml!
+	code, stdout, stderr = runCLI("", "run")
+	if code != 0 || strings.TrimSpace(stdout) != "Hello from demo_pkg!" || stderr != "" {
+		t.Fatalf("zero-arg fml run on scaffolded project failed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	// 2. Multi-file project with src_dirs + path dependency + transitive dependency.
+	coreDir := filepath.Join(tmp, "corelib")
+	mathDir := filepath.Join(tmp, "mathlib")
+	appDir := filepath.Join(tmp, "myapp")
+	for _, d := range []string{
+		filepath.Join(coreDir, "src"),
+		filepath.Join(mathDir, "src"),
+		filepath.Join(appDir, "src"),
+		filepath.Join(appDir, "lib"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(coreDir, "fml.toml"), []byte("[package]\nname = \"corelib\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(coreDir, "src", "lib.fml"), []byte("let baseOffset = 100\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(mathDir, "fml.toml"), []byte(`
+[package]
+name = "mathlib"
+[dependencies]
+corelib = "../corelib"
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mathDir, "src", "Ops.fml"), []byte("open Corelib\nlet scaled x = baseOffset + x * 2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(appDir, "lib", "LocalHelpers.fml"), []byte("let bonus = 5\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appDir, "fml.toml"), []byte(`
+[package]
+name = "myapp"
+version = "0.2.0"
+entry = "src/main.fml"
+
+[build]
+src_dirs = ["src", "lib"]
+output = "bin/myapp_bin"
+
+[dependencies]
+mathlib = { path = "../mathlib" }
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appDir, "src", "main.fml"), []byte(`
+open LocalHelpers
+open Mathlib.Ops
+scaled 20 + bonus
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chdir(appDir); err != nil {
+		t.Fatal(err)
+	}
+
+	// Zero-arg check, emit-go, run, build!
+	code, stdout, stderr = runCLI("", "check")
+	if code != 0 || !strings.Contains(stdout, "result : int") || stderr != "" {
+		t.Fatalf("zero-arg fml check failed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	code, stdout, stderr = runCLI("", "emit-go")
+	if code != 0 || !strings.Contains(stdout, "package main") || stderr != "" {
+		t.Fatalf("zero-arg fml emit-go failed: code=%d stderr=%q", code, stderr)
+	}
+	code, stdout, stderr = runCLI("", "run")
+	if code != 0 || strings.TrimSpace(stdout) != "145" || stderr != "" {
+		t.Fatalf("zero-arg fml run expected 145: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	code, _, stderr = runCLI("", "build")
+	if code != 0 || stderr != "" {
+		t.Fatalf("zero-arg fml build failed: code=%d stderr=%q", code, stderr)
+	}
+	builtBin := filepath.Join(appDir, "bin", "myapp_bin")
+	out, err := exec.Command(builtBin).CombinedOutput()
+	if err != nil || strings.TrimSpace(string(out)) != "145" {
+		t.Fatalf("built project binary expected 145: err=%v out=%q", err, string(out))
+	}
+
+	// Modifying transitive dependency invalidates incremental compilation cache!
+	if err := os.WriteFile(filepath.Join(coreDir, "src", "lib.fml"), []byte("let baseOffset = 200\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr = runCLI("", "run")
+	if code != 0 || strings.TrimSpace(stdout) != "245" || stderr != "" {
+		t.Fatalf("after dep edit expected 245: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+}

@@ -3,10 +3,10 @@ package parser
 import (
 	"os"
 	"path/filepath"
-	"strings"
 
 	"fml/internal/ast"
 	"fml/internal/lexer"
+	"fml/internal/project"
 	"fml/internal/token"
 )
 
@@ -291,56 +291,29 @@ func (p *Parser) parseNamespace() ast.NodeID {
 }
 
 // parseOpen parses `open ModuleName` and automatically loads external `<ModuleName>.fml`
-// files from p.BaseDir if present and not yet loaded.
+// files from p.BaseDir, project source roots, and fml.toml dependencies if present.
 func (p *Parser) parseOpen() ast.NodeID {
 	tokIdx := uint32(p.pos)
 	p.expect(token.TokenOpen)
 	modID := p.parseQualifiedIdent()
 
 	var loadedModNode ast.NodeID
-	if p.BaseDir != "" {
+	if p.BaseDir != "" || len(p.SearchDirs) > 0 || len(p.DepDirs) > 0 {
 		modName := p.Arena.Strings.String(modID)
 		if p.LoadedModules == nil {
 			p.LoadedModules = make(map[string]bool, 8)
 		}
 		if _, seen := p.LoadedModules[modName]; !seen {
-			cands := make([]string, 0, 8)
-			addCand := func(rel string) {
-				for _, existing := range cands {
-					if existing == rel {
-						return
-					}
-				}
-				cands = append(cands, rel)
-			}
-			// Dotted paths map to subdirectories first (e.g. `open Foo.Bar` -> `Foo/Bar.fml`, `foo/bar.fml`)
-			if strings.Contains(modName, ".") {
-				parts := strings.Split(modName, ".")
-				lowerParts := make([]string, len(parts))
-				snakeParts := make([]string, len(parts))
-				for i, seg := range parts {
-					lowerParts[i] = strings.ToLower(seg)
-					snakeParts[i] = toSnakeCase(seg)
-				}
-				addCand(filepath.Join(parts...))
-				addCand(filepath.Join(lowerParts...))
-				addCand(filepath.Join(snakeParts...))
-			}
-			addCand(modName)
-			addCand(strings.ToLower(modName))
-			addCand(toSnakeCase(modName))
-
-			found := false
-			for _, rel := range cands {
-				cand := filepath.Join(p.BaseDir, rel+".fml")
+			if cand, ok := project.ResolveModuleFile(modName, p.BaseDir, p.SearchDirs, p.DepDirs); ok {
 				raw, err := os.ReadFile(cand)
 				if err == nil {
-					found = true
 					p.LoadedModules[modName] = true
 					subLex := lexer.New(raw, nil)
 					subToks := subLex.ScanAll()
 					subP := New(raw, subToks, p.Arena)
-					subP.BaseDir = p.BaseDir
+					subP.BaseDir = filepath.Dir(cand)
+					subP.SearchDirs = p.SearchDirs
+					subP.DepDirs = p.DepDirs
 					subP.LoadedModules = p.LoadedModules
 					subRoot := subP.ParseProgram()
 					p.Errors = append(p.Errors, subP.Errors...)
@@ -357,10 +330,10 @@ func (p *Parser) parseOpen() ast.NodeID {
 						Left:     uint32(bodyBlock),
 						Data:     uint64(modID),
 					})
-					break
+				} else {
+					p.LoadedModules[modName] = false
 				}
-			}
-			if !found {
+			} else {
 				p.LoadedModules[modName] = false
 			}
 		}
@@ -372,21 +345,6 @@ func (p *Parser) parseOpen() ast.NodeID {
 		Left:     uint32(loadedModNode),
 		Data:     uint64(modID),
 	})
-}
-
-func toSnakeCase(s string) string {
-	var b strings.Builder
-	for i, r := range s {
-		if r >= 'A' && r <= 'Z' {
-			if i > 0 {
-				b.WriteByte('_')
-			}
-			b.WriteRune(r + ('a' - 'A'))
-		} else {
-			b.WriteRune(r)
-		}
-	}
-	return b.String()
 }
 
 // parseModuleOrFunctor parses `module type S = sig ... end`, `module M [: S] [= ...]`,

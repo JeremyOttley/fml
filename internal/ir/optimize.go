@@ -1077,22 +1077,22 @@ func cloneAndSubstitute(prog *Program, id InstrID, paramToArg map[token.StringID
 		memo[id] = res
 		return res, true
 	case IRFn:
+		savedFn := make(map[token.StringID]token.StringID, len(localRenames))
+		for k, v := range localRenames {
+			savedFn[k] = v
+		}
 		sym := token.StringID(ins.Data)
 		newSym := sym
-		var prevRename token.StringID
-		var hadPrev bool
 		if sym != token.NoString {
 			newSym = freshOptSym(prog, sym)
-			prevRename, hadPrev = localRenames[sym]
 			localRenames[sym] = newSym
 		}
 		body, ok := cloneAndSubstitute(prog, InstrID(ins.Arg0), paramToArg, localRenames, true, memo)
-		if sym != token.NoString {
-			if hadPrev {
-				localRenames[sym] = prevRename
-			} else {
-				delete(localRenames, sym)
-			}
+		for k := range localRenames {
+			delete(localRenames, k)
+		}
+		for k, v := range savedFn {
+			localRenames[k] = v
 		}
 		if !ok {
 			return NoInstr, false
@@ -1161,7 +1161,10 @@ func cloneAndSubstitute(prog *Program, id InstrID, paramToArg map[token.StringID
 		return res, true
 	case IRPrim:
 		if ins.SubOp == PrimSeqBlock {
-			// Save localRenames snapshot for sequential IRLet bindings inside the block.
+			// NOTE: PrimSeqBlock executes in the enclosing lexical scope, so
+			// sequential IRLets inside nested blocks (e.g. `open Module` or
+			// pattern bindings) must remain visible in localRenames to
+			// subsequent statements. Only restore on error.
 			saved := make(map[token.StringID]token.StringID, len(localRenames))
 			for k, v := range localRenames {
 				saved[k] = v
@@ -1180,12 +1183,6 @@ func cloneAndSubstitute(prog *Program, id InstrID, paramToArg map[token.StringID
 					return NoInstr, false
 				}
 				children[i] = ch
-			}
-			for k := range localRenames {
-				delete(localRenames, k)
-			}
-			for k, v := range saved {
-				localRenames[k] = v
 			}
 			start, count := prog.AddExtra(children)
 			res := prog.Emit(IRInstr{

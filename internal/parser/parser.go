@@ -13,6 +13,7 @@ import (
 
 	"fml/internal/ast"
 	"fml/internal/lexer"
+	"fml/internal/project"
 	"fml/internal/token"
 )
 
@@ -24,6 +25,8 @@ type Parser struct {
 	pos                int
 	Arena              *ast.Arena
 	BaseDir            string
+	SearchDirs         []string
+	DepDirs            map[string][]string
 	LoadedModules      map[string]bool
 	Errors             []string
 	placeholderParam   ast.NodeID
@@ -71,6 +74,22 @@ func ParseSource(src []byte, arena *ast.Arena) (*Parser, ast.NodeID, error) {
 	return ParseSourceInDir(src, "", arena)
 }
 
+func (p *Parser) configureProjectPaths(startPath string) {
+	if startPath == "" {
+		return
+	}
+	manifest, err := project.Discover(startPath)
+	if err != nil || manifest == nil {
+		return
+	}
+	paths, err := manifest.ResolvePaths()
+	if err != nil || paths == nil {
+		return
+	}
+	p.SearchDirs = paths.SearchDirs
+	p.DepDirs = paths.DepDirs
+}
+
 // ParseSourceInDir lexes and parses src with BaseDir configured for multi-file
 // `open` module resolution and compile-time type provider file loading.
 func ParseSourceInDir(src []byte, baseDir string, arena *ast.Arena) (*Parser, ast.NodeID, error) {
@@ -78,6 +97,7 @@ func ParseSourceInDir(src []byte, baseDir string, arena *ast.Arena) (*Parser, as
 	toks := lex.ScanAll()
 	p := New(src, toks, arena)
 	p.BaseDir = baseDir
+	p.configureProjectPaths(baseDir)
 	root := p.ParseProgram()
 	if len(p.Errors) > 0 {
 		return p, root, fmt.Errorf("parse error: %s", p.Errors[0])
@@ -86,7 +106,7 @@ func ParseSourceInDir(src []byte, baseDir string, arena *ast.Arena) (*Parser, as
 }
 
 // ParseFile reads path from disk and parses it with multi-file `open` resolution
-// rooted at filepath.Dir(path).
+// rooted at filepath.Dir(path) and any discovered fml.toml manifest.
 func ParseFile(path string, arena *ast.Arena) (*Parser, ast.NodeID, error) {
 	src, err := os.ReadFile(path)
 	if err != nil {
@@ -97,6 +117,7 @@ func ParseFile(path string, arena *ast.Arena) (*Parser, ast.NodeID, error) {
 	toks := lex.ScanAll()
 	p := New(src, toks, arena)
 	p.BaseDir = baseDir
+	p.configureProjectPaths(path)
 	baseName := filepath.Base(path)
 	if ext := filepath.Ext(baseName); ext != "" {
 		baseName = baseName[:len(baseName)-len(ext)]

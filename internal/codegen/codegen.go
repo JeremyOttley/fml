@@ -26,6 +26,7 @@ import (
 
 	"fml/internal/ir"
 	"fml/internal/parser"
+	"fml/internal/project"
 	"fml/internal/token"
 	"fml/internal/types"
 )
@@ -88,6 +89,9 @@ const (
 )
 
 func isDigestTrackedFile(name string) bool {
+	if name == project.ManifestFilename {
+		return true
+	}
 	ext := filepath.Ext(name)
 	return ext == ".fml" || ext == ".json" || ext == ".csv" || ext == ".env" || name == ".env" || strings.HasPrefix(name, ".env.")
 }
@@ -101,45 +105,81 @@ func computeCompilationDigest(srcPath string) ([32]byte, error) {
 	h.Write(src)
 	h.Write([]byte{0})
 	baseDir := filepath.Dir(srcPath)
-	var relPaths []string
-	_ = filepath.WalkDir(baseDir, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			if d != nil && d.IsDir() {
-				return filepath.SkipDir
+	roots := []string{baseDir}
+	if manifest, mErr := project.Discover(srcPath); mErr == nil && manifest != nil {
+		if paths, pErr := manifest.ResolvePaths(); pErr == nil && paths != nil {
+			for _, mPath := range paths.Manifests {
+				if b, rErr := os.ReadFile(mPath); rErr == nil {
+					h.Write([]byte(mPath))
+					h.Write([]byte{0})
+					h.Write(b)
+					h.Write([]byte{0})
+				}
 			}
-			return nil
-		}
-		rel, err := filepath.Rel(baseDir, path)
-		if err != nil || rel == "." {
-			return nil
-		}
-		if d.Type()&os.ModeSymlink != 0 {
-			return nil
-		}
-		relSlash := filepath.ToSlash(rel)
-		if d.IsDir() {
-			name := d.Name()
-			if strings.HasPrefix(name, ".") || name == "node_modules" {
-				return filepath.SkipDir
-			}
-			if strings.Count(relSlash, "/")+1 > maxDigestWalkDepth {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if isDigestTrackedFile(d.Name()) {
-			relPaths = append(relPaths, relSlash)
-			if len(relPaths) >= maxDigestFiles {
-				return fs.SkipAll
+			for _, td := range paths.TrackedDirs {
+				clean := filepath.Clean(td)
+				dup := false
+				for _, r := range roots {
+					if filepath.Clean(r) == clean {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					roots = append(roots, clean)
+				}
 			}
 		}
-		return nil
-	})
-	sort.Strings(relPaths)
-	for _, relPath := range relPaths {
-		h.Write([]byte(relPath))
+	}
+	seenFiles := make(map[string]bool)
+	var absFiles []string
+	for _, rootDir := range roots {
+		_ = filepath.WalkDir(rootDir, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				if d != nil && d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			rel, err := filepath.Rel(rootDir, path)
+			if err != nil || rel == "." {
+				return nil
+			}
+			if d.Type()&os.ModeSymlink != 0 {
+				return nil
+			}
+			relSlash := filepath.ToSlash(rel)
+			if d.IsDir() {
+				name := d.Name()
+				if strings.HasPrefix(name, ".") || name == "node_modules" {
+					return filepath.SkipDir
+				}
+				if strings.Count(relSlash, "/")+1 > maxDigestWalkDepth {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if isDigestTrackedFile(d.Name()) {
+				clean := filepath.Clean(path)
+				if !seenFiles[clean] {
+					seenFiles[clean] = true
+					absFiles = append(absFiles, clean)
+					if len(absFiles) >= maxDigestFiles {
+						return fs.SkipAll
+					}
+				}
+			}
+			return nil
+		})
+		if len(absFiles) >= maxDigestFiles {
+			break
+		}
+	}
+	sort.Strings(absFiles)
+	for _, fp := range absFiles {
+		h.Write([]byte(fp))
 		h.Write([]byte{0})
-		if b, err := os.ReadFile(filepath.Join(baseDir, filepath.FromSlash(relPath))); err == nil {
+		if b, err := os.ReadFile(fp); err == nil {
 			h.Write(b)
 		}
 		h.Write([]byte{0})

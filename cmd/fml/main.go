@@ -19,6 +19,7 @@ import (
 	"fml/internal/codegen"
 	"fml/internal/ir"
 	"fml/internal/parser"
+	"fml/internal/project"
 	"fml/internal/repl"
 	"fml/internal/runtime"
 	"fml/internal/stdlib"
@@ -192,12 +193,29 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return 1
 		}
 
-	case "check":
-		if len(args) < 2 {
-			fmt.Fprintln(stderr, "usage: fml check <file.fml>")
+	case "init":
+		name := ""
+		if len(args) >= 2 {
+			name = args[1]
+		}
+		manifestPath, err := project.InitProject(".", name)
+		if err != nil {
+			fmt.Fprintf(stderr, "fml init error: %v\n", err)
 			return 1
 		}
-		summary, err := repl.CheckFile(args[1])
+		fmt.Fprintf(stdout, "initialized FML project: %s\n", manifestPath)
+
+	case "check":
+		targetPath := ""
+		if len(args) >= 2 {
+			targetPath = args[1]
+		} else if p, err := resolveManifestEntry(); err == nil {
+			targetPath = p
+		} else {
+			fmt.Fprintln(stderr, "usage: fml check [file.fml]")
+			return 1
+		}
+		summary, err := repl.CheckFile(targetPath)
 		if err != nil {
 			fmt.Fprintf(stderr, "fml check error: %v\n", err)
 			return 1
@@ -206,13 +224,21 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	case "build":
 		if len(args) < 2 {
-			fmt.Fprintln(stderr, "usage: fml build [--max-steps N] [--timeout 5s] <file.fml> [-o <binary>]")
-			return 1
+			if _, mErr := resolveManifestEntry(); mErr != nil {
+				fmt.Fprintln(stderr, "usage: fml build [--max-steps N] [--timeout 5s] [file.fml] [-o <binary>]")
+				return 1
+			}
 		}
 		srcPath, outBin, aotOpts, err := parseBuildArgs(args[1:])
 		if err != nil {
 			fmt.Fprintf(stderr, "fml build error: %v\n", err)
 			return 1
+		}
+		if outDir := filepath.Dir(outBin); outDir != "" && outDir != "." {
+			if mkErr := os.MkdirAll(outDir, 0o755); mkErr != nil {
+				fmt.Fprintf(stderr, "fml build error: %v\n", mkErr)
+				return 1
+			}
 		}
 		aotOpts.WarningWriter = stderr
 		if err := codegen.BuildBinaryWithOptions(srcPath, outBin, aotOpts); err != nil {
@@ -222,8 +248,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	case "emit-go":
 		if len(args) < 2 {
-			fmt.Fprintln(stderr, "usage: fml emit-go [--max-steps N] [--timeout 5s] <file.fml>")
-			return 1
+			if _, mErr := resolveManifestEntry(); mErr != nil {
+				fmt.Fprintln(stderr, "usage: fml emit-go [--max-steps N] [--timeout 5s] [file.fml]")
+				return 1
+			}
 		}
 		srcPath, opts, err := parseRunArgs(args[1:])
 		if err != nil {
@@ -248,8 +276,10 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	case "run":
 		if len(args) < 2 {
-			fmt.Fprintln(stderr, "usage: fml run [--max-steps N] [--timeout 5s] <file.fml> [-- args...]")
-			return 1
+			if _, mErr := resolveManifestEntry(); mErr != nil {
+				fmt.Fprintln(stderr, "usage: fml run [--max-steps N] [--timeout 5s] [file.fml] [-- args...]")
+				return 1
+			}
 		}
 		path, opts, err := parseRunArgs(args[1:])
 		if err != nil {
@@ -277,10 +307,11 @@ Usage:
   fml <command> [flags] [args]
 
 Commands:
-  run      Type-check and execute an FML file on the VM
-  build    Compile an FML file to a standalone native binary (-o <binary>)
-  emit-go  Emit generated AOT Go source for an FML file
-  check    Type-check an FML file without executing it
+  init     Scaffold a new FML project with fml.toml and src/main.fml
+  run      Type-check and execute an FML file (or fml.toml entry) on the VM
+  build    Compile an FML file (or fml.toml entry) to a native binary (-o <binary>)
+  emit-go  Emit generated AOT Go source for an FML file (or fml.toml entry)
+  check    Type-check an FML file (or fml.toml entry) without executing it
   fmt      Format FML source files (-w, --check, -l, --width N, or '-' for stdin)
   doc      Show stdlib or file type signatures
   test     Run *_test.fml test suites
@@ -295,6 +326,17 @@ Flags:
   --timeout DUR   Abort execution after duration (e.g. 5s)
   --              Pass remaining arguments to Sys.args ()
 `)
+}
+
+func resolveManifestEntry() (string, error) {
+	m, err := project.Discover(".")
+	if err != nil {
+		return "", err
+	}
+	if m == nil {
+		return "", fmt.Errorf("missing source file path (and no %s found)", project.ManifestFilename)
+	}
+	return m.EntryPath()
 }
 
 func parseRunArgs(args []string) (string, ExecOptions, error) {
@@ -348,7 +390,11 @@ func parseRunArgs(args []string) (string, ExecOptions, error) {
 		}
 	}
 	if filePath == "" {
-		return "", opts, fmt.Errorf("missing source file path")
+		entry, err := resolveManifestEntry()
+		if err != nil {
+			return "", opts, err
+		}
+		return entry, opts, nil
 	}
 	return filePath, opts, nil
 }
@@ -367,12 +413,29 @@ func parseBuildArgs(args []string) (string, string, codegen.AOTOptions, error) {
 		}
 		filtered = append(filtered, args[i])
 	}
+	explicitFile := false
+	for _, a := range filtered {
+		if a == "--" {
+			break
+		}
+		if !strings.HasPrefix(a, "-") {
+			explicitFile = true
+			break
+		}
+	}
 	srcPath, execOpts, err := parseRunArgs(filtered)
 	if err != nil {
 		return "", "", codegen.AOTOptions{}, err
 	}
 	if outBin == "" {
-		outBin = strings.TrimSuffix(filepath.Base(srcPath), filepath.Ext(srcPath))
+		if !explicitFile {
+			if m, mErr := project.Discover("."); mErr == nil && m != nil {
+				outBin = m.OutputPath()
+			}
+		}
+		if outBin == "" {
+			outBin = strings.TrimSuffix(filepath.Base(srcPath), filepath.Ext(srcPath))
+		}
 	}
 	return srcPath, outBin, codegen.AOTOptions{
 		MaxSteps: execOpts.MaxSteps,
