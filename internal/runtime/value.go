@@ -585,6 +585,7 @@ type ClosureVal struct {
 	Captures []EnvBinding
 	SelfSym  token.StringID
 	Closed   bool
+	Proto    *BCProto
 }
 
 // BindCapture sets or appends a capture binding on c prior to publication.

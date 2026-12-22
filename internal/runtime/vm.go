@@ -41,6 +41,10 @@ type VM struct {
 	Ctx           context.Context // nil means no timeout/cancellation
 	mutatedFields map[token.StringID]bool
 	symNames      []string // read-only cache of record field StringID -> string
+	bc            *BCProgram
+	bcProg        *ir.Program
+	bcRoot        ir.InstrID
+	bcInstrLen    int
 }
 
 // SetStepLimit configures the maximum number of VM instruction steps permitted
@@ -101,6 +105,10 @@ func (vm *VM) RefreshProgram() {
 	if prog == nil {
 		vm.mutatedFields = nil
 		vm.symNames = nil
+		vm.bc = nil
+		vm.bcProg = nil
+		vm.bcRoot = ir.NoInstr
+		vm.bcInstrLen = 0
 		return
 	}
 	vm.mutatedFields = prog.ComputeMutatedFields()
@@ -129,6 +137,15 @@ func (vm *VM) RefreshProgram() {
 		}
 		vm.symNames = names
 	}
+	vm.bc = CompileBytecode(prog)
+	vm.bcProg = prog
+	vm.bcRoot = prog.Root
+	vm.bcInstrLen = len(prog.Instrs)
+}
+
+// Bytecode returns the compiled BCProgram for vm.Prog (if compiled).
+func (vm *VM) Bytecode() *BCProgram {
+	return vm.bc
 }
 
 // CloneForWorker creates a goroutine-local worker VM sharing immutable program
@@ -144,6 +161,10 @@ func (vm *VM) CloneForWorker() *VM {
 		Ctx:           vm.Ctx,
 		mutatedFields: vm.mutatedFields,
 		symNames:      vm.symNames,
+		bc:            vm.bc,
+		bcProg:        vm.bcProg,
+		bcRoot:        vm.bcRoot,
+		bcInstrLen:    vm.bcInstrLen,
 	}
 	for k, v := range vm.Globals {
 		child.Globals[k] = v
@@ -230,9 +251,21 @@ func (vm *VM) registerCoreBuiltins() {
 	})
 }
 
-// Run executes the root instruction of the VM's Program.
+// Run executes the root instruction of the VM's Program via the flat bytecode VM.
 func (vm *VM) Run() (Value, error) {
-	if vm.Prog.Root == ir.NoInstr {
+	if vm.Prog == nil || vm.Prog.Root == ir.NoInstr {
+		return Unit, nil
+	}
+	if vm.CustomEval != nil {
+		return vm.RunTreeWalk()
+	}
+	return vm.runBytecode()
+}
+
+// RunTreeWalk executes the root instruction of the VM's Program via the
+// reference tree-walking IR evaluator.
+func (vm *VM) RunTreeWalk() (Value, error) {
+	if vm.Prog == nil || vm.Prog.Root == ir.NoInstr {
 		return Unit, nil
 	}
 	env := &Env{}
@@ -251,15 +284,25 @@ func (vm *VM) Apply(fnVal, argVal Value) (Value, error) {
 
 	switch fn := fnVal.(type) {
 	case *ClosureVal:
+		if vm.CustomEval != nil {
+			callEnv := &Env{Captures: fn.Captures}
+			if fn.SelfSym != token.NoString {
+				callEnv.Bind(fn.SelfSym, fn)
+			}
+			if fn.Param != token.NoString {
+				callEnv.Bind(fn.Param, argVal)
+			}
+			return vm.CustomEval(vm, fn.Body, callEnv)
+		}
+		if fn.Proto != nil {
+			return vm.execClosure(fn, argVal)
+		}
 		callEnv := &Env{Captures: fn.Captures}
 		if fn.SelfSym != token.NoString {
 			callEnv.Bind(fn.SelfSym, fn)
 		}
 		if fn.Param != token.NoString {
 			callEnv.Bind(fn.Param, argVal)
-		}
-		if vm.CustomEval != nil {
-			return vm.CustomEval(vm, fn.Body, callEnv)
 		}
 		return vm.Eval(fn.Body, callEnv)
 
