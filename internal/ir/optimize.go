@@ -285,6 +285,12 @@ func (ar *alphaRenamer) walk(id InstrID) {
 	case IRLet:
 		sym := token.StringID(ins.Data)
 		isTop := ar.topLevelLet[id]
+		hasBody := InstrID(ins.Arg1) != NoInstr
+		scoped := hasBody && !LetExportsBinding(ar.prog, ins)
+		var mark int
+		if scoped {
+			mark = len(ar.trail)
+		}
 		if ins.Flags&IRFlagRec != 0 {
 			if isTop {
 				ar.pushIdentity(sym)
@@ -292,9 +298,13 @@ func (ar *alphaRenamer) walk(id InstrID) {
 				newSym := ar.pushRename(sym)
 				ar.prog.Instrs[id].Data = uint64(newSym)
 			}
+			arg0Mark := len(ar.trail)
 			ar.walk(InstrID(ins.Arg0))
+			ar.unwind(arg0Mark)
 		} else {
+			arg0Mark := len(ar.trail)
 			ar.walk(InstrID(ins.Arg0))
+			ar.unwind(arg0Mark)
 			if isTop {
 				ar.pushIdentity(sym)
 			} else {
@@ -302,10 +312,11 @@ func (ar *alphaRenamer) walk(id InstrID) {
 				ar.prog.Instrs[id].Data = uint64(newSym)
 			}
 		}
-		if InstrID(ins.Arg1) != NoInstr {
-			mark := len(ar.trail)
+		if hasBody {
 			ar.walk(InstrID(ins.Arg1))
-			ar.unwind(mark)
+			if scoped {
+				ar.unwind(mark)
+			}
 		}
 
 	case IRFn:
@@ -340,9 +351,9 @@ func (ar *alphaRenamer) walk(id InstrID) {
 
 	case IRPrim:
 		if ins.SubOp == PrimSeqBlock {
-			// NOTE: PrimSeqBlock executes in the enclosing lexical scope (no unwind here),
-			// so sequential IRLets inside nested blocks (e.g. `open Module` or pattern bindings)
-			// remain visible to subsequent statements until the enclosing IRFn/IRSwitch/IRLet(Arg1!=NoInstr) unwinds.
+			// Exporting PrimSeqBlocks (e.g. `open Module` or pattern-let statements)
+			// execute in the enclosing lexical scope; value-producing blocks unwind on exit.
+			blockMark := len(ar.trail)
 			nCh := ins.Arg1
 			preRenamed := make(map[InstrID]token.StringID)
 			for i := uint32(0); i < nCh; i++ {
@@ -372,11 +383,16 @@ func (ar *alphaRenamer) walk(id InstrID) {
 				if _, already := preRenamed[chID]; already {
 					if !ar.visited[chID] {
 						ar.visited[chID] = true
+						arg0Mark := len(ar.trail)
 						ar.walk(InstrID(ar.prog.Instrs[chID].Arg0))
+						ar.unwind(arg0Mark)
 					}
 					continue
 				}
 				ar.walk(chID)
+			}
+			if !SeqBlockExportsLets(ar.prog, ins) {
+				ar.unwind(blockMark)
 			}
 			return
 		}
@@ -2538,7 +2554,7 @@ func buildCSEKey(prog *Program, ins IRInstr, mutableSyms map[token.StringID]bool
 
 	k := cseKey{
 		subOp:  ins.SubOp,
-		flags:  ins.Flags,
+		flags:  ins.Flags &^ IRFlagIntOp,
 		lhsK:   lhs.Kind,
 		lhsSub: lhs.SubOp,
 		lhsDat: lhs.Data,
@@ -2547,9 +2563,16 @@ func buildCSEKey(prog *Program, ins IRInstr, mutableSyms map[token.StringID]bool
 		rhsDat: rhs.Data,
 	}
 
-	// Canonicalize commutative operators so (a + b) and (b + a) share the same value number
-	if ins.SubOp == PrimAdd || ins.SubOp == PrimMul || ins.SubOp == PrimEq ||
-		ins.SubOp == PrimNeq || ins.SubOp == PrimAnd || ins.SubOp == PrimOr {
+	// Canonicalize commutative operators so equivalent expressions share a value number.
+	// PrimAdd is overloaded for non-commutative string concatenation, so only commute it
+	// when proven numeric (IRFlagIntOp or numeric constant operand).
+	isNumericConst := func(op IRInstr) bool {
+		return op.Kind == IRConst && (op.SubOp == ConstInt || op.SubOp == ConstFloat)
+	}
+	isCommutative := ins.SubOp == PrimMul || ins.SubOp == PrimEq ||
+		ins.SubOp == PrimNeq || ins.SubOp == PrimAnd || ins.SubOp == PrimOr ||
+		(ins.SubOp == PrimAdd && (ins.Flags&IRFlagIntOp != 0 || isNumericConst(lhs) || isNumericConst(rhs)))
+	if isCommutative {
 		if k.lhsK > k.rhsK || (k.lhsK == k.rhsK && (k.lhsSub > k.rhsSub || (k.lhsSub == k.rhsSub && k.lhsDat > k.rhsDat))) {
 			k.lhsK, k.rhsK = k.rhsK, k.lhsK
 			k.lhsSub, k.rhsSub = k.rhsSub, k.lhsSub
@@ -2737,7 +2760,7 @@ func samePureExpr(prog *Program, lhs, rhs IRInstr, unsafeSyms map[token.StringID
 	if samePureOperand(lhs, rhs, unsafeSyms) {
 		return true
 	}
-	if lhs.Kind == IRPrim && rhs.Kind == IRPrim && lhs.SubOp == rhs.SubOp && lhs.Flags == rhs.Flags {
+	if lhs.Kind == IRPrim && rhs.Kind == IRPrim && lhs.SubOp == rhs.SubOp && (lhs.Flags&^IRFlagIntOp) == (rhs.Flags&^IRFlagIntOp) {
 		switch lhs.SubOp {
 		case PrimNeg, PrimNot:
 			return int(lhs.Arg0) < len(prog.Instrs) && int(rhs.Arg0) < len(prog.Instrs) &&
@@ -2800,7 +2823,25 @@ func tryFoldPrim(prog *Program, ins IRInstr, unsafeSyms map[token.StringID]bool)
 	return tryAlgebraicSimplify(prog, ins, lhs, rhs, unsafeSyms)
 }
 
+func isProvenIntInstr(ins IRInstr) bool {
+	if ins.Kind == IRConst && ins.SubOp == ConstInt {
+		return true
+	}
+	if ins.Kind == IRPrim && ins.Flags&IRFlagIntOp != 0 {
+		switch ins.SubOp {
+		case PrimAdd, PrimSub, PrimMul, PrimDiv, PrimMod, PrimNeg:
+			return true
+		}
+	}
+	return false
+}
+
+func isProvenIntOp(ins, lhs, rhs IRInstr) bool {
+	return ins.Flags&IRFlagIntOp != 0 || isProvenIntInstr(lhs) || isProvenIntInstr(rhs)
+}
+
 func tryAlgebraicSimplify(prog *Program, ins IRInstr, lhs, rhs IRInstr, unsafeSyms map[token.StringID]bool) (IRInstr, bool) {
+	provenInt := isProvenIntOp(ins, lhs, rhs)
 	switch ins.SubOp {
 	case PrimAdd:
 		if isIntConstVal(rhs, 0) || isFloatConstVal(rhs, 0) {
@@ -2809,15 +2850,15 @@ func tryAlgebraicSimplify(prog *Program, ins IRInstr, lhs, rhs IRInstr, unsafeSy
 		if isIntConstVal(lhs, 0) || isFloatConstVal(lhs, 0) {
 			return rhs, true
 		}
-		// (x - y) + y -> x
-		if lhs.Kind == IRPrim && lhs.SubOp == PrimSub && lhs.Flags == 0 &&
+		// (x - y) + y -> x (proven integers only; unsound for float Inf/NaN/rounding)
+		if provenInt && lhs.Kind == IRPrim && lhs.SubOp == PrimSub && (lhs.Flags&^IRFlagIntOp) == 0 &&
 			int(lhs.Arg0) < len(prog.Instrs) && int(lhs.Arg1) < len(prog.Instrs) &&
 			samePureOperand(prog.Instrs[lhs.Arg1], rhs, unsafeSyms) &&
 			isPureExpr(prog, prog.Instrs[lhs.Arg0], nil, unsafeSyms) {
 			return prog.Instrs[lhs.Arg0], true
 		}
 		// (x + c1) + c2 -> x + (c1 + c2) when c1, c2 are int constants
-		if lhs.Kind == IRPrim && (lhs.SubOp == PrimAdd || lhs.SubOp == PrimSub) && lhs.Flags == 0 &&
+		if lhs.Kind == IRPrim && (lhs.SubOp == PrimAdd || lhs.SubOp == PrimSub) && (lhs.Flags&^IRFlagIntOp) == 0 &&
 			int(lhs.Arg0) < len(prog.Instrs) && int(lhs.Arg1) < len(prog.Instrs) &&
 			rhs.Kind == IRConst && rhs.SubOp == ConstInt {
 			l1 := prog.Instrs[lhs.Arg1]
@@ -2831,7 +2872,7 @@ func tryAlgebraicSimplify(prog *Program, ins IRInstr, lhs, rhs IRInstr, unsafeSy
 					return prog.Instrs[lhs.Arg0], true
 				}
 				cID := prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: uint64(cSum)})
-				return IRInstr{Kind: IRPrim, SubOp: PrimAdd, Arg0: lhs.Arg0, Arg1: uint32(cID)}, true
+				return IRInstr{Kind: IRPrim, SubOp: PrimAdd, Flags: IRFlagIntOp, Arg0: lhs.Arg0, Arg1: uint32(cID)}, true
 			}
 		}
 
@@ -2839,11 +2880,12 @@ func tryAlgebraicSimplify(prog *Program, ins IRInstr, lhs, rhs IRInstr, unsafeSy
 		if isIntConstVal(rhs, 0) || isFloatConstVal(rhs, 0) {
 			return lhs, true
 		}
-		if ins.Flags == 0 && samePureOperand(lhs, rhs, unsafeSyms) {
+		// x - x -> 0 (proven integers only; float Inf - Inf is NaN and must return float)
+		if provenInt && (ins.Flags&^IRFlagIntOp) == 0 && samePureOperand(lhs, rhs, unsafeSyms) {
 			return IRInstr{Kind: IRConst, SubOp: ConstInt, Data: 0}, true
 		}
-		// (x + y) - y -> x, (y + x) - y -> x
-		if lhs.Kind == IRPrim && lhs.SubOp == PrimAdd && lhs.Flags == 0 &&
+		// (x + y) - y -> x, (y + x) - y -> x (proven integers only)
+		if provenInt && lhs.Kind == IRPrim && lhs.SubOp == PrimAdd && (lhs.Flags&^IRFlagIntOp) == 0 &&
 			int(lhs.Arg0) < len(prog.Instrs) && int(lhs.Arg1) < len(prog.Instrs) {
 			l0 := prog.Instrs[lhs.Arg0]
 			l1 := prog.Instrs[lhs.Arg1]
@@ -2855,7 +2897,7 @@ func tryAlgebraicSimplify(prog *Program, ins IRInstr, lhs, rhs IRInstr, unsafeSy
 			}
 		}
 		// (x + c1) - c2 -> x + (c1 - c2) when c1, c2 are int constants
-		if lhs.Kind == IRPrim && (lhs.SubOp == PrimAdd || lhs.SubOp == PrimSub) && lhs.Flags == 0 &&
+		if lhs.Kind == IRPrim && (lhs.SubOp == PrimAdd || lhs.SubOp == PrimSub) && (lhs.Flags&^IRFlagIntOp) == 0 &&
 			int(lhs.Arg0) < len(prog.Instrs) && int(lhs.Arg1) < len(prog.Instrs) &&
 			rhs.Kind == IRConst && rhs.SubOp == ConstInt {
 			l1 := prog.Instrs[lhs.Arg1]
@@ -2869,7 +2911,7 @@ func tryAlgebraicSimplify(prog *Program, ins IRInstr, lhs, rhs IRInstr, unsafeSy
 					return prog.Instrs[lhs.Arg0], true
 				}
 				cID := prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: uint64(cDiff)})
-				return IRInstr{Kind: IRPrim, SubOp: PrimAdd, Arg0: lhs.Arg0, Arg1: uint32(cID)}, true
+				return IRInstr{Kind: IRPrim, SubOp: PrimAdd, Flags: IRFlagIntOp, Arg0: lhs.Arg0, Arg1: uint32(cID)}, true
 			}
 		}
 
@@ -2929,7 +2971,7 @@ func tryAlgebraicSimplify(prog *Program, ins IRInstr, lhs, rhs IRInstr, unsafeSy
 			return boolConstInstr(true), true
 		}
 	case PrimEq:
-		if samePureOperand(lhs, rhs, unsafeSyms) {
+		if provenInt && samePureOperand(lhs, rhs, unsafeSyms) {
 			return boolConstInstr(true), true
 		}
 		if isKnownBoolExpr(lhs) && rhs.Kind == IRConst && rhs.SubOp == ConstBool {
@@ -2945,11 +2987,11 @@ func tryAlgebraicSimplify(prog *Program, ins IRInstr, lhs, rhs IRInstr, unsafeSy
 			return IRInstr{Kind: IRPrim, SubOp: PrimNot, Arg0: ins.Arg1, Arg1: uint32(NoInstr)}, true
 		}
 	case PrimLe, PrimGe:
-		if samePureOperand(lhs, rhs, unsafeSyms) {
+		if provenInt && samePureOperand(lhs, rhs, unsafeSyms) {
 			return boolConstInstr(true), true
 		}
 	case PrimNeq:
-		if samePureOperand(lhs, rhs, unsafeSyms) {
+		if provenInt && samePureOperand(lhs, rhs, unsafeSyms) {
 			return boolConstInstr(false), true
 		}
 		if isKnownBoolExpr(lhs) && rhs.Kind == IRConst && rhs.SubOp == ConstBool {
@@ -2965,7 +3007,7 @@ func tryAlgebraicSimplify(prog *Program, ins IRInstr, lhs, rhs IRInstr, unsafeSy
 			return IRInstr{Kind: IRPrim, SubOp: PrimNot, Arg0: ins.Arg1, Arg1: uint32(NoInstr)}, true
 		}
 	case PrimLt, PrimGt:
-		if samePureOperand(lhs, rhs, unsafeSyms) {
+		if provenInt && samePureOperand(lhs, rhs, unsafeSyms) {
 			return boolConstInstr(false), true
 		}
 	}
@@ -3121,13 +3163,34 @@ func tryFoldSwitchInstr(prog *Program, ins IRInstr, fnEnv, allocEnv map[token.St
 		return thenIns, true
 	}
 
-	// Simplify boolean branches: `if cond then true else false` -> `cond`, and `if cond then false else true` -> `not cond`.
+	// Simplify boolean branches (including desugared short-circuit && and ||):
+	// `if cond then true else false` -> `cond`, `if cond then false else true` -> `not cond`,
+	// `if c then true else (not c)` -> `true`, `if c then (not c) else false` -> `false`,
+	// `if c then c else false` -> `c`, `if c then true else c` -> `c` (when c is pure).
 	if isKnownBoolExpr(condIns) {
 		if isBoolConstVal(thenIns, true) && isBoolConstVal(elseIns, false) {
 			return condIns, true
 		}
 		if isBoolConstVal(thenIns, false) && isBoolConstVal(elseIns, true) {
 			return IRInstr{Kind: IRPrim, SubOp: PrimNot, Arg0: ins.Arg0, Arg1: uint32(NoInstr)}, true
+		}
+		if isPureExpr(prog, condIns, fnEnv, mutableSyms) {
+			if isBoolConstVal(thenIns, true) {
+				if isNegationOf(prog, elseIns, condIns, mutableSyms) || isNegationOf(prog, condIns, elseIns, mutableSyms) {
+					return boolConstInstr(true), true
+				}
+				if samePureExpr(prog, condIns, elseIns, mutableSyms) {
+					return condIns, true
+				}
+			}
+			if isBoolConstVal(elseIns, false) {
+				if isNegationOf(prog, thenIns, condIns, mutableSyms) || isNegationOf(prog, condIns, thenIns, mutableSyms) {
+					return boolConstInstr(false), true
+				}
+				if samePureExpr(prog, condIns, thenIns, mutableSyms) {
+					return condIns, true
+				}
+			}
 		}
 	}
 
@@ -3153,8 +3216,18 @@ func tryFoldSwitch(prog *Program, ins IRInstr, fnEnv, allocEnv map[token.StringI
 	scrut := prog.Instrs[ins.Arg0]
 	var tag uint32
 	hasTag := false
-	if scrut.Kind == IRConst && (scrut.SubOp == ConstBool || scrut.SubOp == ConstInt) {
+	if scrut.Kind == IRConst && scrut.SubOp == ConstBool {
 		tag = uint32(scrut.Data)
+		hasTag = true
+	} else if scrut.Kind == IRConst && scrut.SubOp == ConstInt {
+		v := int64(scrut.Data)
+		if v < 0 || v > math.MaxUint32 {
+			if ins.Aux != uint32(NoInstr) {
+				return InstrID(ins.Aux), true
+			}
+			return NoInstr, false
+		}
+		tag = uint32(v)
 		hasTag = true
 	} else if scrut.Kind == IRLoad && scrut.SubOp == LoadADTTag {
 		if adtIns, ok := resolveKnownAlloc(prog, InstrID(scrut.Arg0), fnEnv, allocEnv, nonFlatSyms, mutableSyms); ok && adtIns.SubOp == AllocADT {

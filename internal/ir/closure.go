@@ -291,17 +291,28 @@ func (cc *closureConverter) collectFree(id InstrID, epoch uint32, selfSym token.
 		cc.recordFree(token.StringID(ins.Data), epoch, selfSym, out)
 	case IRLet:
 		sym := token.StringID(ins.Data)
+		hasBody := InstrID(ins.Arg1) != NoInstr
+		scoped := hasBody && !LetExportsBinding(cc.prog, ins)
+		var mark int
+		if scoped {
+			mark = len(cc.trail)
+		}
 		if ins.Flags&IRFlagRec != 0 {
 			cc.pushBound(sym)
+			arg0Mark := len(cc.trail)
 			cc.collectFree(InstrID(ins.Arg0), epoch, selfSym, out)
+			cc.unwindBound(arg0Mark)
 		} else {
+			arg0Mark := len(cc.trail)
 			cc.collectFree(InstrID(ins.Arg0), epoch, selfSym, out)
+			cc.unwindBound(arg0Mark)
 			cc.pushBound(sym)
 		}
-		if InstrID(ins.Arg1) != NoInstr {
-			mark := len(cc.trail)
+		if hasBody {
 			cc.collectFree(InstrID(ins.Arg1), epoch, selfSym, out)
-			cc.unwindBound(mark)
+			if scoped {
+				cc.unwindBound(mark)
+			}
 		}
 	case IRFn:
 		if !cc.fnComputed[id] {
@@ -332,9 +343,13 @@ func (cc *closureConverter) collectFree(id InstrID, epoch uint32, selfSym token.
 		}
 	case IRPrim:
 		if ins.SubOp == PrimSeqBlock {
+			mark := len(cc.trail)
 			for i := uint32(0); i < ins.Arg1; i++ {
 				ch := InstrID(cc.prog.Extra[ins.Arg0+i])
 				cc.collectFree(ch, epoch, selfSym, out)
+			}
+			if !SeqBlockExportsLets(cc.prog, ins) {
+				cc.unwindBound(mark)
 			}
 			return
 		}

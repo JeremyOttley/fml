@@ -11,6 +11,11 @@ import (
 	"fml/internal/types"
 )
 
+type intSymUndo struct {
+	sym  token.StringID
+	prev bool
+}
+
 // Lowerer translates a typed ast.Arena into a flat 10-opcode ir.Program.
 // It lowers pipelines into direct calls, composition into lambdas, and nested
 // `let` bindings into linear sequences. It also erases units of measure.
@@ -25,6 +30,8 @@ type Lowerer struct {
 	ModuleExports       map[token.StringID][]token.StringID
 	FunctorExports      map[token.StringID][]token.StringID
 	Signatures          map[token.StringID]map[token.StringID]bool
+	intSyms             map[token.StringID]bool
+	intTrail            []intSymUndo
 	BaseDir             string
 	tempCounter         int
 	inSeqGen            bool
@@ -59,6 +66,7 @@ func LowerFrom(astArena *ast.Arena, typeArena *types.TypeArena, root ast.NodeID,
 		ModuleExports:       make(map[token.StringID][]token.StringID),
 		FunctorExports:      make(map[token.StringID][]token.StringID),
 		Signatures:          make(map[token.StringID]map[token.StringID]bool),
+		intSyms:             make(map[token.StringID]bool),
 		BaseDir:             baseDir,
 	}
 	l.registerBuiltinDUs()
@@ -97,6 +105,70 @@ func (l *Lowerer) registerBuiltinDUs() {
 func (l *Lowerer) freshTemp(prefix string) token.StringID {
 	l.tempCounter++
 	return l.AST.Strings.InternString(fmt.Sprintf("__%s_%d", prefix, l.tempCounter))
+}
+
+func (l *Lowerer) pushIntSym(sym token.StringID, isInt bool) {
+	if sym == token.NoString {
+		return
+	}
+	prev := l.intSyms[sym]
+	if prev == isInt {
+		return
+	}
+	l.intTrail = append(l.intTrail, intSymUndo{sym: sym, prev: prev})
+	if isInt {
+		l.intSyms[sym] = true
+	} else {
+		delete(l.intSyms, sym)
+	}
+}
+
+func (l *Lowerer) unwindIntSyms(mark int) {
+	for i := len(l.intTrail) - 1; i >= mark; i-- {
+		u := l.intTrail[i]
+		if u.prev {
+			l.intSyms[u.sym] = true
+		} else {
+			delete(l.intSyms, u.sym)
+		}
+	}
+	l.intTrail = l.intTrail[:mark]
+}
+
+func (l *Lowerer) isIntTypeAST(tyID ast.NodeID) bool {
+	if tyID == ast.NoNode || l.AST == nil || int(tyID) >= len(l.AST.Nodes) {
+		return false
+	}
+	tn := l.AST.Get(tyID)
+	if tn.Kind == ast.KindTypeIdent {
+		return l.AST.Strings.String(token.StringID(tn.Data)) == "int"
+	}
+	return false
+}
+
+func (l *Lowerer) isKnownIntAST(id ast.NodeID) bool {
+	if id == ast.NoNode || l.AST == nil || int(id) >= len(l.AST.Nodes) {
+		return false
+	}
+	n := l.AST.Get(id)
+	if n.Kind == ast.KindTypeAnnot {
+		return l.isIntTypeAST(ast.NodeID(n.Right))
+	}
+	return false
+}
+
+func (l *Lowerer) isKnownIntInstr(id InstrID) bool {
+	if id == NoInstr || int(id) >= len(l.Prog.Instrs) {
+		return false
+	}
+	ins := l.Prog.Instrs[id]
+	if isProvenIntInstr(ins) {
+		return true
+	}
+	if ins.Kind == IRVar {
+		return l.intSyms[token.StringID(ins.Data)]
+	}
+	return false
 }
 
 func (l *Lowerer) lowerNode(id ast.NodeID, tailPos bool) InstrID {
@@ -180,10 +252,20 @@ func (l *Lowerer) lowerNode(id ast.NodeID, tailPos bool) InstrID {
 
 	case ast.KindLambda:
 		paramName := token.StringID(n.Data)
+		intMark := len(l.intTrail)
+		paramIsInt := false
+		if n.Left != 0 {
+			paramNode := l.AST.Get(ast.NodeID(n.Left))
+			if paramNode.Kind == ast.KindTypeAnnot && paramNode.Op != uint16(token.TokenQMark) {
+				paramIsInt = l.isIntTypeAST(ast.NodeID(paramNode.Right))
+			}
+		}
+		l.pushIntSym(paramName, paramIsInt)
 		prevSeq := l.inSeqGen
 		l.inSeqGen = false
 		bodyID := l.lowerNode(ast.NodeID(n.Right), true)
 		l.inSeqGen = prevSeq
+		l.unwindIntSyms(intMark)
 		return l.Prog.Emit(IRInstr{
 			Kind: IRFn,
 			Arg0: uint32(bodyID),
@@ -271,16 +353,20 @@ func (l *Lowerer) lowerNode(id ast.NodeID, tailPos bool) InstrID {
 		})
 
 	case ast.KindInfix:
-		return l.lowerInfix(n)
+		return l.lowerInfix(n, tailPos)
 
 	case ast.KindPrefix:
 		opID := l.lowerNode(ast.NodeID(n.Left), false)
 		sub := PrimNeg
+		var flags uint8
 		if token.TokenKind(n.Op) == token.TokenNot {
 			sub = PrimNot
+		} else if l.isKnownIntInstr(opID) || l.isKnownIntAST(ast.NodeID(n.Left)) {
+			flags |= IRFlagIntOp
 		}
 		return l.Prog.Emit(IRInstr{
 			Kind:  IRPrim,
+			Flags: flags,
 			SubOp: sub,
 			Arg0:  uint32(opID),
 			Arg1:  uint32(NoInstr),
@@ -486,7 +572,10 @@ func (l *Lowerer) lowerNode(id ast.NodeID, tailPos bool) InstrID {
 
 	case ast.KindForIn:
 		collID := l.lowerNode(ast.NodeID(n.Left), false)
+		intMark := len(l.intTrail)
+		l.pushIntSym(token.StringID(n.Data), false)
 		bodyID := l.lowerNode(ast.NodeID(n.Right), false)
+		l.unwindIntSyms(intMark)
 		return l.Prog.Emit(IRInstr{
 			Kind:  IRPrim,
 			SubOp: PrimForIn,
@@ -497,7 +586,10 @@ func (l *Lowerer) lowerNode(id ast.NodeID, tailPos bool) InstrID {
 
 	case ast.KindForTo:
 		rangeID := l.lowerNode(ast.NodeID(n.Left), false)
+		intMark := len(l.intTrail)
+		l.pushIntSym(token.StringID(n.Data), true)
 		bodyID := l.lowerNode(ast.NodeID(n.Right), false)
+		l.unwindIntSyms(intMark)
 		return l.Prog.Emit(IRInstr{
 			Kind:  IRPrim,
 			Flags: n.Flags,
@@ -1932,6 +2024,7 @@ func (l *Lowerer) lowerLet(n ast.Node, tailPos bool) InstrID {
 			})
 			seq = append(seq, checkSwitch)
 		}
+		intMark := len(l.intTrail)
 		seq = append(seq, l.emitPatternBindingsWithCache(patID, tmpVar, dispatchVar, partialCache)...)
 		if inID != ast.NoNode {
 			if l.inSeqGen {
@@ -1939,6 +2032,7 @@ func (l *Lowerer) lowerLet(n ast.Node, tailPos bool) InstrID {
 			} else {
 				seq = append(seq, l.lowerNode(inID, tailPos))
 			}
+			l.unwindIntSyms(intMark)
 		}
 		start, count := l.Prog.AddExtra(seq)
 		return l.Prog.Emit(IRInstr{
@@ -1951,6 +2045,7 @@ func (l *Lowerer) lowerLet(n ast.Node, tailPos bool) InstrID {
 
 	// Flatten nested `let a = v1 in v2` on the RHS into sequential bindings
 	var lifted []InstrID
+	liftedIntMark := len(l.intTrail)
 	rhsAstID := ast.NodeID(n.Left)
 	for rhsAstID != ast.NoNode {
 		rhsNode := *l.AST.Get(rhsAstID)
@@ -1960,6 +2055,7 @@ func (l *Lowerer) lowerLet(n ast.Node, tailPos bool) InstrID {
 			if rhsNode.Kind == ast.KindLetMutable {
 				innerFlags |= IRFlagMutable
 			}
+			l.pushIntSym(token.StringID(rhsNode.Data), l.isKnownIntInstr(innerVal) || l.isKnownIntAST(ast.NodeID(rhsNode.Left)))
 			lifted = append(lifted, l.Prog.Emit(IRInstr{
 				Kind:  IRLet,
 				Flags: innerFlags,
@@ -1977,13 +2073,21 @@ func (l *Lowerer) lowerLet(n ast.Node, tailPos bool) InstrID {
 	l.inSeqGen = false
 	valID := l.lowerNode(rhsAstID, false)
 	l.inSeqGen = prevSeq
+	valIsInt := l.isKnownIntInstr(valID) || l.isKnownIntAST(rhsAstID)
+	l.unwindIntSyms(liftedIntMark)
+
 	var inID InstrID = NoInstr
 	if n.Right != 0 {
+		intMark := len(l.intTrail)
+		l.pushIntSym(token.StringID(n.Data), valIsInt)
 		if l.inSeqGen {
 			inID = l.lowerSeqNode(ast.NodeID(n.Right))
 		} else {
 			inID = l.lowerNode(ast.NodeID(n.Right), tailPos)
 		}
+		l.unwindIntSyms(intMark)
+	} else {
+		l.pushIntSym(token.StringID(n.Data), valIsInt)
 	}
 	mainLet := l.Prog.Emit(IRInstr{
 		Kind:  IRLet,
@@ -2013,6 +2117,8 @@ func (l *Lowerer) lowerBlockSlice(children []uint32, tailPos bool) InstrID {
 	if len(children) == 1 {
 		return l.lowerNode(ast.NodeID(children[0]), tailPos)
 	}
+	intMark := len(l.intTrail)
+	defer l.unwindIntSyms(intMark)
 	var seq []InstrID
 	for i, ch := range children {
 		isLast := i == len(children)-1
@@ -2055,11 +2161,41 @@ func (l *Lowerer) lowerBlockSlice(children []uint32, tailPos bool) InstrID {
 	})
 }
 
-func (l *Lowerer) lowerInfix(n ast.Node) InstrID {
+func (l *Lowerer) lowerInfix(n ast.Node, tailPos bool) InstrID {
+	opKind := token.TokenKind(n.Op)
+	// Desugar && and || to short-circuiting IRSwitch so all backends and the optimizer
+	// share exact short-circuit semantics (RHS is never evaluated when LHS determines result).
+	if opKind == token.TokenAndAnd {
+		lhs := l.lowerNode(ast.NodeID(n.Left), false)
+		rhs := l.lowerNode(ast.NodeID(n.Right), tailPos)
+		falseID := l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstBool, Data: 0})
+		start, count := l.Prog.AddSwitchCases([]SwitchCase{{Tag: 1, Target: rhs}})
+		return l.Prog.Emit(IRInstr{
+			Kind: IRSwitch,
+			Arg0: uint32(lhs),
+			Arg1: start,
+			Aux:  uint32(falseID),
+			Data: uint64(count),
+		})
+	}
+	if opKind == token.TokenOrOr {
+		lhs := l.lowerNode(ast.NodeID(n.Left), false)
+		rhs := l.lowerNode(ast.NodeID(n.Right), tailPos)
+		trueID := l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstBool, Data: 1})
+		start, count := l.Prog.AddSwitchCases([]SwitchCase{{Tag: 1, Target: trueID}})
+		return l.Prog.Emit(IRInstr{
+			Kind: IRSwitch,
+			Arg0: uint32(lhs),
+			Arg1: start,
+			Aux:  uint32(rhs),
+			Data: uint64(count),
+		})
+	}
+
 	lhs := l.lowerNode(ast.NodeID(n.Left), false)
 	rhs := l.lowerNode(ast.NodeID(n.Right), false)
 	var sub uint16
-	switch token.TokenKind(n.Op) {
+	switch opKind {
 	case token.TokenPlus:
 		sub = PrimAdd
 	case token.TokenMinus:
@@ -2082,10 +2218,6 @@ func (l *Lowerer) lowerInfix(n ast.Node) InstrID {
 		sub = PrimGt
 	case token.TokenGe:
 		sub = PrimGe
-	case token.TokenAndAnd:
-		sub = PrimAnd
-	case token.TokenOrOr:
-		sub = PrimOr
 	case token.TokenCons:
 		sub = PrimCons
 	case token.TokenAppend:
@@ -2093,8 +2225,19 @@ func (l *Lowerer) lowerInfix(n ast.Node) InstrID {
 	default:
 		sub = PrimAdd
 	}
+	var flags uint8
+	switch sub {
+	case PrimMod:
+		flags |= IRFlagIntOp
+	case PrimAdd, PrimSub, PrimMul, PrimDiv, PrimEq, PrimNeq, PrimLt, PrimLe, PrimGt, PrimGe:
+		if l.isKnownIntInstr(lhs) || l.isKnownIntInstr(rhs) ||
+			l.isKnownIntAST(ast.NodeID(n.Left)) || l.isKnownIntAST(ast.NodeID(n.Right)) {
+			flags |= IRFlagIntOp
+		}
+	}
 	return l.Prog.Emit(IRInstr{
 		Kind:  IRPrim,
+		Flags: flags,
 		SubOp: sub,
 		Arg0:  uint32(lhs),
 		Arg1:  uint32(rhs),

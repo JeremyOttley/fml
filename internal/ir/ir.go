@@ -41,6 +41,7 @@ const (
 	IRFlagMutable
 	IRFlagDispose // Automatic `use` disposal scope
 	IRFlagClosed  // Free-variable analysis completed on IRFn
+	IRFlagIntOp   // IRPrim operands statically proven to be int
 )
 
 // Sub-opcodes for IRConst.
@@ -273,6 +274,57 @@ func (p *Program) ComputeMutatedFields() map[token.StringID]bool {
 		}
 	}
 	return mutated
+}
+
+// LetExportsBinding reports whether an IRLet (or a chained mutual-rec `and` IRLet
+// sequence) terminates without an `in` body (Arg1 == NoInstr), meaning its bindings
+// must remain visible to subsequent statements in the enclosing block.
+func LetExportsBinding(prog *Program, ins IRInstr) bool {
+	if ins.Kind != IRLet {
+		return false
+	}
+	cur := ins
+	for {
+		nextID := InstrID(cur.Arg1)
+		if nextID == NoInstr {
+			return true
+		}
+		if cur.Flags&IRFlagRec == 0 || int(nextID) >= len(prog.Instrs) {
+			return false
+		}
+		next := prog.Instrs[nextID]
+		if next.Kind != IRLet || next.Flags&IRFlagRec == 0 {
+			return false
+		}
+		cur = next
+	}
+}
+
+// SeqBlockExportsLets reports whether a PrimSeqBlock ends with a statement-form
+// IRLet (or mutual-rec IRLet chain terminating in Arg1 == NoInstr), as emitted for
+// `open Module` or pattern-let statements whose bindings intentionally remain visible
+// to subsequent statements in an enclosing PrimSeqBlock. Value-producing blocks
+// (e.g. `(let (x, _) = ... in x)`) return false and must unwind their local bindings on exit.
+func SeqBlockExportsLets(prog *Program, ins IRInstr) bool {
+	if ins.Kind != IRPrim || ins.SubOp != PrimSeqBlock || ins.Arg1 == 0 {
+		return false
+	}
+	idx := ins.Arg0 + ins.Arg1 - 1
+	if int(idx) >= len(prog.Extra) {
+		return false
+	}
+	lastID := InstrID(prog.Extra[idx])
+	if lastID == NoInstr || int(lastID) >= len(prog.Instrs) {
+		return false
+	}
+	last := prog.Instrs[lastID]
+	if last.Kind == IRLet && LetExportsBinding(prog, last) {
+		return true
+	}
+	if last.Kind == IRPrim && last.SubOp == PrimSeqBlock {
+		return SeqBlockExportsLets(prog, last)
+	}
+	return false
 }
 
 // Emit appends an IRInstr to Program.Instrs and returns its InstrID.

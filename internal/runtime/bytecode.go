@@ -140,9 +140,9 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 			for len(finallies) > h.finallyDepth {
 				topF := finallies[len(finallies)-1]
 				finallies = finallies[:len(finallies)-1]
-				if topF.err != nil {
+				if !fatal && topF.err != nil && IsFatalRuntimeError(topF.err) {
 					err = topF.err
-					fatal = IsFatalRuntimeError(err)
+					fatal = true
 				}
 			}
 
@@ -204,8 +204,9 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 		for len(finallies) > 0 {
 			topF := finallies[len(finallies)-1]
 			finallies = finallies[:len(finallies)-1]
-			if topF.err != nil {
+			if !fatal && topF.err != nil && IsFatalRuntimeError(topF.err) {
 				err = topF.err
+				fatal = true
 			}
 		}
 		return false, err
@@ -670,7 +671,7 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 					pc = ins.B
 				}
 			default:
-				if extractSwitchTag(bcDerefValue(v), vm.Prog.Strings) != 1 {
+				if tag, ok := extractSwitchTagChecked(bcDerefValue(v), vm.Prog.Strings); !ok || tag != 1 {
 					pc = ins.B
 				}
 			}
@@ -679,22 +680,29 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 			sp--
 			v := stack[sp]
 			var tag uint32
+			ok := true
 			switch v.kind {
 			case bcBool:
 				if v.bits != 0 {
 					tag = 1
 				}
 			case bcInt:
-				tag = uint32(v.bits)
+				if v.bits < 0 || v.bits > math.MaxUint32 {
+					ok = false
+				} else {
+					tag = uint32(v.bits)
+				}
 			default:
-				tag = extractSwitchTag(bcDerefValue(v), vm.Prog.Strings)
+				tag, ok = extractSwitchTagChecked(bcDerefValue(v), vm.Prog.Strings)
 			}
 			tbl := &proto.Switches[ins.B]
 			target := tbl.Default
-			for i := range tbl.Cases {
-				if tbl.Cases[i].Tag == tag {
-					target = tbl.Cases[i].Target
-					break
+			if ok {
+				for i := range tbl.Cases {
+					if tbl.Cases[i].Tag == tag {
+						target = tbl.Cases[i].Target
+						break
+					}
 				}
 			}
 			pc = target

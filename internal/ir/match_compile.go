@@ -196,6 +196,7 @@ func (l *Lowerer) compileTagBucket(bucket []uint32, idx int, isADT, isList bool,
 
 	var bodyWithGuard InstrID
 	if arm.Data != 0 {
+		intMark := len(l.intTrail)
 		bindings := l.emitPatternBindingsWithCache(patID, scrutVar, dispatchVal, partialCache)
 		guardNode := l.AST.Get(ast.NodeID(arm.Data))
 		prevSeq := l.inSeqGen
@@ -208,6 +209,7 @@ func (l *Lowerer) compileTagBucket(bucket []uint32, idx int, isADT, isList bool,
 		} else {
 			bodyExpr = l.lowerNode(ast.NodeID(arm.Right), tailPos)
 		}
+		l.unwindIntSyms(intMark)
 		fb := nextFallback()
 		start, count := l.Prog.AddSwitchCases([]SwitchCase{{Tag: 1, Target: bodyExpr}})
 		guardSwitch := l.Prog.Emit(IRInstr{
@@ -268,6 +270,7 @@ func (l *Lowerer) compileRemainingArmWithFallback(arms []uint32, idx int, scrutV
 
 	var bodyWithGuard InstrID
 	if arm.Data != 0 {
+		intMark := len(l.intTrail)
 		bindings := l.emitPatternBindingsWithCache(patID, scrutVar, dispatchVal, partialCache)
 		guardNode := l.AST.Get(ast.NodeID(arm.Data))
 		prevSeq := l.inSeqGen
@@ -280,6 +283,7 @@ func (l *Lowerer) compileRemainingArmWithFallback(arms []uint32, idx int, scrutV
 		} else {
 			bodyExpr = l.lowerNode(ast.NodeID(arm.Right), tailPos)
 		}
+		l.unwindIntSyms(intMark)
 		fb := nextFallback()
 		start, count := l.Prog.AddSwitchCases([]SwitchCase{{Tag: 1, Target: bodyExpr}})
 		guardSwitch := l.Prog.Emit(IRInstr{
@@ -323,6 +327,7 @@ func (l *Lowerer) compileRemainingArmWithFallback(arms []uint32, idx int, scrutV
 }
 
 func (l *Lowerer) compileArmBodyWithCache(arm ast.Node, scrutVar, dispatchVal InstrID, tailPos bool, partialCache map[ast.NodeID]InstrID) InstrID {
+	intMark := len(l.intTrail)
 	bindings := l.emitPatternBindingsWithCache(ast.NodeID(arm.Left), scrutVar, dispatchVal, partialCache)
 	var bodyID InstrID
 	if l.inSeqGen {
@@ -330,6 +335,7 @@ func (l *Lowerer) compileArmBodyWithCache(arm ast.Node, scrutVar, dispatchVal In
 	} else {
 		bodyID = l.lowerNode(ast.NodeID(arm.Right), tailPos)
 	}
+	l.unwindIntSyms(intMark)
 	if len(bindings) == 0 {
 		return bodyID
 	}
@@ -814,6 +820,7 @@ func (l *Lowerer) emitPatternBindingsWithCache(patID ast.NodeID, valInstr, dispa
 	pat := *l.AST.Get(patID)
 	switch pat.Kind {
 	case ast.KindPatVar:
+		l.pushIntSym(token.StringID(pat.Data), false)
 		return []InstrID{
 			l.Prog.Emit(IRInstr{
 				Kind: IRLet,
@@ -823,6 +830,7 @@ func (l *Lowerer) emitPatternBindingsWithCache(patID ast.NodeID, valInstr, dispa
 			}),
 		}
 	case ast.KindPatAs:
+		l.pushIntSym(token.StringID(pat.Data), false)
 		aliasBind := l.Prog.Emit(IRInstr{
 			Kind: IRLet,
 			Arg0: uint32(valInstr),

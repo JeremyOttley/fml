@@ -2308,7 +2308,7 @@ func emitNativeBlock(prog *ir.Program, id ir.InstrID, retKind scalarKind, retCom
 		}
 		if scrExpr, ok := nativeScalarExpr(prog, ir.InstrID(ins.Arg0), scalarInt, scalars, candidates, localVars, compVars); ok {
 			var sb strings.Builder
-			fmt.Fprintf(&sb, "\tswitch uint32(%s) {\n", scrExpr)
+			fmt.Fprintf(&sb, "\tswitch int64(%s) {\n", scrExpr)
 			seenTags := make(map[uint32]bool, count)
 			for i := uint32(0); i < count; i++ {
 				caseTag := prog.Extra[ins.Arg1+i*2]
@@ -2535,7 +2535,7 @@ func emitNativeCompositeAssign(prog *ir.Program, id ir.InstrID, wantShape *aotCo
 		}
 		if scrExpr, ok := nativeScalarExpr(prog, ir.InstrID(ins.Arg0), scalarInt, scalars, candidates, localVars, compVars); ok {
 			var sb strings.Builder
-			fmt.Fprintf(&sb, "\tswitch uint32(%s) {\n", scrExpr)
+			fmt.Fprintf(&sb, "\tswitch int64(%s) {\n", scrExpr)
 			seenTags := make(map[uint32]bool, count)
 			for i := uint32(0); i < count; i++ {
 				caseTag := prog.Extra[ins.Arg1+i*2]
@@ -3959,16 +3959,21 @@ func emitCompiledCase(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 
 	case ir.IRLet:
 		sym := token.StringID(ins.Data)
+		hasBody := ir.InstrID(ins.Arg1) != ir.NoInstr
+		scopedBody := hasBody && !ir.LetExportsBinding(prog, ins)
 		if ins.Flags&(ir.IRFlagRec|ir.IRFlagDispose) == 0 {
 			if uVal, ok := unboxedValueExpr(prog, ir.InstrID(ins.Arg0), scalars); ok {
 				fmt.Fprintf(buf, "\t\t\tval := runtime.Value(%s)\n", uVal)
+				if scopedBody {
+					buf.WriteString("\t\t\tenv = env.Clone()\n")
+				}
 				if ins.Flags&ir.IRFlagMutable != 0 {
 					buf.WriteString("\t\t\tval = &runtime.RefCell{Val: val}\n")
 				}
 				if sym != token.NoString {
 					fmt.Fprintf(buf, "\t\t\tenv.Bind(token.StringID(%d), val)\n", sym)
 				}
-				if ir.InstrID(ins.Arg1) != ir.NoInstr {
+				if hasBody {
 					fmt.Fprintf(buf, "\t\t\tid = %d\n\t\t\tcontinue tcoLoop\n", ins.Arg1)
 				} else {
 					buf.WriteString("\t\t\treturn runtime.DerefCell(val), nil\n")
@@ -3978,6 +3983,9 @@ func emitCompiledCase(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 		}
 		fmt.Fprintf(buf, "\t\t\tval, err := evalAOTInner(vm, %d, env)\n", ins.Arg0)
 		buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
+		if scopedBody {
+			buf.WriteString("\t\t\tenv = env.Clone()\n")
+		}
 		if ins.Flags&ir.IRFlagRec != 0 {
 			buf.WriteString("\t\t\tif clos, ok := val.(*runtime.ClosureVal); ok {\n")
 			fmt.Fprintf(buf, "\t\t\t\tclos.SelfSym = token.StringID(%d)\n", sym)
@@ -3990,7 +3998,7 @@ func emitCompiledCase(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 		if sym != token.NoString {
 			fmt.Fprintf(buf, "\t\t\tenv.Bind(token.StringID(%d), val)\n", sym)
 		}
-		if ir.InstrID(ins.Arg1) != ir.NoInstr {
+		if hasBody {
 			if ins.Flags&ir.IRFlagDispose != 0 {
 				fmt.Fprintf(buf, "\t\t\tres, err := evalAOTInner(vm, %d, env)\n", ins.Arg1)
 				buf.WriteString("\t\t\truntime.DisposeValue(val)\n")
@@ -4155,7 +4163,7 @@ func emitCompiledCase(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 		}
 		if intExpr, ok := unboxedIntExpr(prog, ir.InstrID(ins.Arg0), scalars); ok {
 			buf.WriteString("\t\t\t// Unboxed int64 switch specialization\n")
-			fmt.Fprintf(buf, "\t\t\tswitch uint32(%s) {\n", intExpr)
+			fmt.Fprintf(buf, "\t\t\tswitch int64(%s) {\n", intExpr)
 			seenTags := make(map[uint32]bool, count)
 			for i := uint32(0); i < count; i++ {
 				caseTag := prog.Extra[ins.Arg1+i*2]
@@ -4172,8 +4180,8 @@ func emitCompiledCase(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 		}
 		fmt.Fprintf(buf, "\t\t\tscrutVal, err := evalAOTInner(vm, %d, env)\n", ins.Arg0)
 		buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
-		buf.WriteString("\t\t\tscrutTag := runtime.ExtractSwitchTag(runtime.Deref(scrutVal), vm.Prog.Strings)\n")
-		buf.WriteString("\t\t\tswitch scrutTag {\n")
+		buf.WriteString("\t\t\tif scrutTag, ok := runtime.ExtractSwitchTagChecked(runtime.Deref(scrutVal), vm.Prog.Strings); ok {\n")
+		buf.WriteString("\t\t\t\tswitch scrutTag {\n")
 		seenTags := make(map[uint32]bool, count)
 		for i := uint32(0); i < count; i++ {
 			caseTag := prog.Extra[ins.Arg1+i*2]
@@ -4182,10 +4190,11 @@ func emitCompiledCase(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 				continue
 			}
 			seenTags[caseTag] = true
-			fmt.Fprintf(buf, "\t\t\tcase %d:\n\t\t\t\tid = %d\n\t\t\t\tcontinue tcoLoop\n", caseTag, target)
+			fmt.Fprintf(buf, "\t\t\t\tcase %d:\n\t\t\t\t\tid = %d\n\t\t\t\t\tcontinue tcoLoop\n", caseTag, target)
 		}
-		fmt.Fprintf(buf, "\t\t\tdefault:\n\t\t\t\tid = %d\n\t\t\t\tcontinue tcoLoop\n", ir.InstrID(ins.Aux))
+		buf.WriteString("\t\t\t\t}\n")
 		buf.WriteString("\t\t\t}\n")
+		fmt.Fprintf(buf, "\t\t\tid = %d\n\t\t\tcontinue tcoLoop\n", ir.InstrID(ins.Aux))
 
 	case ir.IRPrim:
 		emitCompiledPrim(buf, prog, id, ins, scalars)
@@ -4366,6 +4375,14 @@ func emitCompiledPrim(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 
 	case ir.PrimTryFinally:
 		fmt.Fprintf(buf, "\t\t\tres, err := evalAOTInner(vm, %d, env)\n", ins.Arg0)
+		buf.WriteString("\t\t\tif err != nil && runtime.IsFatalRuntimeError(err) {\n")
+		if ins.Flags&ir.IRFlagDispose != 0 && int(ins.Arg1) < len(prog.Instrs) {
+			disposeSym := token.StringID(prog.Instrs[ins.Arg1].Data)
+			fmt.Fprintf(buf, "\t\t\t\tif symVal, ok := env.Get(token.StringID(%d)); ok {\n", disposeSym)
+			buf.WriteString("\t\t\t\t\truntime.DisposeValue(symVal)\n")
+			buf.WriteString("\t\t\t\t}\n")
+		}
+		buf.WriteString("\t\t\t\treturn nil, err\n\t\t\t}\n")
 		fmt.Fprintf(buf, "\t\t\tcleanupVal, cErr := evalAOTInner(vm, %d, env)\n", ins.Arg1)
 		if ins.Flags&ir.IRFlagDispose != 0 && int(ins.Arg1) < len(prog.Instrs) {
 			disposeSym := token.StringID(prog.Instrs[ins.Arg1].Data)
@@ -4375,8 +4392,8 @@ func emitCompiledPrim(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 		} else {
 			buf.WriteString("\t\t\t_ = cleanupVal\n")
 		}
-		buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
 		buf.WriteString("\t\t\tif cErr != nil {\n\t\t\t\treturn nil, cErr\n\t\t\t}\n")
+		buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
 		buf.WriteString("\t\t\treturn res, nil\n")
 		return
 

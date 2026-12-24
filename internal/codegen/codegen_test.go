@@ -661,7 +661,7 @@ printfn (computeComposite 23 5)
 		"// Native unboxed Go function for safeDivRes",
 		"(p_0 int64, p_1 int64) (int64, int64, string)",
 		"// Native unboxed Go function for computeComposite",
-		"switch uint32(",
+		"switch int64(",
 	}
 	for _, marker := range required {
 		if !strings.Contains(goSrc, marker) {

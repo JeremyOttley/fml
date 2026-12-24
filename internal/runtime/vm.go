@@ -505,6 +505,10 @@ tcoLoop:
 			if err != nil {
 				return nil, err
 			}
+			hasBody := ir.InstrID(ins.Arg1) != ir.NoInstr
+			if hasBody && !ir.LetExportsBinding(vm.Prog, ins) {
+				env = env.Clone()
+			}
 			if ins.Flags&ir.IRFlagRec != 0 {
 				if clos, ok := val.(*ClosureVal); ok {
 					clos.SelfSym = sym
@@ -517,7 +521,7 @@ tcoLoop:
 			if sym != token.NoString {
 				env.Bind(sym, val)
 			}
-			if ir.InstrID(ins.Arg1) != ir.NoInstr {
+			if hasBody {
 				if ins.Flags&ir.IRFlagDispose != 0 {
 					res, err := vm.Eval(ir.InstrID(ins.Arg1), env)
 					disposeValue(val)
@@ -668,15 +672,16 @@ tcoLoop:
 			if err != nil {
 				return nil, err
 			}
-			scrutTag := extractSwitchTag(Deref(scrutVal), vm.Prog.Strings)
 			count := uint32(ins.Data)
 			matchedTarget := ir.InstrID(ins.Aux)
-			for i := uint32(0); i < count; i++ {
-				caseTag := vm.Prog.Extra[ins.Arg1+i*2]
-				target := ir.InstrID(vm.Prog.Extra[ins.Arg1+i*2+1])
-				if scrutTag == caseTag {
-					matchedTarget = target
-					break
+			if scrutTag, ok := extractSwitchTagChecked(Deref(scrutVal), vm.Prog.Strings); ok {
+				for i := uint32(0); i < count; i++ {
+					caseTag := vm.Prog.Extra[ins.Arg1+i*2]
+					target := ir.InstrID(vm.Prog.Extra[ins.Arg1+i*2+1])
+					if scrutTag == caseTag {
+						matchedTarget = target
+						break
+					}
 				}
 			}
 			id = matchedTarget
@@ -686,6 +691,19 @@ tcoLoop:
 			if ins.SubOp == ir.PrimSeqBlock {
 				if ins.Arg1 == 0 {
 					return Unit, nil
+				}
+				if id != vm.Prog.Root && !ir.SeqBlockExportsLets(vm.Prog, ins) {
+					for i := uint32(0); i < ins.Arg1-1; i++ {
+						ch := ir.InstrID(vm.Prog.Extra[ins.Arg0+i])
+						if int(ch) < len(vm.Prog.Instrs) {
+							chIns := vm.Prog.Instrs[ch]
+							if (chIns.Kind == ir.IRLet && ir.InstrID(chIns.Arg1) == ir.NoInstr) ||
+								(chIns.Kind == ir.IRPrim && chIns.SubOp == ir.PrimSeqBlock) {
+								env = env.Clone()
+								break
+							}
+						}
+					}
 				}
 				for i := uint32(0); i < ins.Arg1-1; i++ {
 					ch := ir.InstrID(vm.Prog.Extra[ins.Arg0+i])
@@ -840,6 +858,14 @@ func (vm *VM) evalPrim(ins ir.IRInstr, env *Env) (Value, error) {
 
 	case ir.PrimTryFinally:
 		res, err := vm.Eval(ir.InstrID(ins.Arg0), env)
+		if err != nil && IsFatalRuntimeError(err) {
+			if ins.Flags&ir.IRFlagDispose != 0 && int(ins.Arg1) < len(vm.Prog.Instrs) {
+				if symVal, ok := env.Get(token.StringID(vm.Prog.Instrs[ins.Arg1].Data)); ok {
+					disposeValue(symVal)
+				}
+			}
+			return nil, err
+		}
 		cleanupVal, cErr := vm.Eval(ir.InstrID(ins.Arg1), env)
 		if ins.Flags&ir.IRFlagDispose != 0 {
 			if symVal, ok := env.Get(token.StringID(vm.Prog.Instrs[ins.Arg1].Data)); ok {
@@ -848,11 +874,11 @@ func (vm *VM) evalPrim(ins ir.IRInstr, env *Env) (Value, error) {
 				disposeValue(cleanupVal)
 			}
 		}
-		if err != nil {
-			return nil, err
-		}
 		if cErr != nil {
 			return nil, cErr
+		}
+		if err != nil {
+			return nil, err
 		}
 		return res, nil
 
@@ -1353,31 +1379,46 @@ func (vm *VM) extractExceptionValue(err error) Value {
 	return ExtractExceptionValueWithTag(tag, err)
 }
 
+// ExtractSwitchTagChecked extracts the 32-bit switch dispatch tag from a runtime Value.
+// It returns ok=false for IntVal values outside [0, math.MaxUint32] or unmatched non-empty
+// strings so 64-bit integers never alias 32-bit switch case tags and StringTable is never mutated.
+func ExtractSwitchTagChecked(v Value, strings *token.StringTable) (uint32, bool) {
+	return extractSwitchTagChecked(v, strings)
+}
+
 func extractSwitchTag(v Value, strings *token.StringTable) uint32 {
+	tag, _ := extractSwitchTagChecked(v, strings)
+	return tag
+}
+
+func extractSwitchTagChecked(v Value, strings *token.StringTable) (uint32, bool) {
 	switch tv := v.(type) {
 	case BoolVal:
 		if tv.V {
-			return 1
+			return 1, true
 		}
-		return 0
+		return 0, true
 	case IntVal:
-		return uint32(tv.V)
+		if tv.V < 0 || tv.V > math.MaxUint32 {
+			return 0, false
+		}
+		return uint32(tv.V), true
 	case StringVal:
 		if tv.V == "" {
-			return 0
+			return 0, true
 		}
 		if strings != nil {
 			if id, ok := strings.LookupString(tv.V); ok {
-				return uint32(id)
+				return uint32(id), true
 			}
 		}
 		// Unmatched non-empty string: never intern/leak into StringTable and
 		// never collide with token.NoString (0) used for empty-string cases.
-		return math.MaxUint32
+		return math.MaxUint32, false
 	case ADTVal:
-		return uint32(tv.Tag)
+		return uint32(tv.Tag), true
 	default:
-		return 0
+		return 0, true
 	}
 }
 

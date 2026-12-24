@@ -972,6 +972,7 @@ func (pc *protoCompiler) compilePrim(ins ir.IRInstr, tailPos bool) {
 			pc.emit(BCInstr{Op: OpPushUnit})
 			return
 		}
+		localMark := len(pc.locals)
 		var blockRecs []token.StringID
 		for i := uint32(0); i < ins.Arg1; i++ {
 			chID := ir.InstrID(prog.Extra[ins.Arg0+i])
@@ -994,6 +995,9 @@ func (pc *protoCompiler) compilePrim(ins ir.IRInstr, tailPos bool) {
 		pc.compileNode(last, tailPos)
 		for _, s := range blockRecs {
 			pc.popForwardRec(s)
+		}
+		if !ir.SeqBlockExportsLets(prog, ins) {
+			pc.locals = pc.locals[:localMark]
 		}
 		return
 
