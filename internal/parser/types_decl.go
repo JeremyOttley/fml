@@ -7,7 +7,7 @@ import (
 
 // parseExceptionDecl parses `exception Ident` or `exception Ident of TypeExpr`.
 func (p *Parser) parseExceptionDecl() ast.NodeID {
-	tokIdx := uint32(p.pos)
+	tokIdx := p.curTokIdx()
 	p.expect(token.TokenException)
 	nameTok := p.expect(token.TokenIdent)
 	nameID := p.internTok(nameTok)
@@ -34,7 +34,7 @@ func (p *Parser) parseExceptionDecl() ast.NodeID {
 // - Type Extensions: `type System.Int32 with member this.IsEven = ...`
 // - Type Providers: `type DB = SqlDataProvider<...>`
 func (p *Parser) parseTypeDecl(isMeasure bool) ast.NodeID {
-	tokIdx := uint32(p.pos)
+	tokIdx := p.curTokIdx()
 	p.expect(token.TokenType)
 	first := p.parseSingleTypeDeclBody(tokIdx, isMeasure)
 
@@ -44,7 +44,7 @@ func (p *Parser) parseTypeDecl(isMeasure bool) ast.NodeID {
 		p.scratch = append(p.scratch, uint32(first))
 		for p.peekAfterSeparators().Kind == token.TokenAnd {
 			p.skipSeparators()
-			andTokIdx := uint32(p.pos)
+			andTokIdx := p.curTokIdx()
 			p.advance() // consume `and`
 			next := p.parseSingleTypeDeclBody(andTokIdx, false)
 			p.scratch = append(p.scratch, uint32(next))
@@ -128,8 +128,9 @@ func (p *Parser) parseTypeParams() (int, int) {
 		tvTok := p.expect(token.TokenIdent)
 		sid := p.internTypeVar(tvTok)
 		p.scratch = append(p.scratch, uint32(p.Arena.Add(ast.Node{
-			Kind: ast.KindTypeIdent,
-			Data: uint64(sid),
+			Kind:     ast.KindTypeIdent,
+			TokenIdx: p.prevTokIdx(),
+			Data:     uint64(sid),
 		})))
 	} else if p.match(token.TokenLt) {
 		for !p.isEOF() && p.peek().Kind != token.TokenGt {
@@ -137,15 +138,17 @@ func (p *Parser) parseTypeParams() (int, int) {
 				tvTok := p.expect(token.TokenIdent)
 				sid := p.internTypeVar(tvTok)
 				p.scratch = append(p.scratch, uint32(p.Arena.Add(ast.Node{
-					Kind: ast.KindTypeIdent,
-					Data: uint64(sid),
+					Kind:     ast.KindTypeIdent,
+					TokenIdx: p.prevTokIdx(),
+					Data:     uint64(sid),
 				})))
 			} else if p.peek().Kind == token.TokenIdent {
 				tvTok := p.advance()
 				sid := p.internTok(tvTok)
 				p.scratch = append(p.scratch, uint32(p.Arena.Add(ast.Node{
-					Kind: ast.KindTypeIdent,
-					Data: uint64(sid),
+					Kind:     ast.KindTypeIdent,
+					TokenIdx: p.prevTokIdx(),
+					Data:     uint64(sid),
 				})))
 			} else {
 				p.advance()
@@ -175,7 +178,7 @@ func (p *Parser) parseTypeDeclRHS(tokIdx uint32, nameID token.StringID, tpMark, 
 			if p.peek().Kind == token.TokenRBrace {
 				break
 			}
-			fieldTokIdx := uint32(p.pos)
+			fieldTokIdx := p.curTokIdx()
 			fMut := p.match(token.TokenMutable)
 			fTok := p.expect(token.TokenIdent)
 			fID := p.internTok(fTok)
@@ -237,8 +240,9 @@ func (p *Parser) parseTypeDeclRHS(tokIdx uint32, nameID token.StringID, tpMark, 
 		provTok := p.advance()
 		provID := p.internTok(provTok)
 		provNode := p.Arena.Add(ast.Node{
-			Kind: ast.KindIdent,
-			Data: uint64(provID),
+			Kind:     ast.KindIdent,
+			TokenIdx: p.prevTokIdx(),
+			Data:     uint64(provID),
 		})
 		p.expect(token.TokenLt)
 		var argNode ast.NodeID
@@ -274,9 +278,10 @@ func (p *Parser) parseTypeDeclRHS(tokIdx uint32, nameID token.StringID, tpMark, 
 		if tpEnd > tpMark {
 			start, count := p.Arena.AddExtraRaw(p.scratch[tpMark:tpEnd])
 			paramBlock = p.Arena.Add(ast.Node{
-				Kind:  ast.KindBlock,
-				Left:  start,
-				Right: count,
+				Kind:     ast.KindBlock,
+				TokenIdx: ast.NoToken,
+				Left:     start,
+				Right:    count,
 			})
 		}
 		if indented {
@@ -293,12 +298,12 @@ func (p *Parser) parseTypeDeclRHS(tokIdx uint32, nameID token.StringID, tpMark, 
 
 	// Discriminated Union (ADT): `type Shape = Circle of float | Rect of float * float`
 	hasPipe := p.peek().Kind == token.TokenPipe
-	caseTokIdx := uint32(p.pos)
+	caseTokIdx := p.curTokIdx()
 	p.match(token.TokenPipe)
 	mark := len(p.scratch)
 	for !p.isEOF() {
 		if !hasPipe {
-			caseTokIdx = uint32(p.pos)
+			caseTokIdx = p.curTokIdx()
 		}
 		caseTok := p.expect(token.TokenIdent)
 		caseID := p.internTok(caseTok)
@@ -316,7 +321,7 @@ func (p *Parser) parseTypeDeclRHS(tokIdx uint32, nameID token.StringID, tpMark, 
 			break
 		}
 		hasPipe = true
-		caseTokIdx = uint32(p.pos)
+		caseTokIdx = p.curTokIdx()
 		p.advance()
 	}
 	caseCount := uint32(len(p.scratch) - mark)
@@ -426,18 +431,21 @@ func (p *Parser) parseTypeExpr() ast.NodeID {
 		start, count := p.Arena.AddExtraRaw(p.scratch[mark:])
 		p.scratch = p.scratch[:mark]
 		lhs = p.Arena.Add(ast.Node{
-			Kind:  ast.KindTypeTuple,
-			Left:  start,
-			Right: count,
+			Kind:     ast.KindTypeTuple,
+			TokenIdx: ast.NoToken,
+			Left:     start,
+			Right:    count,
 		})
 	}
 	// Function arrow type: `T1 -> T2`
 	if p.match(token.TokenArrow) {
+		arrowTokIdx := p.prevTokIdx()
 		rhs := p.parseTypeExpr()
 		lhs = p.Arena.Add(ast.Node{
-			Kind:  ast.KindTypeArrow,
-			Left:  uint32(lhs),
-			Right: uint32(rhs),
+			Kind:     ast.KindTypeArrow,
+			TokenIdx: arrowTokIdx,
+			Left:     uint32(lhs),
+			Right:    uint32(rhs),
 		})
 	}
 	return lhs
@@ -447,22 +455,26 @@ func (p *Parser) parseAtomicType() ast.NodeID {
 	startLine := p.peek().Line
 	var base ast.NodeID
 	if p.match(token.TokenApostrophe) {
+		tvTokIdx := p.prevTokIdx()
 		tvTok := p.expect(token.TokenIdent)
 		sid := p.internTypeVar(tvTok)
 		base = p.Arena.Add(ast.Node{
-			Kind: ast.KindTypeIdent,
-			Data: uint64(sid),
+			Kind:     ast.KindTypeIdent,
+			TokenIdx: tvTokIdx,
+			Data:     uint64(sid),
 		})
 	} else if p.match(token.TokenLParen) {
 		base = p.parseTypeExpr()
 		p.expect(token.TokenRParen)
 	} else {
+		baseTokIdx := p.curTokIdx()
 		tk := p.expect(token.TokenIdent)
 		rawName := tk.Slice(p.src)
 		sid := p.internQualifiedFrom(tk)
 		base = p.Arena.Add(ast.Node{
-			Kind: ast.KindTypeIdent,
-			Data: uint64(sid),
+			Kind:     ast.KindTypeIdent,
+			TokenIdx: baseTokIdx,
+			Data:     uint64(sid),
 		})
 		// Check for generic or unit-of-measure application: `float<kg>` or `Result<'a, string>`
 		if p.peek().Kind == token.TokenLt {
@@ -471,10 +483,11 @@ func (p *Parser) parseAtomicType() ast.NodeID {
 				unitOrArg := p.parseMeasureUnitExpr()
 				p.expectTypeGt()
 				base = p.Arena.Add(ast.Node{
-					Kind:  ast.KindTypeApp,
-					Left:  uint32(base),
-					Right: uint32(unitOrArg),
-					Data:  uint64(sid),
+					Kind:     ast.KindTypeApp,
+					TokenIdx: baseTokIdx,
+					Left:     uint32(base),
+					Right:    uint32(unitOrArg),
+					Data:     uint64(sid),
 				})
 			} else {
 				p.advance()
@@ -492,34 +505,39 @@ func (p *Parser) parseAtomicType() ast.NodeID {
 					start, count := p.Arena.AddExtraRaw(p.scratch[mark:])
 					p.scratch = p.scratch[:mark]
 					argNode = p.Arena.Add(ast.Node{
-						Kind:  ast.KindBlock,
-						Left:  start,
-						Right: count,
+						Kind:     ast.KindBlock,
+						TokenIdx: ast.NoToken,
+						Left:     start,
+						Right:    count,
 					})
 				}
 				p.expectTypeGt()
 				base = p.Arena.Add(ast.Node{
-					Kind:  ast.KindTypeApp,
-					Left:  uint32(base),
-					Right: uint32(argNode),
-					Data:  uint64(sid),
+					Kind:     ast.KindTypeApp,
+					TokenIdx: baseTokIdx,
+					Left:     uint32(base),
+					Right:    uint32(argNode),
+					Data:     uint64(sid),
 				})
 			}
 		}
 	}
 	// Postfix type constructors on the same line: e.g. `int list`, `'a option`, `A list`
 	for p.peek().Kind == token.TokenIdent && p.peek().Line == startLine {
+		ctorTokIdx := p.curTokIdx()
 		ctorTok := p.advance()
 		ctorSID := p.internTok(ctorTok)
 		ctorNode := p.Arena.Add(ast.Node{
-			Kind: ast.KindTypeIdent,
-			Data: uint64(ctorSID),
+			Kind:     ast.KindTypeIdent,
+			TokenIdx: ctorTokIdx,
+			Data:     uint64(ctorSID),
 		})
 		base = p.Arena.Add(ast.Node{
-			Kind:  ast.KindTypeApp,
-			Left:  uint32(ctorNode),
-			Right: uint32(base),
-			Data:  uint64(ctorSID),
+			Kind:     ast.KindTypeApp,
+			TokenIdx: ctorTokIdx,
+			Left:     uint32(ctorNode),
+			Right:    uint32(base),
+			Data:     uint64(ctorSID),
 		})
 	}
 	return base
@@ -530,13 +548,15 @@ func (p *Parser) parseMeasureUnitExpr() ast.NodeID {
 	for {
 		tk := p.peek()
 		if tk.Kind == token.TokenStar || tk.Kind == token.TokenSlash {
+			opTokIdx := p.curTokIdx()
 			op := p.advance()
 			rhs := p.parseMeasureAtom()
 			lhs = p.Arena.Add(ast.Node{
-				Kind:  ast.KindMeasureUnit,
-				Op:    uint16(op.Kind),
-				Left:  uint32(lhs),
-				Right: uint32(rhs),
+				Kind:     ast.KindMeasureUnit,
+				Op:       uint16(op.Kind),
+				TokenIdx: opTokIdx,
+				Left:     uint32(lhs),
+				Right:    uint32(rhs),
 			})
 			continue
 		}
@@ -546,33 +566,40 @@ func (p *Parser) parseMeasureUnitExpr() ast.NodeID {
 }
 
 func (p *Parser) parseMeasureAtom() ast.NodeID {
+	atomTokIdx := p.curTokIdx()
 	tk := p.peek()
 	if tk.Kind == token.TokenInt {
 		p.advance()
 		val := p.parseIntTok(tk)
 		return p.Arena.Add(ast.Node{
-			Kind: ast.KindInt,
-			Data: uint64(val),
+			Kind:     ast.KindInt,
+			TokenIdx: atomTokIdx,
+			Data:     uint64(val),
 		})
 	}
 	idTok := p.expect(token.TokenIdent)
 	sid := p.internTok(idTok)
 	atom := p.Arena.Add(ast.Node{
-		Kind: ast.KindMeasureUnit,
-		Data: uint64(sid),
+		Kind:     ast.KindMeasureUnit,
+		TokenIdx: atomTokIdx,
+		Data:     uint64(sid),
 	})
 	if p.match(token.TokenCaret) {
+		caretTokIdx := p.prevTokIdx()
+		expTokIdx := p.curTokIdx()
 		expTok := p.expect(token.TokenInt)
 		expVal := p.parseIntTok(expTok)
 		expNode := p.Arena.Add(ast.Node{
-			Kind: ast.KindInt,
-			Data: uint64(expVal),
+			Kind:     ast.KindInt,
+			TokenIdx: expTokIdx,
+			Data:     uint64(expVal),
 		})
 		atom = p.Arena.Add(ast.Node{
-			Kind:  ast.KindMeasureUnit,
-			Op:    uint16(token.TokenCaret),
-			Left:  uint32(atom),
-			Right: uint32(expNode),
+			Kind:     ast.KindMeasureUnit,
+			Op:       uint16(token.TokenCaret),
+			TokenIdx: caretTokIdx,
+			Left:     uint32(atom),
+			Right:    uint32(expNode),
 		})
 	}
 	return atom
@@ -603,7 +630,7 @@ func (p *Parser) looksLikeMeasureSuffix() bool {
 }
 
 func (p *Parser) parseParenOrTuple() ast.NodeID {
-	tokIdx := uint32(p.pos)
+	tokIdx := p.curTokIdx()
 	p.expect(token.TokenLParen)
 	if p.match(token.TokenRParen) {
 		return p.Arena.Add(ast.Node{
@@ -659,7 +686,7 @@ func (p *Parser) parseParenOrTuple() ast.NodeID {
 }
 
 func (p *Parser) parseListLiteral() ast.NodeID {
-	tokIdx := uint32(p.pos)
+	tokIdx := p.curTokIdx()
 	p.expect(token.TokenLBrack)
 	mark := len(p.scratch)
 	p.skipSeparators()
@@ -683,7 +710,7 @@ func (p *Parser) parseListLiteral() ast.NodeID {
 }
 
 func (p *Parser) parseArrayLiteral() ast.NodeID {
-	tokIdx := uint32(p.pos)
+	tokIdx := p.curTokIdx()
 	p.expect(token.TokenLArray)
 	mark := len(p.scratch)
 	p.skipSeparators()
@@ -707,7 +734,7 @@ func (p *Parser) parseArrayLiteral() ast.NodeID {
 }
 
 func (p *Parser) parseBraceRecordOrObjExpr() ast.NodeID {
-	tokIdx := uint32(p.pos)
+	tokIdx := p.curTokIdx()
 	p.expect(token.TokenLBrace)
 	braceIndented := p.match(token.TokenIndent)
 	p.skipSeparators()
@@ -763,7 +790,7 @@ func (p *Parser) parseBraceRecordOrObjExpr() ast.NodeID {
 		if p.peek().Kind == token.TokenRBrace {
 			break
 		}
-		fieldTokIdx := uint32(p.pos)
+		fieldTokIdx := p.curTokIdx()
 		fTok := p.expect(token.TokenIdent)
 		fID := p.internTok(fTok)
 		p.expect(token.TokenAssign)
@@ -792,7 +819,7 @@ func (p *Parser) parseBraceRecordOrObjExpr() ast.NodeID {
 }
 
 func (p *Parser) parseOptionLiteral() ast.NodeID {
-	tokIdx := uint32(p.pos)
+	tokIdx := p.curTokIdx()
 	tk := p.advance()
 	if tk.Kind == token.TokenNone {
 		return p.Arena.Add(ast.Node{
@@ -819,7 +846,7 @@ func (p *Parser) parseOptionLiteral() ast.NodeID {
 }
 
 func (p *Parser) parseResultLiteral() ast.NodeID {
-	tokIdx := uint32(p.pos)
+	tokIdx := p.curTokIdx()
 	tk := p.advance()
 	if !p.canStartApplicationArg(p.peek().Kind) {
 		sid := p.internTok(tk)

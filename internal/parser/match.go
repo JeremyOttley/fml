@@ -9,7 +9,7 @@ import (
 
 // parseMatch parses `match expr with | pat [when guard] -> body`.
 func (p *Parser) parseMatch() ast.NodeID {
-	tokIdx := uint32(p.pos)
+	tokIdx := p.curTokIdx()
 	p.expect(token.TokenMatch)
 	scrutinee := p.parseExpr(0)
 	p.expect(token.TokenWith)
@@ -24,16 +24,18 @@ func (p *Parser) parseMatch() ast.NodeID {
 
 // parseFunctionMatchLambda parses `function | pat -> body` as a lambda over a match.
 func (p *Parser) parseFunctionMatchLambda() ast.NodeID {
-	tokIdx := uint32(p.pos)
+	tokIdx := p.curTokIdx()
 	p.expect(token.TokenFunction)
 	argID := p.getSidMatchArg()
 	paramNode := p.Arena.Add(ast.Node{
-		Kind: ast.KindIdent,
-		Data: uint64(argID),
+		Kind:     ast.KindIdent,
+		TokenIdx: tokIdx,
+		Data:     uint64(argID),
 	})
 	scrutinee := p.Arena.Add(ast.Node{
-		Kind: ast.KindIdent,
-		Data: uint64(argID),
+		Kind:     ast.KindIdent,
+		TokenIdx: tokIdx,
+		Data:     uint64(argID),
 	})
 	armsBlock := p.parseMatchArms()
 	matchNode := p.Arena.Add(ast.Node{
@@ -91,17 +93,19 @@ func (p *Parser) parseMatchArms() ast.NodeID {
 			if p.match(token.TokenWhen) {
 				guardExpr := p.parseExpr(0)
 				guard = p.Arena.Add(ast.Node{
-					Kind: ast.KindGuard,
-					Left: uint32(guardExpr),
+					Kind:     ast.KindGuard,
+					TokenIdx: ast.NoToken,
+					Left:     uint32(guardExpr),
 				})
 			}
 			p.expect(token.TokenArrow)
 			body := p.parseBlockBody()
 			p.scratch = append(p.scratch, uint32(p.Arena.Add(ast.Node{
-				Kind:  ast.KindMatchArm,
-				Left:  uint32(firstPat),
-				Right: uint32(body),
-				Data:  uint64(guard),
+				Kind:     ast.KindMatchArm,
+				TokenIdx: ast.NoToken,
+				Left:     uint32(firstPat),
+				Right:    uint32(body),
+				Data:     uint64(guard),
 			})))
 			continue
 		}
@@ -116,19 +120,26 @@ func (p *Parser) parseMatchArms() ast.NodeID {
 		if p.match(token.TokenWhen) {
 			guardExpr := p.parseExpr(0)
 			guard = p.Arena.Add(ast.Node{
-				Kind: ast.KindGuard,
-				Left: uint32(guardExpr),
+				Kind:     ast.KindGuard,
+				TokenIdx: ast.NoToken,
+				Left:     uint32(guardExpr),
 			})
 		}
 		p.expect(token.TokenArrow)
 		body := p.parseBlockBody()
 		for i := patsMark; i < patsEnd; i++ {
 			pat := ast.NodeID(p.scratch[i])
+			var op uint16
+			if i > patsMark {
+				op = 1 // OR-pattern continuation arm
+			}
 			p.scratch[i] = uint32(p.Arena.Add(ast.Node{
-				Kind:  ast.KindMatchArm,
-				Left:  uint32(pat),
-				Right: uint32(body),
-				Data:  uint64(guard),
+				Kind:     ast.KindMatchArm,
+				Op:       op,
+				TokenIdx: ast.NoToken,
+				Left:     uint32(pat),
+				Right:    uint32(body),
+				Data:     uint64(guard),
 			}))
 		}
 	}
@@ -143,9 +154,10 @@ func (p *Parser) parseMatchArms() ast.NodeID {
 	start, count := p.Arena.AddExtraRaw(p.scratch[armsMark:])
 	p.scratch = p.scratch[:armsMark]
 	return p.Arena.Add(ast.Node{
-		Kind:  ast.KindBlock,
-		Left:  start,
-		Right: count,
+		Kind:     ast.KindBlock,
+		TokenIdx: ast.NoToken,
+		Left:     start,
+		Right:    count,
 	})
 }
 
@@ -155,7 +167,7 @@ func (p *Parser) parseMatchArms() ast.NodeID {
 func (p *Parser) parsePattern() ast.NodeID {
 	pat := p.parseAndPattern()
 	for p.match(token.TokenAs) {
-		tokIdx := uint32(p.pos - 1)
+		tokIdx := p.prevTokIdx()
 		aliasTok := p.expect(token.TokenIdent)
 		aliasID := p.internTok(aliasTok)
 		pat = p.Arena.Add(ast.Node{
@@ -171,7 +183,7 @@ func (p *Parser) parsePattern() ast.NodeID {
 func (p *Parser) parseAndPattern() ast.NodeID {
 	lhs := p.parseConsPattern()
 	for p.match(token.TokenAmp) {
-		tokIdx := uint32(p.pos - 1)
+		tokIdx := p.prevTokIdx()
 		rhs := p.parseConsPattern()
 		lhs = p.Arena.Add(ast.Node{
 			Kind:     ast.KindPatAnd,
@@ -188,9 +200,10 @@ func (p *Parser) parseConsPattern() ast.NodeID {
 	if p.match(token.TokenCons) {
 		rhs := p.parseConsPattern()
 		return p.Arena.Add(ast.Node{
-			Kind:  ast.KindPatCons,
-			Left:  uint32(lhs),
-			Right: uint32(rhs),
+			Kind:     ast.KindPatCons,
+			TokenIdx: ast.NoToken,
+			Left:     uint32(lhs),
+			Right:    uint32(rhs),
 		})
 	}
 	return lhs
@@ -198,7 +211,7 @@ func (p *Parser) parseConsPattern() ast.NodeID {
 
 func (p *Parser) parseAtomicPattern() ast.NodeID {
 	tk := p.peek()
-	tokIdx := uint32(p.pos)
+	tokIdx := p.curTokIdx()
 
 	switch tk.Kind {
 	case token.TokenUnderscore:
@@ -238,7 +251,7 @@ func (p *Parser) parseAtomicPattern() ast.NodeID {
 	case token.TokenInt:
 		p.advance()
 		v := p.parseIntTok(tk)
-		c := p.Arena.Add(ast.Node{Kind: ast.KindInt, Data: uint64(v)})
+		c := p.Arena.Add(ast.Node{Kind: ast.KindInt, TokenIdx: tokIdx, Data: uint64(v)})
 		return p.Arena.Add(ast.Node{
 			Kind:     ast.KindPatConst,
 			TokenIdx: tokIdx,
@@ -248,7 +261,7 @@ func (p *Parser) parseAtomicPattern() ast.NodeID {
 	case token.TokenFloat:
 		p.advance()
 		v := p.parseFloatTok(tk)
-		c := p.Arena.Add(ast.Node{Kind: ast.KindFloat, Data: math.Float64bits(v)})
+		c := p.Arena.Add(ast.Node{Kind: ast.KindFloat, TokenIdx: tokIdx, Data: math.Float64bits(v)})
 		return p.Arena.Add(ast.Node{
 			Kind:     ast.KindPatConst,
 			TokenIdx: tokIdx,
@@ -258,7 +271,7 @@ func (p *Parser) parseAtomicPattern() ast.NodeID {
 	case token.TokenString:
 		p.advance()
 		sid := p.decodeStringTok(tk)
-		c := p.Arena.Add(ast.Node{Kind: ast.KindString, Data: uint64(sid)})
+		c := p.Arena.Add(ast.Node{Kind: ast.KindString, TokenIdx: tokIdx, Data: uint64(sid)})
 		return p.Arena.Add(ast.Node{
 			Kind:     ast.KindPatConst,
 			TokenIdx: tokIdx,
@@ -271,7 +284,7 @@ func (p *Parser) parseAtomicPattern() ast.NodeID {
 		if tk.Kind == token.TokenTrue {
 			b = 1
 		}
-		c := p.Arena.Add(ast.Node{Kind: ast.KindBool, Data: b})
+		c := p.Arena.Add(ast.Node{Kind: ast.KindBool, TokenIdx: tokIdx, Data: b})
 		return p.Arena.Add(ast.Node{
 			Kind:     ast.KindPatConst,
 			TokenIdx: tokIdx,
@@ -385,14 +398,16 @@ func (p *Parser) parseAtomicPattern() ast.NodeID {
 			if p.peek().Kind == token.TokenRBrace {
 				break
 			}
+			fTokIdx := p.curTokIdx()
 			fTok := p.expect(token.TokenIdent)
 			fID := p.internTok(fTok)
 			p.expect(token.TokenAssign)
 			subPat := p.parsePattern()
 			p.scratch = append(p.scratch, uint32(p.Arena.Add(ast.Node{
-				Kind: ast.KindRecordField,
-				Left: uint32(subPat),
-				Data: uint64(fID),
+				Kind:     ast.KindRecordField,
+				TokenIdx: fTokIdx,
+				Left:     uint32(subPat),
+				Data:     uint64(fID),
 			})))
 			p.skipSeparators()
 		}
@@ -423,9 +438,10 @@ func (p *Parser) parseAtomicPattern() ast.NodeID {
 			} else if count >= 2 {
 				start, nArgs := p.Arena.AddExtraRaw(p.scratch[mark : mark+count-1])
 				argsBlock = p.Arena.Add(ast.Node{
-					Kind:  ast.KindBlock,
-					Left:  start,
-					Right: nArgs,
+					Kind:     ast.KindBlock,
+					TokenIdx: ast.NoToken,
+					Left:     start,
+					Right:    nArgs,
 				})
 				subPat = ast.NodeID(p.scratch[mark+count-1])
 			}
@@ -446,7 +462,7 @@ func (p *Parser) parseAtomicPattern() ast.NodeID {
 	default:
 		p.errorf(tk, "unexpected token in pattern: %s", tk.Kind)
 		p.advance()
-		return p.Arena.Add(ast.Node{Kind: ast.KindPatWildcard})
+		return p.Arena.Add(ast.Node{Kind: ast.KindPatWildcard, TokenIdx: tokIdx})
 	}
 }
 
@@ -471,11 +487,13 @@ func (p *Parser) parseActivePattern(tokIdx uint32) ast.NodeID {
 		if p.match(token.TokenUnderscore) {
 			flags |= ast.FlagPartialPat
 		} else {
+			tagTokIdx := p.curTokIdx()
 			tagTok := p.expect(token.TokenIdent)
 			tagID := p.internTok(tagTok)
 			p.scratch = append(p.scratch, uint32(p.Arena.Add(ast.Node{
-				Kind: ast.KindIdent,
-				Data: uint64(tagID),
+				Kind:     ast.KindIdent,
+				TokenIdx: tagTokIdx,
+				Data:     uint64(tagID),
 			})))
 		}
 		if !p.match(token.TokenPipe) {

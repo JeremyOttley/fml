@@ -23,11 +23,14 @@ type Parser struct {
 	src                []byte
 	tokens             []token.Token
 	pos                int
+	tokOffset          uint32
 	Arena              *ast.Arena
 	BaseDir            string
 	SearchDirs         []string
 	DepDirs            map[string][]string
 	LoadedModules      map[string]bool
+	visitingFiles      map[string]bool
+	loadedFiles        map[string]bool
 	Errors             []string
 	placeholderParams  []ast.NodeID
 	placeholderBase    int
@@ -44,6 +47,10 @@ type Parser struct {
 
 // New creates a Parser over src and tokens writing into arena.
 func New(src []byte, tokens []token.Token, arena *ast.Arena) *Parser {
+	return newWithPath("", src, tokens, arena)
+}
+
+func newWithPath(path string, src []byte, tokens []token.Token, arena *ast.Arena) *Parser {
 	if arena == nil {
 		nodeCap := max(256, len(tokens))
 		extraCap := max(256, len(tokens)/2)
@@ -51,16 +58,55 @@ func New(src []byte, tokens []token.Token, arena *ast.Arena) *Parser {
 		symCap := max(128, len(tokens)/4)
 		arena = ast.NewArena(nodeCap, extraCap, token.NewStringTable(byteCap, symCap))
 	}
-	if len(arena.Tokens) == 0 && len(tokens) > 0 {
-		arena.Tokens = tokens
-	}
+	tokOffset := arena.AddSource(path, src, tokens)
 	return &Parser{
-		src:     src,
-		tokens:  tokens,
-		pos:     0,
-		Arena:   arena,
-		scratch: make([]uint32, 0, 64),
+		src:       src,
+		tokens:    tokens,
+		pos:       0,
+		tokOffset: tokOffset,
+		Arena:     arena,
+		scratch:   make([]uint32, 0, 64),
 	}
+}
+
+func (p *Parser) curTokIdx() uint32 {
+	return p.tokOffset + uint32(p.pos)
+}
+
+func (p *Parser) prevTokIdx() uint32 {
+	if p.pos <= 0 {
+		return ast.NoToken
+	}
+	return p.tokOffset + uint32(p.pos-1)
+}
+
+func canonicalPath(path string) string {
+	if path == "" {
+		return ""
+	}
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	return filepath.Clean(path)
+}
+
+func appendSearchDir(dirs []string, dir string) []string {
+	if dir == "" {
+		return dirs
+	}
+	clean := filepath.Clean(dir)
+	for _, d := range dirs {
+		if filepath.Clean(d) == clean {
+			return dirs
+		}
+	}
+	out := make([]string, len(dirs)+1)
+	copy(out, dirs)
+	out[len(dirs)] = dir
+	return out
 }
 
 // Source returns the raw byte buffer backing the parsed tokens.
@@ -116,7 +162,7 @@ func ParseFile(path string, arena *ast.Arena) (*Parser, ast.NodeID, error) {
 	baseDir := filepath.Dir(path)
 	lex := lexer.New(src, nil)
 	toks := lex.ScanAll()
-	p := New(src, toks, arena)
+	p := newWithPath(path, src, toks, arena)
 	p.BaseDir = baseDir
 	p.configureProjectPaths(path)
 	baseName := filepath.Base(path)
@@ -127,7 +173,12 @@ func ParseFile(path string, arena *ast.Arena) (*Parser, ast.NodeID, error) {
 		p.LoadedModules = make(map[string]bool, 8)
 	}
 	p.LoadedModules[baseName] = true
+	canon := canonicalPath(path)
+	p.visitingFiles = map[string]bool{canon: true}
+	p.loadedFiles = make(map[string]bool, 8)
 	root := p.ParseProgram()
+	delete(p.visitingFiles, canon)
+	p.loadedFiles[canon] = true
 	if len(p.Errors) > 0 {
 		return p, root, fmt.Errorf("parse error: %s", p.Errors[0])
 	}
@@ -148,9 +199,10 @@ func (p *Parser) ParseProgram() ast.NodeID {
 	start, count := p.Arena.AddExtraRaw(p.scratch[mark:])
 	p.scratch = p.scratch[:mark]
 	return p.Arena.Add(ast.Node{
-		Kind:  ast.KindProgram,
-		Left:  start,
-		Right: count,
+		Kind:     ast.KindProgram,
+		TokenIdx: ast.NoToken,
+		Left:     start,
+		Right:    count,
 	})
 }
 
@@ -196,9 +248,10 @@ func (p *Parser) parseBlockBody() ast.NodeID {
 		start, count := p.Arena.AddExtraRaw(p.scratch[mark:])
 		p.scratch = p.scratch[:mark]
 		return p.Arena.Add(ast.Node{
-			Kind:  ast.KindBlock,
-			Left:  start,
-			Right: count,
+			Kind:     ast.KindBlock,
+			TokenIdx: ast.NoToken,
+			Left:     start,
+			Right:    count,
 		})
 	}
 	return p.parseStatementOrExpr()
@@ -231,7 +284,7 @@ func (p *Parser) parseStatementOrExpr() ast.NodeID {
 // parseLetOrUse parses `let`, `let mutable`, `let rec`, `let use`, `use`, and
 // Active Pattern definitions `let (|A|B|) x = ...`.
 func (p *Parser) parseLetOrUse() ast.NodeID {
-	tokIdx := uint32(p.pos)
+	tokIdx := p.curTokIdx()
 	isUse := false
 	if p.match(token.TokenUse) {
 		isUse = true
@@ -326,7 +379,7 @@ func (p *Parser) parseLetOrUse() ast.NodeID {
 }
 
 func (p *Parser) parseRecAndBinding() ast.NodeID {
-	tokIdx := uint32(p.pos)
+	tokIdx := p.curTokIdx()
 	nameTok := p.expect(token.TokenIdent)
 	nameID := p.internTok(nameTok)
 
@@ -453,7 +506,7 @@ func (p *Parser) parseParamPattern() ast.NodeID {
 		return p.Arena.Add(ast.Node{
 			Kind:     ast.KindIdent,
 			Op:       uint16(token.TokenQMark),
-			TokenIdx: uint32(p.pos - 1),
+			TokenIdx: p.prevTokIdx(),
 			Data:     uint64(sid),
 		})
 	case token.TokenIdent:
@@ -461,7 +514,7 @@ func (p *Parser) parseParamPattern() ast.NodeID {
 		sid := p.internTok(tk)
 		return p.Arena.Add(ast.Node{
 			Kind:     ast.KindIdent,
-			TokenIdx: uint32(p.pos - 1),
+			TokenIdx: p.prevTokIdx(),
 			Data:     uint64(sid),
 		})
 	case token.TokenUnderscore:
@@ -469,7 +522,7 @@ func (p *Parser) parseParamPattern() ast.NodeID {
 		sid := p.getSidUnderscore()
 		return p.Arena.Add(ast.Node{
 			Kind:     ast.KindIdent,
-			TokenIdx: uint32(p.pos - 1),
+			TokenIdx: p.prevTokIdx(),
 			Data:     uint64(sid),
 		})
 	case token.TokenUnit:
@@ -477,37 +530,40 @@ func (p *Parser) parseParamPattern() ast.NodeID {
 		sid := p.getSidUnit()
 		return p.Arena.Add(ast.Node{
 			Kind:     ast.KindUnit,
-			TokenIdx: uint32(p.pos - 1),
+			TokenIdx: p.prevTokIdx(),
 			Data:     uint64(sid),
 		})
 	case token.TokenLBrace, token.TokenLBrack:
 		return p.parseAtomicPattern()
 	case token.TokenLParen:
 		if p.peekAt(1).Kind == token.TokenRParen {
+			tokIdx := p.curTokIdx()
 			p.advance()
 			p.advance()
-			return p.Arena.Add(ast.Node{Kind: ast.KindUnit})
+			return p.Arena.Add(ast.Node{Kind: ast.KindUnit, TokenIdx: tokIdx})
 		}
 		if p.peekAt(1).Kind == token.TokenQMark && p.peekAt(2).Kind == token.TokenIdent {
 			p.advance()
 			p.advance()
 			idTok := p.advance()
+			idTokIdx := p.prevTokIdx()
 			sid := p.internTok(idTok)
 			identNode := p.Arena.Add(ast.Node{
 				Kind:     ast.KindIdent,
 				Op:       uint16(token.TokenQMark),
-				TokenIdx: uint32(p.pos - 1),
+				TokenIdx: idTokIdx,
 				Data:     uint64(sid),
 			})
 			if p.match(token.TokenColon) {
 				tyNode := p.parseTypeExpr()
 				p.expect(token.TokenRParen)
 				return p.Arena.Add(ast.Node{
-					Kind:  ast.KindTypeAnnot,
-					Op:    uint16(token.TokenQMark),
-					Left:  uint32(identNode),
-					Right: uint32(tyNode),
-					Data:  uint64(sid),
+					Kind:     ast.KindTypeAnnot,
+					Op:       uint16(token.TokenQMark),
+					TokenIdx: idTokIdx,
+					Left:     uint32(identNode),
+					Right:    uint32(tyNode),
+					Data:     uint64(sid),
 				})
 			}
 			p.expect(token.TokenRParen)
@@ -517,6 +573,7 @@ func (p *Parser) parseParamPattern() ast.NodeID {
 			(p.peekAt(2).Kind == token.TokenColon || p.peekAt(2).Kind == token.TokenRParen) {
 			p.advance()
 			idTok := p.advance()
+			idTokIdx := p.prevTokIdx()
 			var sid token.StringID
 			if idTok.Kind == token.TokenUnderscore {
 				sid = p.getSidUnderscore()
@@ -525,17 +582,18 @@ func (p *Parser) parseParamPattern() ast.NodeID {
 			}
 			identNode := p.Arena.Add(ast.Node{
 				Kind:     ast.KindIdent,
-				TokenIdx: uint32(p.pos - 1),
+				TokenIdx: idTokIdx,
 				Data:     uint64(sid),
 			})
 			if p.match(token.TokenColon) {
 				tyNode := p.parseTypeExpr()
 				p.expect(token.TokenRParen)
 				return p.Arena.Add(ast.Node{
-					Kind:  ast.KindTypeAnnot,
-					Left:  uint32(identNode),
-					Right: uint32(tyNode),
-					Data:  uint64(sid),
+					Kind:     ast.KindTypeAnnot,
+					TokenIdx: idTokIdx,
+					Left:     uint32(identNode),
+					Right:    uint32(tyNode),
+					Data:     uint64(sid),
 				})
 			}
 			p.expect(token.TokenRParen)

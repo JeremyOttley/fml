@@ -861,7 +861,7 @@ func (c *Checker) CheckLetPatternExhaustive(patID ast.NodeID, rhsTy TypeID) bool
 		return true
 	}
 	msg := "warning: refutable pattern in let binding may fail at runtime"
-	if tk, ok := c.findNodeToken(patID); ok && tk.Line > 0 {
+	if _, tk, ok := c.findNodeToken(patID); ok && tk.Line > 0 {
 		msg = fmt.Sprintf("warning: refutable pattern in let binding may fail at runtime (line %d, col %d)", tk.Line, tk.Col)
 	}
 	c.Warnings = append(c.Warnings, msg)

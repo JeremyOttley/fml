@@ -75,6 +75,39 @@ func TestASTNodeSizeAndArenaZeroAlloc(t *testing.T) {
 	}
 }
 
+func TestArenaSourceTableLookup(t *testing.T) {
+	arena := NewArena(16, 16, nil)
+	toksA := []token.Token{
+		{Kind: token.TokenLet, Line: 1, Col: 1},
+		{Kind: token.TokenIdent, Line: 1, Col: 5},
+	}
+	toksB := []token.Token{
+		{Kind: token.TokenInt, Line: 3, Col: 1},
+	}
+	offA := arena.AddSource("a.fml", []byte("let x"), toksA)
+	offEmpty := arena.AddSource("empty.fml", nil, nil)
+	offB := arena.AddSource("b.fml", []byte("\n\n42"), toksB)
+
+	if offA != 0 || offEmpty != 2 || offB != 2 {
+		t.Fatalf("unexpected token offsets: a=%d empty=%d b=%d", offA, offEmpty, offB)
+	}
+	if sf, ok := arena.Sources.Lookup(0); !ok || sf.Path != "a.fml" {
+		t.Fatalf("expected a.fml for tok 0, got %+v (%v)", sf, ok)
+	}
+	if sf, ok := arena.Sources.Lookup(1); !ok || sf.Path != "a.fml" {
+		t.Fatalf("expected a.fml for tok 1, got %+v (%v)", sf, ok)
+	}
+	if sf, ok := arena.Sources.Lookup(2); !ok || sf.Path != "b.fml" {
+		t.Fatalf("expected b.fml for tok 2, got %+v (%v)", sf, ok)
+	}
+	if _, ok := arena.Sources.Lookup(3); ok {
+		t.Fatalf("expected out-of-range tok 3 lookup to fail")
+	}
+	if _, ok := arena.Sources.Lookup(NoToken); ok {
+		t.Fatalf("expected NoToken lookup to fail")
+	}
+}
+
 func BenchmarkArenaAddAndExtra(b *testing.B) {
 	st := token.NewStringTable(4096, 512)
 	arena := NewArena(4096, 4096, st)

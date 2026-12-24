@@ -375,7 +375,11 @@ func (c *Checker) validateAndSealModule(
 					for _, p := range spec.TypeParams {
 						skolemSubst[p] = c.Types.Add(TypeNode{Kind: TyADT, Name: p, Flags: TypeFlagRigid})
 					}
-					expectedTy := c.resolveTypeASTWithSubst(ast.NodeID(sigTypeNode.Left), skolemSubst, nil)
+					expectedTy, err := c.resolveTypeASTWithSubst(ast.NodeID(sigTypeNode.Left), skolemSubst, nil)
+					if err != nil {
+						c.restoreTypeEnv(preSnap)
+						return ModuleDef{}, err
+					}
 					var actualTy TypeID
 					if hasAlias {
 						alias := c.TypeAliases[tName]
@@ -387,7 +391,11 @@ func (c *Checker) validateAndSealModule(
 								argTys[i] = c.Types.FreshVar()
 							}
 						}
-						actualTy = c.expandAlias(alias, argTys, nil)
+						actualTy, err = c.expandAlias(alias, argTys, nil)
+						if err != nil {
+							c.restoreTypeEnv(preSnap)
+							return ModuleDef{}, err
+						}
 					} else {
 						actualTy = namedTy
 					}
@@ -435,7 +443,11 @@ func (c *Checker) validateAndSealModule(
 						return ModuleDef{}, fmt.Errorf("signature mismatch in module %q for record field %s.%s (%s): mutability mismatch",
 							modStr, tStr, c.AST.Strings.String(fName), sigLabel)
 					}
-					expFTy := c.resolveTypeAST(ast.NodeID(sfn.Left))
+					expFTy, err := c.resolveTypeAST(ast.NodeID(sfn.Left))
+					if err != nil {
+						c.restoreTypeEnv(preSnap)
+						return ModuleDef{}, err
+					}
 					if err := c.Types.Unify(implFTy, expFTy); err != nil {
 						expStr := c.Types.Format(expFTy)
 						actStr := c.Types.Format(implFTy)
@@ -466,7 +478,11 @@ func (c *Checker) validateAndSealModule(
 							return ModuleDef{}, fmt.Errorf("signature mismatch in module %q for constructor %q (%s): expected payload",
 								modStr, c.AST.Strings.String(caseName), sigLabel)
 						}
-						expPay := c.resolveTypeAST(ast.NodeID(scn.Left))
+						expPay, err := c.resolveTypeAST(ast.NodeID(scn.Left))
+						if err != nil {
+							c.restoreTypeEnv(preSnap)
+							return ModuleDef{}, err
+						}
 						if err := c.Types.Unify(ctor.Payload, expPay); err != nil {
 							expStr := c.Types.Format(expPay)
 							actStr := c.Types.Format(ctor.Payload)
@@ -527,7 +543,11 @@ func (c *Checker) validateAndSealModule(
 		for _, tv := range tvOrder {
 			skolemSubst[tv] = c.Types.Add(TypeNode{Kind: TyADT, Name: tv, Flags: TypeFlagRigid})
 		}
-		expectedTy := c.resolveTypeASTWithSubst(valAST, skolemSubst, nil)
+		expectedTy, err := c.resolveTypeASTWithSubst(valAST, skolemSubst, nil)
+		if err != nil {
+			c.restoreTypeEnv(preSnap)
+			return ModuleDef{}, err
+		}
 		actualTy := c.Instantiate(b.Scheme)
 		if err := c.Types.Unify(actualTy, expectedTy); err != nil {
 			expStr := c.Types.Format(expectedTy)
@@ -576,10 +596,20 @@ func (c *Checker) validateAndSealModule(
 		spec := sig.Types[tName]
 		qualTypeName := c.AST.Strings.InternString(modStr + "." + c.AST.Strings.String(tName))
 		if spec.Abstract {
+			var start, count uint32
+			if len(spec.TypeParams) > 0 {
+				paramVars := make([]TypeID, len(spec.TypeParams))
+				for i := range paramVars {
+					paramVars[i] = c.Types.FreshVar()
+				}
+				start, count = c.Types.AddExtra(paramVars)
+			}
 			opaqueTy := c.Types.Add(TypeNode{
 				Kind:  TyADT,
 				Flags: TypeFlagRigid,
 				Name:  qualTypeName,
+				Left:  start,
+				Right: count,
 			})
 			sealedTypeSubst[tName] = opaqueTy
 			c.setNamedType(qualTypeName, opaqueTy)
@@ -598,7 +628,10 @@ func (c *Checker) validateAndSealModule(
 				c.setTypeAlias(qualTypeName, qualAlias)
 				exportedAliases[tName] = st.aliasInfo
 				if len(st.aliasInfo.TypeParams) == 0 {
-					resolved := c.expandAlias(st.aliasInfo, nil, nil)
+					resolved, err := c.expandAlias(st.aliasInfo, nil, nil)
+					if err != nil {
+						return ModuleDef{}, err
+					}
 					sealedTypeSubst[tName] = resolved
 					c.setNamedType(qualTypeName, resolved)
 					exportedTypes[tName] = resolved
@@ -650,7 +683,17 @@ func (c *Checker) validateAndSealModule(
 			valSubst[tv] = fv
 			polyVars = append(polyVars, fv)
 		}
-		sealedTy := c.resolveTypeASTWithSubst(valAST, valSubst, nil)
+		sealedTy, err := c.resolveTypeASTWithSubst(valAST, valSubst, nil)
+		if err != nil {
+			for tName := range exportedAliases {
+				if hadPrevAlias[tName] {
+					c.TypeAliases[tName] = prevAliases[tName]
+				} else {
+					delete(c.TypeAliases, tName)
+				}
+			}
+			return ModuleDef{}, err
+		}
 		sealedScheme := TypeScheme{Vars: polyVars, Body: sealedTy}
 		exports[vName] = sealedScheme
 		qualVal := c.AST.Strings.InternString(modStr + "." + c.AST.Strings.String(vName))
@@ -1036,7 +1079,11 @@ func (fr *FunctorResolver) verifyArgModuleSignature(argMod ModuleDef, sig Module
 		if ty, ok := argMod.Types[tName]; ok {
 			argTypeSubst[tName] = ty
 		} else if aInfo, ok := argMod.TypeAliases[tName]; ok && len(aInfo.TypeParams) == 0 {
-			argTypeSubst[tName] = c.expandAlias(aInfo, nil, nil)
+			expanded, err := c.expandAlias(aInfo, nil, nil)
+			if err != nil {
+				return err
+			}
+			argTypeSubst[tName] = expanded
 		} else if _, ok := argMod.TypeAliases[tName]; !ok {
 			return fmt.Errorf("module %q does not implement required type %q of %s",
 				argModStr, c.AST.Strings.String(tName), sigLabel)
@@ -1061,7 +1108,10 @@ func (fr *FunctorResolver) verifyArgModuleSignature(argMod ModuleDef, sig Module
 		for _, tv := range tvOrder {
 			subst[tv] = c.Types.Add(TypeNode{Kind: TyADT, Name: tv, Flags: TypeFlagRigid})
 		}
-		reqTy := c.resolveTypeASTWithSubst(valAST, subst, nil)
+		reqTy, err := c.resolveTypeASTWithSubst(valAST, subst, nil)
+		if err != nil {
+			return err
+		}
 		instTy := c.Instantiate(expScheme)
 		if err := c.Types.Unify(instTy, reqTy); err != nil {
 			expStr := c.Types.Format(reqTy)

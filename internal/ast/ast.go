@@ -18,6 +18,9 @@ type NodeID uint32
 // NoNode is the null sentinel index in Arena.Nodes.
 const NoNode NodeID = 0
 
+// NoToken is the sentinel TokenIdx indicating a synthetic node with no source token.
+const NoToken uint32 = ^uint32(0)
+
 // NodeKind identifies the variant of the FML syntax node.
 type NodeKind uint8
 
@@ -157,6 +160,40 @@ type Node struct {
 	Data     uint64 // Inline payload (e.g., uint64 int/float bits or StringID)
 }
 
+// SourceFile records a single source file's bytes and its token slice range
+// within Arena.Tokens so diagnostics can resolve any TokenIdx back to its file.
+type SourceFile struct {
+	Path       string
+	Source     []byte
+	TokenStart uint32
+	TokenCount uint32
+}
+
+// SourceTable maps token indices in Arena.Tokens back to their owning SourceFile.
+type SourceTable struct {
+	Files []SourceFile
+}
+
+// Lookup finds the SourceFile owning tokIdx in Arena.Tokens.
+func (st *SourceTable) Lookup(tokIdx uint32) (*SourceFile, bool) {
+	if st == nil || tokIdx == NoToken || len(st.Files) == 0 {
+		return nil, false
+	}
+	lo, hi := 0, len(st.Files)-1
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		f := &st.Files[mid]
+		if tokIdx < f.TokenStart {
+			hi = mid - 1
+		} else if tokIdx >= f.TokenStart+f.TokenCount {
+			lo = mid + 1
+		} else {
+			return f, true
+		}
+	}
+	return nil, false
+}
+
 // Arena manages flat contiguous slices of AST Nodes and auxiliary child indices.
 // Allocate one Arena per compilation unit. Appending a node requires one slice
 // append, and resetting the slice length to 1 frees the entire tree.
@@ -165,6 +202,23 @@ type Arena struct {
 	Extra   []uint32
 	Strings *token.StringTable
 	Tokens  []token.Token
+	Sources SourceTable
+}
+
+// AddSource appends tokens for a source file to Arena.Tokens, records the file
+// in Arena.Sources, and returns the starting token offset for that file.
+func (a *Arena) AddSource(path string, src []byte, tokens []token.Token) uint32 {
+	offset := uint32(len(a.Tokens))
+	if len(tokens) > 0 {
+		a.Tokens = append(a.Tokens, tokens...)
+	}
+	a.Sources.Files = append(a.Sources.Files, SourceFile{
+		Path:       path,
+		Source:     src,
+		TokenStart: offset,
+		TokenCount: uint32(len(tokens)),
+	})
+	return offset
 }
 
 // NewArena creates a pre-allocated AST Arena with index 0 reserved as NoNode.
