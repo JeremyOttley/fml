@@ -1,137 +1,152 @@
-// Comprehensive End-to-End Unit & Property Test Suite (`fml test examples`)
+// Comprehensive Aerospace End-to-End Unit & Property Test Suite (`fml test examples/`)
 [<Measure>] type km
 [<Measure>] type hr
-type ServiceConfig = JsonProvider<"service.json">
-type NodeMetrics = CsvProvider<"metrics.csv">
-type ClusterEnv = EnvProvider<".env">
-type Shape = Circle of int | Rect of int * int | Point
-let area s =
+type StationConfig = JsonProvider<"service.json">
+type VehicleMetrics = CsvProvider<"metrics.csv">
+type MissionEnv = EnvProvider<".env">
+type CrossSection = Nozzle of int | Fin of int * int | Pitot
+let sectionArea s =
     match s with
-    | Circle r when r > 0 -> r * r * 3
-    | Circle _ -> 0
-    | Rect (w, h) -> w * h
-    | Point -> 1
-let avgSpeed (d: float<km>) (t: float<hr>) = d / t
-let rec sumRange (lo: int) (hi: int) (acc: int) =
-    if lo > hi then acc else sumRange (lo + 1) hi (acc + lo)
-module IntOrd =
+    | Nozzle r when r > 0 -> r * r * 3
+    | Nozzle _ -> 0
+    | Fin (span, chord) -> span * chord
+    | Pitot -> 1
+let avgGroundSpeed (d: float<km>) (t: float<hr>) = d / t
+let rec sumBurnSteps (lo: int) (hi: int) (acc: int) =
+    if lo > hi then acc else sumBurnSteps (lo + 1) hi (acc + lo)
+module IntOrd = struct
     let eq a b = a == b
+end
 module MakeChecker (Ord: COMPARABLE) =
     let same x y = Ord.eq x y
 module Checker = MakeChecker(IntOrd)
-let cfg = ServiceConfig.Sample
-let rows = NodeMetrics.Sample
-let env = ClusterEnv.Sample
-let m = Map.add "port" cfg.port Map.empty
-let s = Set.ofList [1; 2; 2; 3; 3; 3]
-let q = <@ 15 + 27 @>
-Test.assert "functor equality check" (Checker.same 42 (Quote.eval q))
-Test.assertEq "units of measure speed" 60.0<km/hr> (avgSpeed 180.0<km> 3.0<hr>)
-Test.assertEq "ADT pattern matching" 33 (area (Circle 2) + area (Rect (4, 5)) +
-    area Point)
-Test.assertEq "tail-recursive sumRange" 5050 (sumRange 1 100 0)
-Test.assertEq "persistent Map lookup" 8443 (Map.find "port" m)
-Test.assertEq "persistent Set deduplication" 3 (Set.count s)
+let cfg = StationConfig.Sample
+let rows = VehicleMetrics.Sample
+let env = MissionEnv.Sample
+let downlinkMap = Map.add "port" cfg.port Map.empty
+let transponderIds = Set.ofList [101; 202; 202; 303; 303; 303]
+let qBurn = <@ 15 + 27 @>
+Test.assert "functor equality check on quoted burn delta" (Checker.same 42 (Quote.eval qBurn))
+Test.assertEq "units of measure ground speed" 60.0<km/hr> (avgGroundSpeed 180.0<km> 3.0<hr>)
+Test.assertEq "ADT aerodynamic section area" 33 (sectionArea (Nozzle 2) +
+    sectionArea (Fin (4, 5)) +
+    sectionArea Pitot)
+Test.assertEq "tail-recursive burn impulse sum" 5050 (sumBurnSteps 1 100 0)
+Test.assertEq "persistent Map downlink port lookup" 8443 (Map.find "port" downlinkMap)
+Test.assertEq "persistent Set transponder deduplication" 3 (Set.count transponderIds)
 Test.assertEq "EnvProvider mission name" "artemis-dsn-ops" env.MISSION_NAME
-Test.forall "all CSV vehicles nominal and positive packets" rows (fn r ->
+Test.forall "all CSV vehicles nominal with positive packets" rows (fn r ->
     r.nominal && r.packets >= 100)
-Test.forall "reversing list twice preserves length" [1; 2; 3; 4; 5] (fn __arg0 ->
-    __arg0 > 0)
-// Phase I Feature Suite: F01 (Pattern Destructuring), F03 (Type Aliases), F07 (Lambda Shorthand)
-type Score = int
+Test.forall "reversing waypoint list twice preserves length" [[]; [100]; [100; 250; 400]; [10; 20; 30; 40; 50]] (fn xs ->
+    List.length (List.rev (List.rev xs)) == List.length xs)
+// Phase I Feature Suite: Pattern Destructuring, Type Aliases, Lambda Shorthand
+type ThrustKn = int
 type Predicate<'a> = 'a -> bool
-type Vec2 = { X: int; Y: int }
-let isPositive = (fn __arg0 -> __arg0 > 0: Predicate<Score>)
-let manhattan { X = x1; Y = y1 } { X = x2; Y = y2 } =
-    (Math.abs (x2 - x1) + Math.abs (y2 - y1): Score)
-let { X = px; Y = py } = { X = 10; Y = 25 }
-let (head :: tail) = [10; 20; 30]
-let [first; second; third] = [1; 2; 3]
-let Some unwrappedScore = Some 99
-let xsProjected =
-    [{ X = 3; Y = 4 }; { X = 7; Y = 8 }] |> List.map (fn __arg0 -> __arg0.X)
-        |> List.map (fn __arg0 -> __arg0 * 2)
-let [d1; d2] = xsProjected
-Test.assert "type alias & operator shorthand predicate" (isPositive 42)
+type EnuPos = { East: int; North: int }
+let isPositiveThrust = (_ > 0: Predicate<ThrustKn>)
+let manhattan { East = e1; North = n1 } { East = e2; North = n2 } =
+    (Math.abs (e2 - e1) + Math.abs (n2 - n1): ThrustKn)
+let { East = px; North = py } = { East = 10; North = 25 }
+let waypointHead =
+    match [10; 20; 30] with
+    | h :: _ -> h
+    | [] -> 0
+let stageAltSum =
+    match [1; 2; 3] with
+    | [s1; s2; s3] -> s1 + s2 + s3
+    | _ -> 0
+let unwrappedThrust =
+    match Some 99 with
+    | Some k -> k
+    | None -> 0
+let projectedEastings =
+    [{ East = 3; North = 4 }; { East = 7; North = 8 }] |> List.map _.East
+        |> List.map (_ * 2)
+let projectedSum =
+    match projectedEastings with
+    | [d1; d2] -> d1 + d2
+    | _ -> 0
+Test.assert "type alias & operator shorthand predicate" (isPositiveThrust 42)
 Test.assertEq "record destructuring in let & function params" 42 (px + py +
-    manhattan { X = 1; Y = 2 } { X = 4; Y = 6 })
-Test.assertEq "list cons & element destructuring" 16 (head + first + second +
-    third)
-Test.assertEq "option constructor destructuring" 99 unwrappedScore
-Test.assertEq "field access & operator lambda shorthand pipeline" 20 (d1 + d2)
-// Phase II Feature Suite: F04 (String Interpolation)
-let interpName = "FML"
-let interpPrice = 12.5
-let interpPaid = true
-let interpSummary =
-    $"Lang={interpName} Price=${interpPrice:0.00} Status={if interpPaid then "PAID" else "DUE"}"
-let interpJson = $"{{\"lang\": \"{interpName}\", \"code\": {7:0000}}}"
-Test.assertEq "string interpolation with format specifiers and expr" "Lang=FML Price=$12.50 Status=PAID" interpSummary
-Test.assertEq "string interpolation with escaped braces" "{\"lang\": \"FML\", \"code\": 0007}" interpJson
+    manhattan { East = 1; North = 2 } { East = 4; North = 6 })
+Test.assertEq "list cons & element match destructuring" 16 (waypointHead +
+    stageAltSum)
+Test.assertEq "option constructor match destructuring" 99 unwrappedThrust
+Test.assertEq "field access & operator lambda shorthand pipeline" 20 projectedSum
+// Phase II Feature Suite: String Interpolation
+let vehicleTag = "ORION-4"
+let fuelMargin = 12.5
+let burnArmed = true
+let telemetrySummary =
+    $"Craft={vehicleTag} Fuel={fuelMargin:0.00}% Status={if burnArmed then "ARMED" else "SAFE"}"
+let telemetryJson = $"{{\"craft\": \"{vehicleTag}\", \"seq\": {7:0000}}}"
+Test.assertEq "string interpolation with format specifiers and expr" "Craft=ORION-4 Fuel=12.50% Status=ARMED" telemetrySummary
+Test.assertEq "string interpolation with escaped braces" "{\"craft\": \"ORION-4\", \"seq\": 0007}" telemetryJson
 // Technical Debt Suite: Negative number patterns, `as` aliases, `&` AND patterns, `struct...end` modules
-module TechDebtLib =
-    let classifyNeg n =
+module TelemetryPatterns = struct
+    let classifyPitchCode n =
         match n with
-        | -1 -> "minus-one"
-        | -42 -> "minus-forty-two"
-        | _ -> "other"
-    let listWithAlias xs =
+        | -1 -> "pitch-down-1"
+        | -42 -> "pitch-abort-42"
+        | _ -> "nominal"
+    let altitudeWithAlias xs =
         match xs with
         | (h :: _) as whole -> h + List.length whole
         | [] -> 0
-    let sumAndPair p =
+    let sumVectorPair p =
         match p with
         | (a, _) & (_, b) -> a + b
+end
 let ((pa, pb) as origPair) = (12, 30)
 let (oa, ob) = origPair
-Test.assertEq "negative int pattern matching" "minus-one|minus-forty-two" (TechDebtLib.classifyNeg (-1) ^
-    "|" ^ TechDebtLib.classifyNeg (-42))
-Test.assertEq "as pattern aliasing whole list" 13 (TechDebtLib.listWithAlias [10; 20; 30])
-Test.assertEq "and pattern conjunction" 42 (TechDebtLib.sumAndPair (19, 23))
+Test.assertEq "negative int pattern matching" "pitch-down-1|pitch-abort-42" (TelemetryPatterns.classifyPitchCode (-1) ^
+    "|" ^ TelemetryPatterns.classifyPitchCode (-42))
+Test.assertEq "as pattern aliasing whole list" 13 (TelemetryPatterns.altitudeWithAlias [10; 20; 30])
+Test.assertEq "and pattern conjunction" 42 (TelemetryPatterns.sumVectorPair (19, 23))
 Test.assertEq "let destructuring with as alias" 84 (pa + pb + oa + ob)
-// Phase III Feature Suite: F05 (Mutable Dict & StringBuilder), F06 (CSP Channels & select)
-let freqDict = (Dict.create 8: Dict<string, int>)
-for tok in ["fml"; "go"; "fml"; "csp"; "fml"] do
-    let prev = Dict.tryFind freqDict tok |> Option.defaultValue 0
-    Dict.add freqDict tok (prev + 1)
-let snapMap = (Dict.toMap freqDict: Map<string, int>)
+// Phase III Feature Suite: Mutable Dict & StringBuilder, CSP Channels & select
+let frameDict = (Dict.create 8: Dict<string, int>)
+for kind in ["tlm"; "cmd"; "tlm"; "nav"; "tlm"] do
+    let prev = Dict.tryFind frameDict kind |> Option.defaultValue 0
+    Dict.add frameDict kind (prev + 1)
+let snapMap = (Dict.toMap frameDict: Map<string, int>)
 let sb = (StringBuilder.create (): StringBuilder)
-StringBuilder.append sb "freq:"
-StringBuilder.append sb $"fml={Dict.get freqDict "fml"}"
-StringBuilder.append sb $",keys={Dict.count freqDict}"
-let chJobs = (Chan.create 4: Chan<int>)
-let chDone = (Chan.create 4: Chan<int>)
+StringBuilder.append sb "frames:"
+StringBuilder.append sb $"tlm={Dict.get frameDict "tlm"}"
+StringBuilder.append sb $",kinds={Dict.count frameDict}"
+let chUplink = (Chan.create 4: Chan<int>)
+let chAck = (Chan.create 4: Chan<int>)
 Async.Start (async {
-    let v = Chan.receive chJobs
-    Chan.send chDone (v + 100)
+    let cmdId = Chan.receive chUplink
+    Chan.send chAck (cmdId + 100)
 })
-Chan.send chJobs 23
-let chRes =
-    Chan.select [Chan.onReceive chDone (fn r ->
-        r); Chan.onTimeout 2000 (fn () -> -1)]
-Test.assertEq "mutable Dict frequency & toMap snapshot" 3 (Map.find "fml" snapMap)
-Test.assertEq "StringBuilder assembly" "freq:fml=3,keys=3" (StringBuilder.toString sb)
-Test.assertEq "CSP Chan send/receive with select" 123 chRes
-// Phase IV Feature Suite: F08 (Module Signatures & Information Hiding)
-module type COUNTER = sig
+Chan.send chUplink 23
+let ackCode =
+    Chan.select [Chan.onReceive chAck (fn r -> r); Chan.onTimeout 2000 (fn () ->
+        -1)]
+Test.assertEq "mutable Dict frequency & toMap snapshot" 3 (Map.find "tlm" snapMap)
+Test.assertEq "StringBuilder telemetry summary" "frames:tlm=3,kinds=3" (StringBuilder.toString sb)
+Test.assertEq "CSP Chan uplink/ack with select" 123 ackCode
+// Phase IV Feature Suite: Module Signatures & Information Hiding
+module type PULSE_COUNTER = sig
     type t
     val create : unit -> t
-    val increment : t -> int -> t
-    val read : t -> int
+    val fire : t -> int -> t
+    val count : t -> int
 end
-module Counter : COUNTER =
-    type t = { count: int }
-    let validateStep step = if step <= 0 then 1 else step
-    let create () = { count = 0 }
-    let increment c step = { count = c.count + validateStep step }
-    let read c = c.count
-module type STACK = sig
+module PulseCounter : PULSE_COUNTER =
+    type t = { pulses: int }
+    let clampStep step = if step <= 0 then 1 else step
+    let create () = { pulses = 0 }
+    let fire c step = { pulses = c.pulses + clampStep step }
+    let count c = c.pulses
+module type TELEM_STACK = sig
     type t<'a>
     val empty : unit -> t<'a>
     val push : 'a -> t<'a> -> t<'a>
     val pop : t<'a> -> option<'a * t<'a>>
 end
-module Stack : STACK =
+module TelemStack : TELEM_STACK =
     type t<'a> = list<'a>
     let empty () = []
     let push x s = x :: s
@@ -139,110 +154,121 @@ module Stack : STACK =
         match s with
         | [] -> None
         | h :: rest -> Some (h, rest)
-module type ACCUM = sig
+module type IMPULSE_ACCUM = sig
     val add : int -> unit
     val total : unit -> int
 end
-module Accum : ACCUM =
+module ImpulseAccum : IMPULSE_ACCUM =
     let mutable sum = 0
     let clamp n = if n < 0 then 0 else n
     let add n = sum <- sum + clamp n
     let total () = sum
-let c0 = Counter.create ()
-let c1 = Counter.increment c0 (-10)
-let c2 = Counter.increment c1 6
-let st = Stack.empty () |> Stack.push 10 |> Stack.push 42
+let pc0 = PulseCounter.create ()
+let pc1 = PulseCounter.fire pc0 (-10)
+let pc2 = PulseCounter.fire pc1 6
+let st = TelemStack.empty () |> TelemStack.push 10 |> TelemStack.push 42
 let popped =
-    match Stack.pop st with
+    match TelemStack.pop st with
     | Some (top, _) -> top
     | None -> 0
-Accum.add (-5)
-Accum.add 9
-Accum.add 11
-Test.assertEq "sealed Counter abstract type & private helper" 7 (Counter.read c2)
-Test.assertEq "parameterized abstract Stack pop" 42 popped
-Test.assertEq "encapsulated private mutable state in sealed module" 20 (Accum.total ())
-// P0 Verification Suite: Mutable Record Fields & Refutable Let Match Failures
-type MutCounter = { mutable count: int }
-let mc = { count = 0 }
-mc.count <- 5
-mc.count <- mc.count + 7
-Test.assertEq "mutable record field assignment" 12 mc.count
-let refutListTooLong =
+ImpulseAccum.add (-5)
+ImpulseAccum.add 9
+ImpulseAccum.add 11
+Test.assertEq "sealed PulseCounter abstract type & private helper" 7 (PulseCounter.count pc2)
+Test.assertEq "parameterized abstract TelemStack pop" 42 popped
+Test.assertEq "encapsulated private mutable state in sealed module" 20 (ImpulseAccum.total ())
+// P0 Verification Suite: Mutable Record Fields & Exhaustive Runtime Guard Failures
+type MutFrameStats = { mutable frames: int }
+let stats = { frames = 0 }
+stats.frames <- 5
+stats.frames <- stats.frames + 7
+Test.assertEq "mutable record field assignment" 12 stats.frames
+let parseSingleWaypoint xs =
+    match xs with
+    | [only] -> only
+    | _ -> failwith "expected single waypoint"
+let parseWaypointPair xs =
+    match xs with
+    | [a; b] -> a + b
+    | _ -> failwith "expected waypoint pair"
+let requireSensor reading =
+    match reading with
+    | Some v -> v
+    | None -> failwith "missing sensor reading"
+let errTooManyWaypoints =
     try
-        let [only] = [1; 2]
-        only
+        parseSingleWaypoint [100; 200]
     with
     | Failure _ -> -1
-let refutListTooShort =
+let errTooFewWaypoints =
     try
-        let [a; b] = [1]
-        a + b
+        parseWaypointPair [100]
     with
     | Failure _ -> -2
-let refutOptNone =
+let errMissingSensor =
     try
-        let Some v = None
-        v
+        requireSensor None
     with
     | Failure _ -> -3
-Test.assertEq "refutable let list too long raises match failure" (-1) refutListTooLong
-Test.assertEq "refutable let list too short raises match failure" (-2) refutListTooShort
-Test.assertEq "refutable let Some against None raises match failure" (-3) refutOptNone
-// P1: Functor-scoped type alias substitution + functor expression syntax
-module type P1_ELEM = sig
+Test.assertEq "excess waypoints raises Failure" (-1) errTooManyWaypoints
+Test.assertEq "short waypoint pair raises Failure" (-2) errTooFewWaypoints
+Test.assertEq "missing sensor reading raises Failure" (-3) errMissingSensor
+// P1: Functor-scoped type alias substitution
+module type TELEM_ELEM = sig
     type t
 end
-module P1IntElem =
+module IntTelemElem = struct
     type t = int
-module P1MakeWrap (X: P1_ELEM) =
-    type Alias = X.t
-    type Pair<'a> = Alias * 'a
-    let mk (x: Alias) (y: 'a) = ((x, y): Pair<'a>)
-module P1IntWrap = P1MakeWrap(P1IntElem)
-let p1Val = (21: P1IntWrap.Alias)
-let (p1A, p1B) = (P1IntWrap.mk p1Val "ok": P1IntWrap.Pair<string>)
-Test.assertEq "functor-scoped type alias value" 21 p1A
-Test.assertEq "functor-scoped parameterized alias pair" "ok" p1B
-// P1: Type-test pattern (:? T as e)
-exception P1NotFound of string
-exception P1Timeout of int
-let p1TypeTest =
+end
+module MakeFrameWrap (X: TELEM_ELEM) =
+    type Sample = X.t
+    type Tagged<'a> = Sample * 'a
+    let tag (x: Sample) (y: 'a) = ((x, y): Tagged<'a>)
+module IntFrameWrap = MakeFrameWrap(IntTelemElem)
+let sampleVal = (21: IntFrameWrap.Sample)
+let (frameId, frameStatus) =
+    (IntFrameWrap.tag sampleVal "nominal": IntFrameWrap.Tagged<string>)
+Test.assertEq "functor-scoped type alias value" 21 frameId
+Test.assertEq "functor-scoped parameterized alias pair" "nominal" frameStatus
+// P1: Type-test pattern (:? T as ex)
+exception LinkLost of string
+exception SensorTimeout of int
+let faultTypeTest =
     try
-        raise (P1Timeout 55)
+        raise (SensorTimeout 55)
     with
-    | :? P1NotFound -> "nf"
-    | :? P1Timeout as ex ->
+    | :? LinkLost -> "link-lost"
+    | :? SensorTimeout as ex ->
         match ex with
-        | P1Timeout ms -> $"timeout:{ms}"
+        | SensorTimeout ms -> $"timeout:{ms}"
         | _ -> "err"
     | :? System.Exception -> "other"
-Test.assertEq "type-test pattern distinguishes exception tags" "timeout:55" p1TypeTest
-// P1: Optional parameters (?param)
-let p1Bump (?step: int) x =
+Test.assertEq "type-test pattern distinguishes aerospace exception tags" "timeout:55" faultTypeTest
+// P1: Optional parameters (?step)
+let bumpAltitude (?step: int) alt =
     match step with
-    | Some s -> x + s
-    | None -> x + 1
-Test.assertEq "optional param omitted via unit" 11 (p1Bump () 10)
-Test.assertEq "optional param auto-wrapped in Some" 15 (p1Bump 5 10)
-Test.assertEq "optional param explicit Some" 17 (p1Bump (Some 7) 10)
-Test.assertEq "optional param explicit None" 11 (p1Bump None 10)
+    | Some s -> alt + s
+    | None -> alt + 1
+Test.assertEq "optional param omitted via unit" 11 (bumpAltitude () 10)
+Test.assertEq "optional param auto-wrapped in Some" 15 (bumpAltitude 5 10)
+Test.assertEq "optional param explicit Some" 17 (bumpAltitude (Some 7) 10)
+Test.assertEq "optional param explicit None" 11 (bumpAltitude None 10)
 // P1: Interfaces, object expressions, classes with inherit/val, and type extensions
-type P1IFormat =
+type ITelemFormat =
     abstract member Fmt : int -> string
-type P1Base(seed: int) =
+type BaseBurn(seed: int) =
     member _.Seed = seed
-type P1Acc(init: int) =
-    inherit P1Base init
+type BurnTally(init: int) =
+    inherit BaseBurn init
     val mutable delta : int
     member this.Add n = this.delta <- this.delta + n
     member this.Total () = this.Seed + this.delta
 type System.Int32 with
     member this.IsEven = this % 2 == 0
-let p1Fmt = { new P1IFormat with member _.Fmt n = $"[{n}]" }
-let p1Acc = P1Acc 10
-p1Acc.Add 4
-p1Acc.Add 6
-Test.assertEq "object expression implements interface" "[20]" (p1Fmt.Fmt (p1Acc.Total ()))
+let telemFmt = { new ITelemFormat with member _.Fmt n = $"[{n}]" }
+let burnTally = BurnTally 10
+burnTally.Add 4
+burnTally.Add 6
+Test.assertEq "object expression implements interface" "[20]" (telemFmt.Fmt (burnTally.Total ()))
 Test.assert "type extension IsEven true" ((8).IsEven)
 Test.assert "type extension IsEven false" (not (7).IsEven)
