@@ -16,7 +16,7 @@ The FML standard library takes inspiration from OCaml `Stdlib`, the Standard ML 
 8. [`Json`: Native JSON Serialization](#8-json-native-json-serialization)
 9. [`Http`: Native HTTP Client & Server](#9-http-native-http-client--server)
 10. [`option`, `result`, and `Quote`: Computation Builders and AST Quotations](#10-option-result-and-quote-computation-builders-and-ast-quotations)
-11. [`List`, `Array`, `String`, `Option`, and `Result`: Core Combinators](#11-list-array-string-option-and-result-core-combinators)
+11. [`List`, `Array`, `String`, `Option`, `Result`, `Regex`, `Math`, `Time`, `Sys`, `Crypto`, `Test`, `Csv`, and `Env`: Core & Utility Modules](#11-list-array-string-option-result-regex-math-time-sys-crypto-test-csv-and-env-core--utility-modules)
 12. [`Async`, `async`, and `task`: Concurrent Goroutine Workflows](#12-async-async-and-task-concurrent-goroutine-workflows)
 13. [`Dict`: Mutable O(1) Thread-Safe Hash Dictionaries](#13-dict-mutable-o1-thread-safe-hash-dictionaries)
 14. [`StringBuilder`: Mutable Linear-Time String Assembly](#14-stringbuilder-mutable-linear-time-string-assembly)
@@ -36,7 +36,7 @@ Every FML program can call these functions and constructors without a module pre
 | `fst` | `'a * 'b -> 'a` | Returns the first element of a 2-tuple. |
 | `snd` | `'a * 'b -> 'b` | Returns the second element of a 2-tuple. |
 | `print` | `'a -> unit` | Formats and writes a value to standard output without a trailing newline. |
-| `printfn` | `'a -> unit` | Writes a value or formatted string (`"%d"`, `"%s"`, `"%v"`) to standard output with a newline. |
+| `printfn` | `'a -> unit` | Formats and writes a single value to standard output with a trailing newline. Use `$"..."` string interpolation for formatted output. |
 | `failwith` | `string -> 'a` | Raises a `Failure` exception with the given message string. |
 | `Failure` | `string -> exn` | Built-in exception constructor raised by `failwith` and standard library runtime errors. |
 | `Some` / `None` | `'a -> 'a option` / `'a option` | Built-in `Option` constructors. |
@@ -45,11 +45,11 @@ Every FML program can call these functions and constructors without a module pre
 ### Example
 
 ```fsharp
-let pair = (42, "answer")
-let n = fst pair
-let label = snd pair
+let telemetry = (408, "ISS altitude (km)")
+let alt = fst telemetry
+let label = snd telemetry
 printfn label
-printfn "%d" n
+printfn $"{label}: {alt}"
 ```
 
 ---
@@ -58,7 +58,7 @@ printfn "%d" n
 
 **Implementation:** [`internal/stdlib/collections.go`](internal/stdlib/collections.go)
 
-`Map` is an immutable, height-balanced AVL binary search tree. It uses Go `sync.Pool` to recycle internal nodes. `Map.add` returns a new map root in $O(\log N)$ time. The new map shares unchanged subtrees and keeps all earlier map bindings intact.
+`Map` is an immutable, height-balanced AVL binary search tree. Its `sync.Pool` recycles only the transient intermediate nodes created during LR/RL double rotations while leaving shared persistent tree nodes GC-managed. `Map.add` returns a new map root in $O(\log N)$ time, sharing unchanged subtrees and keeping all earlier map bindings intact.
 
 ### Functions
 
@@ -109,7 +109,7 @@ let lookupUnknown =
 
 **Implementation:** [`internal/stdlib/collections.go`](internal/stdlib/collections.go)
 
-`Set` is an immutable, height-balanced AVL tree. It stores unique ordered elements in $O(\log N)$ time.
+`Set` is an immutable, height-balanced AVL tree that stores unique ordered elements in $O(\log N)$ time. Like `Map`, its `sync.Pool` recycles only transient intermediate nodes created during double rotations while leaving persistent tree nodes GC-managed.
 
 ### Functions
 
@@ -166,7 +166,7 @@ let size  = Set.count s         // 2
 | `Seq.singleton` | `'a -> 'a seq` | Returns a lazy sequence containing a single element. |
 | `Seq.delay` | `(unit -> 'a seq) -> 'a seq` | Defers sequence construction until iteration begins. |
 | `Seq.ofList` | `'a list -> 'a seq` | Wraps an immutable list as a lazy pull-based sequence. |
-| `Seq.ofSeq` | `'a seq -> 'a seq` | Coerces a sequence or collection into a lazy sequence iterator. |
+| `Seq.ofSeq` | `'a -> 'b seq` | Coerces a `seq`, `list`, or `array` into a lazy pull-based sequence iterator. |
 | `Seq.init` | `int -> (int -> 'a) -> 'a seq` | Creates a lazy sequence of `count` elements from `f index`. |
 | `Seq.initInfinite` | `(int -> 'a) -> 'a seq` | Creates an unbounded lazy sequence `f 0, f 1, f 2, ...`. |
 | `Seq.map` | `('a -> 'b) -> 'a seq -> 'b seq` | Applies `f` to each element lazily. |
@@ -181,7 +181,7 @@ let size  = Set.count s         // 2
 | `Seq.whileLoop` | `(unit -> bool) -> (unit -> 'a seq) -> 'a seq` | Lazily repeats a sequence generator while `guard ()` returns `true`. |
 | `Seq.fold` | `('s -> 'a -> 's) -> 's -> 'a seq -> 's` | Consumes the sequence and folds elements into an accumulator. |
 | `Seq.toList` | `'a seq -> 'a list` | Converts a lazy sequence into an immutable singly-linked list. |
-| `Seq.sum` | `'a seq -> 'a` | Consumes the sequence and returns the sum of its integer elements. |
+| `Seq.sum` | `'a seq -> 'a` | Consumes the sequence and returns the sum of its numeric elements (`int` or `float`; returns `0` for an empty sequence). |
 
 ### Example
 
@@ -233,33 +233,37 @@ let multiLine = Format.pretty 12 doc   // "begin\n    let x = 42\nend"
 
 **Implementation:** [`internal/stdlib/mailbox.go`](internal/stdlib/mailbox.go)
 
-`Mailbox` implements the F# `MailboxProcessor` actor model on Go goroutines and buffered channels. It recycles message envelopes with `sync.Pool`. Each actor runs with an isolated VM state snapshot for race-free execution. Actors implement `DisposableVal`, so `use` or `let use` stops the mailbox when the scope ends.
+`Mailbox` implements the F# `MailboxProcessor` actor model on Go goroutines and a **256-slot buffered channel** (`sync.Pool` recycles message envelopes). Each actor runs with an isolated VM state snapshot for race-free execution.
+
+* **Backpressure**: `Mailbox.Post` enqueues onto the 256-slot buffer without blocking while capacity is available, and **blocks with backpressure** once the 256-slot inbox is full until the actor consumes a message, stops, or the VM context is cancelled.
+* **Lifecycle, `Stop`, errors, and cancellation**: Actors implement `DisposableVal`, so `use` or `let use` calls `Stop()` at scope exit. Returning from the actor body or panicking also stops the actor and records any exit error or recovered panic. Subsequent `Mailbox.Post`, `Mailbox.Receive`, and `Mailbox.PostAndAsyncReply` calls on a stopped or exited actor fail immediately with `mailbox actor stopped` (wrapping any recorded actor error/panic). `PostAndAsyncReply` still delivers a reply if the actor exits immediately after replying, or unblocks with `mailbox actor stopped` if the actor stops without replying. All blocking mailbox operations respect VM context cancellation (`--timeout`).
+* **One-shot replies**: `ReplyChannel.Reply` delivers at most one reply per request (`sync.Once`); additional replies on the same channel are no-ops.
 
 ### Functions
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
-| `Mailbox.Start` | `(Mailbox<'msg> -> unit) -> Mailbox<'msg>` | Starts a background actor goroutine that runs the message-loop function. |
-| `Mailbox.Post` | `Mailbox<'msg> -> 'msg -> unit` | Sends a fire-and-forget message to the actor inbox without blocking. |
-| `Mailbox.Receive` | `Mailbox<'msg> -> 'msg` | Blocks the actor until the next message arrives. Returns `(msg, replyFn)` for `PostAndAsyncReply`. |
-| `Mailbox.PostAndAsyncReply` | `Mailbox<'msg> -> 'msg -> 'reply` | Sends a message with a one-shot reply channel and waits for the response. |
-| `ReplyChannel.Reply` | `('reply -> unit) -> 'reply -> unit` | Sends a reply value through a `Mailbox.PostAndAsyncReply` reply channel. |
+| `Mailbox.Start` | `(Mailbox -> 'a) -> Mailbox` | Starts a background actor goroutine running the message-loop function and returns a disposable `Mailbox` handle. |
+| `Mailbox.Post` | `Mailbox -> 'a -> unit` | Enqueues a fire-and-forget message into the 256-slot actor inbox, blocking with backpressure when full until space opens, the actor stops, or the VM context cancels. |
+| `Mailbox.Receive` | `Mailbox -> 'a` | Blocks the actor until the next message arrives, the actor stops, or the VM context cancels. Returns `(msg, replyFn)` for `PostAndAsyncReply`. |
+| `Mailbox.PostAndAsyncReply` | `Mailbox -> 'a -> 'b` | Sends a message with a one-shot reply channel and waits for the reply (or fails immediately if the actor stops without replying or the VM context cancels). |
+| `ReplyChannel.Reply` | `('a -> unit) -> 'a -> unit` | Sends a one-shot reply value through a `Mailbox.PostAndAsyncReply` reply function. |
 
 ### Example
 
 ```fsharp
-let counterActor = Mailbox.Start (fn inbox ->
+let use telemetryActor = Mailbox.Start (fn inbox ->
     let d1 = Mailbox.Receive inbox
     let d2 = Mailbox.Receive inbox
     let req = Mailbox.Receive inbox
     let finalDelta = fst req
     let reply = snd req
-    reply (d1 + d2 + finalDelta)
+    ReplyChannel.Reply reply (d1 + d2 + finalDelta)
 )
 
-Mailbox.Post counterActor 10
-Mailbox.Post counterActor 25
-let total = Mailbox.PostAndAsyncReply counterActor 7   // 42
+Mailbox.Post telemetryActor 10
+Mailbox.Post telemetryActor 25
+let total = Mailbox.PostAndAsyncReply telemetryActor 7   // 42
 ```
 
 ---
@@ -333,16 +337,21 @@ let port = parsed.Port                 // 9000
 
 `Http` exposes the Go `net/http` client and server for synchronous HTTP requests and local HTTP handlers.
 
+* **Polymorphic handler signature & runtime contract**: Both `Http.serve` and `Http.serveOnce` have polymorphic handler type `'a -> 'b`. At runtime the server invokes the handler with a request record `{ Method: string; Path: string; Body: string }` (request bodies are capped at 64 MiB; oversized bodies receive `413 Request Entity Too Large`). Returning a record `{ Status: int; Body: string }` sets the HTTP status code and body; returning a `string` (or any other value) responds with `200 OK` and its string representation.
+* **Status code validation**: When returning a response record, `Status` must be in `[100, 999]`; out-of-range status codes respond with `500 Internal Server Error`.
+* **Context propagation & worker isolation**: Each request runs in an isolated worker VM clone whose context derives from both the incoming HTTP `r.Context()` and the parent VM context (`--timeout`), so client disconnects or VM cancellation abort in-flight handlers cleanly.
+* **Stoppable `DisposableVal` handles**: Both `Http.serve` (returning `{ url: string; stop: unit -> unit }`) and `Http.serveOnce` (returning the bound URL `string`) return `DisposableVal` handles that shut down gracefully on `let use` scope exit or parent VM cancellation; `Http.serve` also provides explicit `srv.stop ()`.
+
 ### Functions
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
-| `Http.get` | `string -> string` | Sends an HTTP `GET` request to `url` and returns the response body. |
-| `Http.getResult` | `string -> Result<string, string>` | Sends an HTTP `GET` request and returns `Ok body`, or `Error msg` on failure. |
-| `Http.post` | `string -> string -> string -> string` | Sends an HTTP `POST` to `url` with `contentType` and `body`, then returns the body. |
-| `Http.request` | `string -> string -> string -> string -> Result<string, string>` | Sends an HTTP request with custom `method`, `url`, `contentType`, and `body`, returning `Ok body` or `Error msg`. |
-| `Http.serveOnce` | `string -> ({ Method: string; Path: string; Body: string } -> { Status: int; Body: string }) -> string` | Binds a local listener on `addr`, serves one request with the handler, and returns the URL. |
-| `Http.serve` | `string -> (req -> resp) -> { url: string; stop: unit -> unit }` | Starts a persistent HTTP server on `addr` and returns a disposable `{ url; stop }` record. Supports `let use srv = Http.serve ...` for automatic shutdown at scope exit and `srv.stop ()` for explicit shutdown. |
+| `Http.get` | `string -> string` | Sends an HTTP `GET` request to `url` (30s timeout, 64 MiB max body) and returns the response body. |
+| `Http.getResult` | `string -> Result<string, string>` | Sends an HTTP `GET` request and returns `Ok body`, or `Error msg` on transport error or HTTP status ≥ 400. |
+| `Http.post` | `string -> string -> string -> string` | Sends an HTTP `POST` to `url` with `contentType` and `body`, then returns the response body. |
+| `Http.request` | `string -> string -> string -> string -> Result<string, string>` | Sends an HTTP request with custom `method`, `url`, `contentType`, and `body`, returning `Ok body` or `Error msg` (including HTTP status ≥ 400). |
+| `Http.serveOnce` | `string -> ('a -> 'b) -> string` | Binds a local TCP listener on `addr`, serves a single request through the polymorphic handler, shuts down automatically, and returns a disposable URL string handle. |
+| `Http.serve` | `string -> ('a -> 'b) -> { url: string; stop: unit -> unit }` | Starts a persistent HTTP server on `addr` and returns a disposable `{ url; stop }` handle supporting both `let use` scope-exit shutdown and explicit `srv.stop ()`. |
 
 ### Example
 
@@ -367,7 +376,9 @@ srv.stop ()
 
 FML desugars `builder { let! x = m; return expr }` into calls to `builder.Bind`, `builder.Return`, `builder.ReturnFrom`, `builder.Zero`, and `builder.Delay`. FML supports built-in (`option`, `result`, `async`, `task`) and user-defined builder records. See [Section 12](#12-async-async-and-task-concurrent-goroutine-workflows) for the `async` and `task` builder modules.
 
-Code quotations `<@ expr @>` convert FML expressions into the built-in `Expr` algebraic data type. The constructors are `QInt`, `QFloat`, `QBool`, `QString`, `QVar`, `QInfix`, `QApp`, `QLambda`, `QLet`, and `QUnit`.
+Code quotations `<@ expr @>` convert FML expressions into the built-in `Expr` algebraic data type. The registered constructors are `QInt`, `QFloat`, `QBool`, `QString`, `QVar`, `QInfix`, `QApp`, `QLambda`, `QLet`, and `QUnit` (the runtime evaluator also handles `QIf`, `QUnary`, `QTuple`, and `QList`).
+
+* **`Quote.eval` sandboxing**: `Quote.eval` blocks access to privileged I/O, network, OS, and concurrency globals (`File`, `Http`, `Sys`, `Env`, `Net`, `Process`, `OS`, `IO`, `Async`, `Chan`, `Mailbox`, `ReplyChannel`, `async`, `task`, `print`, `printfn`, `Time.sleepMs`), caps evaluation recursion depth at 256, and honors VM context cancellation (`--timeout`).
 
 ### Functions
 
@@ -382,28 +393,232 @@ Code quotations `<@ expr @>` convert FML expressions into the built-in `Expr` al
 | `result.ReturnFrom` | `Result<'a, 'e> -> Result<'a, 'e>` | Returns an existing result value directly for `return!`. |
 | `result.Zero` | `unit -> Result<unit, 'e>` | Returns `Ok ()` for empty branches inside a `result { ... }` block. |
 | `Quote.toString` | `Expr -> string` | Formats a quoted `Expr` AST into FML syntax. |
-| `Quote.eval` | `Expr -> 'a` | Evaluates a quoted `Expr` AST at runtime. |
+| `Quote.eval` | `Expr -> 'a` | Evaluates a quoted `Expr` AST inside the quotation sandbox (max depth 256, privileged globals denied). |
+
+### Example
+
+```fsharp
+let safeDiv a b = if b == 0 then Error "division by zero" else Ok (a / b)
+
+let stageRatio = result {
+    let! q = safeDiv 100 4
+    return q + 5
+}
+
+let dragExpr = <@ (2 * 25) + 10 @>
+let dragCode = Quote.toString dragExpr   // "((2 * 25) + 10)"
+let dragVal  = Quote.eval dragExpr       // 60
+```
 
 ---
 
-## 11. `List`, `Array`, `String`, `Option`, and `Result`: Core Combinators
+## 11. `List`, `Array`, `String`, `Option`, `Result`, `Regex`, `Math`, `Time`, `Sys`, `Crypto`, `Test`, `Csv`, and `Env`: Core & Utility Modules
 
-**Implementation:** [`internal/stdlib/combinators.go`](internal/stdlib/combinators.go)
+**Implementations:** [`internal/stdlib/combinators.go`](internal/stdlib/combinators.go) (`List`, `Array`, `String`, `Option`, `Result`, `Regex`, `Math`, `Time`, `Sys`, `Crypto`, `Test`) and [`internal/stdlib/io_net_json.go`](internal/stdlib/io_net_json.go) (`Csv`, `Env`).
 
-| Module | Functions |
-| :--- | :--- |
-| `List` | `List.empty`, `List.isEmpty`, `List.length`, `List.head`, `List.tail`, `List.rev`, `List.map`, `List.filter`, `List.fold`, `List.reduce`, `List.sortBy`, `List.sum`, `List.tryFind`, `List.exists`, `List.forall`, `List.zip`, `List.partition`, `List.choose`, `List.collect`, `List.init`, `List.distinct`, `List.distinctBy`, `List.groupBy`, `List.chunkBySize`, `List.windowed` |
-| `Array` | `Array.length`, `Array.get`, `Array.set`, `Array.map`, `Array.filter`, `Array.fold`, `Array.ofList`, `Array.toList`, `Array.init`, `Array.find`, `Array.tryFind`, `Array.exists`, `Array.forall`, `Array.sort`, `Array.sortBy`, `Array.rev`, `Array.append`, `Array.sub` |
-| `String` | `String.length`, `String.isEmpty`, `String.trim`, `String.split`, `String.lines`, `String.join`, `String.contains`, `String.toUpper`, `String.toLower`, `String.startsWith`, `String.endsWith`, `String.replace`, `String.indexOf`, `String.lastIndexOf`, `String.substring`, `String.padLeft`, `String.padRight`, `String.repeat`, `String.rev`, `String.exists`, `String.forall` |
-| `Option` | `Option.isSome`, `Option.isNone`, `Option.get`, `Option.defaultValue`, `Option.map`, `Option.bind`, `Option.filter`, `Option.orElse`, `Option.toList`, `Option.toResult` |
-| `Result` | `Result.isOk`, `Result.isError`, `Result.defaultValue`, `Result.map`, `Result.mapError`, `Result.bind`, `Result.toOption`, `Result.orElse` |
-| `Regex` | `Regex.isMatch`, `Regex.find`, `Regex.findAll`, `Regex.replace`, `Regex.split`, `Regex.groups` |
-| `Math` | `Math.pi`, `Math.abs`, `Math.min`, `Math.max`, `Math.sqrt`, `Math.pow`, `Math.sin`, `Math.cos`, `Math.floor`, `Math.ceil`, `Math.round` |
-| `Time` | `Time.nowUnixMs`, `Time.nowMs`, `Time.nowIso`, `Time.sleepMs`, `Time.measureMs`, `Time.parseIso`, `Time.formatIso` |
-| `Sys` | `Sys.args`, `Sys.getenv`, `Sys.setenv`, `Sys.cwd`, `Sys.fileExists` |
-| `Crypto` | `Crypto.sha256`, `Crypto.hmacSha256`, `Crypto.base64Encode`, `Crypto.base64Decode`, `Crypto.uuid4`, `Crypto.randomBytesHex`, `Crypto.constantTimeEq` |
-| `Test` | `Test.assert`, `Test.assertEq`, `Test.forall` (property testing) |
-| `Csv` / `Env` | `Csv.decode`, `Env.decode` (runtime parsers for `CsvProvider` and `EnvProvider`) |
+### 11.1 `List` ([`combinators.go`](internal/stdlib/combinators.go))
+
+| Symbol | Signature | Description |
+| :--- | :--- | :--- |
+| `List.empty` | `'a list` | The empty immutable list `[]`. |
+| `List.isEmpty` | `'a list -> bool` | Returns `true` if the list has zero elements. |
+| `List.length` | `'a list -> int` | Returns the number of elements in the list. |
+| `List.head` | `'a list -> 'a` | Returns the first element, or raises a runtime error on an empty list. |
+| `List.tail` | `'a list -> 'a list` | Returns all elements after the head, or raises a runtime error on an empty list. |
+| `List.rev` | `'a list -> 'a list` | Returns a new list with elements in reverse order. |
+| `List.map` | `('a -> 'b) -> 'a list -> 'b list` | Applies `f` to every element and returns the resulting list. |
+| `List.filter` | `('a -> bool) -> 'a list -> 'a list` | Returns a list containing only elements satisfying `predicate`. |
+| `List.fold` | `('s -> 'a -> 's) -> 's -> 'a list -> 's` | Left-folds elements with `folder` starting from `state`. |
+| `List.reduce` | `('a -> 'a -> 'a) -> 'a list -> 'a` | Left-folds a non-empty list using the first element as the initial state; errors if empty. |
+| `List.sortBy` | `('a -> 'k) -> 'a list -> 'a list` | Returns a stably sorted list ordered by ascending projected key `proj x`. |
+| `List.sum` | `'a list -> 'a` | Returns the sum of numeric (`int` or `float`) elements, or `0` if empty. |
+| `List.tryFind` | `('a -> bool) -> 'a list -> 'a option` | Returns `Some x` for the first element matching `predicate`, or `None`. |
+| `List.exists` | `('a -> bool) -> 'a list -> bool` | Returns `true` if at least one element satisfies `predicate`. |
+| `List.forall` | `('a -> bool) -> 'a list -> bool` | Returns `true` if every element satisfies `predicate`. |
+| `List.zip` | `'a list -> 'b list -> ('a * 'b) list` | Pairs corresponding elements of two lists up to the length of the shorter list. |
+| `List.partition` | `('a -> bool) -> 'a list -> ('a list * 'a list)` | Splits the list into `(matching, nonMatching)` lists preserving relative order. |
+| `List.choose` | `('a -> 'b option) -> 'a list -> 'b list` | Maps each element with `chooser` and keeps unwrapped `Some` results. |
+| `List.collect` | `('a -> 'b list) -> 'a list -> 'b list` | Maps each element to a list and concatenates all results (`flatMap`). |
+| `List.init` | `int -> (int -> 'a) -> 'a list` | Builds a list of `count` elements from `f 0, f 1, ..., f (count - 1)`. |
+| `List.distinct` | `'a list -> 'a list` | Removes duplicate elements by structural equality while preserving first-seen order. |
+| `List.distinctBy` | `('a -> 'k) -> 'a list -> 'a list` | Keeps the first element for each distinct projected key `proj x`. |
+| `List.groupBy` | `('a -> 'k) -> 'a list -> ('k * 'a list) list` | Groups elements by projected key `proj x` in first-seen key order. |
+| `List.chunkBySize` | `int -> 'a list -> 'a list list` | Splits the list into consecutive chunks of at most `size` elements (`size > 0`). |
+| `List.windowed` | `int -> 'a list -> 'a list list` | Returns sliding windows of length `size` (`size > 0`), or `[]` if shorter than `size`. |
+
+### 11.2 `Array` ([`combinators.go`](internal/stdlib/combinators.go))
+
+| Symbol | Signature | Description |
+| :--- | :--- | :--- |
+| `Array.length` | `'a array -> int` | Returns the number of elements in the array. |
+| `Array.get` | `'a array -> int -> 'a` | Returns the element at `index`, or raises an out-of-bounds runtime error. |
+| `Array.set` | `'a array -> int -> 'a -> unit` | Updates the element at `index` in place (thread-safe), or raises an out-of-bounds error. |
+| `Array.map` | `('a -> 'b) -> 'a array -> 'b array` | Applies `f` to every element and returns a new array. |
+| `Array.filter` | `('a -> bool) -> 'a array -> 'a array` | Returns a new array containing only elements satisfying `predicate`. |
+| `Array.fold` | `('s -> 'a -> 's) -> 's -> 'a array -> 's` | Left-folds array elements with `folder` starting from `state`. |
+| `Array.ofList` | `'a list -> 'a array` | Copies a list into a new array. |
+| `Array.toList` | `'a array -> 'a list` | Copies an array snapshot into an immutable list. |
+| `Array.init` | `int -> (int -> 'a) -> 'a array` | Allocates an array of `count` elements populated via `f index`. |
+| `Array.find` | `('a -> bool) -> 'a array -> 'a` | Returns the first element matching `predicate`, or raises a runtime error if none matches. |
+| `Array.tryFind` | `('a -> bool) -> 'a array -> 'a option` | Returns `Some x` for the first element matching `predicate`, or `None`. |
+| `Array.exists` | `('a -> bool) -> 'a array -> bool` | Returns `true` if at least one element satisfies `predicate`. |
+| `Array.forall` | `('a -> bool) -> 'a array -> bool` | Returns `true` if every element satisfies `predicate`. |
+| `Array.sort` | `'a array -> 'a array` | Returns a new stably sorted array in ascending structural order. |
+| `Array.sortBy` | `('a -> 'k) -> 'a array -> 'a array` | Returns a new stably sorted array ordered by ascending projected key `proj x`. |
+| `Array.rev` | `'a array -> 'a array` | Returns a new array with elements in reverse order. |
+| `Array.append` | `'a array -> 'a array -> 'a array` | Returns a new array concatenating the elements of both arrays. |
+| `Array.sub` | `'a array -> int -> int -> 'a array` | Returns a slice copy starting at `start` with `count` elements; validates bounds. |
+
+### 11.3 `String` ([`combinators.go`](internal/stdlib/combinators.go))
+
+| Symbol | Signature | Description |
+| :--- | :--- | :--- |
+| `String.length` | `string -> int` | Returns the UTF-8 rune count of the string. |
+| `String.isEmpty` | `string -> bool` | Returns `true` if the string has zero length. |
+| `String.trim` | `string -> string` | Removes leading and trailing Unicode whitespace. |
+| `String.split` | `string -> string -> string list` | Splits `str` on every occurrence of `sep`. |
+| `String.lines` | `string -> string list` | Normalizes `\r\n` to `\n` and splits `str` into lines (`[]` for `""`). |
+| `String.join` | `string -> string list -> string` | Joins a list of strings with `sep` between elements. |
+| `String.contains` | `string -> string -> bool` | Returns `true` if `sub` occurs inside `str`. |
+| `String.toUpper` | `string -> string` | Converts all Unicode letters in `str` to uppercase. |
+| `String.toLower` | `string -> string` | Converts all Unicode letters in `str` to lowercase. |
+| `String.startsWith` | `string -> string -> bool` | Returns `true` if `str` starts with `prefix`. |
+| `String.endsWith` | `string -> string -> bool` | Returns `true` if `str` ends with `suffix`. |
+| `String.replace` | `string -> string -> string -> string` | Replaces all occurrences of `oldSub` with `newSub` in `str`. |
+| `String.indexOf` | `string -> string -> int` | Returns the 0-based rune index of the first occurrence of `sub` in `str`, or `-1`. |
+| `String.lastIndexOf` | `string -> string -> int` | Returns the 0-based rune index of the last occurrence of `sub` in `str`, or `-1`. |
+| `String.substring` | `int -> int -> string -> string` | Extracts up to `length` runes starting at rune index `start` (clamped safely to bounds). |
+| `String.padLeft` | `int -> string -> string -> string` | Left-pads `str` to rune width `width` using the first rune of `padStr` (defaults to space). |
+| `String.padRight` | `int -> string -> string -> string` | Right-pads `str` to rune width `width` using the first rune of `padStr` (defaults to space). |
+| `String.repeat` | `int -> string -> string` | Repeats `str` `count` times (returns `""` if `count <= 0`; enforces maximum output cap). |
+| `String.rev` | `string -> string` | Reverses the string by Unicode runes. |
+| `String.exists` | `(string -> bool) -> string -> bool` | Returns `true` if `predicate` holds for at least one single-rune string in `str`. |
+| `String.forall` | `(string -> bool) -> string -> bool` | Returns `true` if `predicate` holds for every single-rune string in `str`. |
+
+### 11.4 `Option` ([`combinators.go`](internal/stdlib/combinators.go))
+
+| Symbol | Signature | Description |
+| :--- | :--- | :--- |
+| `Option.isSome` | `'a option -> bool` | Returns `true` for `Some _`, `false` for `None`. |
+| `Option.isNone` | `'a option -> bool` | Returns `true` for `None`, `false` for `Some _`. |
+| `Option.get` | `'a option -> 'a` | Unwraps `Some x`, or raises a runtime error for `None`. |
+| `Option.defaultValue` | `'a -> 'a option -> 'a` | Returns `x` for `Some x`, or `fallback` for `None`. |
+| `Option.map` | `('a -> 'b) -> 'a option -> 'b option` | Transforms `Some x` into `Some (f x)`, leaving `None` unchanged. |
+| `Option.bind` | `('a -> 'b option) -> 'a option -> 'b option` | Applies `f` to `Some x`, returning `None` unchanged. |
+| `Option.filter` | `('a -> bool) -> 'a option -> 'a option` | Keeps `Some x` if `predicate x` is `true`, otherwise returns `None`. |
+| `Option.orElse` | `'a option -> 'a option -> 'a option` | Returns the second argument when it is `Some _`, otherwise returns the first (`fallback`) option. |
+| `Option.toList` | `'a option -> 'a list` | Converts `Some x` to `[x]` and `None` to `[]`. |
+| `Option.toResult` | `'e -> 'a option -> Result<'a, 'e>` | Converts `Some x` to `Ok x` and `None` to `Error errVal`. |
+
+### 11.5 `Result` ([`combinators.go`](internal/stdlib/combinators.go))
+
+| Symbol | Signature | Description |
+| :--- | :--- | :--- |
+| `Result.isOk` | `Result<'a, 'e> -> bool` | Returns `true` for `Ok _`, `false` for `Error _`. |
+| `Result.isError` | `Result<'a, 'e> -> bool` | Returns `true` for `Error _`, `false` for `Ok _`. |
+| `Result.defaultValue` | `'a -> Result<'a, 'e> -> 'a` | Returns `x` for `Ok x`, or `fallback` for `Error _`. |
+| `Result.map` | `('a -> 'b) -> Result<'a, 'e> -> Result<'b, 'e>` | Transforms `Ok x` into `Ok (f x)`, leaving `Error e` unchanged. |
+| `Result.mapError` | `('e -> 'f) -> Result<'a, 'e> -> Result<'a, 'f>` | Transforms `Error e` into `Error (f e)`, leaving `Ok x` unchanged. |
+| `Result.bind` | `('a -> Result<'b, 'e>) -> Result<'a, 'e> -> Result<'b, 'e>` | Applies `f` to `Ok x`, propagating `Error e` unchanged. |
+| `Result.toOption` | `Result<'a, 'e> -> 'a option` | Converts `Ok x` to `Some x` and `Error _` to `None`. |
+| `Result.orElse` | `Result<'a, 'e> -> Result<'a, 'e> -> Result<'a, 'e>` | Returns the second argument when it is `Ok _`, otherwise returns the first (`fallback`) result. |
+
+### 11.6 `Regex` ([`combinators.go`](internal/stdlib/combinators.go))
+
+Uses Go RE2 (`regexp`) with a bounded 1024-entry compiled pattern cache.
+
+| Symbol | Signature | Description |
+| :--- | :--- | :--- |
+| `Regex.isMatch` | `string -> string -> bool` | Returns `true` if `pattern` matches anywhere in `input`. |
+| `Regex.find` | `string -> string -> string option` | Returns `Some match` for the first match of `pattern` in `input`, or `None`. |
+| `Regex.findAll` | `string -> string -> string list` | Returns all non-overlapping matches of `pattern` in `input`. |
+| `Regex.replace` | `string -> string -> string -> string` | Replaces all matches of `pattern` in `input` with `replacement`. |
+| `Regex.split` | `string -> string -> string list` | Splits `input` around matches of `pattern`. |
+| `Regex.groups` | `string -> string -> string list option` | Returns `Some captureGroups` (excluding full match group 0) for the first match, or `None`. |
+
+### 11.7 `Math` ([`combinators.go`](internal/stdlib/combinators.go))
+
+| Symbol | Signature | Description |
+| :--- | :--- | :--- |
+| `Math.pi` | `float` | The mathematical constant $\pi$ (`3.141592653589793`). |
+| `Math.abs` | `'a -> 'a` | Returns the absolute value of an `int` or `float` (errors on `MinInt64` overflow). |
+| `Math.min` | `'a -> 'a -> 'a` | Returns the smaller of two comparable values. |
+| `Math.max` | `'a -> 'a -> 'a` | Returns the larger of two comparable values. |
+| `Math.sqrt` | `float -> float` | Returns the square root $\sqrt{x}$. |
+| `Math.pow` | `float -> float -> float` | Returns $x^y$. |
+| `Math.sin` | `float -> float` | Returns the sine of `x` (radians). |
+| `Math.cos` | `float -> float` | Returns the cosine of `x` (radians). |
+| `Math.floor` | `float -> float` | Returns the greatest integer value $\le x$ as a `float`. |
+| `Math.ceil` | `float -> float` | Returns the least integer value $\ge x$ as a `float`. |
+| `Math.round` | `float -> float` | Rounds `x` to the nearest integer (ties away from zero) as a `float`. |
+
+### 11.8 `Time` ([`combinators.go`](internal/stdlib/combinators.go))
+
+| Symbol | Signature | Description |
+| :--- | :--- | :--- |
+| `Time.nowUnixMs` | `unit -> int` | Returns the current UTC Unix timestamp in milliseconds. |
+| `Time.nowMs` | `unit -> int` | Alias for `Time.nowUnixMs`. |
+| `Time.nowIso` | `unit -> string` | Returns the current UTC timestamp formatted as RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`). |
+| `Time.sleepMs` | `int -> unit` | Sleeps for `ms` milliseconds, aborting early on VM context cancellation (`--timeout`). |
+| `Time.measureMs` | `(unit -> 'a) -> ('a * int)` | Invokes `thunk ()` and returns `(result, elapsedMs)`. |
+| `Time.parseIso` | `string -> Result<int, string>` | Parses an RFC 3339 / RFC 3339 Nano timestamp into `Ok unixMs`, or `Error msg`. |
+| `Time.formatIso` | `int -> string` | Formats a Unix millisecond timestamp as a UTC RFC 3339 string. |
+
+### 11.9 `Sys` ([`combinators.go`](internal/stdlib/combinators.go))
+
+| Symbol | Signature | Description |
+| :--- | :--- | :--- |
+| `Sys.args` | `unit -> string list` | Returns CLI program arguments (those passed after `--` to `fml run` / `fml <file>`, or process args). |
+| `Sys.getenv` | `string -> string option` | Looks up environment variable `key`, returning `Some value` or `None`. |
+| `Sys.setenv` | `string -> string -> unit` | Sets environment variable `key` to `value`. |
+| `Sys.cwd` | `unit -> string` | Returns the current working directory path. |
+| `Sys.fileExists` | `string -> bool` | Returns `true` if `path` exists on disk. |
+
+### 11.10 `Crypto` ([`combinators.go`](internal/stdlib/combinators.go))
+
+| Symbol | Signature | Description |
+| :--- | :--- | :--- |
+| `Crypto.sha256` | `string -> string` | Returns the lowercase hex SHA-256 digest of `msg`. |
+| `Crypto.hmacSha256` | `string -> string -> string` | Computes the lowercase hex HMAC-SHA256 of `msg` using `key`. |
+| `Crypto.base64Encode` | `string -> string` | Encodes `msg` using standard Base64. |
+| `Crypto.base64Decode` | `string -> Result<string, string>` | Decodes standard Base64 into `Ok decoded`, or `Error msg`. |
+| `Crypto.uuid4` | `unit -> string` | Generates a cryptographically random RFC 4122 version 4 UUID string. |
+| `Crypto.randomBytesHex` | `int -> string` | Generates `n` cryptographically random bytes encoded as lowercase hex (capped safely). |
+| `Crypto.constantTimeEq` | `string -> string -> bool` | Compares two strings in constant time via `hmac.Equal`. |
+
+### 11.11 `Test` ([`combinators.go`](internal/stdlib/combinators.go))
+
+| Symbol | Signature | Description |
+| :--- | :--- | :--- |
+| `Test.assert` | `string -> bool -> unit` | Succeeds if `cond` is `true`, otherwise fails with `assertion failed [<label>]`. |
+| `Test.assertEq` | `string -> 'a -> 'a -> unit` | Checks structural equality between `expected` and `actual`, failing with details on mismatch. |
+| `Test.forall` | `string -> 'a list -> ('a -> bool) -> unit` | Property check: verifies `predicate` holds for every sample in `inputs`, reporting the first counterexample on failure. |
+
+### 11.12 `Csv` ([`io_net_json.go`](internal/stdlib/io_net_json.go))
+
+| Symbol | Signature | Description |
+| :--- | :--- | :--- |
+| `Csv.decode` | `string -> 'a list` | Parses CSV text with a header row into a list of typed scalar records (`bool`, `int`, `float`, `string`). Backs `CsvProvider<"file.csv">` (compile-time provider paths are confined to `BaseDir`). |
+
+### 11.13 `Env` ([`io_net_json.go`](internal/stdlib/io_net_json.go))
+
+| Symbol | Signature | Description |
+| :--- | :--- | :--- |
+| `Env.decode` | `string -> 'a` | Parses `.env` `KEY=VALUE` lines (supporting `#` comments, `export` prefix, quotes, and scalar inference) into a record. Backs `EnvProvider<".env">` (compile-time provider paths are confined to `BaseDir`). |
+
+### Example
+
+```fsharp
+let readings = [120; 135; 120; 150; 135]
+let uniqueSorted =
+    readings
+    |> List.distinct
+    |> List.sortBy (fn x -> x)
+
+let digest = Crypto.sha256 "orbital-check"
+Test.assertEq "unique count" 3 (List.length uniqueSorted)
+Test.assert "sha256 hex len" (String.length digest == 64)
+```
 
 ---
 
@@ -411,32 +626,51 @@ Code quotations `<@ expr @>` convert FML expressions into the built-in `Expr` al
 
 **Implementation:** [`internal/stdlib/async.go`](internal/stdlib/async.go)
 
-`Async` runs lazy workflows on Go goroutines with isolated VM snapshots. The `async` and `task` builder modules back `async { ... }` and `task { ... }` computation expressions, including `let!`, `do!`, `use!`, `return`, and `return!`.
+`Async` runs lazy `Async<'a>` workflows on Go goroutines with isolated worker VM snapshots. Both `async { ... }` and `task { ... }` computation expressions statically infer as `Async<'a>` (supporting `let!`, `do!`, `use!`, `return`, `return!`, and explicit `Async<'a>` type annotations).
+
+* **Fail-fast cancellation (`Async.Parallel`)**: Spawns one isolated worker VM per workflow under a shared cancellable child context; the first error or recovered panic cancels sibling workflows and propagates the error, while successful runs return results in input order.
+* **Cancellation & background safety**: `Async.Sleep` aborts early on VM context cancellation (`--timeout`). `Async.Start` requires `Async<unit>` and recovers background panics or errors to `stderr`.
 
 ### `Async` Module Functions
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
-| `Async.RunSynchronously` | `Async<'a> -> 'a` | Runs an `async { ... }` workflow and waits for its final value. |
-| `Async.Parallel` | `Async<'a> list -> Async<'a list>` | Runs a list of async workflows in isolated goroutines and collects results in order. |
-| `Async.Sleep` | `int -> Async<unit>` | Pauses the current workflow for `ms` milliseconds. |
-| `Async.Start` | `Async<unit> -> unit` | Starts a workflow in a background goroutine and returns `()` immediately. |
-| `Async.Return` | `'a -> Async<'a>` | Wraps a value in an `Async<'a>` workflow. |
+| `Async.RunSynchronously` | `Async<'a> -> 'a` | Runs an `Async<'a>` workflow on the current goroutine and returns its unwrapped result. |
+| `Async.Parallel` | `Async<'a> list -> Async<'a list>` | Runs a list of `Async<'a>` workflows concurrently in isolated goroutines with fail-fast group cancellation and collects results in input order. |
+| `Async.Sleep` | `int -> Async<unit>` | Lazily pauses the current workflow for `ms` milliseconds, honoring VM context cancellation. |
+| `Async.Start` | `Async<unit> -> unit` | Starts an `Async<unit>` workflow in a background goroutine (logging any error or recovered panic to `stderr`) and returns `()` immediately. |
+| `Async.Return` | `'a -> Async<'a>` | Wraps a value in a lazy `Async<'a>` workflow. |
 
 ### `async` and `task` Computation Builder Modules
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
-| `async.Bind` | `Async<'a> -> ('a -> Async<'b>) -> Async<'b>` | Evaluates an async workflow and passes its unwrapped result to the continuation. |
-| `async.Delay` | `(unit -> Async<'a>) -> Async<'a>` | Wraps a thunk so an `async { ... }` block stays lazy until execution. |
-| `async.Return` | `'a -> Async<'a>` | Wraps a value in a lazy async workflow. |
-| `async.ReturnFrom` | `Async<'a> -> Async<'a>` | Returns an inner async workflow directly for `return!`. |
-| `async.Zero` | `unit -> Async<unit>` | Returns a lazy workflow that evaluates to `()` for empty branches. |
-| `task.Bind` | `Async<'a> -> ('a -> Async<'b>) -> Async<'b>` | Evaluates a task workflow and passes its unwrapped result to the continuation. |
-| `task.Delay` | `(unit -> Async<'a>) -> Async<'a>` | Wraps a thunk so a `task { ... }` block stays lazy until execution. |
-| `task.Return` | `'a -> Async<'a>` | Wraps a value in a lazy task workflow. |
-| `task.ReturnFrom` | `Async<'a> -> Async<'a>` | Returns an inner task workflow directly for `return!`. |
-| `task.Zero` | `unit -> Async<unit>` | Returns a lazy workflow that evaluates to `()` for empty branches. |
+| `async.Bind` | `Async<'a> -> ('a -> Async<'b>) -> Async<'b>` | Evaluates an `Async<'a>` workflow and passes its unwrapped result to the continuation. |
+| `async.Delay` | `(unit -> Async<'a>) -> Async<'a>` | Wraps a thunk so an `async { ... }` block stays lazy until executed. |
+| `async.Return` | `'a -> Async<'a>` | Wraps a value in a lazy `Async<'a>` workflow. |
+| `async.ReturnFrom` | `Async<'a> -> Async<'a>` | Returns an inner `Async<'a>` workflow directly for `return!`. |
+| `async.Zero` | `unit -> Async<unit>` | Returns a lazy `Async<unit>` workflow that evaluates to `()` for empty branches. |
+| `task.Bind` | `Async<'a> -> ('a -> Async<'b>) -> Async<'b>` | Evaluates a `task { ... }` workflow (`Async<'a>`) and passes its unwrapped result to the continuation. |
+| `task.Delay` | `(unit -> Async<'a>) -> Async<'a>` | Wraps a thunk so a `task { ... }` block stays lazy until executed. |
+| `task.Return` | `'a -> Async<'a>` | Wraps a value in a lazy `Async<'a>` workflow. |
+| `task.ReturnFrom` | `Async<'a> -> Async<'a>` | Returns an inner `Async<'a>` workflow directly for `return!`. |
+| `task.Zero` | `unit -> Async<unit>` | Returns a lazy `Async<unit>` workflow that evaluates to `()` for empty branches. |
+
+### Example
+
+```fsharp
+let stageCheck (stageId: int) : Async<int> = async {
+    do! Async.Sleep 1
+    return stageId * 10
+}
+
+let report : Async<int> = task {
+    let! scores = Async.Parallel [stageCheck 1; stageCheck 2; stageCheck 3]
+    return List.sum scores
+}
+
+let totalScore = Async.RunSynchronously report   // 60
+```
 
 ---
 
