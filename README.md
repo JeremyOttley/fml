@@ -430,6 +430,20 @@ cat program.fml | ./fml fmt -
 
 ---
 
+## Aerospace Examples
+
+All programs in [`examples/`](./examples/) follow an aerospace engineering theme (flight dynamics, orbital mechanics, propulsion, avionics telemetry, and corridor verification) and run identically on the VM (`./fml run`) and AOT native binaries (`./fml build`):
+
+* [`examples/physics_units.fml`](./examples/physics_units.fml) — Zero-overhead `[<Measure>]` propulsion and LEO orbital mechanics (exhaust velocity, rocket thrust, Tsiolkovsky delta-v, circular orbital velocity, kinetic energy) with active patterns, lazy `Seq`, and Wadler `Format` wide-vs-narrow wrapping.
+* [`examples/actor_pipeline.fml`](./examples/actor_pipeline.fml) — Stateful recursive `Mailbox` telemetry downlink aggregator actor with `ReplyChannel.Reply`, persistent AVL `Map`/`Set`, and concurrent `Async.Parallel` spacecraft ingest.
+* [`examples/type_providers_and_quotations.fml`](./examples/type_providers_and_quotations.fml) — Compile-time `JsonProvider`, `CsvProvider`, and `EnvProvider` mission audit over [`service.json`](./examples/service.json), [`metrics.csv`](./examples/metrics.csv), and [`.env`](./examples/.env), SML parametric functors, `result` workflows, and symbolic quotation `Expr` simplification of aerodynamic drag formulas.
+* [`examples/trajectory_frechet.fml`](./examples/trajectory_frechet.fml) — Discrete Fréchet distance dynamic-programming analyzer comparing planned and flown ENU flight tracks with units of measure, active-pattern corridor classification (`Nominal` / `Caution` / `Abort`), and self-checking assertions.
+* [`examples/core_suite_test.fml`](./examples/core_suite_test.fml) — Comprehensive aerospace unit and property test suite (`fml test examples/`) covering modules, functors, pattern matching, lambda shorthand, `struct ... end`, channels, classes, and type extensions.
+* [`examples/exception_test.fml`](./examples/exception_test.fml) — Flight-envelope and sensor-fault exception test suite covering `match`, typed exceptions, `:?` type-test patterns, `failwith`, `try ... with ... finally`, and `let use` scoped disposal.
+* [`examples/bench_suite.fml`](./examples/bench_suite.fml) — Aerospace benchmark suite (`fml bench examples/`) measuring RK4 two-body orbit propagation, Kepler-equation Newton-Raphson solving, and discrete Fréchet trajectory distance.
+
+---
+
 ## Testing and Benchmarks
 
 1. Run `go vet` and the full test suite with the Go race detector:
