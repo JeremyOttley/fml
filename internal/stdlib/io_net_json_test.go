@@ -138,9 +138,15 @@ func TestJSONConversionAllTypesAndCSVEnvErrors(t *testing.T) {
 			runtime.SliceToList([]runtime.Value{runtime.StringVal{V: "x"}}),
 			rec,
 			dict,
-			runtime.ADTVal{TagName: "Custom", Payload: runtime.IntVal{V: 5}},
 		}}
-		raw := fmlValueToGoJSON(tup)
+		raw, err := fmlValueToGoJSON(tup)
+		if err != nil {
+			t.Fatalf("fmlValueToGoJSON failed: %v", err)
+		}
+		// Unsupported ADT values must return an explicit error rather than silent stringification.
+		if _, err := fmlValueToGoJSON(runtime.ADTVal{TagName: "Custom", Payload: runtime.IntVal{V: 5}}); err == nil {
+			t.Fatalf("expected error encoding ADT value to JSON")
+		}
 		b, err := json.Marshal(raw)
 		if err != nil {
 			t.Fatalf("json.Marshal failed: %v", err)

@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"hash/fnv"
 	"math"
 	"os"
 	"regexp"
@@ -18,6 +19,185 @@ import (
 
 	"fml/internal/runtime"
 )
+
+const (
+	maxStringRepeatBytes int64 = 64 << 20
+	maxRandomBytes       int64 = 16 << 20
+	maxSleepMillis       int64 = math.MaxInt64 / int64(time.Millisecond)
+)
+
+func clampMillisToDuration(ms int64) time.Duration {
+	if ms <= 0 {
+		return 0
+	}
+	if ms > maxSleepMillis {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(ms) * time.Millisecond
+}
+
+type valueKeyIndex struct {
+	ints    map[int64]int
+	strings map[string]int
+	floats  map[uint64]int
+	bools   [2]int // index+1, 0 means unset
+	unitIdx int    // index+1, 0 means unset
+	other   map[uint64][]int
+	keys    []runtime.Value
+}
+
+func newValueKeyIndex(hint int) *valueKeyIndex {
+	return &valueKeyIndex{keys: make([]runtime.Value, 0, hint)}
+}
+
+func hashRuntimeVal(v runtime.Value) uint64 {
+	h := fnv.New64a()
+	hashRuntimeValInto(h, v, 0)
+	return h.Sum64()
+}
+
+func hashRuntimeValInto(h interface{ Write([]byte) (int, error) }, v runtime.Value, depth int) {
+	v = runtime.Deref(v)
+	if depth > 16 {
+		_, _ = h.Write([]byte{'D'})
+		return
+	}
+	var b [8]byte
+	putU64 := func(tag byte, u uint64) {
+		_, _ = h.Write([]byte{tag})
+		b[0] = byte(u)
+		b[1] = byte(u >> 8)
+		b[2] = byte(u >> 16)
+		b[3] = byte(u >> 24)
+		b[4] = byte(u >> 32)
+		b[5] = byte(u >> 40)
+		b[6] = byte(u >> 48)
+		b[7] = byte(u >> 56)
+		_, _ = h.Write(b[:])
+	}
+	switch tv := v.(type) {
+	case runtime.UnitVal:
+		_, _ = h.Write([]byte{'U'})
+	case runtime.BoolVal:
+		if tv.V {
+			_, _ = h.Write([]byte{'B', 1})
+		} else {
+			_, _ = h.Write([]byte{'B', 0})
+		}
+	case runtime.IntVal:
+		putU64('I', uint64(tv.V))
+	case runtime.FloatVal:
+		f := tv.V
+		if f == 0 {
+			f = 0
+		}
+		putU64('F', math.Float64bits(f))
+	case runtime.StringVal:
+		putU64('S', uint64(len(tv.V)))
+		_, _ = h.Write([]byte(tv.V))
+	case runtime.TupleVal:
+		putU64('T', uint64(len(tv.Elems)))
+		for _, e := range tv.Elems {
+			hashRuntimeValInto(h, e, depth+1)
+		}
+	case *runtime.ListVal:
+		_, _ = h.Write([]byte{'L'})
+		curr := tv
+		for curr != nil && !curr.Empty {
+			hashRuntimeValInto(h, curr.Head, depth+1)
+			curr = curr.Tail
+		}
+		_, _ = h.Write([]byte{0})
+	case runtime.ADTVal:
+		putU64('A', uint64(len(tv.TagName)))
+		_, _ = h.Write([]byte(tv.TagName))
+		if tv.Payload != nil {
+			hashRuntimeValInto(h, tv.Payload, depth+1)
+		}
+	default:
+		s := v.String()
+		putU64('X', uint64(len(s)))
+		_, _ = h.Write([]byte(s))
+	}
+}
+
+func (idx *valueKeyIndex) lookupOrInsert(key runtime.Value) (pos int, existed bool) {
+	key = runtime.Deref(key)
+	switch tv := key.(type) {
+	case runtime.IntVal:
+		if idx.ints == nil {
+			idx.ints = make(map[int64]int)
+		}
+		if p, ok := idx.ints[tv.V]; ok {
+			return p, true
+		}
+		p := len(idx.keys)
+		idx.keys = append(idx.keys, key)
+		idx.ints[tv.V] = p
+		return p, false
+	case runtime.StringVal:
+		if idx.strings == nil {
+			idx.strings = make(map[string]int)
+		}
+		if p, ok := idx.strings[tv.V]; ok {
+			return p, true
+		}
+		p := len(idx.keys)
+		idx.keys = append(idx.keys, key)
+		idx.strings[tv.V] = p
+		return p, false
+	case runtime.BoolVal:
+		slot := 0
+		if tv.V {
+			slot = 1
+		}
+		if idx.bools[slot] != 0 {
+			return idx.bools[slot] - 1, true
+		}
+		p := len(idx.keys)
+		idx.keys = append(idx.keys, key)
+		idx.bools[slot] = p + 1
+		return p, false
+	case runtime.UnitVal:
+		if idx.unitIdx != 0 {
+			return idx.unitIdx - 1, true
+		}
+		p := len(idx.keys)
+		idx.keys = append(idx.keys, key)
+		idx.unitIdx = p + 1
+		return p, false
+	case runtime.FloatVal:
+		f := tv.V
+		if f == 0 {
+			f = 0
+		}
+		bits := math.Float64bits(f)
+		if idx.floats == nil {
+			idx.floats = make(map[uint64]int)
+		}
+		if p, ok := idx.floats[bits]; ok {
+			return p, true
+		}
+		p := len(idx.keys)
+		idx.keys = append(idx.keys, key)
+		idx.floats[bits] = p
+		return p, false
+	default:
+		if idx.other == nil {
+			idx.other = make(map[uint64][]int)
+		}
+		h := hashRuntimeVal(key)
+		for _, p := range idx.other[h] {
+			if runtime.CompareValues(idx.keys[p], key) == 0 {
+				return p, true
+			}
+		}
+		p := len(idx.keys)
+		idx.keys = append(idx.keys, key)
+		idx.other[h] = append(idx.other[h], p)
+		return p, false
+	}
+}
 
 // RegisterCombinators binds the `List`, `Array`, `String`, `Option`, `Result`,
 // `Regex`, `Math`, `Time`, `Sys`, `Crypto`, and `Test` modules into vm.
@@ -471,16 +651,10 @@ func registerListModule(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			var uniq []runtime.Value
+			idx := newValueKeyIndex(len(items))
+			uniq := make([]runtime.Value, 0, len(items))
 			for _, elem := range items {
-				seen := false
-				for _, u := range uniq {
-					if runtime.CompareValues(u, elem) == 0 {
-						seen = true
-						break
-					}
-				}
-				if !seen {
+				if _, existed := idx.lookupOrInsert(elem); !existed {
 					uniq = append(uniq, elem)
 				}
 			}
@@ -496,23 +670,15 @@ func registerListModule(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			var seenKeys []runtime.Value
-			var uniq []runtime.Value
+			idx := newValueKeyIndex(len(items))
+			uniq := make([]runtime.Value, 0, len(items))
 			for _, elem := range items {
 				kv, err := vm.Apply(proj, elem)
 				if err != nil {
 					return nil, err
 				}
 				key := runtime.Deref(kv)
-				seen := false
-				for _, sk := range seenKeys {
-					if runtime.CompareValues(sk, key) == 0 {
-						seen = true
-						break
-					}
-				}
-				if !seen {
-					seenKeys = append(seenKeys, key)
+				if _, existed := idx.lookupOrInsert(key); !existed {
 					uniq = append(uniq, elem)
 				}
 			}
@@ -528,7 +694,7 @@ func registerListModule(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			var keys []runtime.Value
+			idx := newValueKeyIndex(len(items))
 			var groups [][]runtime.Value
 			for _, elem := range items {
 				kv, err := vm.Apply(proj, elem)
@@ -536,22 +702,15 @@ func registerListModule(vm *runtime.VM) {
 					return nil, err
 				}
 				key := runtime.Deref(kv)
-				foundIdx := -1
-				for i, k := range keys {
-					if runtime.CompareValues(k, key) == 0 {
-						foundIdx = i
-						break
-					}
-				}
-				if foundIdx >= 0 {
-					groups[foundIdx] = append(groups[foundIdx], elem)
+				pos, existed := idx.lookupOrInsert(key)
+				if existed {
+					groups[pos] = append(groups[pos], elem)
 				} else {
-					keys = append(keys, key)
 					groups = append(groups, []runtime.Value{elem})
 				}
 			}
-			out := make([]runtime.Value, len(keys))
-			for i, k := range keys {
+			out := make([]runtime.Value, len(idx.keys))
+			for i, k := range idx.keys {
 				out[i] = runtime.TupleVal{Elems: []runtime.Value{k, runtime.SliceToList(groups[i])}}
 			}
 			return runtime.SliceToList(out), nil
@@ -996,11 +1155,11 @@ func registerArrayModule(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
+			if startI64 < 0 || countI64 < 0 || startI64 > int64(len(elems)) || countI64 > int64(len(elems))-startI64 {
+				return nil, fmt.Errorf("Array.sub: range [%d, +%d) out of bounds [0, %d)", startI64, countI64, len(elems))
+			}
 			start := int(startI64)
 			count := int(countI64)
-			if start < 0 || count < 0 || start+count > len(elems) {
-				return nil, fmt.Errorf("Array.sub: range [%d, %d) out of bounds [0, %d)", start, start+count, len(elems))
-			}
 			out := make([]runtime.Value, count)
 			for i := 0; i < count; i++ {
 				out[i] = runtime.Deref(elems[start+i])
@@ -1214,22 +1373,22 @@ func registerStringModule(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			start := int(startI64)
-			length := int(lengthI64)
-			if start < 0 {
-				start = 0
+			if startI64 < 0 {
+				startI64 = 0
 			}
-			if length <= 0 {
+			if lengthI64 <= 0 {
 				return runtime.StringVal{V: ""}, nil
 			}
 			runes := []rune(s)
-			if start >= len(runes) {
+			n := int64(len(runes))
+			if startI64 >= n {
 				return runtime.StringVal{V: ""}, nil
 			}
-			end := start + length
-			if end > len(runes) {
-				end = len(runes)
+			if lengthI64 > n-startI64 {
+				lengthI64 = n - startI64
 			}
+			start := int(startI64)
+			end := start + int(lengthI64)
 			return runtime.StringVal{V: string(runes[start:end])}, nil
 		},
 	}
@@ -1275,11 +1434,13 @@ func registerStringModule(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			count := int(countI64)
-			if count <= 0 || len(s) == 0 {
+			if countI64 <= 0 || len(s) == 0 {
 				return runtime.StringVal{V: ""}, nil
 			}
-			return runtime.StringVal{V: strings.Repeat(s, count)}, nil
+			if countI64 > maxStringRepeatBytes/int64(len(s)) {
+				return nil, fmt.Errorf("String.repeat: resulting length exceeds maximum (%d bytes)", maxStringRepeatBytes)
+			}
+			return runtime.StringVal{V: strings.Repeat(s, int(countI64))}, nil
 		},
 	}
 	strPadLeft := &runtime.BuiltinVal{
@@ -1298,16 +1459,19 @@ func registerStringModule(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			width := int(widthI64)
-			runeLen := utf8.RuneCountInString(s)
-			if runeLen >= width {
+			runeLen := int64(utf8.RuneCountInString(s))
+			if runeLen >= widthI64 {
 				return runtime.StringVal{V: s}, nil
 			}
 			if padStr == "" {
 				padStr = " "
 			}
 			padUnit := string([]rune(padStr)[0])
-			return runtime.StringVal{V: strings.Repeat(padUnit, width-runeLen) + s}, nil
+			padCount := widthI64 - runeLen
+			if padCount > maxStringRepeatBytes/int64(len(padUnit)) || padCount*int64(len(padUnit)) > maxStringRepeatBytes-int64(len(s)) {
+				return nil, fmt.Errorf("String.padLeft: resulting length exceeds maximum (%d bytes)", maxStringRepeatBytes)
+			}
+			return runtime.StringVal{V: strings.Repeat(padUnit, int(padCount)) + s}, nil
 		},
 	}
 	strPadRight := &runtime.BuiltinVal{
@@ -1326,16 +1490,19 @@ func registerStringModule(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			width := int(widthI64)
-			runeLen := utf8.RuneCountInString(s)
-			if runeLen >= width {
+			runeLen := int64(utf8.RuneCountInString(s))
+			if runeLen >= widthI64 {
 				return runtime.StringVal{V: s}, nil
 			}
 			if padStr == "" {
 				padStr = " "
 			}
 			padUnit := string([]rune(padStr)[0])
-			return runtime.StringVal{V: s + strings.Repeat(padUnit, width-runeLen)}, nil
+			padCount := widthI64 - runeLen
+			if padCount > maxStringRepeatBytes/int64(len(padUnit)) || padCount*int64(len(padUnit)) > maxStringRepeatBytes-int64(len(s)) {
+				return nil, fmt.Errorf("String.padRight: resulting length exceeds maximum (%d bytes)", maxStringRepeatBytes)
+			}
+			return runtime.StringVal{V: s + strings.Repeat(padUnit, int(padCount))}, nil
 		},
 	}
 	strLines := &runtime.BuiltinVal{
@@ -1757,17 +1924,37 @@ func registerTestModule(vm *runtime.VM) {
 	})
 }
 
-var regexCache sync.Map
+const maxRegexCacheEntries = 1024
+
+var (
+	regexCacheMu sync.RWMutex
+	regexCache   = make(map[string]*regexp.Regexp)
+)
+
+func regexCacheLen() int {
+	regexCacheMu.RLock()
+	n := len(regexCache)
+	regexCacheMu.RUnlock()
+	return n
+}
 
 func compileCachedRegex(pattern string) (*regexp.Regexp, error) {
-	if cached, ok := regexCache.Load(pattern); ok {
-		return cached.(*regexp.Regexp), nil
+	regexCacheMu.RLock()
+	cached, ok := regexCache[pattern]
+	regexCacheMu.RUnlock()
+	if ok {
+		return cached, nil
 	}
 	re, err := regexp.Compile(pattern)
 	if err != nil {
 		return nil, fmt.Errorf("invalid regex %q: %w", pattern, err)
 	}
-	regexCache.Store(pattern, re)
+	regexCacheMu.Lock()
+	if len(regexCache) >= maxRegexCacheEntries {
+		clear(regexCache)
+	}
+	regexCache[pattern] = re
+	regexCacheMu.Unlock()
 	return re, nil
 }
 
@@ -1957,6 +2144,9 @@ func registerMathModule(vm *runtime.VM) {
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			switch nv := runtime.Deref(args[0]).(type) {
 			case runtime.IntVal:
+				if nv.V == math.MinInt64 {
+					return nil, fmt.Errorf("Math.abs: integer overflow for MinInt64")
+				}
 				if nv.V < 0 {
 					return runtime.IntVal{V: -nv.V}, nil
 				}
@@ -2097,9 +2287,24 @@ func registerTimeModule(vm *runtime.VM) {
 	timeSleepMs := &runtime.BuiltinVal{
 		Name:  "Time.sleepMs",
 		Arity: 1,
-		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			if iv, ok := runtime.Deref(args[0]).(runtime.IntVal); ok && iv.V > 0 {
-				time.Sleep(time.Duration(iv.V) * time.Millisecond)
+		Fn: func(execVM *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			ms, err := expectInt("Time.sleepMs", args[0])
+			if err != nil {
+				return nil, err
+			}
+			if ms > 0 {
+				d := clampMillisToDuration(ms)
+				if execVM != nil && execVM.Ctx != nil {
+					timer := time.NewTimer(d)
+					defer timer.Stop()
+					select {
+					case <-timer.C:
+					case <-execVM.Ctx.Done():
+						return nil, runtime.ErrExecutionCancelled
+					}
+				} else {
+					time.Sleep(d)
+				}
 			}
 			return runtime.Unit, nil
 		},
@@ -2318,11 +2523,13 @@ func registerCryptoModule(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			n := int(nI64)
-			if n <= 0 {
+			if nI64 <= 0 {
 				return runtime.StringVal{V: ""}, nil
 			}
-			buf := make([]byte, n)
+			if nI64 > maxRandomBytes {
+				return nil, fmt.Errorf("Crypto.randomBytesHex: requested %d bytes exceeds maximum (%d bytes)", nI64, maxRandomBytes)
+			}
+			buf := make([]byte, int(nI64))
 			if _, err := rand.Read(buf); err != nil {
 				return nil, err
 			}

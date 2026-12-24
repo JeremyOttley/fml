@@ -2,9 +2,21 @@ package stdlib
 
 import (
 	"fmt"
+	"math"
 
 	"fml/internal/runtime"
 )
+
+func checkSeqCtx(execVM *runtime.VM) error {
+	if execVM != nil && execVM.Ctx != nil {
+		select {
+		case <-execVM.Ctx.Done():
+			return runtime.ErrExecutionCancelled
+		default:
+		}
+	}
+	return nil
+}
 
 // SeqStep advances an active lazy sequence iterator using the consumer's active VM.
 type SeqStep func(execVM *runtime.VM) (runtime.Value, bool, error)
@@ -75,6 +87,9 @@ func RegisterSeq(vm *runtime.VM) {
 			return wrapSeq(func(_ *runtime.VM) SeqStep {
 				idx := int64(0)
 				return func(execVM *runtime.VM) (runtime.Value, bool, error) {
+					if err := checkSeqCtx(execVM); err != nil {
+						return nil, false, err
+					}
 					if idx >= count {
 						return nil, false, nil
 					}
@@ -95,6 +110,9 @@ func RegisterSeq(vm *runtime.VM) {
 			return wrapSeq(func(_ *runtime.VM) SeqStep {
 				idx := int64(0)
 				return func(execVM *runtime.VM) (runtime.Value, bool, error) {
+					if err := checkSeqCtx(execVM); err != nil {
+						return nil, false, err
+					}
 					cur := idx
 					idx++
 					res, err := execVM.Apply(fn, runtime.IntVal{V: cur})
@@ -140,6 +158,9 @@ func RegisterSeq(vm *runtime.VM) {
 				next := srcIter(initVM)
 				return func(execVM *runtime.VM) (runtime.Value, bool, error) {
 					for {
+						if err := checkSeqCtx(execVM); err != nil {
+							return nil, false, err
+						}
 						elem, ok, err := next(execVM)
 						if !ok || err != nil {
 							return nil, ok, err
@@ -218,6 +239,9 @@ func RegisterSeq(vm *runtime.VM) {
 				skipped := int64(0)
 				return func(execVM *runtime.VM) (runtime.Value, bool, error) {
 					for skipped < skipCount {
+						if err := checkSeqCtx(execVM); err != nil {
+							return nil, false, err
+						}
 						skipped++
 						_, ok, err := next(execVM)
 						if !ok || err != nil {
@@ -342,6 +366,9 @@ func RegisterSeq(vm *runtime.VM) {
 			}
 			next := srcIter(execVM)
 			for {
+				if err := checkSeqCtx(execVM); err != nil {
+					return nil, err
+				}
 				elem, ok, err := next(execVM)
 				if err != nil {
 					return nil, err
@@ -370,6 +397,9 @@ func RegisterSeq(vm *runtime.VM) {
 			next := srcIter(execVM)
 			var items []runtime.Value
 			for {
+				if err := checkSeqCtx(execVM); err != nil {
+					return nil, err
+				}
 				elem, ok, err := next(execVM)
 				if err != nil {
 					return nil, err
@@ -397,6 +427,9 @@ func RegisterSeq(vm *runtime.VM) {
 			isFloat := false
 			first := true
 			for {
+				if err := checkSeqCtx(execVM); err != nil {
+					return nil, err
+				}
 				elem, ok, err := next(execVM)
 				if err != nil {
 					return nil, err
@@ -462,7 +495,6 @@ func RegisterSeq(vm *runtime.VM) {
 				started := false
 				return func(execVM *runtime.VM) (runtime.Value, bool, error) {
 					if !started {
-						started = true
 						seqVal, err := execVM.Apply(thunk, runtime.Unit)
 						if err != nil {
 							return nil, false, err
@@ -472,6 +504,7 @@ func RegisterSeq(vm *runtime.VM) {
 							return nil, false, err
 						}
 						innerNext = iter(execVM)
+						started = true
 					}
 					return innerNext(execVM)
 				}
@@ -493,6 +526,9 @@ func RegisterSeq(vm *runtime.VM) {
 				var innerNext SeqStep
 				return func(execVM *runtime.VM) (runtime.Value, bool, error) {
 					for {
+						if err := checkSeqCtx(execVM); err != nil {
+							return nil, false, err
+						}
 						if innerNext != nil {
 							elem, ok, err := innerNext(execVM)
 							if err != nil || ok {
@@ -535,12 +571,19 @@ func RegisterSeq(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
+			if step == 0 {
+				return nil, fmt.Errorf("Seq.forTo: step cannot be 0")
+			}
 			fn := runtime.Deref(args[3])
 			return wrapSeq(func(_ *runtime.VM) SeqStep {
 				cur := start
+				done := false
 				var innerNext SeqStep
 				return func(execVM *runtime.VM) (runtime.Value, bool, error) {
 					for {
+						if err := checkSeqCtx(execVM); err != nil {
+							return nil, false, err
+						}
 						if innerNext != nil {
 							elem, ok, err := innerNext(execVM)
 							if err != nil || ok {
@@ -548,11 +591,15 @@ func RegisterSeq(vm *runtime.VM) {
 							}
 							innerNext = nil
 						}
-						if (step >= 0 && cur > end) || (step < 0 && cur < end) {
+						if done || (step > 0 && cur > end) || (step < 0 && cur < end) {
 							return nil, false, nil
 						}
 						i := cur
-						cur += step
+						if (step > 0 && cur > math.MaxInt64-step) || (step < 0 && cur < math.MinInt64-step) {
+							done = true
+						} else {
+							cur += step
+						}
 						subSeqVal, err := execVM.Apply(fn, runtime.IntVal{V: i})
 						if err != nil {
 							return nil, false, err
@@ -579,6 +626,9 @@ func RegisterSeq(vm *runtime.VM) {
 				done := false
 				return func(execVM *runtime.VM) (runtime.Value, bool, error) {
 					for {
+						if err := checkSeqCtx(execVM); err != nil {
+							return nil, false, err
+						}
 						if innerNext != nil {
 							elem, ok, err := innerNext(execVM)
 							if err != nil || ok {

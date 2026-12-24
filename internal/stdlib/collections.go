@@ -242,13 +242,28 @@ func wrapSet(root *AVLNode) *runtime.NativeVal {
 	}
 }
 
-func unwrapAVL(v runtime.Value) *AVLNode {
-	nv, ok := runtime.Deref(v).(*runtime.NativeVal)
-	if !ok || nv.Payload == nil {
-		return nil
+func unwrapAVLKind(fnName, kind string, v runtime.Value) (*AVLNode, error) {
+	dv := runtime.Deref(v)
+	nv, ok := dv.(*runtime.NativeVal)
+	if !ok || nv.Kind != kind {
+		return nil, fmt.Errorf("%s: expected %s, got %v", fnName, kind, dv)
 	}
-	node, _ := nv.Payload.(*AVLNode)
-	return node
+	if nv.Payload == nil {
+		return nil, nil
+	}
+	node, ok := nv.Payload.(*AVLNode)
+	if !ok {
+		return nil, fmt.Errorf("%s: invalid %s payload", fnName, kind)
+	}
+	return node, nil
+}
+
+func unwrapMap(fnName string, v runtime.Value) (*AVLNode, error) {
+	return unwrapAVLKind(fnName, "Map", v)
+}
+
+func unwrapSet(fnName string, v runtime.Value) (*AVLNode, error) {
+	return unwrapAVLKind(fnName, "Set", v)
 }
 
 // RegisterCollections binds persistent `Map` and `Set` modules into vm.
@@ -262,7 +277,10 @@ func RegisterCollections(vm *runtime.VM) {
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			k := runtime.Deref(args[0])
 			v := runtime.Deref(args[1])
-			m := unwrapAVL(args[2])
+			m, err := unwrapMap("Map.add", args[2])
+			if err != nil {
+				return nil, err
+			}
 			return wrapMap(AVLInsert(m, k, v)), nil
 		},
 	}
@@ -271,7 +289,10 @@ func RegisterCollections(vm *runtime.VM) {
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			k := runtime.Deref(args[0])
-			m := unwrapAVL(args[1])
+			m, err := unwrapMap("Map.find", args[1])
+			if err != nil {
+				return nil, err
+			}
 			val, ok := AVLFind(m, k)
 			if !ok {
 				return nil, fmt.Errorf("Map.find: key %v not found", k)
@@ -284,7 +305,10 @@ func RegisterCollections(vm *runtime.VM) {
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			k := runtime.Deref(args[0])
-			m := unwrapAVL(args[1])
+			m, err := unwrapMap("Map.tryFind", args[1])
+			if err != nil {
+				return nil, err
+			}
 			val, ok := AVLFind(m, k)
 			if !ok {
 				return runtime.ADTVal{Tag: noneTag, TagName: "None"}, nil
@@ -297,7 +321,10 @@ func RegisterCollections(vm *runtime.VM) {
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			k := runtime.Deref(args[0])
-			m := unwrapAVL(args[1])
+			m, err := unwrapMap("Map.containsKey", args[1])
+			if err != nil {
+				return nil, err
+			}
 			_, ok := AVLFind(m, k)
 			return runtime.BoolVal{V: ok}, nil
 		},
@@ -306,7 +333,11 @@ func RegisterCollections(vm *runtime.VM) {
 		Name:  "Map.count",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			return runtime.IntVal{V: AVLCount(unwrapAVL(args[0]))}, nil
+			m, err := unwrapMap("Map.count", args[0])
+			if err != nil {
+				return nil, err
+			}
+			return runtime.IntVal{V: AVLCount(m)}, nil
 		},
 	}
 	mapRemove := &runtime.BuiltinVal{
@@ -314,7 +345,10 @@ func RegisterCollections(vm *runtime.VM) {
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			k := runtime.Deref(args[0])
-			m := unwrapAVL(args[1])
+			m, err := unwrapMap("Map.remove", args[1])
+			if err != nil {
+				return nil, err
+			}
 			return wrapMap(AVLDelete(m, k)), nil
 		},
 	}
@@ -322,8 +356,12 @@ func RegisterCollections(vm *runtime.VM) {
 		Name:  "Map.keys",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			m, err := unwrapMap("Map.keys", args[0])
+			if err != nil {
+				return nil, err
+			}
 			var nodes []*AVLNode
-			AVLInOrder(unwrapAVL(args[0]), &nodes)
+			AVLInOrder(m, &nodes)
 			out := make([]runtime.Value, len(nodes))
 			for i, n := range nodes {
 				out[i] = n.Key
@@ -335,8 +373,12 @@ func RegisterCollections(vm *runtime.VM) {
 		Name:  "Map.values",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			m, err := unwrapMap("Map.values", args[0])
+			if err != nil {
+				return nil, err
+			}
 			var nodes []*AVLNode
-			AVLInOrder(unwrapAVL(args[0]), &nodes)
+			AVLInOrder(m, &nodes)
 			out := make([]runtime.Value, len(nodes))
 			for i, n := range nodes {
 				out[i] = n.Val
@@ -348,8 +390,12 @@ func RegisterCollections(vm *runtime.VM) {
 		Name:  "Map.toList",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			m, err := unwrapMap("Map.toList", args[0])
+			if err != nil {
+				return nil, err
+			}
 			var nodes []*AVLNode
-			AVLInOrder(unwrapAVL(args[0]), &nodes)
+			AVLInOrder(m, &nodes)
 			out := make([]runtime.Value, len(nodes))
 			for i, n := range nodes {
 				out[i] = runtime.TupleVal{Elems: []runtime.Value{n.Key, n.Val}}
@@ -378,8 +424,12 @@ func RegisterCollections(vm *runtime.VM) {
 		Arity: 2,
 		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			fn := runtime.Deref(args[0])
+			m, err := unwrapMap("Map.map", args[1])
+			if err != nil {
+				return nil, err
+			}
 			var nodes []*AVLNode
-			AVLInOrder(unwrapAVL(args[1]), &nodes)
+			AVLInOrder(m, &nodes)
 			var res *AVLNode
 			for _, n := range nodes {
 				mappedVal, err := v.Apply2(fn, n.Key, n.Val)
@@ -396,8 +446,12 @@ func RegisterCollections(vm *runtime.VM) {
 		Arity: 2,
 		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			pred := runtime.Deref(args[0])
+			m, err := unwrapMap("Map.filter", args[1])
+			if err != nil {
+				return nil, err
+			}
 			var nodes []*AVLNode
-			AVLInOrder(unwrapAVL(args[1]), &nodes)
+			AVLInOrder(m, &nodes)
 			var res *AVLNode
 			for _, n := range nodes {
 				keepVal, err := v.Apply2(pred, n.Key, n.Val)
@@ -417,8 +471,12 @@ func RegisterCollections(vm *runtime.VM) {
 		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			folder := runtime.Deref(args[0])
 			state := runtime.Deref(args[1])
+			m, err := unwrapMap("Map.fold", args[2])
+			if err != nil {
+				return nil, err
+			}
 			var nodes []*AVLNode
-			AVLInOrder(unwrapAVL(args[2]), &nodes)
+			AVLInOrder(m, &nodes)
 			var foldArgs [3]runtime.Value
 			for _, n := range nodes {
 				foldArgs[0] = state
@@ -437,7 +495,11 @@ func RegisterCollections(vm *runtime.VM) {
 		Name:  "Map.isEmpty",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			return runtime.BoolVal{V: unwrapAVL(args[0]) == nil}, nil
+			m, err := unwrapMap("Map.isEmpty", args[0])
+			if err != nil {
+				return nil, err
+			}
+			return runtime.BoolVal{V: m == nil}, nil
 		},
 	}
 	mapExists := &runtime.BuiltinVal{
@@ -445,8 +507,12 @@ func RegisterCollections(vm *runtime.VM) {
 		Arity: 2,
 		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			pred := runtime.Deref(args[0])
+			m, err := unwrapMap("Map.exists", args[1])
+			if err != nil {
+				return nil, err
+			}
 			var nodes []*AVLNode
-			AVLInOrder(unwrapAVL(args[1]), &nodes)
+			AVLInOrder(m, &nodes)
 			for _, n := range nodes {
 				res, err := v.Apply2(pred, n.Key, n.Val)
 				if err != nil {
@@ -464,8 +530,12 @@ func RegisterCollections(vm *runtime.VM) {
 		Arity: 2,
 		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			pred := runtime.Deref(args[0])
+			m, err := unwrapMap("Map.forall", args[1])
+			if err != nil {
+				return nil, err
+			}
 			var nodes []*AVLNode
-			AVLInOrder(unwrapAVL(args[1]), &nodes)
+			AVLInOrder(m, &nodes)
 			for _, n := range nodes {
 				res, err := v.Apply2(pred, n.Key, n.Val)
 				if err != nil {
@@ -483,8 +553,12 @@ func RegisterCollections(vm *runtime.VM) {
 		Arity: 2,
 		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			pred := runtime.Deref(args[0])
+			m, err := unwrapMap("Map.findKey", args[1])
+			if err != nil {
+				return nil, err
+			}
 			var nodes []*AVLNode
-			AVLInOrder(unwrapAVL(args[1]), &nodes)
+			AVLInOrder(m, &nodes)
 			for _, n := range nodes {
 				res, err := v.Apply2(pred, n.Key, n.Val)
 				if err != nil {
@@ -502,8 +576,12 @@ func RegisterCollections(vm *runtime.VM) {
 		Arity: 2,
 		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			pred := runtime.Deref(args[0])
+			m, err := unwrapMap("Map.tryFindKey", args[1])
+			if err != nil {
+				return nil, err
+			}
 			var nodes []*AVLNode
-			AVLInOrder(unwrapAVL(args[1]), &nodes)
+			AVLInOrder(m, &nodes)
 			for _, n := range nodes {
 				res, err := v.Apply2(pred, n.Key, n.Val)
 				if err != nil {
@@ -521,8 +599,12 @@ func RegisterCollections(vm *runtime.VM) {
 		Arity: 2,
 		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			pred := runtime.Deref(args[0])
+			m, err := unwrapMap("Map.partition", args[1])
+			if err != nil {
+				return nil, err
+			}
 			var nodes []*AVLNode
-			AVLInOrder(unwrapAVL(args[1]), &nodes)
+			AVLInOrder(m, &nodes)
 			var yes, no *AVLNode
 			for _, n := range nodes {
 				res, err := v.Apply2(pred, n.Key, n.Val)
@@ -568,7 +650,10 @@ func RegisterCollections(vm *runtime.VM) {
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			elem := runtime.Deref(args[0])
-			s := unwrapAVL(args[1])
+			s, err := unwrapSet("Set.add", args[1])
+			if err != nil {
+				return nil, err
+			}
 			return wrapSet(AVLInsert(s, elem, runtime.Unit)), nil
 		},
 	}
@@ -577,7 +662,10 @@ func RegisterCollections(vm *runtime.VM) {
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			elem := runtime.Deref(args[0])
-			s := unwrapAVL(args[1])
+			s, err := unwrapSet("Set.remove", args[1])
+			if err != nil {
+				return nil, err
+			}
 			return wrapSet(AVLDelete(s, elem)), nil
 		},
 	}
@@ -586,7 +674,10 @@ func RegisterCollections(vm *runtime.VM) {
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			elem := runtime.Deref(args[0])
-			s := unwrapAVL(args[1])
+			s, err := unwrapSet("Set.contains", args[1])
+			if err != nil {
+				return nil, err
+			}
 			_, ok := AVLFind(s, elem)
 			return runtime.BoolVal{V: ok}, nil
 		},
@@ -595,15 +686,25 @@ func RegisterCollections(vm *runtime.VM) {
 		Name:  "Set.count",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			return runtime.IntVal{V: AVLCount(unwrapAVL(args[0]))}, nil
+			s, err := unwrapSet("Set.count", args[0])
+			if err != nil {
+				return nil, err
+			}
+			return runtime.IntVal{V: AVLCount(s)}, nil
 		},
 	}
 	setUnion := &runtime.BuiltinVal{
 		Name:  "Set.union",
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			s1 := unwrapAVL(args[0])
-			s2 := unwrapAVL(args[1])
+			s1, err := unwrapSet("Set.union", args[0])
+			if err != nil {
+				return nil, err
+			}
+			s2, err := unwrapSet("Set.union", args[1])
+			if err != nil {
+				return nil, err
+			}
 			var nodes []*AVLNode
 			AVLInOrder(s2, &nodes)
 			res := s1
@@ -617,8 +718,14 @@ func RegisterCollections(vm *runtime.VM) {
 		Name:  "Set.intersect",
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			s1 := unwrapAVL(args[0])
-			s2 := unwrapAVL(args[1])
+			s1, err := unwrapSet("Set.intersect", args[0])
+			if err != nil {
+				return nil, err
+			}
+			s2, err := unwrapSet("Set.intersect", args[1])
+			if err != nil {
+				return nil, err
+			}
 			var nodes []*AVLNode
 			AVLInOrder(s1, &nodes)
 			var res *AVLNode
@@ -634,8 +741,14 @@ func RegisterCollections(vm *runtime.VM) {
 		Name:  "Set.diff",
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			s1 := unwrapAVL(args[0])
-			s2 := unwrapAVL(args[1])
+			s1, err := unwrapSet("Set.diff", args[0])
+			if err != nil {
+				return nil, err
+			}
+			s2, err := unwrapSet("Set.diff", args[1])
+			if err != nil {
+				return nil, err
+			}
 			var nodes []*AVLNode
 			AVLInOrder(s2, &nodes)
 			res := s1
@@ -649,8 +762,14 @@ func RegisterCollections(vm *runtime.VM) {
 		Name:  "Set.isSubset",
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			s1 := unwrapAVL(args[0])
-			s2 := unwrapAVL(args[1])
+			s1, err := unwrapSet("Set.isSubset", args[0])
+			if err != nil {
+				return nil, err
+			}
+			s2, err := unwrapSet("Set.isSubset", args[1])
+			if err != nil {
+				return nil, err
+			}
 			var nodes []*AVLNode
 			AVLInOrder(s1, &nodes)
 			for _, n := range nodes {
@@ -665,8 +784,12 @@ func RegisterCollections(vm *runtime.VM) {
 		Name:  "Set.toList",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			s, err := unwrapSet("Set.toList", args[0])
+			if err != nil {
+				return nil, err
+			}
 			var nodes []*AVLNode
-			AVLInOrder(unwrapAVL(args[0]), &nodes)
+			AVLInOrder(s, &nodes)
 			out := make([]runtime.Value, len(nodes))
 			for i, n := range nodes {
 				out[i] = n.Key
@@ -691,8 +814,12 @@ func RegisterCollections(vm *runtime.VM) {
 		Arity: 2,
 		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			fn := runtime.Deref(args[0])
+			s, err := unwrapSet("Set.map", args[1])
+			if err != nil {
+				return nil, err
+			}
 			var nodes []*AVLNode
-			AVLInOrder(unwrapAVL(args[1]), &nodes)
+			AVLInOrder(s, &nodes)
 			var res *AVLNode
 			for _, n := range nodes {
 				mapped, err := v.Apply(fn, n.Key)
@@ -709,8 +836,12 @@ func RegisterCollections(vm *runtime.VM) {
 		Arity: 2,
 		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			pred := runtime.Deref(args[0])
+			s, err := unwrapSet("Set.filter", args[1])
+			if err != nil {
+				return nil, err
+			}
 			var nodes []*AVLNode
-			AVLInOrder(unwrapAVL(args[1]), &nodes)
+			AVLInOrder(s, &nodes)
 			var res *AVLNode
 			for _, n := range nodes {
 				keep, err := v.Apply(pred, n.Key)
@@ -730,8 +861,12 @@ func RegisterCollections(vm *runtime.VM) {
 		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			folder := runtime.Deref(args[0])
 			state := runtime.Deref(args[1])
+			s, err := unwrapSet("Set.fold", args[2])
+			if err != nil {
+				return nil, err
+			}
 			var nodes []*AVLNode
-			AVLInOrder(unwrapAVL(args[2]), &nodes)
+			AVLInOrder(s, &nodes)
 			for _, n := range nodes {
 				var err error
 				state, err = v.Apply2(folder, state, n.Key)
@@ -746,15 +881,25 @@ func RegisterCollections(vm *runtime.VM) {
 		Name:  "Set.isEmpty",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			return runtime.BoolVal{V: unwrapAVL(args[0]) == nil}, nil
+			s, err := unwrapSet("Set.isEmpty", args[0])
+			if err != nil {
+				return nil, err
+			}
+			return runtime.BoolVal{V: s == nil}, nil
 		},
 	}
 	setIsSuperset := &runtime.BuiltinVal{
 		Name:  "Set.isSuperset",
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			s1 := unwrapAVL(args[0])
-			s2 := unwrapAVL(args[1])
+			s1, err := unwrapSet("Set.isSuperset", args[0])
+			if err != nil {
+				return nil, err
+			}
+			s2, err := unwrapSet("Set.isSuperset", args[1])
+			if err != nil {
+				return nil, err
+			}
 			var nodes []*AVLNode
 			AVLInOrder(s2, &nodes)
 			for _, n := range nodes {
@@ -770,8 +915,12 @@ func RegisterCollections(vm *runtime.VM) {
 		Arity: 2,
 		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			pred := runtime.Deref(args[0])
+			s, err := unwrapSet("Set.exists", args[1])
+			if err != nil {
+				return nil, err
+			}
 			var nodes []*AVLNode
-			AVLInOrder(unwrapAVL(args[1]), &nodes)
+			AVLInOrder(s, &nodes)
 			for _, n := range nodes {
 				res, err := v.Apply(pred, n.Key)
 				if err != nil {
@@ -789,8 +938,12 @@ func RegisterCollections(vm *runtime.VM) {
 		Arity: 2,
 		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			pred := runtime.Deref(args[0])
+			s, err := unwrapSet("Set.forall", args[1])
+			if err != nil {
+				return nil, err
+			}
 			var nodes []*AVLNode
-			AVLInOrder(unwrapAVL(args[1]), &nodes)
+			AVLInOrder(s, &nodes)
 			for _, n := range nodes {
 				res, err := v.Apply(pred, n.Key)
 				if err != nil {
@@ -808,8 +961,12 @@ func RegisterCollections(vm *runtime.VM) {
 		Arity: 2,
 		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			pred := runtime.Deref(args[0])
+			s, err := unwrapSet("Set.partition", args[1])
+			if err != nil {
+				return nil, err
+			}
 			var nodes []*AVLNode
-			AVLInOrder(unwrapAVL(args[1]), &nodes)
+			AVLInOrder(s, &nodes)
 			var yes, no *AVLNode
 			for _, n := range nodes {
 				res, err := v.Apply(pred, n.Key)
@@ -829,7 +986,11 @@ func RegisterCollections(vm *runtime.VM) {
 		Name:  "Set.minElement",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			m := avlMinNode(unwrapAVL(args[0]))
+			s, err := unwrapSet("Set.minElement", args[0])
+			if err != nil {
+				return nil, err
+			}
+			m := avlMinNode(s)
 			if m == nil {
 				return nil, fmt.Errorf("Set.minElement: empty set")
 			}
@@ -840,7 +1001,11 @@ func RegisterCollections(vm *runtime.VM) {
 		Name:  "Set.maxElement",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			m := avlMaxNode(unwrapAVL(args[0]))
+			s, err := unwrapSet("Set.maxElement", args[0])
+			if err != nil {
+				return nil, err
+			}
+			m := avlMaxNode(s)
 			if m == nil {
 				return nil, fmt.Errorf("Set.maxElement: empty set")
 			}

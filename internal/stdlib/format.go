@@ -1,6 +1,7 @@
 package stdlib
 
 import (
+	"fmt"
 	"strings"
 	"unicode/utf8"
 
@@ -85,18 +86,13 @@ func Pretty(maxWidth int, doc *Doc) string {
 				doc:    curr.doc.Left,
 			})
 		case DocGroup:
-			flatCandidate := append([]layoutPair{}, work...)
-			flatCandidate = append(flatCandidate, layoutPair{
+			flatHead := layoutPair{
 				indent: curr.indent,
 				mode:   true,
 				doc:    curr.doc.Left,
-			})
-			if fits(maxWidth-col, flatCandidate) {
-				work = append(work, layoutPair{
-					indent: curr.indent,
-					mode:   true,
-					doc:    curr.doc.Left,
-				})
+			}
+			if curr.mode || fits(maxWidth-col, flatHead, work) {
+				work = append(work, flatHead)
 			} else {
 				work = append(work, layoutPair{
 					indent: curr.indent,
@@ -109,10 +105,23 @@ func Pretty(maxWidth int, doc *Doc) string {
 	return out.String()
 }
 
-func fits(remaining int, stack []layoutPair) bool {
-	for remaining >= 0 && len(stack) > 0 {
-		curr := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
+func fits(remaining int, head layoutPair, tail []layoutPair) bool {
+	var local [32]layoutPair
+	extra := local[:0]
+	extra = append(extra, head)
+	tailIdx := len(tail)
+
+	for remaining >= 0 {
+		var curr layoutPair
+		if len(extra) > 0 {
+			curr = extra[len(extra)-1]
+			extra = extra[:len(extra)-1]
+		} else if tailIdx > 0 {
+			tailIdx--
+			curr = tail[tailIdx]
+		} else {
+			break
+		}
 		if curr.doc == nil {
 			continue
 		}
@@ -133,18 +142,18 @@ func fits(remaining int, stack []layoutPair) bool {
 			}
 			return true
 		case DocCat:
-			stack = append(stack,
+			extra = append(extra,
 				layoutPair{indent: curr.indent, mode: curr.mode, doc: curr.doc.Right},
 				layoutPair{indent: curr.indent, mode: curr.mode, doc: curr.doc.Left},
 			)
 		case DocNest:
-			stack = append(stack, layoutPair{
+			extra = append(extra, layoutPair{
 				indent: curr.indent + curr.doc.Indent,
 				mode:   curr.mode,
 				doc:    curr.doc.Left,
 			})
 		case DocGroup:
-			stack = append(stack, layoutPair{
+			extra = append(extra, layoutPair{
 				indent: curr.indent,
 				mode:   curr.mode,
 				doc:    curr.doc.Left,
@@ -167,13 +176,20 @@ func wrapDoc(d *Doc) *runtime.NativeVal {
 	}
 }
 
-func unwrapDoc(v runtime.Value) *Doc {
-	nv, ok := runtime.Deref(v).(*runtime.NativeVal)
-	if !ok || nv.Payload == nil {
-		return &Doc{Kind: DocNil}
+func unwrapDoc(fnName string, v runtime.Value) (*Doc, error) {
+	dv := runtime.Deref(v)
+	nv, ok := dv.(*runtime.NativeVal)
+	if !ok || nv.Kind != "Format.Doc" {
+		return nil, fmt.Errorf("%s: expected Format.Doc, got %v", fnName, dv)
 	}
-	d, _ := nv.Payload.(*Doc)
-	return d
+	if nv.Payload == nil {
+		return &Doc{Kind: DocNil}, nil
+	}
+	d, ok := nv.Payload.(*Doc)
+	if !ok {
+		return nil, fmt.Errorf("%s: invalid Format.Doc payload", fnName)
+	}
+	return d, nil
 }
 
 // RegisterFormat binds OCaml-inspired Wadler pretty-printing primitives into vm.
@@ -194,8 +210,14 @@ func RegisterFormat(vm *runtime.VM) {
 		Name:  "Format.cat",
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			l := unwrapDoc(args[0])
-			r := unwrapDoc(args[1])
+			l, err := unwrapDoc("Format.cat", args[0])
+			if err != nil {
+				return nil, err
+			}
+			r, err := unwrapDoc("Format.cat", args[1])
+			if err != nil {
+				return nil, err
+			}
 			return wrapDoc(&Doc{Kind: DocCat, Left: l, Right: r}), nil
 		},
 	}
@@ -208,7 +230,10 @@ func RegisterFormat(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			d := unwrapDoc(args[1])
+			d, err := unwrapDoc("Format.nest", args[1])
+			if err != nil {
+				return nil, err
+			}
 			return wrapDoc(&Doc{Kind: DocNest, Indent: int(indI64), Left: d}), nil
 		},
 	}
@@ -217,7 +242,10 @@ func RegisterFormat(vm *runtime.VM) {
 		Name:  "Format.group",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			d := unwrapDoc(args[0])
+			d, err := unwrapDoc("Format.group", args[0])
+			if err != nil {
+				return nil, err
+			}
 			return wrapDoc(&Doc{Kind: DocGroup, Left: d}), nil
 		},
 	}
@@ -230,7 +258,10 @@ func RegisterFormat(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			d := unwrapDoc(args[1])
+			d, err := unwrapDoc("Format.pretty", args[1])
+			if err != nil {
+				return nil, err
+			}
 			return runtime.StringVal{V: Pretty(int(widthI64), d)}, nil
 		},
 	}

@@ -1010,6 +1010,9 @@ type ChanVal struct {
 	Ch       chan Value
 	Capacity int
 	Closed   atomic.Bool
+
+	closeMu  sync.RWMutex
+	closedCh chan struct{}
 }
 
 // NewChanVal allocates a buffered (capacity > 0) or unbuffered (capacity <= 0) ChanVal.
@@ -1020,53 +1023,64 @@ func NewChanVal(capacity int) *ChanVal {
 	return &ChanVal{
 		Ch:       make(chan Value, capacity),
 		Capacity: capacity,
+		closedCh: make(chan struct{}),
 	}
 }
 
 func (*ChanVal) isValue() {}
 
-// Send sends v onto the channel, blocking until accepted, closed, or ctx cancelled.
-func (c *ChanVal) Send(ctx context.Context, v Value) (err error) {
+// BeginSend acquires a shared send guard preventing Close from closing c.Ch while
+// a send or reflect.Select send case is active. If the channel is already closed,
+// BeginSend releases the guard and returns (nil, false). Callers that receive
+// ok == true must call EndSend when done and select on the returned closedCh so
+// a concurrent Close can wake them promptly.
+func (c *ChanVal) BeginSend() (<-chan struct{}, bool) {
+	c.closeMu.RLock()
 	if c.Closed.Load() {
+		c.closeMu.RUnlock()
+		return nil, false
+	}
+	return c.closedCh, true
+}
+
+// EndSend releases a send guard acquired via BeginSend.
+func (c *ChanVal) EndSend() {
+	c.closeMu.RUnlock()
+}
+
+// Send sends v onto the channel, blocking until accepted, closed, or ctx cancelled.
+func (c *ChanVal) Send(ctx context.Context, v Value) error {
+	closedCh, ok := c.BeginSend()
+	if !ok {
 		return ErrChanClosed
 	}
+	defer c.EndSend()
 	v = Deref(v)
-	defer func() {
-		if r := recover(); r != nil {
-			if c.Closed.Load() {
-				err = ErrChanClosed
-				return
-			}
-			panic(r)
-		}
-	}()
 	if ctx != nil {
 		select {
 		case c.Ch <- v:
 			return nil
+		case <-closedCh:
+			return ErrChanClosed
 		case <-ctx.Done():
 			return ErrExecutionCancelled
 		}
 	}
-	c.Ch <- v
-	return nil
+	select {
+	case c.Ch <- v:
+		return nil
+	case <-closedCh:
+		return ErrChanClosed
+	}
 }
 
 // TrySend attempts a non-blocking send, returning true if sent and false if full or closed.
-func (c *ChanVal) TrySend(v Value) (sent bool) {
-	if c.Closed.Load() {
+func (c *ChanVal) TrySend(v Value) bool {
+	if _, ok := c.BeginSend(); !ok {
 		return false
 	}
+	defer c.EndSend()
 	v = Deref(v)
-	defer func() {
-		if r := recover(); r != nil {
-			if c.Closed.Load() {
-				sent = false
-				return
-			}
-			panic(r)
-		}
-	}()
 	select {
 	case c.Ch <- v:
 		return true
@@ -1105,7 +1119,12 @@ func (c *ChanVal) TryReceive() (Value, bool) {
 // Close closes the channel safely at most once, returning true if this call closed it.
 func (c *ChanVal) Close() bool {
 	if c.Closed.CompareAndSwap(false, true) {
+		if c.closedCh != nil {
+			close(c.closedCh)
+		}
+		c.closeMu.Lock()
 		close(c.Ch)
+		c.closeMu.Unlock()
 		return true
 	}
 	return false

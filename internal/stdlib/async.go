@@ -1,6 +1,9 @@
 package stdlib
 
 import (
+	"context"
+	"fmt"
+	"os"
 	"sync"
 	"time"
 
@@ -130,27 +133,48 @@ func RegisterAsync(vm *runtime.VM) {
 				return nil, err
 			}
 			return wrapAsync(func(execVM *runtime.VM) (runtime.Value, error) {
+				parentCtx := execVM.Ctx
+				if parentCtx == nil {
+					parentCtx = context.Background()
+				}
+				groupCtx, cancelGroup := context.WithCancel(parentCtx)
+				defer cancelGroup()
+
 				results := make([]runtime.Value, len(tasks))
-				errs := make([]error, len(tasks))
 				workers := make([]*runtime.VM, len(tasks))
 				for i := range tasks {
 					workers[i] = cloneVMForAsync(execVM)
+					workers[i].Ctx = groupCtx
+				}
+				var firstErrOnce sync.Once
+				var firstErr error
+				recordErr := func(e error) {
+					firstErrOnce.Do(func() {
+						firstErr = e
+					})
+					cancelGroup()
 				}
 				var wg sync.WaitGroup
 				wg.Add(len(tasks))
 				for i, tVal := range tasks {
 					go func(idx int, wVM *runtime.VM, taskVal runtime.Value) {
 						defer wg.Done()
+						defer func() {
+							if r := recover(); r != nil {
+								recordErr(fmt.Errorf("Async.Parallel: panic: %v", r))
+							}
+						}()
 						res, err := runAsyncVal(wVM, taskVal)
+						if err != nil {
+							recordErr(err)
+							return
+						}
 						results[idx] = res
-						errs[idx] = err
 					}(i, workers[i], tVal)
 				}
 				wg.Wait()
-				for _, e := range errs {
-					if e != nil {
-						return nil, e
-					}
+				if firstErr != nil {
+					return nil, firstErr
 				}
 				return runtime.SliceToList(results), nil
 			}), nil
@@ -166,8 +190,9 @@ func RegisterAsync(vm *runtime.VM) {
 			}
 			return wrapAsync(func(execVM *runtime.VM) (runtime.Value, error) {
 				if ms > 0 {
+					d := clampMillisToDuration(ms)
 					if execVM.Ctx != nil {
-						timer := time.NewTimer(time.Duration(ms) * time.Millisecond)
+						timer := time.NewTimer(d)
 						defer timer.Stop()
 						select {
 						case <-timer.C:
@@ -175,7 +200,7 @@ func RegisterAsync(vm *runtime.VM) {
 							return nil, runtime.ErrExecutionCancelled
 						}
 					} else {
-						time.Sleep(time.Duration(ms) * time.Millisecond)
+						time.Sleep(d)
 					}
 				}
 				return runtime.Unit, nil
@@ -189,7 +214,14 @@ func RegisterAsync(vm *runtime.VM) {
 			taskVal := runtime.Deref(args[0])
 			bgVM := cloneVMForAsync(execVM)
 			go func() {
-				_, _ = runAsyncVal(bgVM, taskVal)
+				defer func() {
+					if r := recover(); r != nil {
+						fmt.Fprintf(os.Stderr, "Async.Start: recovered panic: %v\n", r)
+					}
+				}()
+				if _, err := runAsyncVal(bgVM, taskVal); err != nil {
+					fmt.Fprintf(os.Stderr, "Async.Start: background task error: %v\n", err)
+				}
 			}()
 			return runtime.Unit, nil
 		},

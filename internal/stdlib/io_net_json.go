@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"fml/internal/runtime"
@@ -69,6 +70,34 @@ func expectCallable(fnName string, v runtime.Value) (runtime.Value, error) {
 	}
 }
 
+func readLimitedHTTPBody(r io.Reader, limit int64) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > limit {
+		return nil, fmt.Errorf("HTTP body exceeds maximum allowed size (%d bytes)", limit)
+	}
+	return body, nil
+}
+
+func decodeJSONStrict(str string) (any, error) {
+	dec := json.NewDecoder(strings.NewReader(str))
+	dec.UseNumber()
+	var raw any
+	if err := dec.Decode(&raw); err != nil {
+		return nil, err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return nil, fmt.Errorf("unexpected trailing JSON token")
+		}
+		return nil, fmt.Errorf("trailing garbage after JSON value: %w", err)
+	}
+	return raw, nil
+}
+
 func handleHTTPRequest(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -76,8 +105,13 @@ func handleHTTPRequest(
 	handlerFn runtime.Value,
 	methodFieldID, pathFieldID, bodyFieldID token.StringID,
 ) {
-	reqBody, _ := io.ReadAll(io.LimitReader(r.Body, maxHTTPBodyBytes))
+	reqBody, readErr := readLimitedHTTPBody(r.Body, maxHTTPBodyBytes)
 	_ = r.Body.Close()
+	if readErr != nil {
+		w.WriteHeader(http.StatusRequestEntityTooLarge)
+		_, _ = w.Write([]byte(readErr.Error()))
+		return
+	}
 
 	reqRec := runtime.NewRecordVal(3, true)
 	reqRec.Fields = append(reqRec.Fields,
@@ -86,7 +120,19 @@ func handleHTTPRequest(
 		runtime.RecordField{ID: bodyFieldID, Name: "Body", Val: runtime.StringVal{V: string(reqBody)}},
 	)
 
+	reqCtx := r.Context()
+	if baseWorkerVM.Ctx != nil {
+		var cancel context.CancelFunc
+		reqCtx, cancel = context.WithCancel(reqCtx)
+		stop := context.AfterFunc(baseWorkerVM.Ctx, cancel)
+		defer func() {
+			stop()
+			cancel()
+		}()
+	}
+
 	workerVM := cloneVMForAsync(baseWorkerVM)
+	workerVM.Ctx = reqCtx
 	res, applyErr := workerVM.Apply(handlerFn, reqRec)
 	if applyErr != nil {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -99,6 +145,11 @@ func handleHTTPRequest(
 	if rec, ok := runtime.Deref(res).(*runtime.RecordVal); ok {
 		if stVal, hasSt := rec.GetField(token.NoString, "Status"); hasSt {
 			if iv, okInt := runtime.Deref(stVal).(runtime.IntVal); okInt {
+				if iv.V < 100 || iv.V > 999 {
+					w.WriteHeader(http.StatusInternalServerError)
+					_, _ = w.Write([]byte(fmt.Sprintf("invalid HTTP status code %d: must be in [100, 999]", iv.V)))
+					return
+				}
 				status = int(iv.V)
 			}
 		}
@@ -312,7 +363,10 @@ func RegisterIONetJSON(vm *runtime.VM) {
 		Name:  "Json.encode",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			goVal := fmlValueToGoJSON(runtime.Deref(args[0]))
+			goVal, err := fmlValueToGoJSON(runtime.Deref(args[0]))
+			if err != nil {
+				return nil, fmt.Errorf("Json.encode: %w", err)
+			}
 			raw, err := json.Marshal(goVal)
 			if err != nil {
 				return nil, fmt.Errorf("Json.encode: %w", err)
@@ -332,10 +386,8 @@ func RegisterIONetJSON(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			dec := json.NewDecoder(strings.NewReader(str))
-			dec.UseNumber()
-			var raw any
-			if err := dec.Decode(&raw); err != nil {
+			raw, err := decodeJSONStrict(str)
+			if err != nil {
 				return nil, fmt.Errorf("Json.decode: %w", err)
 			}
 			return goJSONToFMLValue(v.Prog.Strings, raw), nil
@@ -350,10 +402,8 @@ func RegisterIONetJSON(vm *runtime.VM) {
 			if !ok {
 				return nil, fmt.Errorf("Json.tryDecode expects string")
 			}
-			dec := json.NewDecoder(strings.NewReader(sv.V))
-			dec.UseNumber()
-			var raw any
-			if err := dec.Decode(&raw); err != nil {
+			raw, err := decodeJSONStrict(sv.V)
+			if err != nil {
 				return runtime.ADTVal{
 					Tag:     errTag,
 					TagName: "Error",
@@ -391,7 +441,7 @@ func RegisterIONetJSON(vm *runtime.VM) {
 				return nil, fmt.Errorf("Http.get: %w", err)
 			}
 			defer resp.Body.Close()
-			body, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPBodyBytes))
+			body, err := readLimitedHTTPBody(resp.Body, maxHTTPBodyBytes)
 			if err != nil {
 				return nil, fmt.Errorf("Http.get read: %w", err)
 			}
@@ -424,7 +474,7 @@ func RegisterIONetJSON(vm *runtime.VM) {
 				}, nil
 			}
 			defer resp.Body.Close()
-			body, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPBodyBytes))
+			body, err := readLimitedHTTPBody(resp.Body, maxHTTPBodyBytes)
 			if err != nil {
 				return runtime.ADTVal{
 					Tag:     errTag,
@@ -470,7 +520,7 @@ func RegisterIONetJSON(vm *runtime.VM) {
 				return nil, fmt.Errorf("Http.post: %w", err)
 			}
 			defer resp.Body.Close()
-			body, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPBodyBytes))
+			body, err := readLimitedHTTPBody(resp.Body, maxHTTPBodyBytes)
 			if err != nil {
 				return nil, fmt.Errorf("Http.post read: %w", err)
 			}
@@ -506,30 +556,37 @@ func RegisterIONetJSON(vm *runtime.VM) {
 				return nil, fmt.Errorf("Http.serveOnce listen: %w", err)
 			}
 
-			var closeOnce sync.Once
+			doneCh := make(chan struct{})
+			var served atomic.Bool
+			var stopOnce sync.Once
 			var srv *http.Server
+			stopFn := func() {
+				stopOnce.Do(func() {
+					shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					defer cancel()
+					if err := srv.Shutdown(shutCtx); err != nil {
+						_ = srv.Close()
+					}
+					_ = ln.Close()
+					<-doneCh
+				})
+			}
+
 			srv = &http.Server{
 				ReadHeaderTimeout: 10 * time.Second,
 				ReadTimeout:       30 * time.Second,
 				WriteTimeout:      30 * time.Second,
 				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					defer closeOnce.Do(func() {
-						go func() { _ = srv.Shutdown(context.Background()) }()
-					})
+					if !served.CompareAndSwap(false, true) {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						_, _ = w.Write([]byte("server is shutting down"))
+						return
+					}
+					defer func() {
+						go stopFn()
+					}()
 					handleHTTPRequest(w, r, baseWorkerVM, handlerFn, methodFieldID, pathFieldID, bodyFieldID)
 				}),
-			}
-
-			doneCh := make(chan struct{})
-			if parentVM.Ctx != nil {
-				ctx := parentVM.Ctx
-				go func() {
-					select {
-					case <-ctx.Done():
-						closeOnce.Do(func() { _ = srv.Close() })
-					case <-doneCh:
-					}
-				}()
 			}
 
 			go func() {
@@ -537,7 +594,21 @@ func RegisterIONetJSON(vm *runtime.VM) {
 				_ = srv.Serve(ln)
 			}()
 
-			return runtime.StringVal{V: "http://" + ln.Addr().String()}, nil
+			if parentVM.Ctx != nil {
+				ctx := parentVM.Ctx
+				go func() {
+					select {
+					case <-ctx.Done():
+						stopFn()
+					case <-doneCh:
+					}
+				}()
+			}
+
+			return &runtime.DisposableVal{
+				Inner:     runtime.StringVal{V: "http://" + ln.Addr().String()},
+				OnDispose: stopFn,
+			}, nil
 		},
 	}
 
@@ -667,7 +738,7 @@ func RegisterIONetJSON(vm *runtime.VM) {
 				}, nil
 			}
 			defer resp.Body.Close()
-			body, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPBodyBytes))
+			body, err := readLimitedHTTPBody(resp.Body, maxHTTPBodyBytes)
 			if err != nil {
 				return runtime.ADTVal{
 					Tag:     errTag,
@@ -746,18 +817,26 @@ func RegisterIONetJSON(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
+			normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+			normalized = strings.ReplaceAll(normalized, "\r", "\n")
 			rec := runtime.NewRecordVal(4, true)
-			for _, line := range strings.Split(raw, "\n") {
+			for _, line := range strings.Split(normalized, "\n") {
 				trimmed := strings.TrimSpace(line)
 				if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 					continue
+				}
+				if strings.HasPrefix(trimmed, "export ") || strings.HasPrefix(trimmed, "export\t") {
+					trimmed = strings.TrimSpace(trimmed[len("export"):])
 				}
 				idx := strings.IndexByte(trimmed, '=')
 				if idx <= 0 {
 					continue
 				}
 				key := strings.TrimSpace(trimmed[:idx])
-				valStr := strings.Trim(strings.TrimSpace(trimmed[idx+1:]), `"'`)
+				valStr := strings.TrimSpace(trimmed[idx+1:])
+				if len(valStr) >= 2 && ((valStr[0] == '"' && valStr[len(valStr)-1] == '"') || (valStr[0] == '\'' && valStr[len(valStr)-1] == '\'')) {
+					valStr = valStr[1 : len(valStr)-1]
+				}
 				val := parseScalarCell(valStr)
 				fid := v.Prog.Strings.InternString(key)
 				rec.PutFieldInit(fid, key, val)
@@ -770,6 +849,14 @@ func RegisterIONetJSON(vm *runtime.VM) {
 	})
 }
 
+func hasLeadingZeroInt(s string) bool {
+	body := s
+	if len(body) > 0 && (body[0] == '-' || body[0] == '+') {
+		body = body[1:]
+	}
+	return len(body) > 1 && body[0] == '0'
+}
+
 func parseScalarCell(s string) runtime.Value {
 	if s == "true" {
 		return runtime.BoolVal{V: true}
@@ -777,10 +864,12 @@ func parseScalarCell(s string) runtime.Value {
 	if s == "false" {
 		return runtime.BoolVal{V: false}
 	}
-	if iv, err := strconv.ParseInt(s, 10, 64); err == nil {
-		return runtime.IntVal{V: iv}
+	if !hasLeadingZeroInt(s) {
+		if iv, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return runtime.IntVal{V: iv}
+		}
 	}
-	if strings.Contains(s, ".") {
+	if strings.ContainsAny(s, ".eE") {
 		if fv, err := strconv.ParseFloat(s, 64); err == nil {
 			return runtime.FloatVal{V: fv}
 		}
@@ -788,56 +877,112 @@ func parseScalarCell(s string) runtime.Value {
 	return runtime.StringVal{V: s}
 }
 
-func fmlValueToGoJSON(v runtime.Value) any {
+func fmlValueToGoJSON(v runtime.Value) (any, error) {
+	return fmlValueToGoJSONVisited(v, make(map[any]bool))
+}
+
+func fmlValueToGoJSONVisited(v runtime.Value, visited map[any]bool) (any, error) {
 	v = runtime.Deref(v)
 	switch tv := v.(type) {
 	case runtime.UnitVal:
-		return nil
+		return nil, nil
 	case runtime.BoolVal:
-		return tv.V
+		return tv.V, nil
 	case runtime.IntVal:
-		return tv.V
+		return tv.V, nil
 	case runtime.FloatVal:
-		return tv.V
+		return tv.V, nil
 	case runtime.StringVal:
-		return tv.V
+		return tv.V, nil
 	case runtime.TupleVal:
 		out := make([]any, len(tv.Elems))
 		for i, e := range tv.Elems {
-			out[i] = fmlValueToGoJSON(e)
+			gv, err := fmlValueToGoJSONVisited(e, visited)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = gv
 		}
-		return out
+		return out, nil
 	case *runtime.ArrayVal:
+		if visited[tv] {
+			return nil, fmt.Errorf("cyclic reference detected in Array")
+		}
+		visited[tv] = true
+		defer delete(visited, tv)
 		elems := tv.Snapshot()
 		out := make([]any, len(elems))
 		for i, e := range elems {
-			out[i] = fmlValueToGoJSON(e)
+			gv, err := fmlValueToGoJSONVisited(e, visited)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = gv
 		}
-		return out
+		return out, nil
 	case *runtime.ListVal:
 		out := make([]any, 0)
+		var listNodes []*runtime.ListVal
+		defer func() {
+			for _, n := range listNodes {
+				delete(visited, n)
+			}
+		}()
 		curr := tv
 		for curr != nil && !curr.Empty {
-			out = append(out, fmlValueToGoJSON(curr.Head))
+			if visited[curr] {
+				return nil, fmt.Errorf("cyclic reference detected in List")
+			}
+			visited[curr] = true
+			listNodes = append(listNodes, curr)
+			gv, err := fmlValueToGoJSONVisited(curr.Head, visited)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, gv)
 			curr = curr.Tail
 		}
-		return out
+		return out, nil
 	case *runtime.RecordVal:
+		if visited[tv] {
+			return nil, fmt.Errorf("cyclic reference detected in Record")
+		}
+		visited[tv] = true
+		defer delete(visited, tv)
 		snap := tv.SnapshotByName()
 		m := make(map[string]any, len(snap))
 		for k, fv := range snap {
-			m[k] = fmlValueToGoJSON(fv)
+			gv, err := fmlValueToGoJSONVisited(fv, visited)
+			if err != nil {
+				return nil, err
+			}
+			m[k] = gv
 		}
-		return m
+		return m, nil
 	case *runtime.DictVal:
+		if visited[tv] {
+			return nil, fmt.Errorf("cyclic reference detected in Dict")
+		}
+		visited[tv] = true
+		defer delete(visited, tv)
 		entries := tv.Entries()
 		m := make(map[string]any, len(entries))
 		for _, e := range entries {
-			m[e.Key.String()] = fmlValueToGoJSON(e.Val)
+			gv, err := fmlValueToGoJSONVisited(e.Val, visited)
+			if err != nil {
+				return nil, err
+			}
+			m[e.Key.String()] = gv
 		}
-		return m
+		return m, nil
+	case runtime.ADTVal:
+		return nil, fmt.Errorf("unsupported type ADT (%s) for JSON encoding", tv.TagName)
+	case *runtime.NativeVal:
+		return nil, fmt.Errorf("unsupported type %s for JSON encoding", tv.Kind)
+	case *runtime.ClosureVal, *runtime.BuiltinVal:
+		return nil, fmt.Errorf("unsupported type function for JSON encoding")
 	default:
-		return tv.String()
+		return nil, fmt.Errorf("unsupported type %T for JSON encoding", tv)
 	}
 }
 
