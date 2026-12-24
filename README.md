@@ -24,16 +24,16 @@ FML is a statically typed functional programming language. The compiler and runt
    * It erases all unit metadata before IR lowering to avoid runtime cost.
    * It checks pattern match exhaustiveness and redundancy with a Maranget-style algorithm.
    * It instantiates Standard ML parametric module functors at compile time.
-4. **10-Opcode Flat IR and Decision-Tree Compiler (`internal/ir`, `internal/runtime`)**
-   * The compiler lowers FML into 10 flat IR instructions, each 24 bytes in size.
-   * The opcodes are `IRConst`, `IRVar`, `IRLet`, `IRFn`, `IRApp`, `IRSwitch`, `IRPrim`, `IRAlloc`, `IRLoad`, and `IRStore`.
-   * It compiles `match ... with` expressions into grouped `IRSwitch` decision trees.
-   * It analyzes free variables for flat closure conversion.
-   * The tail-call-optimized Virtual Machine (`runtime.VM`) runs the IR with closed Go sum-type interfaces (`isValue()`).
+4. **10-Opcode Flat IR, Multi-Pass Optimizer, and 12-Byte Bytecode VM (`internal/ir`, `internal/runtime`)**
+   * The compiler lowers FML into 10 flat IR instructions, each 24 bytes in size: `IRConst`, `IRVar`, `IRLet`, `IRFn`, `IRApp`, `IRSwitch`, `IRPrim`, `IRAlloc`, `IRLoad`, and `IRStore`.
+   * It compiles `match ... with` expressions into grouped `IRSwitch` decision trees and analyzes free variables for flat closure conversion.
+   * An in-place multi-pass IR optimizer (`internal/ir/optimize.go`) runs up to 8 linear fixpoint passes over the contiguous `[]IRInstr` slice performing local alpha-renaming, constant and copy propagation, beta-reduction/inlining of small non-recursive `IRFn` lambdas, constant folding on `IRPrim`, dead-branch elimination on `IRSwitch`, and dead-code elimination (DCE).
+   * The default execution engine is a flat Bytecode Compiler and Stack VM (`internal/runtime/bytecode_compile.go`, `internal/runtime/bytecode.go`). `vm.Run()` compiles optimized IR into compact 12-byte `BCInstr` instructions and executes over a stack-resident 24-byte `bcVal` representation with unboxed `int`, `float`, `bool`, and `unit` scalars, tail-call optimization, and stack-managed `try`/`finally`/`use` handler frames.
+   * A tree-walking IR evaluator (`internal/runtime/vm.go`, `RunTreeWalk`) also remains available as a reference fallback when custom evaluation hooks are attached.
 5. **Standard Library (`internal/stdlib`)**
-   * The standard library provides persistent AVL `Map` and `Set` structures that recycle nodes with `sync.Pool`.
+   * The standard library provides persistent AVL `Map` and `Set` structures whose `sync.Pool` recycles only the transient intermediate nodes created during LR/RL double rotations while leaving shared persistent tree nodes GC-managed.
    * It includes thread-safe mutable $O(1)$ `Dict` and `StringBuilder` types and lazy pull-based `Seq` generators.
-   * It also provides Wadler `Format` pretty-printing, `Mailbox` actors, `Chan` channels with `Chan.select`, and `Async` workflows.
+   * It also provides Wadler `Format` pretty-printing, `Mailbox` actors (256-slot buffered inbox with backpressure), `Chan` channels with `Chan.select`, and `Async<'a>` workflows.
    * Native `File`, `Json`, `Csv`, `Env`, `Sys`, `Crypto`, and `Http` (client and persistent `Http.serve` server) modules handle I/O, encoding, and networking.
    * Read [STDLIB.md](./STDLIB.md) for the complete Standard Library Reference Manual.
 
@@ -63,8 +63,8 @@ go build -o fml ./cmd/fml
 let (|Even|Odd|) n = if n % 2 == 0 then Even else Odd
 
 let mass = 12.5<kg>
-let accel = 9.8<m/s^2>
-let force = mass * accel
+let accel = 9.75<m/s^2>
+let thrust = mass * accel
 
 let summary =
     Seq.init 6 (fn i -> i + 1)
@@ -75,8 +75,8 @@ let summary =
     |> Seq.map (fn n -> n * 10)
     |> Seq.sum
 
-printfn "Force (N):"
-printfn force
+printfn "Rocket Thrust (N):"
+printfn thrust
 summary
 ```
 
@@ -89,8 +89,8 @@ summary
 The program prints this output:
 
 ```text
-Force (N):
-122.5
+Rocket Thrust (N):
+121.875
 120
 ```
 
@@ -127,7 +127,9 @@ let first :: rest = [10; 20; 30]
 let rec fact n =                  // Recursive function
     if n <= 1 then 1 else n * fact (n - 1)
 
-let use content = File.openReader "config.json" // Dispose resource at scope exit
+File.writeText "/tmp/fml_tour_cfg.json" "{\"mode\":\"nominal\"}"
+let use content = File.openReader "/tmp/fml_tour_cfg.json" // Dispose resource at scope exit
+File.delete "/tmp/fml_tour_cfg.json"
 ```
 
 ### 2. Lambdas (`fn`), Shorthand, Optional Parameters, Interpolation, and Pipelines
@@ -222,9 +224,14 @@ let f = m1 * (d / (t * t))        // Type is float<kg*m*s^-2>
 ### 5. Module Signatures (`sig ... end`), Parametric Functors, and Multi-File `open`
 
 ```fsharp
-// Dotted module paths resolve to subdirectories first (Foo.Bar -> Foo/Bar.fml).
-// The type checker raises an error if an opened module does not exist.
-open MathUtils
+// Dotted module paths resolve to subdirectories first (e.g. `open Flight.Guidance`
+// resolves `Flight/Guidance.fml`, lowercase/snake_case variants, and `fml.toml`
+// `src_dirs` / `[dependencies]`). Opening a missing module is a compile-time error.
+module FlightMath =
+    let clamp lo hi x = if x < lo then lo elif x > hi then hi else x
+
+open FlightMath
+let throttled = clamp 0 100 115
 
 // Abstract module signature with information hiding
 module type COUNTER = sig
@@ -378,6 +385,10 @@ let code = Quote.toString expr    // "(20 + 22)"
 let ans  = Quote.eval expr        // 42
 ```
 
+> **Compile-Time & Quotation Sandboxing**:
+> * **Type Provider `BaseDir` confinement**: `JsonProvider`, `CsvProvider`, and `EnvProvider` resolve file paths strictly relative to the source file's directory (`BaseDir`). Absolute paths, NUL bytes, `..` parent escapes, and symlinks resolving outside `BaseDir` are rejected at compile time (unless explicitly enabled via `Checker.AllowExternalProviderPaths` in the Go API).
+> * **`Quote.eval` sandboxing**: `Quote.eval` denies access to privileged I/O, network, OS, and concurrency globals (`File`, `Http`, `Sys`, `Env`, `Net`, `Process`, `OS`, `IO`, `Async`, `Chan`, `Mailbox`, `ReplyChannel`, `async`, `task`, `print`, `printfn`, `Time.sleepMs`), caps evaluation recursion depth at 256, and honors VM context cancellation (`--timeout`).
+
 ### 9. CLI Commands, Flags, AOT Compilation, Formatter, Doc, Bench, LSP, and REPL
 
 ```bash
@@ -421,17 +432,88 @@ cat program.fml | ./fml fmt -
 # Run all *_test.fml unit and property test suites (supports `./...` recursion)
 ./fml test examples
 
-# Run FML benchmark suites (measures ns/op, steps/op, and allocs/op)
+# Run FML benchmark suites (discovers `let bench_*` bindings, e.g. examples/bench_suite.fml)
 ./fml bench examples
 
 # Start the JSON-RPC 2.0 Language Server Protocol server (UTF-16 positions, strict shutdown/exit lifecycle)
 ./fml lsp
 
-# Start the interactive multiline REPL (:type, :ir, :quote, :fmt, :bench, :help, :quit)
+# Start the interactive multiline REPL (:type/:t, :ir, :quote, :fmt, :bench, :help/:h, :quit/:q/exit, ;;)
 ./fml repl
 ```
 
-> **Project manifests (`fml.toml`)**: Dependencies require a local relative `path` (version-only registry dependencies are rejected) bounded to at most one parent directory (`../sibling` within the workspace root; absolute paths and deeper `..` escapes are rejected). Unknown CLI flags are rejected with an error, `fml test` executes all discovered test files before returning a non-zero exit code on failure, and `fml fmt -w` writes atomically while preserving file permissions.
+#### Project Manifests (`fml.toml`) and `fml init`
+
+`internal/project/` implements zero-dependency `fml.toml` discovery, TOML parsing, source-root resolution, and local path-dependency loading.
+
+* **`fml init [name]`**: Scaffolds `fml.toml` and `src/main.fml` in the current directory (defaulting `name` to the current directory basename; fails if `fml.toml` already exists).
+* **Schema (`fml.toml`)**:
+
+```toml
+[package]
+name = "orbital_nav"
+version = "0.1.0"
+entry = "src/main.fml"
+description = "Orbital guidance and telemetry pipeline"
+authors = ["Flight Dynamics Team"]
+
+[build]
+entry = "src/main.fml"          # Optional override of [package].entry
+output = "bin/orbital_nav"      # Default output binary path for `fml build`
+src_dirs = ["src"]              # Source roots for `open` resolution (default: ["src"])
+
+[dependencies]
+telemetry = "../telemetry_lib"  # Shorthand relative path dependency
+guidance = { path = "../guidance_lib", src_dirs = ["src"] }
+```
+
+* **Implicit entry and output resolution**: `fml run`, `fml check`, `fml build`, and `fml emit-go` discover the nearest `fml.toml` by walking upward from the current directory (or target file). When no `.fml` file argument is given, they resolve the entry file in order: `[build].entry` → `[package].entry` → `<src_dir>/main.fml` → `main.fml`. When `fml build` is invoked without an explicit file or `-o`, it writes to `[build].output` or `<project_root>/<package.name>` (falling back to the source file stem when an explicit `.fml` file is given).
+* **Strict manifest & CLI validation**:
+  * Project-internal paths (`entry`, `output`, `src_dirs`) must be relative and stay within the project root.
+  * Dependencies require a non-empty local relative `path` (version-only registry dependencies are rejected) bounded to at most one parent directory (`../sibling` inside the workspace root; absolute paths, bare `..`, deeper `../..` traversals, and symlink escapes outside the workspace root are rejected).
+  * Unknown CLI flags are rejected with an error across all subcommands, extra positional arguments require `--` before program arguments passed to `Sys.args ()`, `fml test` runs all discovered test files before returning a non-zero exit code on failure, and `fml fmt -w` writes atomically while preserving file permissions.
+
+#### Benchmarking (`fml bench`)
+
+`fml bench <file_or_dir>` (supporting `./...` recursion) scans `.fml` files for top-level `let bench_*` bindings, executes each benchmark repeatedly, and reports iterations, `ns/op`, `steps/op`, and `allocs/op`. For an end-to-end example, run `./fml bench examples` to execute the three aerospace benchmarks in [`examples/bench_suite.fml`](./examples/bench_suite.fml) (`bench_rk4_orbit_step`, `bench_kepler_newton`, and `bench_trajectory_frechet`).
+
+#### Language Server Protocol (`fml lsp`)
+
+`fml lsp` speaks **JSON-RPC 2.0** over `stdin`/`stdout` with **UTF-16 code-unit position encoding**, incremental document caching, and strict `initialize`/`shutdown`/`exit` lifecycle enforcement. It advertises **19 LSP capabilities/providers**:
+
+1. `textDocumentSync` (full sync with push diagnostics via `textDocument/publishDiagnostics`)
+2. `hoverProvider` (`textDocument/hover`)
+3. `definitionProvider` (`textDocument/definition`)
+4. `documentSymbolProvider` (`textDocument/documentSymbol`)
+5. `referencesProvider` (`textDocument/references`)
+6. `renameProvider` (`textDocument/rename`)
+7. `documentFormattingProvider` (`textDocument/formatting`)
+8. `codeActionProvider` (`textDocument/codeAction`)
+9. `inlayHintProvider` (`textDocument/inlayHint`)
+10. `workspaceSymbolProvider` (`workspace/symbol`)
+11. `foldingRangeProvider` (`textDocument/foldingRange`)
+12. `callHierarchyProvider` (`textDocument/prepareCallHierarchy`, `callHierarchy/incomingCalls`, `callHierarchy/outgoingCalls`)
+13. `documentHighlightProvider` (`textDocument/documentHighlight`)
+14. `selectionRangeProvider` (`textDocument/selectionRange`)
+15. `documentLinkProvider` (`textDocument/documentLink`)
+16. `codeLensProvider` (`textDocument/codeLens`)
+17. `semanticTokensProvider` (`textDocument/semanticTokens/full`, `textDocument/semanticTokens/range`)
+18. `signatureHelpProvider` (`textDocument/signatureHelp`)
+19. `completionProvider` (`textDocument/completion`)
+
+#### Interactive REPL (`fml repl`)
+
+The interactive REPL supports AST-based binding persistence across turns, lexer-driven multiline continuation, optional trailing `;;` terminators, and the following meta-commands and aliases:
+
+| Command | Alias(es) | Description |
+| :--- | :--- | :--- |
+| `:type <expr>` | `:t <expr>` | Inspect inferred Hindley-Milner type (including units of measure). |
+| `:ir <expr>` | — | Disassemble lowered 10-opcode Lambda IR. |
+| `:quote <expr>` | — | Reify and format an `<@ expr @>` AST quotation. |
+| `:fmt <expr>` | — | Pretty-print FML source via the Wadler layout engine. |
+| `:bench <expr>` | — | Micro-benchmark an expression (`ns/op`, `steps/op`, `allocs/op`). |
+| `:help` | `:h` | Show REPL command help. |
+| `:quit` | `:q`, `exit` | Exit the REPL. |
 
 ---
 
@@ -478,11 +560,12 @@ go test -bench=. -benchmem ./internal/token ./internal/lexer ./cmd/fml
 │   ├── ast/                 # 24-byte indexed AST Node and flat Arena allocator
 │   ├── lexer/               # Zero-allocation state-machine lexer and off-side indentation stack
 │   ├── parser/              # Recursive descent parser, Pratt expression parser, and dotted-path module loader
-│   ├── types/               # Union-Find TypeArena, Algorithm W, Units of Measure, Functors, TypeProviders, Diagnostics
-│   ├── ir/                  # 10-opcode flat IR, AST lowering, IRSwitch decision trees, optimizer, and closure conversion
+│   ├── project/             # Zero-dependency `fml.toml` manifest discovery, TOML parser, path-bounded dep/module resolution, and `fml init`
+│   ├── types/               # Union-Find TypeArena, Algorithm W, Units of Measure, Functors, BaseDir-confined TypeProviders, Diagnostics
+│   ├── ir/                  # 10-opcode flat IR, AST lowering, IRSwitch decision trees, multi-pass optimizer (`optimize.go`), and closure conversion
 │   ├── codegen/             # Ahead-of-Time Go jump-table emitter, unboxed scalar specializer, and `-trimpath` binary builder
-│   ├── repl/                # Interactive multiline REPL, :type/:ir/:quote/:fmt/:bench inspectors, LSP server, and file checker
-│   ├── runtime/             # Closed Value sum-type interface and tail-call-optimized VM
+│   ├── repl/                # Interactive multiline REPL (`repl.go`), 19-capability JSON-RPC 2.0 LSP server (`lsp.go`, `lsp_ide.go`, `lsp_scope.go`), and file checker
+│   ├── runtime/             # Default 12-byte Bytecode Compiler & Stack VM (`bytecode_compile.go`, `bytecode.go`), Value sum-type (`value.go`), and tree-walk fallback (`vm.go`)
 │   └── stdlib/              # Map, Set, Dict, StringBuilder, List, Array, String, Option, Result, Seq, Format, Mailbox, Chan, Async, File, Json, Http, Quote, Regex, Math, Time, Sys, Crypto, Csv, Env, Test
 ├── STDLIB.md                # Standard Library Reference Manual
 └── README.md                # Project overview, language tour, and CLI reference
