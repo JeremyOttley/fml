@@ -6,10 +6,13 @@ import (
 	"fml/internal/runtime"
 )
 
-// SeqIter is a pull-based lazy iterator factory `func() func() (runtime.Value, bool, error)`.
+// SeqStep advances an active lazy sequence iterator using the consumer's active VM.
+type SeqStep func(execVM *runtime.VM) (runtime.Value, bool, error)
+
+// SeqIter is a pull-based lazy iterator factory `func(execVM *runtime.VM) SeqStep`.
 // It runs as a closure state machine without per-element goroutines or channels.
-// Call `next()` to get each value, and stop calling it when finished.
-type SeqIter func() func() (runtime.Value, bool, error)
+// Call `next(execVM)` to get each value, and stop calling it when finished.
+type SeqIter func(execVM *runtime.VM) SeqStep
 
 func formatSeqPayload(any) string { return "<seq>" }
 
@@ -29,9 +32,9 @@ func unwrapSeq(v runtime.Value) (SeqIter, error) {
 		}
 	}
 	if lv, ok := v.(*runtime.ListVal); ok {
-		return func() func() (runtime.Value, bool, error) {
+		return func(_ *runtime.VM) SeqStep {
 			curr := lv
-			return func() (runtime.Value, bool, error) {
+			return func(_ *runtime.VM) (runtime.Value, bool, error) {
 				if curr == nil || curr.Empty {
 					return nil, false, nil
 				}
@@ -43,9 +46,9 @@ func unwrapSeq(v runtime.Value) (SeqIter, error) {
 	}
 	if av, ok := v.(*runtime.ArrayVal); ok {
 		elems := av.Snapshot()
-		return func() func() (runtime.Value, bool, error) {
+		return func(_ *runtime.VM) SeqStep {
 			idx := 0
-			return func() (runtime.Value, bool, error) {
+			return func(_ *runtime.VM) (runtime.Value, bool, error) {
 				if idx >= len(elems) {
 					return nil, false, nil
 				}
@@ -63,21 +66,21 @@ func RegisterSeq(vm *runtime.VM) {
 	seqInit := &runtime.BuiltinVal{
 		Name:  "Seq.init",
 		Arity: 2,
-		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			count, err := expectInt("Seq.init", args[0])
 			if err != nil {
 				return nil, err
 			}
 			fn := runtime.Deref(args[1])
-			return wrapSeq(func() func() (runtime.Value, bool, error) {
+			return wrapSeq(func(_ *runtime.VM) SeqStep {
 				idx := int64(0)
-				return func() (runtime.Value, bool, error) {
+				return func(execVM *runtime.VM) (runtime.Value, bool, error) {
 					if idx >= count {
 						return nil, false, nil
 					}
 					cur := idx
 					idx++
-					res, err := v.Apply(fn, runtime.IntVal{V: cur})
+					res, err := execVM.Apply(fn, runtime.IntVal{V: cur})
 					return res, err == nil, err
 				}
 			}), nil
@@ -87,14 +90,14 @@ func RegisterSeq(vm *runtime.VM) {
 	seqInitInfinite := &runtime.BuiltinVal{
 		Name:  "Seq.initInfinite",
 		Arity: 1,
-		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			fn := runtime.Deref(args[0])
-			return wrapSeq(func() func() (runtime.Value, bool, error) {
+			return wrapSeq(func(_ *runtime.VM) SeqStep {
 				idx := int64(0)
-				return func() (runtime.Value, bool, error) {
+				return func(execVM *runtime.VM) (runtime.Value, bool, error) {
 					cur := idx
 					idx++
-					res, err := v.Apply(fn, runtime.IntVal{V: cur})
+					res, err := execVM.Apply(fn, runtime.IntVal{V: cur})
 					return res, err == nil, err
 				}
 			}), nil
@@ -104,20 +107,20 @@ func RegisterSeq(vm *runtime.VM) {
 	seqMap := &runtime.BuiltinVal{
 		Name:  "Seq.map",
 		Arity: 2,
-		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			fn := runtime.Deref(args[0])
 			srcIter, err := unwrapSeq(args[1])
 			if err != nil {
 				return nil, err
 			}
-			return wrapSeq(func() func() (runtime.Value, bool, error) {
-				next := srcIter()
-				return func() (runtime.Value, bool, error) {
-					elem, ok, err := next()
+			return wrapSeq(func(initVM *runtime.VM) SeqStep {
+				next := srcIter(initVM)
+				return func(execVM *runtime.VM) (runtime.Value, bool, error) {
+					elem, ok, err := next(execVM)
 					if !ok || err != nil {
 						return nil, ok, err
 					}
-					mapped, err := v.Apply(fn, elem)
+					mapped, err := execVM.Apply(fn, elem)
 					return mapped, err == nil, err
 				}
 			}), nil
@@ -127,21 +130,21 @@ func RegisterSeq(vm *runtime.VM) {
 	seqFilter := &runtime.BuiltinVal{
 		Name:  "Seq.filter",
 		Arity: 2,
-		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			pred := runtime.Deref(args[0])
 			srcIter, err := unwrapSeq(args[1])
 			if err != nil {
 				return nil, err
 			}
-			return wrapSeq(func() func() (runtime.Value, bool, error) {
-				next := srcIter()
-				return func() (runtime.Value, bool, error) {
+			return wrapSeq(func(initVM *runtime.VM) SeqStep {
+				next := srcIter(initVM)
+				return func(execVM *runtime.VM) (runtime.Value, bool, error) {
 					for {
-						elem, ok, err := next()
+						elem, ok, err := next(execVM)
 						if !ok || err != nil {
 							return nil, ok, err
 						}
-						keepVal, err := v.Apply(pred, elem)
+						keepVal, err := execVM.Apply(pred, elem)
 						if err != nil {
 							return nil, false, err
 						}
@@ -166,22 +169,22 @@ func RegisterSeq(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			return wrapSeq(func() func() (runtime.Value, bool, error) {
-				next := srcIter()
+			return wrapSeq(func(initVM *runtime.VM) SeqStep {
+				next := srcIter(initVM)
 				taken := int64(0)
-				return func() (runtime.Value, bool, error) {
+				return func(execVM *runtime.VM) (runtime.Value, bool, error) {
 					if taken >= limit {
 						return nil, false, nil
 					}
 					taken++
-					return next()
+					return next(execVM)
 				}
 			}), nil
 		},
 	}
 
-	seqEmpty := wrapSeq(func() func() (runtime.Value, bool, error) {
-		return func() (runtime.Value, bool, error) {
+	seqEmpty := wrapSeq(func(_ *runtime.VM) SeqStep {
+		return func(_ *runtime.VM) (runtime.Value, bool, error) {
 			return nil, false, nil
 		}
 	})
@@ -210,18 +213,18 @@ func RegisterSeq(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			return wrapSeq(func() func() (runtime.Value, bool, error) {
-				next := srcIter()
+			return wrapSeq(func(initVM *runtime.VM) SeqStep {
+				next := srcIter(initVM)
 				skipped := int64(0)
-				return func() (runtime.Value, bool, error) {
+				return func(execVM *runtime.VM) (runtime.Value, bool, error) {
 					for skipped < skipCount {
 						skipped++
-						_, ok, err := next()
+						_, ok, err := next(execVM)
 						if !ok || err != nil {
 							return nil, ok, err
 						}
 					}
-					return next()
+					return next(execVM)
 				}
 			}), nil
 		},
@@ -230,25 +233,25 @@ func RegisterSeq(vm *runtime.VM) {
 	seqTakeWhile := &runtime.BuiltinVal{
 		Name:  "Seq.takeWhile",
 		Arity: 2,
-		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			pred := runtime.Deref(args[0])
 			srcIter, err := unwrapSeq(args[1])
 			if err != nil {
 				return nil, err
 			}
-			return wrapSeq(func() func() (runtime.Value, bool, error) {
-				next := srcIter()
+			return wrapSeq(func(initVM *runtime.VM) SeqStep {
+				next := srcIter(initVM)
 				done := false
-				return func() (runtime.Value, bool, error) {
+				return func(execVM *runtime.VM) (runtime.Value, bool, error) {
 					if done {
 						return nil, false, nil
 					}
-					elem, ok, err := next()
+					elem, ok, err := next(execVM)
 					if !ok || err != nil {
 						done = true
 						return nil, ok, err
 					}
-					keepVal, err := v.Apply(pred, elem)
+					keepVal, err := execVM.Apply(pred, elem)
 					if err != nil {
 						done = true
 						return nil, false, err
@@ -275,13 +278,13 @@ func RegisterSeq(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			return wrapSeq(func() func() (runtime.Value, bool, error) {
-				nextA := iterA()
-				var nextB func() (runtime.Value, bool, error)
+			return wrapSeq(func(initVM *runtime.VM) SeqStep {
+				nextA := iterA(initVM)
+				var nextB SeqStep
 				inB := false
-				return func() (runtime.Value, bool, error) {
+				return func(execVM *runtime.VM) (runtime.Value, bool, error) {
 					if !inB {
-						elem, ok, err := nextA()
+						elem, ok, err := nextA(execVM)
 						if err != nil {
 							return nil, false, err
 						}
@@ -289,9 +292,9 @@ func RegisterSeq(vm *runtime.VM) {
 							return elem, true, nil
 						}
 						inB = true
-						nextB = iterB()
+						nextB = iterB(execVM)
 					}
-					return nextB()
+					return nextB(execVM)
 				}
 			}), nil
 		},
@@ -309,15 +312,15 @@ func RegisterSeq(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			return wrapSeq(func() func() (runtime.Value, bool, error) {
-				nextA := iterA()
-				nextB := iterB()
-				return func() (runtime.Value, bool, error) {
-					elemA, okA, errA := nextA()
+			return wrapSeq(func(initVM *runtime.VM) SeqStep {
+				nextA := iterA(initVM)
+				nextB := iterB(initVM)
+				return func(execVM *runtime.VM) (runtime.Value, bool, error) {
+					elemA, okA, errA := nextA(execVM)
 					if !okA || errA != nil {
 						return nil, okA, errA
 					}
-					elemB, okB, errB := nextB()
+					elemB, okB, errB := nextB(execVM)
 					if !okB || errB != nil {
 						return nil, okB, errB
 					}
@@ -330,23 +333,23 @@ func RegisterSeq(vm *runtime.VM) {
 	seqFold := &runtime.BuiltinVal{
 		Name:  "Seq.fold",
 		Arity: 3,
-		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+		Fn: func(execVM *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			folder := runtime.Deref(args[0])
 			state := runtime.Deref(args[1])
 			srcIter, err := unwrapSeq(args[2])
 			if err != nil {
 				return nil, err
 			}
-			next := srcIter()
+			next := srcIter(execVM)
 			for {
-				elem, ok, err := next()
+				elem, ok, err := next(execVM)
 				if err != nil {
 					return nil, err
 				}
 				if !ok {
 					break
 				}
-				state, err = v.Apply2(folder, state, elem)
+				state, err = execVM.Apply2(folder, state, elem)
 				if err != nil {
 					return nil, err
 				}
@@ -359,15 +362,15 @@ func RegisterSeq(vm *runtime.VM) {
 	seqToList := &runtime.BuiltinVal{
 		Name:  "Seq.toList",
 		Arity: 1,
-		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+		Fn: func(execVM *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			srcIter, err := unwrapSeq(args[0])
 			if err != nil {
 				return nil, err
 			}
-			next := srcIter()
+			next := srcIter(execVM)
 			var items []runtime.Value
 			for {
-				elem, ok, err := next()
+				elem, ok, err := next(execVM)
 				if err != nil {
 					return nil, err
 				}
@@ -383,18 +386,18 @@ func RegisterSeq(vm *runtime.VM) {
 	seqSum := &runtime.BuiltinVal{
 		Name:  "Seq.sum",
 		Arity: 1,
-		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+		Fn: func(execVM *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			srcIter, err := unwrapSeq(args[0])
 			if err != nil {
 				return nil, err
 			}
-			next := srcIter()
+			next := srcIter(execVM)
 			var intTotal int64
 			var floatTotal float64
 			isFloat := false
 			first := true
 			for {
-				elem, ok, err := next()
+				elem, ok, err := next(execVM)
 				if err != nil {
 					return nil, err
 				}
@@ -436,9 +439,9 @@ func RegisterSeq(vm *runtime.VM) {
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			val := runtime.Deref(args[0])
-			return wrapSeq(func() func() (runtime.Value, bool, error) {
+			return wrapSeq(func(_ *runtime.VM) SeqStep {
 				yielded := false
-				return func() (runtime.Value, bool, error) {
+				return func(_ *runtime.VM) (runtime.Value, bool, error) {
 					if yielded {
 						return nil, false, nil
 					}
@@ -452,15 +455,15 @@ func RegisterSeq(vm *runtime.VM) {
 	seqDelay := &runtime.BuiltinVal{
 		Name:  "Seq.delay",
 		Arity: 1,
-		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			thunk := runtime.Deref(args[0])
-			return wrapSeq(func() func() (runtime.Value, bool, error) {
-				var innerNext func() (runtime.Value, bool, error)
+			return wrapSeq(func(_ *runtime.VM) SeqStep {
+				var innerNext SeqStep
 				started := false
-				return func() (runtime.Value, bool, error) {
+				return func(execVM *runtime.VM) (runtime.Value, bool, error) {
 					if !started {
 						started = true
-						seqVal, err := v.Apply(thunk, runtime.Unit)
+						seqVal, err := execVM.Apply(thunk, runtime.Unit)
 						if err != nil {
 							return nil, false, err
 						}
@@ -468,9 +471,9 @@ func RegisterSeq(vm *runtime.VM) {
 						if err != nil {
 							return nil, false, err
 						}
-						innerNext = iter()
+						innerNext = iter(execVM)
 					}
-					return innerNext()
+					return innerNext(execVM)
 				}
 			}), nil
 		},
@@ -479,29 +482,29 @@ func RegisterSeq(vm *runtime.VM) {
 	seqCollect := &runtime.BuiltinVal{
 		Name:  "Seq.collect",
 		Arity: 2,
-		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			fn := runtime.Deref(args[0])
 			srcIter, err := unwrapSeq(args[1])
 			if err != nil {
 				return nil, err
 			}
-			return wrapSeq(func() func() (runtime.Value, bool, error) {
-				outerNext := srcIter()
-				var innerNext func() (runtime.Value, bool, error)
-				return func() (runtime.Value, bool, error) {
+			return wrapSeq(func(initVM *runtime.VM) SeqStep {
+				outerNext := srcIter(initVM)
+				var innerNext SeqStep
+				return func(execVM *runtime.VM) (runtime.Value, bool, error) {
 					for {
 						if innerNext != nil {
-							elem, ok, err := innerNext()
+							elem, ok, err := innerNext(execVM)
 							if err != nil || ok {
 								return elem, ok, err
 							}
 							innerNext = nil
 						}
-						outerElem, ok, err := outerNext()
+						outerElem, ok, err := outerNext(execVM)
 						if err != nil || !ok {
 							return nil, ok, err
 						}
-						subSeqVal, err := v.Apply(fn, outerElem)
+						subSeqVal, err := execVM.Apply(fn, outerElem)
 						if err != nil {
 							return nil, false, err
 						}
@@ -509,7 +512,7 @@ func RegisterSeq(vm *runtime.VM) {
 						if err != nil {
 							return nil, false, err
 						}
-						innerNext = subIter()
+						innerNext = subIter(execVM)
 					}
 				}
 			}), nil
@@ -519,7 +522,7 @@ func RegisterSeq(vm *runtime.VM) {
 	seqForTo := &runtime.BuiltinVal{
 		Name:  "Seq.forTo",
 		Arity: 4,
-		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			start, err := expectInt("Seq.forTo", args[0])
 			if err != nil {
 				return nil, err
@@ -533,13 +536,13 @@ func RegisterSeq(vm *runtime.VM) {
 				return nil, err
 			}
 			fn := runtime.Deref(args[3])
-			return wrapSeq(func() func() (runtime.Value, bool, error) {
+			return wrapSeq(func(_ *runtime.VM) SeqStep {
 				cur := start
-				var innerNext func() (runtime.Value, bool, error)
-				return func() (runtime.Value, bool, error) {
+				var innerNext SeqStep
+				return func(execVM *runtime.VM) (runtime.Value, bool, error) {
 					for {
 						if innerNext != nil {
-							elem, ok, err := innerNext()
+							elem, ok, err := innerNext(execVM)
 							if err != nil || ok {
 								return elem, ok, err
 							}
@@ -550,7 +553,7 @@ func RegisterSeq(vm *runtime.VM) {
 						}
 						i := cur
 						cur += step
-						subSeqVal, err := v.Apply(fn, runtime.IntVal{V: i})
+						subSeqVal, err := execVM.Apply(fn, runtime.IntVal{V: i})
 						if err != nil {
 							return nil, false, err
 						}
@@ -558,7 +561,7 @@ func RegisterSeq(vm *runtime.VM) {
 						if err != nil {
 							return nil, false, err
 						}
-						innerNext = subIter()
+						innerNext = subIter(execVM)
 					}
 				}
 			}), nil
@@ -568,16 +571,16 @@ func RegisterSeq(vm *runtime.VM) {
 	seqWhileLoop := &runtime.BuiltinVal{
 		Name:  "Seq.whileLoop",
 		Arity: 2,
-		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			condFn := runtime.Deref(args[0])
 			bodyFn := runtime.Deref(args[1])
-			return wrapSeq(func() func() (runtime.Value, bool, error) {
-				var innerNext func() (runtime.Value, bool, error)
+			return wrapSeq(func(_ *runtime.VM) SeqStep {
+				var innerNext SeqStep
 				done := false
-				return func() (runtime.Value, bool, error) {
+				return func(execVM *runtime.VM) (runtime.Value, bool, error) {
 					for {
 						if innerNext != nil {
-							elem, ok, err := innerNext()
+							elem, ok, err := innerNext(execVM)
 							if err != nil || ok {
 								return elem, ok, err
 							}
@@ -586,7 +589,7 @@ func RegisterSeq(vm *runtime.VM) {
 						if done {
 							return nil, false, nil
 						}
-						condVal, err := v.Apply(condFn, runtime.Unit)
+						condVal, err := execVM.Apply(condFn, runtime.Unit)
 						if err != nil {
 							return nil, false, err
 						}
@@ -595,7 +598,7 @@ func RegisterSeq(vm *runtime.VM) {
 							done = true
 							return nil, false, nil
 						}
-						subSeqVal, err := v.Apply(bodyFn, runtime.Unit)
+						subSeqVal, err := execVM.Apply(bodyFn, runtime.Unit)
 						if err != nil {
 							return nil, false, err
 						}
@@ -603,7 +606,7 @@ func RegisterSeq(vm *runtime.VM) {
 						if err != nil {
 							return nil, false, err
 						}
-						innerNext = subIter()
+						innerNext = subIter(execVM)
 					}
 				}
 			}), nil

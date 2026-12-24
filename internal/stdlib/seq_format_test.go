@@ -204,3 +204,52 @@ let w =
 		}
 	}
 }
+
+func TestSeqConcurrentConsumptionNoVMRace(t *testing.T) {
+	t.Parallel()
+	src := `
+let base = Seq.init 20 (fn i -> i + 1)
+let piped =
+    base
+    |> Seq.filter (fn x -> x % 2 == 0)
+    |> Seq.map (fn x -> x * 2)
+let inf = Seq.initInfinite (fn i -> i + 1) |> Seq.takeWhile (fn x -> x <= 10)
+let delayed = Seq.delay (fn () -> Seq.forTo 1 5 1 (fn i -> Seq.singleton (i * 10)))
+let collected = Seq.collect (fn x -> Seq.ofList [x; x + 1]) (Seq.ofList [1; 3; 5])
+
+let makeTask _ =
+    async {
+        let s1 = Seq.sum piped
+        let s2 = Seq.fold (fn acc x -> acc + x) 0 inf
+        let s3 = Seq.sum delayed
+        let s4 = List.length (Seq.toList collected)
+        return (s1 + s2 + s3 + s4)
+    }
+
+let tasks = List.init 8 makeTask
+let results = Async.RunSynchronously (Async.Parallel tasks)
+let parTotal = List.fold (fn acc x -> acc + x) 0 results
+
+let use agent = Mailbox.Start (fn inbox ->
+    let req = Mailbox.Receive inbox
+    let n = fst req
+    let reply = snd req
+    let local =
+        Seq.whileLoop (fn () -> false) (fn () -> Seq.empty)
+        |> Seq.append (Seq.take n piped)
+        |> Seq.sum
+    reply local
+)
+let actorSum = Mailbox.PostAndAsyncReply agent 3
+parTotal + actorSum
+`
+	// piped: evens of 1..20 = 2+4+...+20 = 110, *2 = 220; first 3 elements: 4 + 8 + 12 = 24
+	// inf: 1..10 = 55
+	// delayed: 10+20+30+40+50 = 150
+	// collected: [1;2;3;4;5;6] len = 6
+	// per task: 220 + 55 + 150 + 6 = 431; 8 tasks = 3448; + actorSum(24) = 3472
+	res := runWithAllStdlib(t, src)
+	if iv, ok := res.(runtime.IntVal); !ok || iv.V != 3472 {
+		t.Fatalf("expected 3472, got %v", res)
+	}
+}

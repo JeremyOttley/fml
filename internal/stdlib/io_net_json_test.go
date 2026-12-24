@@ -816,3 +816,34 @@ $"{a}|{b}|{afterFailed}"
 		}
 	})
 }
+
+func TestConcurrentStringTableJsonDecodeAndStringMatch(t *testing.T) {
+	t.Parallel()
+	src := `
+let makeTask i =
+    async {
+        let key = $"k_{i}"
+        let payload = "{\"" + key + "\": " + string i + ", \"tag\": \"v_" + string i + "\"}"
+        let _decoded = Json.decode payload
+        let matched =
+            match key with
+            | "" -> 0
+            | "k_0" -> 1
+            | _ -> 2
+        let caught =
+            try
+                failwith $"err_{i}"
+            with
+            | Failure _ -> 1
+        return (matched + caught)
+    }
+let tasks = List.init 24 makeTask
+let results = Async.RunSynchronously (Async.Parallel tasks)
+List.fold (fn acc x -> acc + x) 0 results
+`
+	// k_0 gives 1+1=2; k_1..k_23 (23 items) each give 2+1=3 -> 2 + 69 = 71
+	res := runWithAllStdlib(t, src)
+	if iv, ok := res.(runtime.IntVal); !ok || iv.V != 71 {
+		t.Fatalf("expected 71, got %v", res)
+	}
+}

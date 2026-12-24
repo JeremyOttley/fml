@@ -195,7 +195,7 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 				forIters = forIters[:h.forIterDepth]
 				finallies = finallies[:h.finallyDepth]
 				if h.slot != bcNoSlot {
-					stack[bp+int(h.slot)] = bcFromValue(ExtractExceptionValue(vm.Prog.Strings, err))
+					stack[bp+int(h.slot)] = bcFromValue(vm.extractExceptionValue(err))
 				}
 				pc = h.pc
 				return true, nil

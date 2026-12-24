@@ -3,6 +3,7 @@ package token
 import (
 	"bytes"
 	"fmt"
+	"sync"
 	"testing"
 )
 
@@ -104,5 +105,58 @@ func BenchmarkInternExisting(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = st.Intern(sample)
+	}
+}
+
+func TestStringTableConcurrent(t *testing.T) {
+	st := NewStringTable(64, 16)
+	const workers = 16
+	const perWorker = 200
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for g := 0; g < workers; g++ {
+		go func(gid int) {
+			defer wg.Done()
+			for i := 0; i < perWorker; i++ {
+				shared := fmt.Sprintf("shared_%d", i%32)
+				uniq := fmt.Sprintf("uniq_%d_%d", gid, i)
+
+				sid := st.InternString(shared)
+				uid := st.Intern([]byte(uniq))
+				if sid == NoString || uid == NoString {
+					t.Errorf("got NoString for non-empty symbol")
+					return
+				}
+				if got := st.String(sid); got != shared {
+					t.Errorf("String(%d) = %q, want %q", sid, got, shared)
+					return
+				}
+				if got := string(st.Bytes(uid)); got != uniq {
+					t.Errorf("Bytes(%d) = %q, want %q", uid, got, uniq)
+					return
+				}
+				if lid, ok := st.LookupString(shared); !ok || lid != sid {
+					t.Errorf("LookupString(%q) = (%d, %v), want (%d, true)", shared, lid, ok, sid)
+					return
+				}
+				if lid, ok := st.Lookup([]byte(uniq)); !ok || lid != uid {
+					t.Errorf("Lookup(%q) = (%d, %v), want (%d, true)", uniq, lid, ok, uid)
+					return
+				}
+				_, _ = st.LookupString(fmt.Sprintf("absent_%d_%d", gid, i))
+				_ = st.Len()
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	// Verify canonical deduplication across all goroutines.
+	for i := 0; i < 32; i++ {
+		shared := fmt.Sprintf("shared_%d", i)
+		id, ok := st.LookupString(shared)
+		if !ok || st.String(id) != shared {
+			t.Fatalf("post-concurrency lookup mismatch for %q: id=%d ok=%v", shared, id, ok)
+		}
 	}
 }

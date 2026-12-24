@@ -190,9 +190,10 @@ func evalQuotedExpr(vm *runtime.VM, v runtime.Value, env map[string]runtime.Valu
 		if val, ok := env[name]; ok {
 			return val, nil
 		}
-		id := vm.Prog.Strings.InternString(name)
-		if val, found := vm.Globals[id]; found {
-			return runtime.Deref(val), nil
+		if id, ok := vm.Prog.Strings.LookupString(name); ok {
+			if val, found := vm.Globals[id]; found {
+				return runtime.Deref(val), nil
+			}
 		}
 		return nil, fmt.Errorf("Quote.eval: unbound variable %q", name)
 	case "QInfix":

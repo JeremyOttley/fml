@@ -41,6 +41,7 @@ type VM struct {
 	Ctx           context.Context // nil means no timeout/cancellation
 	mutatedFields map[token.StringID]bool
 	symNames      []string // read-only cache of record field StringID -> string
+	failureTag    token.StringID
 	bc            *BCProgram
 	bcProg        *ir.Program
 	bcRoot        ir.InstrID
@@ -105,11 +106,17 @@ func (vm *VM) RefreshProgram() {
 	if prog == nil {
 		vm.mutatedFields = nil
 		vm.symNames = nil
+		vm.failureTag = token.NoString
 		vm.bc = nil
 		vm.bcProg = nil
 		vm.bcRoot = ir.NoInstr
 		vm.bcInstrLen = 0
 		return
+	}
+	if prog.Strings != nil {
+		vm.failureTag = prog.Strings.InternString("Failure")
+	} else {
+		vm.failureTag = token.NoString
 	}
 	vm.mutatedFields = prog.ComputeMutatedFields()
 	var maxFID token.StringID
@@ -161,6 +168,7 @@ func (vm *VM) CloneForWorker() *VM {
 		Ctx:           vm.Ctx,
 		mutatedFields: vm.mutatedFields,
 		symNames:      vm.symNames,
+		failureTag:    vm.failureTag,
 		bc:            vm.bc,
 		bcProg:        vm.bcProg,
 		bcRoot:        vm.bcRoot,
@@ -239,8 +247,8 @@ func (vm *VM) registerCoreBuiltins() {
 	})
 	vm.DefineBuiltin("failwith", 1, func(v *VM, args []Value) (Value, error) {
 		msg := Deref(args[0]).String()
-		var tag token.StringID
-		if v.Prog != nil && v.Prog.Strings != nil {
+		tag := v.failureTag
+		if tag == token.NoString && v.Prog != nil && v.Prog.Strings != nil {
 			tag = v.Prog.Strings.InternString("Failure")
 		}
 		return nil, NewRaisedException(ADTVal{
@@ -857,7 +865,7 @@ func (vm *VM) evalPrim(ins ir.IRInstr, env *Env) (Value, error) {
 			handlerEnv := env
 			if exnSym := token.StringID(ins.Data); exnSym != token.NoString {
 				handlerEnv = env.Clone()
-				handlerEnv.Bind(exnSym, ExtractExceptionValue(vm.Prog.Strings, err))
+				handlerEnv.Bind(exnSym, vm.extractExceptionValue(err))
 			}
 			return vm.Eval(ir.InstrID(ins.Arg1), handlerEnv)
 		}
@@ -1337,6 +1345,14 @@ func ExtractSwitchTag(v Value, strings *token.StringTable) uint32 {
 	return extractSwitchTag(v, strings)
 }
 
+func (vm *VM) extractExceptionValue(err error) Value {
+	tag := vm.failureTag
+	if tag == token.NoString && vm.Prog != nil && vm.Prog.Strings != nil {
+		tag = vm.Prog.Strings.InternString("Failure")
+	}
+	return ExtractExceptionValueWithTag(tag, err)
+}
+
 func extractSwitchTag(v Value, strings *token.StringTable) uint32 {
 	switch tv := v.(type) {
 	case BoolVal:
@@ -1347,7 +1363,17 @@ func extractSwitchTag(v Value, strings *token.StringTable) uint32 {
 	case IntVal:
 		return uint32(tv.V)
 	case StringVal:
-		return uint32(strings.InternString(tv.V))
+		if tv.V == "" {
+			return 0
+		}
+		if strings != nil {
+			if id, ok := strings.LookupString(tv.V); ok {
+				return uint32(id)
+			}
+		}
+		// Unmatched non-empty string: never intern/leak into StringTable and
+		// never collide with token.NoString (0) used for empty-string cases.
+		return math.MaxUint32
 	case ADTVal:
 		return uint32(tv.Tag)
 	default:

@@ -2099,3 +2099,123 @@ func TestStringBuilderValUTF8RuneLen(t *testing.T) {
 			sb.Len(), sb.RuneLen(), wantBytes, wantRunes)
 	}
 }
+
+func TestExtractSwitchTagNoInternLeakAndEmptyString(t *testing.T) {
+	st := token.NewStringTable(256, 32)
+	fooID := st.InternString("foo")
+	beforeLen := st.Len()
+
+	if tag := ExtractSwitchTag(StringVal{V: "foo"}, st); tag != uint32(fooID) {
+		t.Fatalf("expected tag %d for interned \"foo\", got %d", fooID, tag)
+	}
+	if tag := ExtractSwitchTag(StringVal{V: ""}, st); tag != 0 {
+		t.Fatalf("expected tag 0 for empty string, got %d", tag)
+	}
+	unmatchedTag := ExtractSwitchTag(StringVal{V: "never_interned_runtime_value"}, st)
+	if unmatchedTag == 0 || unmatchedTag == uint32(fooID) {
+		t.Fatalf("unmatched string tag %d must not collide with empty string (0) or known tag (%d)", unmatchedTag, fooID)
+	}
+	if st.Len() != beforeLen {
+		t.Fatalf("ExtractSwitchTag leaked string into StringTable: len %d -> %d", beforeLen, st.Len())
+	}
+
+	// Verify FML string match distinguishes "", "foo", and unmatched dynamic strings without leaking StringIDs.
+	src := `
+let classify s =
+    match s with
+    | "" -> 1
+    | "foo" -> 2
+    | _ -> 3
+let dynamic = "unmatched_" + "dynamic_value"
+(classify "", classify "foo", classify dynamic)
+`
+	p, root, err := parser.ParseSource([]byte(src), nil)
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	chk := types.NewChecker(p.Arena, nil)
+	if _, err := chk.Infer(root); err != nil {
+		t.Fatalf("type error: %v", err)
+	}
+	prog := ir.Lower(p.Arena, chk.Types, root)
+	vm := NewVM(prog)
+	lenBeforeRun := prog.Strings.Len()
+	res, err := vm.Run()
+	if err != nil {
+		t.Fatalf("vm.Run failed: %v", err)
+	}
+	if res.String() != "(1, 2, 3)" {
+		t.Fatalf("expected (1, 2, 3), got %s", res.String())
+	}
+	if prog.Strings.Len() != lenBeforeRun {
+		t.Fatalf("string match mutated StringTable: len %d -> %d", lenBeforeRun, prog.Strings.Len())
+	}
+}
+
+func TestConcurrentStringSwitchAndExceptions(t *testing.T) {
+	src := `
+let runCase s =
+    let matched =
+        match s with
+        | "" -> 10
+        | "ok" -> 20
+        | _ -> 30
+    let caught =
+        try
+            failwith s
+        with
+        | Failure msg -> if msg == s then 1 else 0
+    matched + caught
+runCase
+`
+	p, root, err := parser.ParseSource([]byte(src), nil)
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	chk := types.NewChecker(p.Arena, nil)
+	if _, err := chk.Infer(root); err != nil {
+		t.Fatalf("type error: %v", err)
+	}
+	prog := ir.Lower(p.Arena, chk.Types, root)
+	baseVM := NewVM(prog)
+	fnVal, err := baseVM.Run()
+	if err != nil {
+		t.Fatalf("vm.Run failed: %v", err)
+	}
+
+	const workers = 8
+	const iters = 100
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for g := 0; g < workers; g++ {
+		wVM := baseVM.CloneForWorker()
+		go func(gid int) {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				var s string
+				var want int64
+				switch i % 3 {
+				case 0:
+					s = ""
+					want = 11
+				case 1:
+					s = "ok"
+					want = 21
+				default:
+					s = "dyn_" + string(rune('a'+gid)) + "_" + string(rune('0'+i%10))
+					want = 31
+				}
+				out, err := wVM.Apply(fnVal, StringVal{V: s})
+				if err != nil {
+					t.Errorf("worker %d apply failed: %v", gid, err)
+					return
+				}
+				if iv, ok := Deref(out).(IntVal); !ok || iv.V != want {
+					t.Errorf("worker %d input %q: got %v, want %d", gid, s, out, want)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}

@@ -1314,18 +1314,14 @@ func NewRaisedException(v Value) error {
 	return &RaisedException{Val: Deref(v)}
 }
 
-// ExtractExceptionValue unwraps a RaisedException or converts a recoverable Go
-// error (such as an I/O or runtime failure) into a `Failure(msg)` ADTVal for
-// `try...with` pattern matching.
-func ExtractExceptionValue(strings *token.StringTable, err error) Value {
+// ExtractExceptionValueWithTag unwraps a RaisedException or converts a
+// recoverable Go error into a `Failure(msg)` ADTVal using a pre-interned
+// "Failure" StringID.
+func ExtractExceptionValueWithTag(failureTag token.StringID, err error) Value {
 	if re, ok := err.(*RaisedException); ok && re != nil && re.Val != nil {
 		if sv, isStr := re.Val.(StringVal); isStr {
-			var tag token.StringID
-			if strings != nil {
-				tag = strings.InternString("Failure")
-			}
 			return ADTVal{
-				Tag:     tag,
+				Tag:     failureTag,
 				TagName: "Failure",
 				Payload: sv,
 			}
@@ -1336,15 +1332,27 @@ func ExtractExceptionValue(strings *token.StringTable, err error) Value {
 	if err != nil {
 		msg = err.Error()
 	}
+	return ADTVal{
+		Tag:     failureTag,
+		TagName: "Failure",
+		Payload: StringVal{V: msg},
+	}
+}
+
+// ExtractExceptionValue unwraps a RaisedException or converts a recoverable Go
+// error (such as an I/O or runtime failure) into a `Failure(msg)` ADTVal for
+// `try...with` pattern matching.
+func ExtractExceptionValue(strings *token.StringTable, err error) Value {
+	if re, ok := err.(*RaisedException); ok && re != nil && re.Val != nil {
+		if _, isStr := re.Val.(StringVal); !isStr {
+			return re.Val
+		}
+	}
 	var tag token.StringID
 	if strings != nil {
 		tag = strings.InternString("Failure")
 	}
-	return ADTVal{
-		Tag:     tag,
-		TagName: "Failure",
-		Payload: StringVal{V: msg},
-	}
+	return ExtractExceptionValueWithTag(tag, err)
 }
 
 // FormatInterpolatedValue formats an FML runtime Value using an optional

@@ -6,6 +6,7 @@ package token
 
 import (
 	"bytes"
+	"sync"
 	"unsafe"
 )
 
@@ -36,6 +37,7 @@ type bucketEntry struct {
 // It uses one byte slice for raw bytes, one slice of 8-byte spans, and a
 // power-of-two hash table of inline-hash bucket entries.
 type StringTable struct {
+	mu      sync.RWMutex
 	buf     []byte
 	spans   []spanEntry
 	buckets []bucketEntry
@@ -88,10 +90,22 @@ func (st *StringTable) Intern(b []byte) StringID {
 	if len(b) == 0 {
 		return NoString
 	}
+	h := fnv1a(b)
+
+	// Fast path: read-locked lookup for already-interned slices.
+	st.mu.RLock()
+	if id, ok := st.lookupLocked(b, h); ok {
+		st.mu.RUnlock()
+		return id
+	}
+	st.mu.RUnlock()
+
+	// Slow path: write-locked double-checked insert.
+	st.mu.Lock()
+	defer st.mu.Unlock()
 	if len(st.buckets) == 0 {
 		st.grow()
 	}
-	h := fnv1a(b)
 	mask := uint32(len(st.buckets) - 1)
 	idx := h & mask
 	for {
@@ -129,12 +143,10 @@ func (st *StringTable) Intern(b []byte) StringID {
 	return newID
 }
 
-// Lookup returns the StringID for b if already interned, without mutating the table.
-func (st *StringTable) Lookup(b []byte) (StringID, bool) {
-	if len(b) == 0 || len(st.buckets) == 0 {
+func (st *StringTable) lookupLocked(b []byte, h uint32) (StringID, bool) {
+	if len(st.buckets) == 0 {
 		return NoString, false
 	}
-	h := fnv1a(b)
 	mask := uint32(len(st.buckets) - 1)
 	idx := h & mask
 	for {
@@ -150,6 +162,18 @@ func (st *StringTable) Lookup(b []byte) (StringID, bool) {
 		}
 		idx = (idx + 1) & mask
 	}
+}
+
+// Lookup returns the StringID for b if already interned, without mutating the table.
+func (st *StringTable) Lookup(b []byte) (StringID, bool) {
+	if len(b) == 0 {
+		return NoString, false
+	}
+	h := fnv1a(b)
+	st.mu.RLock()
+	id, ok := st.lookupLocked(b, h)
+	st.mu.RUnlock()
+	return id, ok
 }
 
 // LookupString looks up a Go string without allocating or interning.
@@ -171,25 +195,40 @@ func (st *StringTable) InternString(s string) StringID {
 // Bytes returns the underlying byte slice for id. The returned slice aliases
 // the arena buffer. Callers must not mutate it.
 func (st *StringTable) Bytes(id StringID) []byte {
+	st.mu.RLock()
 	if id == NoString || int(id) >= len(st.spans) {
+		st.mu.RUnlock()
 		return nil
 	}
 	sp := st.spans[id]
-	return st.buf[sp.offset : sp.offset+sp.length]
+	b := st.buf[sp.offset : sp.offset+sp.length : sp.offset+sp.length]
+	st.mu.RUnlock()
+	return b
 }
 
 // String returns a Go string for id (for diagnostics and formatting).
 func (st *StringTable) String(id StringID) string {
-	b := st.Bytes(id)
-	if len(b) == 0 {
+	st.mu.RLock()
+	if id == NoString || int(id) >= len(st.spans) {
+		st.mu.RUnlock()
 		return ""
 	}
-	return string(b)
+	sp := st.spans[id]
+	if sp.length == 0 {
+		st.mu.RUnlock()
+		return ""
+	}
+	s := string(st.buf[sp.offset : sp.offset+sp.length])
+	st.mu.RUnlock()
+	return s
 }
 
 // Len returns the number of unique interned symbols.
 func (st *StringTable) Len() int {
-	return int(st.count)
+	st.mu.RLock()
+	n := int(st.count)
+	st.mu.RUnlock()
+	return n
 }
 
 func (st *StringTable) grow() {

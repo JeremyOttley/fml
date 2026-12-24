@@ -1,7 +1,11 @@
 package stdlib
 
 import (
+	"context"
+	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	"fml/internal/runtime"
 )
@@ -68,15 +72,15 @@ func TestMailboxStopDisposalAndErrors(t *testing.T) {
 		runtime.DisposeValue(actorVal) // idempotent
 		<-done
 
-		// Post, Receive, and PostAndAsyncReply after Stop return Unit cleanly without blocking.
-		if v, err := mbPost.Fn(vm, []runtime.Value{actorVal, runtime.IntVal{V: 1}}); err != nil || v != runtime.Unit {
-			t.Fatalf("Post after stop failed: v=%v err=%v", v, err)
+		// Post, Receive, and PostAndAsyncReply after Stop return ErrMailboxStopped cleanly without blocking.
+		if _, err := mbPost.Fn(vm, []runtime.Value{actorVal, runtime.IntVal{V: 1}}); !errors.Is(err, ErrMailboxStopped) {
+			t.Fatalf("Post after stop expected ErrMailboxStopped, got %v", err)
 		}
-		if v, err := mbRecv.Fn(vm, []runtime.Value{actorVal}); err != nil || v != runtime.Unit {
-			t.Fatalf("Receive after stop failed: v=%v err=%v", v, err)
+		if _, err := mbRecv.Fn(vm, []runtime.Value{actorVal}); !errors.Is(err, ErrMailboxStopped) {
+			t.Fatalf("Receive after stop expected ErrMailboxStopped, got %v", err)
 		}
-		if v, err := mbPostReply.Fn(vm, []runtime.Value{actorVal, runtime.IntVal{V: 2}}); err != nil || v != runtime.Unit {
-			t.Fatalf("PostAndAsyncReply after stop failed: v=%v err=%v", v, err)
+		if _, err := mbPostReply.Fn(vm, []runtime.Value{actorVal, runtime.IntVal{V: 2}}); !errors.Is(err, ErrMailboxStopped) {
+			t.Fatalf("PostAndAsyncReply after stop expected ErrMailboxStopped, got %v", err)
 		}
 	})
 
@@ -139,6 +143,297 @@ a + b + c + d
 		// 42 + 1 + 6 + 4 = 53
 		if iv, ok := res.(runtime.IntVal); !ok || iv.V != 53 {
 			t.Fatalf("expected 53, got %v", res)
+		}
+	})
+}
+
+func TestMailboxActorExitErrorAndPanicUnblocksReply(t *testing.T) {
+	t.Parallel()
+
+	runWithDeadline := func(t *testing.T, fn func() (runtime.Value, error)) (runtime.Value, error) {
+		t.Helper()
+		type result struct {
+			v   runtime.Value
+			err error
+		}
+		ch := make(chan result, 1)
+		go func() {
+			v, err := fn()
+			ch <- result{v: v, err: err}
+		}()
+		select {
+		case r := <-ch:
+			return r.v, r.err
+		case <-time.After(2 * time.Second):
+			t.Fatalf("deadlock: operation did not complete within 2s")
+			return nil, nil
+		}
+	}
+
+	t.Run("normal_exit_before_reply_returns_error", func(t *testing.T) {
+		vm := newMinimalStdlibVM()
+		RegisterMailbox(vm)
+		mbStart := vm.Globals[vm.Prog.Strings.InternString("Mailbox.Start")].(*runtime.BuiltinVal)
+		mbRecv := vm.Globals[vm.Prog.Strings.InternString("Mailbox.Receive")].(*runtime.BuiltinVal)
+		mbPostReply := vm.Globals[vm.Prog.Strings.InternString("Mailbox.PostAndAsyncReply")].(*runtime.BuiltinVal)
+
+		bodyFn := &runtime.BuiltinVal{
+			Name:  "exit_without_reply",
+			Arity: 1,
+			Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+				_, _ = mbRecv.Fn(v, []runtime.Value{args[0]})
+				// Exit normally without calling reply.
+				return runtime.Unit, nil
+			},
+		}
+		actorVal, err := mbStart.Fn(vm, []runtime.Value{bodyFn})
+		if err != nil {
+			t.Fatalf("Mailbox.Start failed: %v", err)
+		}
+		_, err = runWithDeadline(t, func() (runtime.Value, error) {
+			return mbPostReply.Fn(vm, []runtime.Value{actorVal, runtime.IntVal{V: 1}})
+		})
+		if !errors.Is(err, ErrMailboxStopped) {
+			t.Fatalf("expected ErrMailboxStopped when actor exits without replying, got %v", err)
+		}
+	})
+
+	t.Run("actor_error_before_reply_propagates_error", func(t *testing.T) {
+		vm := newMinimalStdlibVM()
+		RegisterMailbox(vm)
+		mbStart := vm.Globals[vm.Prog.Strings.InternString("Mailbox.Start")].(*runtime.BuiltinVal)
+		mbRecv := vm.Globals[vm.Prog.Strings.InternString("Mailbox.Receive")].(*runtime.BuiltinVal)
+		mbPostReply := vm.Globals[vm.Prog.Strings.InternString("Mailbox.PostAndAsyncReply")].(*runtime.BuiltinVal)
+
+		bodyFn := &runtime.BuiltinVal{
+			Name:  "error_without_reply",
+			Arity: 1,
+			Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+				_, _ = mbRecv.Fn(v, []runtime.Value{args[0]})
+				return nil, errors.New("actor-boom")
+			},
+		}
+		actorVal, err := mbStart.Fn(vm, []runtime.Value{bodyFn})
+		if err != nil {
+			t.Fatalf("Mailbox.Start failed: %v", err)
+		}
+		_, err = runWithDeadline(t, func() (runtime.Value, error) {
+			return mbPostReply.Fn(vm, []runtime.Value{actorVal, runtime.IntVal{V: 1}})
+		})
+		if !errors.Is(err, ErrMailboxStopped) || !strings.Contains(err.Error(), "actor-boom") {
+			t.Fatalf("expected ErrMailboxStopped containing 'actor-boom', got %v", err)
+		}
+	})
+
+	t.Run("actor_panic_recovered_and_unblocks_reply", func(t *testing.T) {
+		vm := newMinimalStdlibVM()
+		RegisterMailbox(vm)
+		mbStart := vm.Globals[vm.Prog.Strings.InternString("Mailbox.Start")].(*runtime.BuiltinVal)
+		mbRecv := vm.Globals[vm.Prog.Strings.InternString("Mailbox.Receive")].(*runtime.BuiltinVal)
+		mbPostReply := vm.Globals[vm.Prog.Strings.InternString("Mailbox.PostAndAsyncReply")].(*runtime.BuiltinVal)
+
+		bodyFn := &runtime.BuiltinVal{
+			Name:  "panic_without_reply",
+			Arity: 1,
+			Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+				_, _ = mbRecv.Fn(v, []runtime.Value{args[0]})
+				panic("actor-panic-boom")
+			},
+		}
+		actorVal, err := mbStart.Fn(vm, []runtime.Value{bodyFn})
+		if err != nil {
+			t.Fatalf("Mailbox.Start failed: %v", err)
+		}
+		_, err = runWithDeadline(t, func() (runtime.Value, error) {
+			return mbPostReply.Fn(vm, []runtime.Value{actorVal, runtime.IntVal{V: 1}})
+		})
+		if !errors.Is(err, ErrMailboxStopped) || !strings.Contains(err.Error(), "actor-panic-boom") {
+			t.Fatalf("expected ErrMailboxStopped containing 'actor-panic-boom', got %v", err)
+		}
+	})
+
+	t.Run("fml_failwith_in_actor_caught_by_try_with", func(t *testing.T) {
+		src := `
+let actor = Mailbox.Start (fn inbox ->
+    let _req = Mailbox.Receive inbox
+    failwith "fml-actor-crash"
+)
+try
+    let _res = Mailbox.PostAndAsyncReply actor 1
+    "unexpected"
+with
+| Failure msg -> msg
+`
+		res := runWithAllStdlib(t, src)
+		sv, ok := res.(runtime.StringVal)
+		if !ok || !strings.Contains(sv.V, "fml-actor-crash") {
+			t.Fatalf("expected Failure message containing 'fml-actor-crash', got %v", res)
+		}
+	})
+}
+
+func TestMailboxDoubleReplyNoDeadlock(t *testing.T) {
+	t.Parallel()
+	src := `
+let use agent = Mailbox.Start (fn inbox ->
+    let rec loop () =
+        let req = Mailbox.Receive inbox
+        let msg = fst req
+        let reply = snd req
+        reply (msg + 1)
+        reply (msg + 999)
+        ReplyChannel.Reply reply (msg + 888)
+        loop ()
+    in loop ()
+)
+let a = Mailbox.PostAndAsyncReply agent 10
+let b = Mailbox.PostAndAsyncReply agent 20
+(a, b)
+`
+	done := make(chan runtime.Value, 1)
+	go func() {
+		done <- runWithAllStdlib(t, src)
+	}()
+	select {
+	case res := <-done:
+		if res.String() != "(11, 21)" {
+			t.Fatalf("expected (11, 21), got %v", res)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("deadlock: double ReplyChannel.Reply blocked")
+	}
+}
+
+func TestMailboxContextCancellation(t *testing.T) {
+	t.Parallel()
+
+	t.Run("receive_unblocks_on_ctx_cancel", func(t *testing.T) {
+		vm := newMinimalStdlibVM()
+		ctx, cancel := context.WithCancel(context.Background())
+		vm.SetContext(ctx)
+		RegisterMailbox(vm)
+		mbStart := vm.Globals[vm.Prog.Strings.InternString("Mailbox.Start")].(*runtime.BuiltinVal)
+		mbRecv := vm.Globals[vm.Prog.Strings.InternString("Mailbox.Receive")].(*runtime.BuiltinVal)
+
+		// Actor that stays idle without receiving; we call Receive directly on vm.
+		blockCh := make(chan struct{})
+		defer close(blockCh)
+		actorVal, err := mbStart.Fn(vm, []runtime.Value{&runtime.BuiltinVal{
+			Name:  "idle",
+			Arity: 1,
+			Fn: func(_ *runtime.VM, _ []runtime.Value) (runtime.Value, error) {
+				<-blockCh
+				return runtime.Unit, nil
+			},
+		}})
+		if err != nil {
+			t.Fatalf("Mailbox.Start failed: %v", err)
+		}
+		defer runtime.DisposeValue(actorVal)
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := mbRecv.Fn(vm, []runtime.Value{actorVal})
+			errCh <- err
+		}()
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, runtime.ErrExecutionCancelled) {
+				t.Fatalf("expected ErrExecutionCancelled, got %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("deadlock: Receive did not honor vm.Ctx cancellation")
+		}
+	})
+
+	t.Run("post_and_async_reply_unblocks_on_ctx_cancel", func(t *testing.T) {
+		vm := newMinimalStdlibVM()
+		ctx, cancel := context.WithCancel(context.Background())
+		vm.SetContext(ctx)
+		RegisterMailbox(vm)
+		mbStart := vm.Globals[vm.Prog.Strings.InternString("Mailbox.Start")].(*runtime.BuiltinVal)
+		mbRecv := vm.Globals[vm.Prog.Strings.InternString("Mailbox.Receive")].(*runtime.BuiltinVal)
+		mbPostReply := vm.Globals[vm.Prog.Strings.InternString("Mailbox.PostAndAsyncReply")].(*runtime.BuiltinVal)
+
+		blockCh := make(chan struct{})
+		defer close(blockCh)
+		actorVal, err := mbStart.Fn(vm, []runtime.Value{&runtime.BuiltinVal{
+			Name:  "never_reply",
+			Arity: 1,
+			Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+				_, _ = mbRecv.Fn(v, []runtime.Value{args[0]})
+				<-blockCh
+				return runtime.Unit, nil
+			},
+		}})
+		if err != nil {
+			t.Fatalf("Mailbox.Start failed: %v", err)
+		}
+		defer runtime.DisposeValue(actorVal)
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := mbPostReply.Fn(vm, []runtime.Value{actorVal, runtime.IntVal{V: 7}})
+			errCh <- err
+		}()
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, runtime.ErrExecutionCancelled) {
+				t.Fatalf("expected ErrExecutionCancelled, got %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("deadlock: PostAndAsyncReply did not honor vm.Ctx cancellation")
+		}
+	})
+
+	t.Run("post_on_full_queue_unblocks_on_ctx_cancel", func(t *testing.T) {
+		vm := newMinimalStdlibVM()
+		ctx, cancel := context.WithCancel(context.Background())
+		vm.SetContext(ctx)
+		RegisterMailbox(vm)
+		mbStart := vm.Globals[vm.Prog.Strings.InternString("Mailbox.Start")].(*runtime.BuiltinVal)
+		mbPost := vm.Globals[vm.Prog.Strings.InternString("Mailbox.Post")].(*runtime.BuiltinVal)
+
+		blockCh := make(chan struct{})
+		defer close(blockCh)
+		actorVal, err := mbStart.Fn(vm, []runtime.Value{&runtime.BuiltinVal{
+			Name:  "never_drain",
+			Arity: 1,
+			Fn: func(_ *runtime.VM, _ []runtime.Value) (runtime.Value, error) {
+				<-blockCh
+				return runtime.Unit, nil
+			},
+		}})
+		if err != nil {
+			t.Fatalf("Mailbox.Start failed: %v", err)
+		}
+		defer runtime.DisposeValue(actorVal)
+
+		// Fill the 256-slot buffer so the next Post blocks.
+		for i := 0; i < 256; i++ {
+			if _, err := mbPost.Fn(vm, []runtime.Value{actorVal, runtime.IntVal{V: int64(i)}}); err != nil {
+				t.Fatalf("Post %d failed: %v", i, err)
+			}
+		}
+
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := mbPost.Fn(vm, []runtime.Value{actorVal, runtime.IntVal{V: 999}})
+			errCh <- err
+		}()
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+		select {
+		case err := <-errCh:
+			if !errors.Is(err, runtime.ErrExecutionCancelled) {
+				t.Fatalf("expected ErrExecutionCancelled, got %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("deadlock: Post did not honor vm.Ctx cancellation")
 		}
 	})
 }
