@@ -29,7 +29,8 @@ type Parser struct {
 	DepDirs            map[string][]string
 	LoadedModules      map[string]bool
 	Errors             []string
-	placeholderParam   ast.NodeID
+	placeholderParams  []ast.NodeID
+	placeholderBase    int
 	barePlaceholder    ast.NodeID
 	scratch            []uint32
 	byteBuf            []byte
@@ -338,11 +339,20 @@ func (p *Parser) parseRecAndBinding() ast.NodeID {
 		p.scratch = append(p.scratch, uint32(param))
 	}
 	paramsEnd := len(p.scratch)
+	var retType ast.NodeID
 	if p.match(token.TokenColon) {
-		_ = p.parseTypeExpr()
+		retType = p.parseTypeExpr()
 	}
 	p.expect(token.TokenAssign)
 	rhs := p.parseBlockBody()
+	if retType != ast.NoNode {
+		rhs = p.Arena.Add(ast.Node{
+			Kind:     ast.KindTypeAnnot,
+			TokenIdx: tokIdx,
+			Left:     uint32(rhs),
+			Right:    uint32(retType),
+		})
+	}
 	rhs = p.wrapLambdaParamsRaw(tokIdx, paramsMark, paramsEnd, rhs)
 	p.scratch = p.scratch[:paramsMark]
 
@@ -365,7 +375,8 @@ func (p *Parser) parseRecAndBinding() ast.NodeID {
 func (p *Parser) looksLikeLetDestructuring() bool {
 	tk := p.peek()
 	switch tk.Kind {
-	case token.TokenLParen, token.TokenLBrace, token.TokenLBrack, token.TokenMinus,
+	case token.TokenLParen, token.TokenLBrace, token.TokenLBrack, token.TokenLArray,
+		token.TokenMinus, token.TokenUnderscore,
 		token.TokenSome, token.TokenNone, token.TokenOk, token.TokenError:
 		return true
 	case token.TokenIdent:
@@ -502,10 +513,16 @@ func (p *Parser) parseParamPattern() ast.NodeID {
 			p.expect(token.TokenRParen)
 			return identNode
 		}
-		if p.peekAt(1).Kind == token.TokenIdent && (p.peekAt(2).Kind == token.TokenColon || p.peekAt(2).Kind == token.TokenRParen) {
+		if (p.peekAt(1).Kind == token.TokenIdent || p.peekAt(1).Kind == token.TokenUnderscore) &&
+			(p.peekAt(2).Kind == token.TokenColon || p.peekAt(2).Kind == token.TokenRParen) {
 			p.advance()
 			idTok := p.advance()
-			sid := p.internTok(idTok)
+			var sid token.StringID
+			if idTok.Kind == token.TokenUnderscore {
+				sid = p.getSidUnderscore()
+			} else {
+				sid = p.internTok(idTok)
+			}
 			identNode := p.Arena.Add(ast.Node{
 				Kind:     ast.KindIdent,
 				TokenIdx: uint32(p.pos - 1),
@@ -598,6 +615,20 @@ func (p *Parser) getSidArg0() token.StringID {
 		p.sidArg0 = p.Arena.Strings.InternString("__arg0")
 	}
 	return p.sidArg0
+}
+
+func (p *Parser) getPlaceholderArgSid(idx int) token.StringID {
+	if idx == 0 {
+		return p.getSidArg0()
+	}
+	var buf [24]byte
+	b := append(buf[:0], "__arg"...)
+	b = strconv.AppendInt(b, int64(idx), 10)
+	return p.Arena.Strings.Intern(b)
+}
+
+func (p *Parser) hasPlaceholders() bool {
+	return len(p.placeholderParams) > p.placeholderBase
 }
 
 func (p *Parser) getSidUnderscore() token.StringID {

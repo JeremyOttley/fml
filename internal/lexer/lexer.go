@@ -5,6 +5,7 @@
 package lexer
 
 import (
+	"math"
 	"unicode/utf8"
 
 	"fml/internal/token"
@@ -38,14 +39,14 @@ type Lexer struct {
 	src           []byte
 	pos           int
 	Tokens        []token.Token
-	indentStack   [64]uint16
-	delimStack    [64]uint8
-	interpStack   [16]uint16
-	indentDepth   int
-	delimDepth    int
-	interpDepth   int
-	line          uint16
-	col           uint16
+	indentBuf     [64]uint32
+	delimBuf      [64]int
+	interpBuf     [16]uint16
+	indentStack   []uint32
+	delimStack    []int
+	interpStack   []uint16
+	line          uint32
+	col           uint32
 	enableOffside bool
 	lastKind      token.TokenKind
 }
@@ -57,7 +58,7 @@ func New(src []byte, buf []token.Token) *Lexer {
 	} else {
 		buf = buf[:0]
 	}
-	return &Lexer{
+	l := &Lexer{
 		src:           src,
 		pos:           0,
 		line:          1,
@@ -66,6 +67,10 @@ func New(src []byte, buf []token.Token) *Lexer {
 		enableOffside: true,
 		lastKind:      token.TokenEOF,
 	}
+	l.indentStack = l.indentBuf[:0]
+	l.delimStack = l.delimBuf[:0]
+	l.interpStack = l.interpBuf[:0]
+	return l
 }
 
 // Reset re-initializes the Lexer on src, reusing the existing token slice capacity.
@@ -75,9 +80,9 @@ func (l *Lexer) Reset(src []byte, enableOffside bool) {
 	l.line = 1
 	l.col = 1
 	l.Tokens = l.Tokens[:0]
-	l.indentDepth = 0
-	l.delimDepth = 0
-	l.interpDepth = 0
+	l.indentStack = l.indentBuf[:0]
+	l.delimStack = l.delimBuf[:0]
+	l.interpStack = l.interpBuf[:0]
 	l.enableOffside = enableOffside
 	l.lastKind = token.TokenEOF
 }
@@ -109,7 +114,7 @@ func (l *Lexer) scanLoop() []token.Token {
 		ch := src[startPos]
 
 		// Interpolated string closing brace or format specifier at depth 0
-		if l.interpDepth > 0 && l.interpStack[l.interpDepth-1] == 0 {
+		if len(l.interpStack) > 0 && l.interpStack[len(l.interpStack)-1] == 0 {
 			if ch == '}' {
 				if l.enableOffside && crossedNewline {
 					l.handleOffsideNewlineAt(startPos, startLine, startCol, token.TokenRBrace)
@@ -130,13 +135,15 @@ func (l *Lexer) scanLoop() []token.Token {
 					l.pos++
 					l.col++
 				}
-				l.emitToken(makeTok(token.TokenInterpFmt, startLine, startCol, fmtStart, l.pos))
-				if l.pos < n && src[l.pos] == '}' {
-					endLine, endCol := l.line, l.col
-					l.pos++
-					l.col++
-					l.scanInterpChunk(endLine, endCol, false)
+				if l.pos >= n || src[l.pos] != '}' {
+					l.emitToken(makeTok(token.TokenIllegal, startLine, startCol, startPos, l.pos))
+					continue
 				}
+				l.emitToken(makeTok(token.TokenInterpFmt, startLine, startCol, fmtStart, l.pos))
+				endLine, endCol := l.line, l.col
+				l.pos++
+				l.col++
+				l.scanInterpChunk(endLine, endCol, false)
 				continue
 			}
 		}
@@ -178,24 +185,18 @@ func (l *Lexer) scanLoop() []token.Token {
 		l.flushOffsideAtEOF()
 	}
 
-	l.Tokens = append(l.Tokens, token.Token{
-		Kind:  token.TokenEOF,
-		Line:  l.line,
-		Col:   l.col,
-		Start: uint32(l.pos),
-		End:   uint32(l.pos),
-	})
+	l.Tokens = append(l.Tokens, makeTok(token.TokenEOF, l.line, l.col, l.pos, l.pos))
 	return l.Tokens
 }
 
 func (l *Lexer) emitToken(tok token.Token) {
-	if l.interpDepth > 0 {
+	if len(l.interpStack) > 0 {
 		flags := tokFlags[tok.Kind]
 		if (flags & tfInterpOpen) != 0 {
-			l.interpStack[l.interpDepth-1]++
+			l.interpStack[len(l.interpStack)-1]++
 		} else if (flags & tfInterpClose) != 0 {
-			if l.interpStack[l.interpDepth-1] > 0 {
-				l.interpStack[l.interpDepth-1]--
+			if l.interpStack[len(l.interpStack)-1] > 0 {
+				l.interpStack[len(l.interpStack)-1]--
 			}
 		}
 	}
@@ -248,6 +249,9 @@ func (l *Lexer) skipWhitespaceAndComments() bool {
 		}
 		// Block comment (* ... *)
 		if ch == '(' && pos+1 < n && src[pos+1] == '*' {
+			commentStart := pos
+			commentLine := line
+			commentCol := col
 			pos += 2
 			col += 2
 			depth := 1
@@ -274,6 +278,13 @@ func (l *Lexer) skipWhitespaceAndComments() bool {
 				}
 				pos++
 			}
+			if depth > 0 {
+				l.pos = pos
+				l.line = line
+				l.col = col
+				l.emitToken(makeTok(token.TokenIllegal, commentLine, commentCol, commentStart, pos))
+				return crossedNewline
+			}
 			continue
 		}
 		break
@@ -284,7 +295,7 @@ func (l *Lexer) skipWhitespaceAndComments() bool {
 	return crossedNewline
 }
 
-func (l *Lexer) scanIdentOrKeyword(startPos int, startLine, startCol uint16) token.Token {
+func (l *Lexer) scanIdentOrKeyword(startPos int, startLine, startCol uint32) token.Token {
 	src := l.src
 	n := len(src)
 	pos := startPos + 1
@@ -299,33 +310,33 @@ func (l *Lexer) scanIdentOrKeyword(startPos int, startLine, startCol uint16) tok
 		case "let":
 			pos++
 			l.pos = pos
-			l.col = startCol + uint16(pos-startPos)
+			l.col = startCol + uint32(pos-startPos)
 			return makeTok(token.TokenLetBang, startLine, startCol, startPos, pos)
 		case "do":
 			pos++
 			l.pos = pos
-			l.col = startCol + uint16(pos-startPos)
+			l.col = startCol + uint32(pos-startPos)
 			return makeTok(token.TokenDoBang, startLine, startCol, startPos, pos)
 		case "use":
 			pos++
 			l.pos = pos
-			l.col = startCol + uint16(pos-startPos)
+			l.col = startCol + uint32(pos-startPos)
 			return makeTok(token.TokenUseBang, startLine, startCol, startPos, pos)
 		case "return":
 			pos++
 			l.pos = pos
-			l.col = startCol + uint16(pos-startPos)
+			l.col = startCol + uint32(pos-startPos)
 			return makeTok(token.TokenReturnBang, startLine, startCol, startPos, pos)
 		case "yield":
 			pos++
 			l.pos = pos
-			l.col = startCol + uint16(pos-startPos)
+			l.col = startCol + uint32(pos-startPos)
 			return makeTok(token.TokenYieldBang, startLine, startCol, startPos, pos)
 		}
 	}
 
 	l.pos = pos
-	l.col = startCol + uint16(pos-startPos)
+	l.col = startCol + uint32(pos-startPos)
 	kind := classifyKeyword(word)
 	return makeTok(kind, startLine, startCol, startPos, pos)
 }
@@ -334,7 +345,7 @@ func isHexDigit(b byte) bool {
 	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
 }
 
-func (l *Lexer) scanNumber(startPos int, startLine, startCol uint16) token.Token {
+func (l *Lexer) scanNumber(startPos int, startLine, startCol uint32) token.Token {
 	src := l.src
 	n := len(src)
 	pos := startPos + 1
@@ -346,31 +357,52 @@ func (l *Lexer) scanNumber(startPos int, startLine, startCol uint16) token.Token
 		case 'x', 'X':
 			if pos+1 < n && (isHexDigit(src[pos+1]) || src[pos+1] == '_') {
 				pos++
+				digits := 0
 				for pos < n && (isHexDigit(src[pos]) || src[pos] == '_') {
+					if src[pos] != '_' {
+						digits++
+					}
 					pos++
 				}
 				l.pos = pos
-				l.col = startCol + uint16(pos-startPos)
+				l.col = startCol + uint32(pos-startPos)
+				if digits == 0 {
+					return makeTok(token.TokenIllegal, startLine, startCol, startPos, pos)
+				}
 				return makeTok(token.TokenInt, startLine, startCol, startPos, pos)
 			}
 		case 'b', 'B':
 			if pos+1 < n && (src[pos+1] == '0' || src[pos+1] == '1' || src[pos+1] == '_') {
 				pos++
+				digits := 0
 				for pos < n && (src[pos] == '0' || src[pos] == '1' || src[pos] == '_') {
+					if src[pos] != '_' {
+						digits++
+					}
 					pos++
 				}
 				l.pos = pos
-				l.col = startCol + uint16(pos-startPos)
+				l.col = startCol + uint32(pos-startPos)
+				if digits == 0 {
+					return makeTok(token.TokenIllegal, startLine, startCol, startPos, pos)
+				}
 				return makeTok(token.TokenInt, startLine, startCol, startPos, pos)
 			}
 		case 'o', 'O':
 			if pos+1 < n && ((src[pos+1] >= '0' && src[pos+1] <= '7') || src[pos+1] == '_') {
 				pos++
+				digits := 0
 				for pos < n && ((src[pos] >= '0' && src[pos] <= '7') || src[pos] == '_') {
+					if src[pos] != '_' {
+						digits++
+					}
 					pos++
 				}
 				l.pos = pos
-				l.col = startCol + uint16(pos-startPos)
+				l.col = startCol + uint32(pos-startPos)
+				if digits == 0 {
+					return makeTok(token.TokenIllegal, startLine, startCol, startPos, pos)
+				}
 				return makeTok(token.TokenInt, startLine, startCol, startPos, pos)
 			}
 		}
@@ -401,11 +433,11 @@ func (l *Lexer) scanNumber(startPos int, startLine, startCol uint16) token.Token
 		}
 	}
 	l.pos = pos
-	l.col = startCol + uint16(pos-startPos)
+	l.col = startCol + uint32(pos-startPos)
 	return makeTok(kind, startLine, startCol, startPos, pos)
 }
 
-func (l *Lexer) scanString(startPos int, startLine, startCol uint16) token.Token {
+func (l *Lexer) scanString(startPos int, startLine, startCol uint32) token.Token {
 	src := l.src
 	n := len(src)
 	// Triple-quoted multiline raw string: """..."""
@@ -413,10 +445,12 @@ func (l *Lexer) scanString(startPos int, startLine, startCol uint16) token.Token
 		pos := startPos + 3
 		line := startLine
 		col := startCol + 3
+		closed := false
 		for pos < n {
 			if src[pos] == '"' && pos+2 < n && src[pos+1] == '"' && src[pos+2] == '"' {
 				pos += 3
 				col += 3
+				closed = true
 				break
 			}
 			if src[pos] == '\n' {
@@ -430,21 +464,31 @@ func (l *Lexer) scanString(startPos int, startLine, startCol uint16) token.Token
 		l.pos = pos
 		l.line = line
 		l.col = col
+		if !closed {
+			return makeTok(token.TokenIllegal, startLine, startCol, startPos, pos)
+		}
 		return makeTok(token.TokenString, startLine, startCol, startPos, pos)
 	}
 	pos := startPos + 1 // skip opening '"'
 	line := startLine
 	col := startCol + 1
+	closed := false
 	for pos < n {
 		ch := src[pos]
 		if ch == '\\' && pos+1 < n {
+			if src[pos+1] == '\n' {
+				line++
+				col = 1
+			} else {
+				col += 2
+			}
 			pos += 2
-			col += 2
 			continue
 		}
 		if ch == '"' {
 			pos++
 			col++
+			closed = true
 			break
 		}
 		if ch == '\n' {
@@ -458,15 +502,19 @@ func (l *Lexer) scanString(startPos int, startLine, startCol uint16) token.Token
 	l.pos = pos
 	l.line = line
 	l.col = col
+	if !closed {
+		return makeTok(token.TokenIllegal, startLine, startCol, startPos, pos)
+	}
 	return makeTok(token.TokenString, startLine, startCol, startPos, pos)
 }
 
-func (l *Lexer) scanVerbatimString(startPos int, startLine, startCol uint16) token.Token {
+func (l *Lexer) scanVerbatimString(startPos int, startLine, startCol uint32) token.Token {
 	src := l.src
 	n := len(src)
 	pos := startPos + 2 // skip @"
 	line := startLine
 	col := startCol + 2
+	closed := false
 	for pos < n {
 		ch := src[pos]
 		if ch == '"' {
@@ -477,6 +525,7 @@ func (l *Lexer) scanVerbatimString(startPos int, startLine, startCol uint16) tok
 			}
 			pos++
 			col++
+			closed = true
 			break
 		}
 		if ch == '\n' {
@@ -490,6 +539,9 @@ func (l *Lexer) scanVerbatimString(startPos int, startLine, startCol uint16) tok
 	l.pos = pos
 	l.line = line
 	l.col = col
+	if !closed {
+		return makeTok(token.TokenIllegal, startLine, startCol, startPos, pos)
+	}
 	return makeTok(token.TokenString, startLine, startCol, startPos, pos)
 }
 
@@ -500,7 +552,21 @@ func (l *Lexer) looksLikeCharLiteral(startPos int) bool {
 		return false
 	}
 	if src[startPos+1] == '\\' {
-		return startPos+3 < n && src[startPos+3] == '\''
+		if startPos+3 < n && src[startPos+3] == '\'' {
+			return true
+		}
+		if startPos+5 < n && src[startPos+2] == 'x' &&
+			isHexDigit(src[startPos+3]) && isHexDigit(src[startPos+4]) &&
+			src[startPos+5] == '\'' {
+			return true
+		}
+		if startPos+7 < n && src[startPos+2] == 'u' &&
+			isHexDigit(src[startPos+3]) && isHexDigit(src[startPos+4]) &&
+			isHexDigit(src[startPos+5]) && isHexDigit(src[startPos+6]) &&
+			src[startPos+7] == '\'' {
+			return true
+		}
+		return false
 	}
 	if src[startPos+1] == '\'' || src[startPos+1] == '\n' || src[startPos+1] == '\r' {
 		return false
@@ -509,29 +575,43 @@ func (l *Lexer) looksLikeCharLiteral(startPos int) bool {
 	return size > 0 && startPos+1+size < n && src[startPos+1+size] == '\''
 }
 
-func (l *Lexer) scanCharLiteral(startPos int, startLine, startCol uint16) token.Token {
+func (l *Lexer) scanCharLiteral(startPos int, startLine, startCol uint32) token.Token {
 	src := l.src
+	n := len(src)
 	pos := startPos + 1
 	if src[pos] == '\\' {
-		pos += 3 // '\x'
+		if pos+4 < n && src[pos+1] == 'x' && isHexDigit(src[pos+2]) && isHexDigit(src[pos+3]) && src[pos+4] == '\'' {
+			pos += 5 // \xNN'
+		} else if pos+6 < n && src[pos+1] == 'u' &&
+			isHexDigit(src[pos+2]) && isHexDigit(src[pos+3]) &&
+			isHexDigit(src[pos+4]) && isHexDigit(src[pos+5]) && src[pos+6] == '\'' {
+			pos += 7 // \uNNNN'
+		} else {
+			pos += 3 // \c'
+		}
 	} else {
 		_, size := utf8.DecodeRune(src[pos:])
 		pos += size + 1
 	}
 	l.pos = pos
-	l.col = startCol + uint16(pos-startPos)
+	l.col = startCol + uint32(pos-startPos)
 	return makeTok(token.TokenString, startLine, startCol, startPos, pos)
 }
 
-func (l *Lexer) scanInterpChunk(startLine, startCol uint16, isStart bool) {
+func (l *Lexer) scanInterpChunk(startLine, startCol uint32, isStart bool) {
 	src := l.src
 	n := len(src)
 	chunkStart := l.pos
 	for l.pos < n {
 		ch := src[l.pos]
 		if ch == '\\' && l.pos+1 < n {
+			if src[l.pos+1] == '\n' {
+				l.line++
+				l.col = 1
+			} else {
+				l.col += 2
+			}
 			l.pos += 2
-			l.col += 2
 			continue
 		}
 		if ch == '{' {
@@ -544,14 +624,11 @@ func (l *Lexer) scanInterpChunk(startLine, startCol uint16, isStart bool) {
 			l.pos++
 			l.col++
 			if isStart {
-				if l.interpDepth < len(l.interpStack) {
-					l.interpStack[l.interpDepth] = 0
-					l.interpDepth++
-				}
+				l.interpStack = append(l.interpStack, 0)
 				l.emitToken(makeTok(token.TokenInterpStart, startLine, startCol, chunkStart, chunkEnd))
 			} else {
-				if l.interpDepth > 0 {
-					l.interpStack[l.interpDepth-1] = 0
+				if len(l.interpStack) > 0 {
+					l.interpStack[len(l.interpStack)-1] = 0
 				}
 				l.emitToken(makeTok(token.TokenInterpMid, startLine, startCol, chunkStart, chunkEnd))
 			}
@@ -574,8 +651,8 @@ func (l *Lexer) scanInterpChunk(startLine, startCol uint16, isStart bool) {
 			if isStart {
 				l.emitToken(makeTok(token.TokenInterpLiteral, startLine, startCol, chunkStart, chunkEnd))
 			} else {
-				if l.interpDepth > 0 {
-					l.interpDepth--
+				if len(l.interpStack) > 0 {
+					l.interpStack = l.interpStack[:len(l.interpStack)-1]
 				}
 				l.emitToken(makeTok(token.TokenInterpEnd, startLine, startCol, chunkStart, chunkEnd))
 			}
@@ -590,13 +667,13 @@ func (l *Lexer) scanInterpChunk(startLine, startCol uint16, isStart bool) {
 		l.pos++
 	}
 	// Unterminated interpolated string
-	if !isStart && l.interpDepth > 0 {
-		l.interpDepth--
+	if !isStart && len(l.interpStack) > 0 {
+		l.interpStack = l.interpStack[:len(l.interpStack)-1]
 	}
 	l.emitToken(makeTok(token.TokenIllegal, startLine, startCol, chunkStart, l.pos))
 }
 
-func (l *Lexer) scanOperatorOrDelim(startPos int, startLine, startCol uint16) token.Token {
+func (l *Lexer) scanOperatorOrDelim(startPos int, startLine, startCol uint32) token.Token {
 	src := l.src
 	n := len(src)
 	ch := src[startPos]
@@ -741,15 +818,22 @@ func (l *Lexer) scanOperatorOrDelim(startPos int, startLine, startCol uint16) to
 
 	endPos := startPos + count
 	l.pos = endPos
-	l.col = startCol + uint16(count)
+	l.col = startCol + uint32(count)
 	return makeTok(kind, startLine, startCol, startPos, endPos)
 }
 
-func makeTok(kind token.TokenKind, line, col uint16, start, end int) token.Token {
+func clampUint16(v uint32) uint16 {
+	if v > math.MaxUint16 {
+		return math.MaxUint16
+	}
+	return uint16(v)
+}
+
+func makeTok(kind token.TokenKind, line, col uint32, start, end int) token.Token {
 	return token.Token{
 		Kind:  kind,
-		Line:  line,
-		Col:   col,
+		Line:  clampUint16(line),
+		Col:   clampUint16(col),
 		Start: uint32(start),
 		End:   uint32(end),
 	}

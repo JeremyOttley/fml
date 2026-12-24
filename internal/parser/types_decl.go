@@ -611,15 +611,16 @@ func (p *Parser) parseParenOrTuple() ast.NodeID {
 			TokenIdx: tokIdx,
 		})
 	}
-	savedParam := p.placeholderParam
+	savedBase := p.placeholderBase
 	savedBare := p.barePlaceholder
-	p.placeholderParam = ast.NoNode
+	p.placeholderBase = len(p.placeholderParams)
 	p.barePlaceholder = ast.NoNode
 	first := p.parseExpr(0)
 	if p.match(token.TokenColon) {
 		tyNode := p.parseTypeExpr()
 		p.expect(token.TokenRParen)
-		p.placeholderParam = savedParam
+		p.placeholderParams = p.placeholderParams[:p.placeholderBase]
+		p.placeholderBase = savedBase
 		p.barePlaceholder = savedBare
 		return p.Arena.Add(ast.Node{
 			Kind:     ast.KindTypeAnnot,
@@ -640,7 +641,8 @@ func (p *Parser) parseParenOrTuple() ast.NodeID {
 		p.expect(token.TokenRParen)
 		start, count := p.Arena.AddExtraRaw(p.scratch[mark:])
 		p.scratch = p.scratch[:mark]
-		p.placeholderParam = savedParam
+		p.placeholderParams = p.placeholderParams[:p.placeholderBase]
+		p.placeholderBase = savedBase
 		p.barePlaceholder = savedBare
 		return p.Arena.Add(ast.Node{
 			Kind:     ast.KindTuple,
@@ -650,7 +652,8 @@ func (p *Parser) parseParenOrTuple() ast.NodeID {
 		})
 	}
 	p.expect(token.TokenRParen)
-	p.placeholderParam = savedParam
+	p.placeholderParams = p.placeholderParams[:p.placeholderBase]
+	p.placeholderBase = savedBase
 	p.barePlaceholder = savedBare
 	return first
 }
@@ -712,14 +715,24 @@ func (p *Parser) parseBraceRecordOrObjExpr() ast.NodeID {
 	// Object expression: `{ new IPrintable with member _.Print() = ... }`
 	if p.match(token.TokenNew) {
 		ifaceTok := p.expect(token.TokenIdent)
-		ifaceID := p.internTok(ifaceTok)
-		p.match(token.TokenLParen)
-		p.match(token.TokenRParen)
+		ifaceID := p.internQualifiedFrom(ifaceTok)
+		if !p.match(token.TokenUnit) && p.match(token.TokenLParen) {
+			for !p.isEOF() && p.peek().Kind != token.TokenRParen {
+				_ = p.parseExpr(0)
+				if !p.match(token.TokenComma) {
+					break
+				}
+			}
+			p.expect(token.TokenRParen)
+		}
+		p.skipSeparators()
 		p.match(token.TokenWith)
 		members := p.parseMemberListUntilBrace()
+		p.skipSeparators()
 		if braceIndented {
 			p.match(token.TokenDedent)
 		}
+		p.skipSeparators()
 		p.expect(token.TokenRBrace)
 		return p.Arena.Add(ast.Node{
 			Kind:     ast.KindObjExpr,
@@ -788,6 +801,14 @@ func (p *Parser) parseOptionLiteral() ast.NodeID {
 			Data:     0,
 		})
 	}
+	if !p.canStartApplicationArg(p.peek().Kind) {
+		sid := p.internTok(tk)
+		return p.Arena.Add(ast.Node{
+			Kind:     ast.KindIdent,
+			TokenIdx: tokIdx,
+			Data:     uint64(sid),
+		})
+	}
 	payload := p.parseExpr(precApply)
 	return p.Arena.Add(ast.Node{
 		Kind:     ast.KindOption,
@@ -800,6 +821,14 @@ func (p *Parser) parseOptionLiteral() ast.NodeID {
 func (p *Parser) parseResultLiteral() ast.NodeID {
 	tokIdx := uint32(p.pos)
 	tk := p.advance()
+	if !p.canStartApplicationArg(p.peek().Kind) {
+		sid := p.internTok(tk)
+		return p.Arena.Add(ast.Node{
+			Kind:     ast.KindIdent,
+			TokenIdx: tokIdx,
+			Data:     uint64(sid),
+		})
+	}
 	var tag uint64
 	if tk.Kind == token.TokenOk {
 		tag = 1

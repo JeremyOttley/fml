@@ -2361,11 +2361,16 @@ func (f *formatter) formatDoc(id ast.NodeID, allowZero bool) *stdlib.Doc {
 				break
 			}
 		}
-		recv := "_"
-		if n.Right != 0 {
-			recv = s.String(token.StringID(n.Right))
+		var header string
+		if n.Flags&ast.FlagStatic != 0 && n.Right == 0 {
+			header = prefix + "member " + name
+		} else {
+			recv := "_"
+			if n.Right != 0 {
+				recv = s.String(token.StringID(n.Right))
+			}
+			header = prefix + "member " + recv + "." + name
 		}
-		header := prefix + "member " + recv + "." + name
 		if len(params) > 0 {
 			header += " " + strings.Join(params, " ")
 		}
@@ -2661,6 +2666,8 @@ func escapeFMLString(str string) string {
 			b.WriteString(`\r`)
 		case '\t':
 			b.WriteString(`\t`)
+		case 0:
+			b.WriteString(`\0`)
 		default:
 			b.WriteByte(str[i])
 		}
@@ -2683,6 +2690,8 @@ func escapeInterpLiteral(str string) string {
 			b.WriteString(`\t`)
 		case '\r':
 			b.WriteString(`\r`)
+		case 0:
+			b.WriteString(`\0`)
 		case '{':
 			b.WriteString("{{")
 		case '}':

@@ -1735,9 +1735,12 @@ let m2 n =
 	if outAll, err := FormatSource([]byte(allFmtSrc), 80); err != nil || !strings.Contains(outAll, "and B =") {
 		t.Fatalf("FormatSource allFmtSrc failed: err=%v\n%s", err, outAll)
 	}
+	// Unterminated block comment must fail to format (FE-11) rather than silently succeed
+	if _, err := FormatSource([]byte("(*"), 80); err == nil {
+		t.Fatalf("expected FormatSource(\"(*\") to reject unterminated block comment")
+	}
 	// Regression cases from FuzzFormatterIdempotency + raw/verbatim strings containing comment tokens
 	for _, src := range []string{
-		"(*",
 		"let (A,) = 1\n",
 		"let s1 = @\"http://example.com (* not comment *) \"\"quoted\"\"\"\nlet s2 = \"\"\"line1 // not comment\n(* also not *)\"\"\"\n",
 		"module M : S = F(X)\n",

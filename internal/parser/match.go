@@ -454,7 +454,8 @@ func (p *Parser) canStartSubPattern(k token.TokenKind) bool {
 	switch k {
 	case token.TokenIdent, token.TokenUnderscore, token.TokenMinus, token.TokenInt, token.TokenFloat,
 		token.TokenString, token.TokenTrue, token.TokenFalse, token.TokenUnit,
-		token.TokenLParen, token.TokenLBrack, token.TokenLArray, token.TokenLBrace, token.TokenSome, token.TokenNone:
+		token.TokenLParen, token.TokenLBrack, token.TokenLArray, token.TokenLBrace,
+		token.TokenSome, token.TokenNone, token.TokenOk, token.TokenError:
 		return true
 	default:
 		return false
@@ -494,16 +495,7 @@ func (p *Parser) parseActivePattern(tokIdx uint32) ast.NodeID {
 	paramsEnd := len(p.scratch)
 	p.expect(token.TokenAssign)
 	rhs := p.parseBlockBody()
-
-	for i := paramsEnd - 1; i >= paramsMark; i-- {
-		pNode := ast.NodeID(p.scratch[i])
-		rhs = p.Arena.Add(ast.Node{
-			Kind:  ast.KindLambda,
-			Left:  uint32(pNode),
-			Right: uint32(rhs),
-			Data:  p.Arena.Get(pNode).Data,
-		})
-	}
+	rhs = p.wrapLambdaParamsRaw(tokIdx, paramsMark, paramsEnd, rhs)
 	p.scratch = p.scratch[:paramsMark]
 
 	p.scratch = append(p.scratch, uint32(rhs))

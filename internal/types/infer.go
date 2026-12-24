@@ -1338,6 +1338,26 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 		if b, ok := c.lookup(name); ok {
 			return c.recordNodeType(id, c.Instantiate(b.Scheme)), nil
 		}
+		if name == c.symSome {
+			a := c.Types.FreshVar()
+			optTy := c.Types.Add(TypeNode{Kind: TyOption, Left: uint32(a)})
+			fnTy := c.Types.Add(TypeNode{Kind: TyArrow, Left: uint32(a), Right: uint32(optTy)})
+			return c.recordNodeType(id, fnTy), nil
+		}
+		if name == c.symOk {
+			a := c.Types.FreshVar()
+			e := c.Types.FreshVar()
+			resTy := c.Types.Add(TypeNode{Kind: TyResult, Left: uint32(a), Right: uint32(e)})
+			fnTy := c.Types.Add(TypeNode{Kind: TyArrow, Left: uint32(a), Right: uint32(resTy)})
+			return c.recordNodeType(id, fnTy), nil
+		}
+		if name == c.symError {
+			a := c.Types.FreshVar()
+			e := c.Types.FreshVar()
+			resTy := c.Types.Add(TypeNode{Kind: TyResult, Left: uint32(a), Right: uint32(e)})
+			fnTy := c.Types.Add(TypeNode{Kind: TyArrow, Left: uint32(e), Right: uint32(resTy)})
+			return c.recordNodeType(id, fnTy), nil
+		}
 		if ctor, ok := c.Constructors[name]; ok {
 			adtTy, payloadTy := c.instantiateConstructor(ctor)
 			if payloadTy == NoType {
@@ -2412,6 +2432,13 @@ func (c *Checker) inferClass(id ast.NodeID, n ast.Node) (TypeID, error) {
 
 	classTy := c.Types.Add(TypeNode{Kind: TyRecord, Name: className})
 	c.setNamedType(className, classTy)
+	ctorTy := c.Types.Add(TypeNode{
+		Kind:  TyArrow,
+		Flags: arrowFlags,
+		Left:  uint32(paramTy),
+		Right: uint32(classTy),
+	})
+	c.define(className, TypeScheme{Body: ctorTy}, false)
 
 	fieldIdx := make(map[token.StringID]int)
 	var fNames []token.StringID
@@ -2511,12 +2538,6 @@ func (c *Checker) inferClass(id ast.NodeID, n ast.Node) (TypeID, error) {
 		qualName := c.AST.Strings.InternString(c.AST.Strings.String(c.CurrentModule) + "." + c.AST.Strings.String(className))
 		c.setNamedType(qualName, classTy)
 	}
-	ctorTy := c.Types.Add(TypeNode{
-		Kind:  TyArrow,
-		Flags: arrowFlags,
-		Left:  uint32(paramTy),
-		Right: uint32(classTy),
-	})
 	c.define(className, c.Generalize(ctorTy), false)
 	return c.recordNodeType(id, TypeUnit), nil
 }

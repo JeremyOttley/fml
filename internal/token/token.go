@@ -1,5 +1,7 @@
 package token
 
+import "unsafe"
+
 // TokenKind identifies the lexical category of a Token.
 // A uint8 holds up to 256 token kinds.
 type TokenKind uint8
@@ -163,8 +165,7 @@ type Token struct {
 }
 
 // Compile-time assertion that Token is at most 16 bytes.
-const _ = uint(16 - unsafeSizeOfToken)
-const unsafeSizeOfToken = 16
+const _ = uint(16 - unsafe.Sizeof(Token{}))
 
 // Slice returns the raw byte slice from src corresponding to this Token.
 func (t Token) Slice(src []byte) []byte {

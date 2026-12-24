@@ -237,12 +237,12 @@ func (p *Parser) parseBangBinding() ast.NodeID {
 	var nameID token.StringID
 	var rhs ast.NodeID
 	if bangTok.Kind == token.TokenDoBang {
-		rhs = p.parseExpr(0)
+		rhs = p.parseBlockBody()
 	} else {
 		nameTok := p.expect(token.TokenIdent)
 		nameID = p.internTok(nameTok)
 		p.expect(token.TokenAssign)
-		rhs = p.parseExpr(0)
+		rhs = p.parseBlockBody()
 	}
 
 	var inBody ast.NodeID
@@ -663,27 +663,35 @@ func (p *Parser) parseMemberList() ast.NodeID {
 }
 
 func (p *Parser) parseMemberListUntilBrace() ast.NodeID {
-	indented := p.match(token.TokenIndent)
+	p.skipSeparators()
+	indentDepth := 0
+	for p.match(token.TokenIndent) {
+		indentDepth++
+	}
 	mark := len(p.scratch)
 	for !p.isEOF() && p.peek().Kind != token.TokenRBrace {
 		p.skipSeparators()
-		if indented && p.peek().Kind == token.TokenDedent {
+		if p.match(token.TokenIndent) {
+			indentDepth++
+			continue
+		}
+		if indentDepth > 0 && p.peek().Kind == token.TokenDedent {
 			p.advance()
-			indented = false
+			indentDepth--
 			continue
 		}
 		if p.peek().Kind == token.TokenRBrace {
 			break
 		}
-		if p.peek().Kind == token.TokenMember || p.peek().Kind == token.TokenAbstract {
+		if p.peek().Kind == token.TokenMember || p.peek().Kind == token.TokenAbstract || p.peek().Kind == token.TokenStatic {
 			p.scratch = append(p.scratch, uint32(p.parseSingleMember()))
 		} else {
 			break
 		}
 		p.skipSeparators()
 	}
-	if indented {
-		p.match(token.TokenDedent)
+	for indentDepth > 0 && p.match(token.TokenDedent) {
+		indentDepth--
 	}
 	start, count := p.Arena.AddExtraRaw(p.scratch[mark:])
 	p.scratch = p.scratch[:mark]
@@ -745,21 +753,27 @@ func (p *Parser) parseSingleMember() ast.NodeID {
 	}
 
 	p.expect(token.TokenMember)
-	// Parse `this.Prop` or `_.Method()`
+	// Parse `static member Name ...` (no self) or `this.Prop` / `_.Method()`
 	var selfID token.StringID
-	if p.peek().Kind == token.TokenUnderscore {
-		p.advance()
+	var memID token.StringID
+	if (flags&ast.FlagStatic) != 0 && p.peek().Kind == token.TokenIdent && p.peekAt(1).Kind != token.TokenDot {
+		memTok := p.advance()
+		memID = p.internTok(memTok)
 	} else {
-		selfTok := p.expect(token.TokenIdent)
-		selfID = p.internTok(selfTok)
+		if p.peek().Kind == token.TokenUnderscore {
+			p.advance()
+		} else {
+			selfTok := p.expect(token.TokenIdent)
+			selfID = p.internTok(selfTok)
+		}
+		p.expect(token.TokenDot)
+		memTok := p.expect(token.TokenIdent)
+		memID = p.internTok(memTok)
 	}
-	p.expect(token.TokenDot)
-	memTok := p.expect(token.TokenIdent)
-	memID := p.internTok(memTok)
 
-	// Optional parameters before `=`
+	// Optional parameters before `:` or `=`
 	paramsMark := len(p.scratch)
-	for !p.isEOF() && p.peek().Kind != token.TokenAssign {
+	for !p.isEOF() && p.peek().Kind != token.TokenAssign && p.peek().Kind != token.TokenColon {
 		param := p.parseParamPattern()
 		if param == ast.NoNode {
 			break
@@ -767,17 +781,21 @@ func (p *Parser) parseSingleMember() ast.NodeID {
 		p.scratch = append(p.scratch, uint32(param))
 	}
 	paramsEnd := len(p.scratch)
+	var retType ast.NodeID
+	if p.match(token.TokenColon) {
+		retType = p.parseTypeExpr()
+	}
 	p.expect(token.TokenAssign)
-	body := p.parseExpr(0)
-	for i := paramsEnd - 1; i >= paramsMark; i-- {
-		pNode := ast.NodeID(p.scratch[i])
+	body := p.parseBlockBody()
+	if retType != ast.NoNode {
 		body = p.Arena.Add(ast.Node{
-			Kind:  ast.KindLambda,
-			Left:  uint32(pNode),
-			Right: uint32(body),
-			Data:  p.Arena.Get(pNode).Data,
+			Kind:     ast.KindTypeAnnot,
+			TokenIdx: tokIdx,
+			Left:     uint32(body),
+			Right:    uint32(retType),
 		})
 	}
+	body = p.wrapLambdaParamsRaw(tokIdx, paramsMark, paramsEnd, body)
 	p.scratch = p.scratch[:paramsMark]
 	return p.Arena.Add(ast.Node{
 		Kind:     ast.KindMember,

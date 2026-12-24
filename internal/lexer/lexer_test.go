@@ -194,8 +194,8 @@ func TestLexerEdgeCasesErrorsAndKeywords(t *testing.T) {
 			src     []byte
 			wantHas token.TokenKind
 		}{
-			{"unterminated_string", []byte(`let s = "unterminated`), token.TokenString},
-			{"unterminated_string_escape", []byte(`"abc\`), token.TokenString},
+			{"unterminated_string", []byte(`let s = "unterminated`), token.TokenIllegal},
+			{"unterminated_string_escape", []byte(`"abc\`), token.TokenIllegal},
 			{"escaped_string_and_newline", []byte("\"a\\nb\\\"c\\\\d\"\n"), token.TokenString},
 			{"unterminated_interp", []byte(`$"hello {x`), token.TokenEOF},
 			{"unterminated_interp_text", []byte(`$"hello`), token.TokenEOF},
@@ -344,7 +344,7 @@ func TestLexerRawVerbatimAndMultilineStrings(t *testing.T) {
 		{
 			name:     "triple_quoted_unterminated",
 			src:      "\"\"\"unterminated\nline2",
-			wantKind: token.TokenString,
+			wantKind: token.TokenIllegal,
 			wantText: "\"\"\"unterminated\nline2",
 		},
 		{
@@ -362,7 +362,7 @@ func TestLexerRawVerbatimAndMultilineStrings(t *testing.T) {
 		{
 			name:     "verbatim_string_unterminated",
 			src:      "@\"unterminated\nline2",
-			wantKind: token.TokenString,
+			wantKind: token.TokenIllegal,
 			wantText: "@\"unterminated\nline2",
 		},
 	}

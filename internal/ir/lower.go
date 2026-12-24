@@ -100,6 +100,10 @@ func (l *Lowerer) registerBuiltinDUs() {
 	l.DUConstructors[s.InternString("QLambda")] = true
 	l.DUConstructors[s.InternString("QLet")] = true
 	l.DUConstructors[s.InternString("Failure")] = true
+	l.DUConstructors[s.InternString("Some")] = true
+	l.DUConstructors[s.InternString("None")] = false
+	l.DUConstructors[s.InternString("Ok")] = true
+	l.DUConstructors[s.InternString("Error")] = true
 }
 
 func (l *Lowerer) freshTemp(prefix string) token.StringID {
@@ -199,12 +203,28 @@ func (l *Lowerer) lowerNode(id ast.NodeID, tailPos bool) InstrID {
 
 	case ast.KindIdent:
 		name := token.StringID(n.Data)
-		if hasPayload, isDU := l.DUConstructors[name]; isDU && !hasPayload {
-			return l.Prog.Emit(IRInstr{
+		if hasPayload, isDU := l.DUConstructors[name]; isDU {
+			if !hasPayload {
+				return l.Prog.Emit(IRInstr{
+					Kind:  IRAlloc,
+					SubOp: AllocADT,
+					Arg0:  uint32(NoInstr),
+					Data:  uint64(name),
+				})
+			}
+			paramSym := l.freshTemp("ctor_arg")
+			paramVar := l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(paramSym)})
+			allocID := l.Prog.Emit(IRInstr{
 				Kind:  IRAlloc,
 				SubOp: AllocADT,
-				Arg0:  uint32(NoInstr),
+				Arg0:  uint32(paramVar),
 				Data:  uint64(name),
+			})
+			return l.Prog.Emit(IRInstr{
+				Kind: IRFn,
+				Arg0: uint32(allocID),
+				Arg1: uint32(NoInstr),
+				Data: uint64(paramSym),
 			})
 		}
 		return l.Prog.Emit(IRInstr{Kind: IRVar, Data: n.Data})
@@ -1669,11 +1689,43 @@ func (l *Lowerer) lowerClass(n ast.Node) InstrID {
 		Arg1: uint32(NoInstr),
 		Data: uint64(paramSym),
 	})
-	return l.Prog.Emit(IRInstr{
+	ctorLet := l.Prog.Emit(IRInstr{
 		Kind: IRLet,
 		Arg0: uint32(ctorFn),
 		Arg1: uint32(NoInstr),
 		Data: uint64(className),
+	})
+	if n.Right == 0 {
+		return ctorLet
+	}
+	block := l.AST.Get(ast.NodeID(n.Right))
+	var staticLets []InstrID
+	classStr := l.AST.Strings.String(className)
+	for _, mID := range l.AST.ExtraSlice(block.Left, block.Right) {
+		mn := *l.AST.Get(ast.NodeID(mID))
+		if mn.Kind == ast.KindMember && mn.Flags&ast.FlagStatic != 0 && mn.Flags&ast.FlagAbstract == 0 {
+			valInstr := l.lowerNode(ast.NodeID(mn.Left), false)
+			qualSym := l.AST.Strings.InternString(classStr + "." + l.AST.Strings.String(token.StringID(mn.Data)))
+			staticLets = append(staticLets, l.Prog.Emit(IRInstr{
+				Kind: IRLet,
+				Arg0: uint32(valInstr),
+				Arg1: uint32(NoInstr),
+				Data: uint64(qualSym),
+			}))
+		}
+	}
+	if len(staticLets) == 0 {
+		return ctorLet
+	}
+	seq := make([]InstrID, 0, 1+len(staticLets))
+	seq = append(seq, ctorLet)
+	seq = append(seq, staticLets...)
+	start, count := l.Prog.AddExtra(seq)
+	return l.Prog.Emit(IRInstr{
+		Kind:  IRPrim,
+		SubOp: PrimSeqBlock,
+		Arg0:  start,
+		Arg1:  count,
 	})
 }
 

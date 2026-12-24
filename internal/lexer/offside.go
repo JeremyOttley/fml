@@ -42,24 +42,31 @@ func init() {
 		tokFlags[k] |= tfBlockOpener
 	}
 
-	// Continuation previous tokens
+	// Continuation previous tokens (note: TokenGt is excluded because '>' also
+	// closes unit-of-measure suffixes like 5.0<kg> and generic types like Option<int>).
 	for _, k := range []token.TokenKind{
-		token.TokenAssign, token.TokenArrow, token.TokenPipeRight, token.TokenPipeLeft,
-		token.TokenComposeRight, token.TokenComposeLeft, token.TokenPlus, token.TokenMinus,
-		token.TokenStar, token.TokenSlash, token.TokenAndAnd, token.TokenOrOr,
+		token.TokenAssign, token.TokenMutate, token.TokenArrow, token.TokenPipeRight, token.TokenPipeLeft,
+		token.TokenComposeRight, token.TokenComposeLeft, token.TokenCons, token.TokenAppend, token.TokenRange,
+		token.TokenPlus, token.TokenMinus, token.TokenStar, token.TokenSlash, token.TokenPercent, token.TokenCaret,
+		token.TokenEq, token.TokenNeq, token.TokenLt, token.TokenLe, token.TokenGe,
+		token.TokenAndAnd, token.TokenOrOr,
 		token.TokenComma, token.TokenSemicolon, token.TokenSemi, token.TokenIndent,
-		token.TokenIn, token.TokenThen, token.TokenElse, token.TokenWith,
+		token.TokenIn, token.TokenThen, token.TokenElse, token.TokenElif, token.TokenWith,
+		token.TokenTry, token.TokenFinally, token.TokenWhen, token.TokenWhile, token.TokenFor,
 		token.TokenDo, token.TokenLet, token.TokenMatch, token.TokenIf, token.TokenLBrace,
 	} {
 		tokFlags[k] |= tfContPrev
 	}
 
-	// Continuation starting tokens (matches original startsWithContinuation exactly,
-	// including TokenDoBang and excluding TokenRAttr/TokenRQuote).
+	// Continuation starting tokens (matches original startsWithContinuation plus binary
+	// continuation operators, including TokenDoBang and excluding TokenRAttr/TokenRQuote).
 	for _, k := range []token.TokenKind{
 		token.TokenPipe, token.TokenPipeRight, token.TokenRArray, token.TokenRActive, token.TokenOrOr,
 		token.TokenRBrace, token.TokenRParen, token.TokenRBrack,
 		token.TokenPipeLeft, token.TokenComposeLeft, token.TokenComposeRight, token.TokenArrow,
+		token.TokenCons, token.TokenAppend, token.TokenPercent, token.TokenCaret, token.TokenMutate,
+		token.TokenEq, token.TokenNeq, token.TokenLt, token.TokenLe, token.TokenGt, token.TokenGe,
+		token.TokenAndAnd, token.TokenWhen,
 		token.TokenIn, token.TokenThen, token.TokenElse, token.TokenElif,
 		token.TokenWith, token.TokenFinally, token.TokenEnd, token.TokenAnd,
 		token.TokenDo, token.TokenDoBang, token.TokenTo, token.TokenDownto,
@@ -70,97 +77,61 @@ func init() {
 
 // handleOffsideNewlineAt processes column alignment after a newline using the
 // pre-scan token start coordinates and already-classified nextKind.
-func (l *Lexer) handleOffsideNewlineAt(startPos int, startLine, startCol uint16, nextKind token.TokenKind) {
+func (l *Lexer) handleOffsideNewlineAt(startPos int, startLine, startCol uint32, nextKind token.TokenKind) {
 	prev := l.lastKind
 	if prev == token.TokenEOF {
 		return
 	}
 
-	currentIndent := uint16(1)
-	if l.indentDepth > 0 {
-		currentIndent = l.indentStack[l.indentDepth-1]
+	currentIndent := uint32(1)
+	if n := len(l.indentStack); n > 0 {
+		currentIndent = l.indentStack[n-1]
 	}
 
 	prevFlags := tokFlags[prev]
 	if (prevFlags&tfBlockOpener) != 0 && startCol > currentIndent {
-		if l.indentDepth < len(l.indentStack) {
-			l.indentStack[l.indentDepth] = startCol
-			l.indentDepth++
-			l.Tokens = append(l.Tokens, token.Token{
-				Kind:  token.TokenIndent,
-				Line:  startLine,
-				Col:   startCol,
-				Start: uint32(startPos),
-				End:   uint32(startPos),
-			})
-		}
+		l.indentStack = append(l.indentStack, startCol)
+		l.Tokens = append(l.Tokens, makeTok(token.TokenIndent, startLine, startCol, startPos, startPos))
 		return
 	}
 
 	// Pop dedents when indentation retreats to an outer column
-	for l.indentDepth > 0 && startCol < l.indentStack[l.indentDepth-1] {
-		l.indentDepth--
-		l.Tokens = append(l.Tokens, token.Token{
-			Kind:  token.TokenDedent,
-			Line:  startLine,
-			Col:   startCol,
-			Start: uint32(startPos),
-			End:   uint32(startPos),
-		})
+	for len(l.indentStack) > 0 && startCol < l.indentStack[len(l.indentStack)-1] {
+		l.indentStack = l.indentStack[:len(l.indentStack)-1]
+		l.Tokens = append(l.Tokens, makeTok(token.TokenDedent, startLine, startCol, startPos, startPos))
 	}
 
 	// Emit synthetic TokenSemi when aligned at the active block column
 	// (or top-level column 1) and neither previous nor next token is a continuation
-	activeCol := uint16(1)
-	if l.indentDepth > 0 {
-		activeCol = l.indentStack[l.indentDepth-1]
+	activeCol := uint32(1)
+	if n := len(l.indentStack); n > 0 {
+		activeCol = l.indentStack[n-1]
 	}
 	if startCol == activeCol && (prevFlags&tfContPrev) == 0 && (tokFlags[nextKind]&tfContStart) == 0 {
-		l.Tokens = append(l.Tokens, token.Token{
-			Kind:  token.TokenSemi,
-			Line:  startLine,
-			Col:   startCol,
-			Start: uint32(startPos),
-			End:   uint32(startPos),
-		})
+		l.Tokens = append(l.Tokens, makeTok(token.TokenSemi, startLine, startCol, startPos, startPos))
 	}
 }
 
 func (l *Lexer) flushOffsideAtEOF() {
-	for l.indentDepth > 0 {
-		l.indentDepth--
-		l.Tokens = append(l.Tokens, token.Token{
-			Kind:  token.TokenDedent,
-			Line:  l.line,
-			Col:   l.col,
-			Start: uint32(l.pos),
-			End:   uint32(l.pos),
-		})
+	for len(l.indentStack) > 0 {
+		l.indentStack = l.indentStack[:len(l.indentStack)-1]
+		l.Tokens = append(l.Tokens, makeTok(token.TokenDedent, l.line, l.col, l.pos, l.pos))
 	}
 }
 
 func (l *Lexer) updateBracketDepth(k token.TokenKind) {
 	flags := tokFlags[k]
 	if (flags & tfOpenDelim) != 0 {
-		if l.delimDepth < len(l.delimStack) {
-			l.delimStack[l.delimDepth] = uint8(l.indentDepth)
-			l.delimDepth++
-		}
+		l.delimStack = append(l.delimStack, len(l.indentStack))
 		return
 	}
 	if (flags & tfCloseDelim) != 0 {
-		if l.delimDepth > 0 {
-			l.delimDepth--
-			targetDepth := int(l.delimStack[l.delimDepth])
-			for l.indentDepth > targetDepth {
-				l.indentDepth--
-				l.Tokens = append(l.Tokens, token.Token{
-					Kind:  token.TokenDedent,
-					Line:  l.line,
-					Col:   l.col,
-					Start: uint32(l.pos),
-					End:   uint32(l.pos),
-				})
+		if n := len(l.delimStack); n > 0 {
+			targetDepth := l.delimStack[n-1]
+			l.delimStack = l.delimStack[:n-1]
+			for len(l.indentStack) > targetDepth {
+				l.indentStack = l.indentStack[:len(l.indentStack)-1]
+				l.Tokens = append(l.Tokens, makeTok(token.TokenDedent, l.line, l.col, l.pos, l.pos))
 			}
 		}
 	}
