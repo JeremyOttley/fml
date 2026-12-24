@@ -64,8 +64,10 @@ jobs:
         run: |
           go build -trimpath -o /tmp/fml ./cmd/fml
           /tmp/fml fmt --check examples/*.fml
-          /tmp/fml test examples/core_suite_test.fml
+          /tmp/fml test examples/
+          /tmp/fml bench examples/
           for f in examples/*.fml; do
+            /tmp/fml check "$f"
             /tmp/fml run "$f"
             /tmp/fml build -o /tmp/fml-example-bin "$f"
             /tmp/fml-example-bin

@@ -1,0 +1,110 @@
+// Aerospace Engineering Benchmark Suite (`fml bench examples/`)
+// Covers RK4 two-body orbit propagation, Kepler-equation Newton-Raphson solving,
+// and discrete Frechet distance trajectory comparison.
+let muEarthKm = 398600.4418
+let accel2D x y =
+    let r2 = x * x + y * y
+    let r = Math.sqrt r2
+    let invR3 = -muEarthKm / (r2 * r)
+    (x * invR3, y * invR3)
+let rk4Step x y vx vy dt =
+    let (ax1, ay1) = accel2D x y
+    let x2 = x + 0.5 * dt * vx
+    let y2 = y + 0.5 * dt * vy
+    let vx2 = vx + 0.5 * dt * ax1
+    let vy2 = vy + 0.5 * dt * ay1
+    let (ax2, ay2) = accel2D x2 y2
+    let x3 = x + 0.5 * dt * vx2
+    let y3 = y + 0.5 * dt * vy2
+    let vx3 = vx + 0.5 * dt * ax2
+    let vy3 = vy + 0.5 * dt * ay2
+    let (ax3, ay3) = accel2D x3 y3
+    let x4 = x + dt * vx3
+    let y4 = y + dt * vy3
+    let vx4 = vx + dt * ax3
+    let vy4 = vy + dt * ay3
+    let (ax4, ay4) = accel2D x4 y4
+    let nx = x + dt / 6.0 * (vx + 2.0 * vx2 + 2.0 * vx3 + vx4)
+    let ny = y + dt / 6.0 * (vy + 2.0 * vy2 + 2.0 * vy3 + vy4)
+    let nvx = vx + dt / 6.0 * (ax1 + 2.0 * ax2 + 2.0 * ax3 + ax4)
+    let nvy = vy + dt / 6.0 * (ay1 + 2.0 * ay2 + 2.0 * ay3 + ay4)
+    (nx, ny, nvx, nvy)
+let rec propagateOrbit steps x y vx vy dt =
+    if steps <= 0 then
+        Math.sqrt (x * x + y * y)
+    else
+        let (nx, ny, nvx, nvy) = rk4Step x y vx vy dt
+        propagateOrbit (steps - 1) nx ny nvx nvy dt
+let bench_rk4_orbit_step () = propagateOrbit 10 6771.0 0.0 0.0 7.6726 10.0
+// Newton-Raphson solver for Kepler's equation: M = E - e * sin(E)
+let rec solveKeplerIter m ecc e iter =
+    if iter <= 0 then
+        e
+    else
+        let f = e - ecc * Math.sin e - m
+        let fp = 1.0 - ecc * Math.cos e
+        let nextE = e - f / fp
+        if Math.abs (nextE - e) < 1e-09 then
+            nextE
+        else
+            solveKeplerIter m ecc nextE (iter - 1)
+let rec keplerSweep m total =
+    if m >= 3.0 then
+        total
+    else
+        let e = solveKeplerIter m 0.65 m 12
+        keplerSweep (m + 0.25) (total + e)
+let bench_kepler_newton () = keplerSweep 0.0 0.0
+// Discrete Frechet distance over 8x8 planned vs flown ground tracks
+let plannedTrack =
+    Array.ofList [(0.0, 0.0); (250.0, 60.0); (500.0, 120.0); (750.0, 180.0); (1000.0, 240.0); (1250.0, 300.0); (1500.0, 360.0); (1750.0, 420.0)]
+let flownTrack =
+    Array.ofList [(0.0, 12.0); (245.0, 82.0); (510.0, 165.0); (740.0, 230.0); (1015.0, 295.0); (1240.0, 340.0); (1510.0, 385.0); (1755.0, 430.0)]
+let pairDist (x1, y1) (x2, y2) =
+    let dx = x1 - x2
+    let dy = y1 - y2
+    Math.sqrt (dx * dx + dy * dy)
+let frechetBench pArr qArr =
+    let n = Array.length pArr
+    let cols = Array.length qArr
+    let dp = Array.init (n * cols) (fn _ -> 0.0)
+    let rec fill i j =
+        if i >= n then
+            Array.get dp ((n - 1) * cols + (cols - 1))
+        else
+            if j >= cols then
+                fill (i + 1) 0
+            else
+                let d = pairDist (Array.get pArr i) (Array.get qArr j)
+                let v =
+                    if i == 0 && j == 0 then
+                        d
+                    else
+                        if i == 0 then
+                            Math.max (Array.get dp (j - 1)) d
+                        else
+                            if j == 0 then
+                                Math.max (Array.get dp ((i - 1) * cols)) d
+                            else
+                                let prev =
+                                    Math.min (Array.get dp ((i - 1) * cols +
+                                        j)) (Math.min (Array.get dp ((i - 1) *
+                                        cols +
+                                        j -
+                                        1)) (Array.get dp (i * cols + j - 1)))
+                                Math.max prev d
+                Array.set dp (i * cols + j) v
+                fill i (j + 1)
+    fill 0 0
+let bench_trajectory_frechet () = frechetBench plannedTrack flownTrack
+// Smoke check when executed directly via `fml run` or AOT binary
+let rk4Radius = bench_rk4_orbit_step ()
+let keplerSum = bench_kepler_newton ()
+let frechetDist = bench_trajectory_frechet ()
+if Math.abs (rk4Radius - 6771.0) > 5.0 then
+    failwith "rk4 orbit drift out of bounds"
+else
+    ()
+if keplerSum <= 10.0 then failwith "kepler sweep sum invalid" else ()
+if frechetDist <= 0.0 then failwith "frechet distance must be positive" else ()
+printfn $"BenchSmoke rk4Radius={rk4Radius:0.00}km keplerSum={keplerSum:0.00}rad frechet={frechetDist:0.00}m"
