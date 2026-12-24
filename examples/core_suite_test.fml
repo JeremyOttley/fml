@@ -14,7 +14,12 @@ let sectionArea s =
 let avgGroundSpeed (d: float<km>) (t: float<hr>) = d / t
 let rec sumBurnSteps (lo: int) (hi: int) (acc: int) =
     if lo > hi then acc else sumBurnSteps (lo + 1) hi (acc + lo)
+module type COMPARABLE = sig
+    type elem
+    val eq : elem -> elem -> bool
+end
 module IntOrd = struct
+    type elem = int
     let eq a b = a == b
 end
 module MakeChecker (Ord: COMPARABLE) =

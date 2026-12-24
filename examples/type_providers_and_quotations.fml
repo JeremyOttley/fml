@@ -2,7 +2,12 @@
 type StationConfig = JsonProvider<"service.json">
 type VehicleMetrics = CsvProvider<"metrics.csv">
 type MissionEnv = EnvProvider<".env">
+module type COMPARABLE = sig
+    type elem
+    val eq : elem -> elem -> bool
+end
 module IntEq = struct
+    type elem = int
     let eq a b = a == b
 end
 module MakeAuditor (Eq: COMPARABLE) =
