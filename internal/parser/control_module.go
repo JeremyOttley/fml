@@ -573,7 +573,9 @@ func (p *Parser) parseSigTypeSpec() ast.NodeID {
 
 func (p *Parser) parseModuleBody() ast.NodeID {
 	// Support SML/OCaml `struct ... end` module blocks
-	if p.match(token.TokenStruct) {
+	if p.peek().Kind == token.TokenStruct {
+		structTokIdx := uint32(p.pos)
+		p.advance()
 		indented := p.match(token.TokenIndent)
 		mark := len(p.scratch)
 		for !p.isEOF() && p.peek().Kind != token.TokenEnd {
@@ -595,13 +597,17 @@ func (p *Parser) parseModuleBody() ast.NodeID {
 		if indented {
 			p.match(token.TokenDedent)
 		}
+		endTokIdx := uint32(p.pos)
 		p.expect(token.TokenEnd)
 		start, count := p.Arena.AddExtraRaw(p.scratch[mark:])
 		p.scratch = p.scratch[:mark]
 		return p.Arena.Add(ast.Node{
-			Kind:  ast.KindBlock,
-			Left:  start,
-			Right: count,
+			Kind:     ast.KindBlock,
+			Op:       uint16(token.TokenStruct),
+			TokenIdx: structTokIdx,
+			Left:     start,
+			Right:    count,
+			Data:     uint64(endTokIdx),
 		})
 	}
 	// Support functor application `module M = MakeMap(IntOrd)`
@@ -657,9 +663,15 @@ func (p *Parser) parseMemberList() ast.NodeID {
 }
 
 func (p *Parser) parseMemberListUntilBrace() ast.NodeID {
+	indented := p.match(token.TokenIndent)
 	mark := len(p.scratch)
 	for !p.isEOF() && p.peek().Kind != token.TokenRBrace {
 		p.skipSeparators()
+		if indented && p.peek().Kind == token.TokenDedent {
+			p.advance()
+			indented = false
+			continue
+		}
 		if p.peek().Kind == token.TokenRBrace {
 			break
 		}
@@ -669,6 +681,9 @@ func (p *Parser) parseMemberListUntilBrace() ast.NodeID {
 			break
 		}
 		p.skipSeparators()
+	}
+	if indented {
+		p.match(token.TokenDedent)
 	}
 	start, count := p.Arena.AddExtraRaw(p.scratch[mark:])
 	p.scratch = p.scratch[:mark]

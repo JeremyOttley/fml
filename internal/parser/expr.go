@@ -183,11 +183,13 @@ func (p *Parser) parsePrefix() ast.NodeID {
 	case token.TokenTry:
 		return p.parseTry()
 	case token.TokenRaise:
+		tokIdx := uint32(p.pos)
 		p.advance()
 		arg := p.parseExpr(precPrefix)
 		return p.Arena.Add(ast.Node{
-			Kind: ast.KindRaise,
-			Left: uint32(arg),
+			Kind:     ast.KindRaise,
+			TokenIdx: tokIdx,
+			Left:     uint32(arg),
 		})
 	case token.TokenSeq, token.TokenAsync, token.TokenTask:
 		if p.peekAt(1).Kind == token.TokenLBrace {
@@ -195,12 +197,13 @@ func (p *Parser) parsePrefix() ast.NodeID {
 		}
 		return p.parsePrimary()
 	case token.TokenMinus, token.TokenNot:
+		tokIdx := uint32(p.pos)
 		opTok := p.advance()
 		operand := p.parseExpr(precPrefix)
 		return p.Arena.Add(ast.Node{
 			Kind:     ast.KindPrefix,
 			Op:       uint16(opTok.Kind),
-			TokenIdx: uint32(p.pos - 1),
+			TokenIdx: tokIdx,
 			Left:     uint32(operand),
 		})
 	case token.TokenSome, token.TokenNone:

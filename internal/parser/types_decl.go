@@ -163,12 +163,19 @@ func (p *Parser) parseTypeDeclRHS(tokIdx uint32, nameID token.StringID, tpMark, 
 	// Record type: `type Person = { Name: string; Age: int }`
 	if p.peek().Kind == token.TokenLBrace {
 		p.advance()
+		braceIndented := p.match(token.TokenIndent)
 		mark := len(p.scratch)
 		for !p.isEOF() && p.peek().Kind != token.TokenRBrace {
 			p.skipSeparators()
+			if braceIndented && p.peek().Kind == token.TokenDedent {
+				p.advance()
+				braceIndented = false
+				continue
+			}
 			if p.peek().Kind == token.TokenRBrace {
 				break
 			}
+			fieldTokIdx := uint32(p.pos)
 			fMut := p.match(token.TokenMutable)
 			fTok := p.expect(token.TokenIdent)
 			fID := p.internTok(fTok)
@@ -179,12 +186,16 @@ func (p *Parser) parseTypeDeclRHS(tokIdx uint32, nameID token.StringID, tpMark, 
 				flags |= ast.FlagMutable
 			}
 			p.scratch = append(p.scratch, uint32(p.Arena.Add(ast.Node{
-				Kind:  ast.KindRecordField,
-				Flags: flags,
-				Left:  uint32(fType),
-				Data:  uint64(fID),
+				Kind:     ast.KindRecordField,
+				Flags:    flags,
+				TokenIdx: fieldTokIdx,
+				Left:     uint32(fType),
+				Data:     uint64(fID),
 			})))
 			p.skipSeparators()
+		}
+		if braceIndented {
+			p.match(token.TokenDedent)
 		}
 		p.expect(token.TokenRBrace)
 		fieldCount := uint32(len(p.scratch) - mark)
@@ -281,9 +292,14 @@ func (p *Parser) parseTypeDeclRHS(tokIdx uint32, nameID token.StringID, tpMark, 
 	}
 
 	// Discriminated Union (ADT): `type Shape = Circle of float | Rect of float * float`
+	hasPipe := p.peek().Kind == token.TokenPipe
+	caseTokIdx := uint32(p.pos)
 	p.match(token.TokenPipe)
 	mark := len(p.scratch)
 	for !p.isEOF() {
+		if !hasPipe {
+			caseTokIdx = uint32(p.pos)
+		}
 		caseTok := p.expect(token.TokenIdent)
 		caseID := p.internTok(caseTok)
 		var payloadType ast.NodeID
@@ -291,13 +307,17 @@ func (p *Parser) parseTypeDeclRHS(tokIdx uint32, nameID token.StringID, tpMark, 
 			payloadType = p.parseTypeExpr()
 		}
 		p.scratch = append(p.scratch, uint32(p.Arena.Add(ast.Node{
-			Kind: ast.KindDUCase,
-			Left: uint32(payloadType),
-			Data: uint64(caseID),
+			Kind:     ast.KindDUCase,
+			TokenIdx: caseTokIdx,
+			Left:     uint32(payloadType),
+			Data:     uint64(caseID),
 		})))
-		if !p.match(token.TokenPipe) {
+		if p.peek().Kind != token.TokenPipe {
 			break
 		}
+		hasPipe = true
+		caseTokIdx = uint32(p.pos)
+		p.advance()
 	}
 	caseCount := uint32(len(p.scratch) - mark)
 	paramCount := uint16(tpEnd - tpMark)
@@ -686,6 +706,7 @@ func (p *Parser) parseArrayLiteral() ast.NodeID {
 func (p *Parser) parseBraceRecordOrObjExpr() ast.NodeID {
 	tokIdx := uint32(p.pos)
 	p.expect(token.TokenLBrace)
+	braceIndented := p.match(token.TokenIndent)
 	p.skipSeparators()
 
 	// Object expression: `{ new IPrintable with member _.Print() = ... }`
@@ -696,6 +717,9 @@ func (p *Parser) parseBraceRecordOrObjExpr() ast.NodeID {
 		p.match(token.TokenRParen)
 		p.match(token.TokenWith)
 		members := p.parseMemberListUntilBrace()
+		if braceIndented {
+			p.match(token.TokenDedent)
+		}
 		p.expect(token.TokenRBrace)
 		return p.Arena.Add(ast.Node{
 			Kind:     ast.KindObjExpr,
@@ -708,26 +732,39 @@ func (p *Parser) parseBraceRecordOrObjExpr() ast.NodeID {
 	// Record literal: `{ Name = "Alice"; Age = 30 }` or `{ r with Age = 31 }`
 	var baseExpr ast.NodeID
 	p.skipSeparators()
-	if !(p.peek().Kind == token.TokenIdent && p.peekAt(1).Kind == token.TokenAssign) && p.peek().Kind != token.TokenRBrace {
+	if !(p.peek().Kind == token.TokenIdent && p.peekAt(1).Kind == token.TokenAssign) && p.peek().Kind != token.TokenRBrace && p.peek().Kind != token.TokenDedent {
 		baseExpr = p.parseExpr(0)
 		p.expect(token.TokenWith)
+		if !braceIndented {
+			braceIndented = p.match(token.TokenIndent)
+		}
 	}
 	mark := len(p.scratch)
 	for !p.isEOF() && p.peek().Kind != token.TokenRBrace {
 		p.skipSeparators()
+		if braceIndented && p.peek().Kind == token.TokenDedent {
+			p.advance()
+			braceIndented = false
+			continue
+		}
 		if p.peek().Kind == token.TokenRBrace {
 			break
 		}
+		fieldTokIdx := uint32(p.pos)
 		fTok := p.expect(token.TokenIdent)
 		fID := p.internTok(fTok)
 		p.expect(token.TokenAssign)
 		val := p.parseExpr(0)
 		p.scratch = append(p.scratch, uint32(p.Arena.Add(ast.Node{
-			Kind: ast.KindRecordField,
-			Left: uint32(val),
-			Data: uint64(fID),
+			Kind:     ast.KindRecordField,
+			TokenIdx: fieldTokIdx,
+			Left:     uint32(val),
+			Data:     uint64(fID),
 		})))
 		p.skipSeparators()
+	}
+	if braceIndented {
+		p.match(token.TokenDedent)
 	}
 	p.expect(token.TokenRBrace)
 	start, count := p.Arena.AddExtraRaw(p.scratch[mark:])

@@ -44,6 +44,22 @@ let { Name = n } = { Name = "ok" }`,
 type Counter(init: int) =
     val mutable count : int
     member this.Add n = this.count <- this.count + n`,
+		`let a = (1 + 2) * 3
+let b = 1 - (2 - 3)
+let c = -(1 + 2)
+let d = ("x" ^ "y") ^ "z"
+let e = not (true && false)`,
+		`type Shape =
+    // circle
+    | Circle of int
+    // point
+    | Point
+type Rec = {
+    // name
+    Name: string
+    Age: int
+}
+let s = $"url=http://a/b status={if true then "ok" else "no"}" // trailing`,
 		// Malformed inputs to ensure FormatSource never panics
 		``,
 		`let =`,
