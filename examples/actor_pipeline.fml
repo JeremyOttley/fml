@@ -1,29 +1,58 @@
-// Example 2: MailboxProcessor Actor Pipeline, Persistent AVL Collections & Async
-type Command = Deposit of int | Withdraw of int
-let applyCmd bal cmd =
-    match cmd with
-    | Deposit amt -> bal + amt
-    | Withdraw amt -> bal - amt
-let ledger =
-    [Deposit 200; Withdraw 45; Deposit 95; Withdraw 50]
-        |> List.fold applyCmd 100
-let store0 = Map.empty
-let store1 = Map.add "opening" 100 store0
-let store2 = Map.add "closing" ledger store1
-let tags = Set.ofList ["verified"; "immutable"; "verified"; "avl"]
-let worker =
+// Example 2: Aerospace Telemetry Downlink MailboxProcessor Actor, Persistent AVL Collections & Async
+type DownlinkEvent = Frame of string * int | Dropped of int
+type ActorMsg = RecordFrames of string * int | GetSnapshot | Shutdown
+type DownlinkSummary = { totalFrames: int; vehicles: int; status: string }
+let applyEvent (counts, dropped) ev =
+    match ev with
+    | Frame (veh, n) ->
+        let prev = Map.tryFind veh counts |> Option.defaultValue 0
+        (Map.add veh (prev + n) counts, dropped)
+    | Dropped n -> (counts, dropped + n)
+let (baselineMap, totalDropped) =
+    [Frame ("sat-eos-1", 120); Dropped 5; Frame ("sat-leo-2", 180); Frame ("sat-geo-3", 150); Dropped 2]
+        |> List.fold applyEvent (Map.empty, 0)
+let activeBands = Set.ofList ["x-band"; "ka-band"; "s-band"; "x-band"]
+let bandBonus = Set.count activeBands * 10
+let use aggregator =
     Mailbox.Start (fn inbox ->
-        let req = Mailbox.Receive inbox
-        let v = fst req
-        let reply = snd req
-        reply (v + Set.count tags * 10))
-let parSums =
-    Async.RunSynchronously (Async.Parallel [async {
-        return Map.find "opening" store2
-    }; async {
-        return Map.find "closing" store2
-    }])
-let combined = List.sum parSums
-let finalTotal = Mailbox.PostAndAsyncReply worker combined
-printfn finalTotal
-finalTotal
+        let rec loop (counts: Map<string, int>) (total: int) =
+            let (msg, reply) = Mailbox.Receive inbox
+            match msg with
+            | RecordFrames (veh, n) ->
+                let prev = Map.tryFind veh counts |> Option.defaultValue 0
+                let nextCounts = Map.add veh (prev + n) counts
+                let nextTotal = total + n
+                let ack =
+                    { totalFrames = nextTotal; vehicles = Map.count nextCounts; status = "ingested" }
+                ReplyChannel.Reply reply ack
+                loop nextCounts nextTotal
+            | GetSnapshot ->
+                let snap =
+                    { totalFrames = total; vehicles = Map.count counts; status = "ready" }
+                ReplyChannel.Reply reply snap
+                loop counts total
+            | Shutdown ->
+                let finalSnap =
+                    { totalFrames = total; vehicles = Map.count counts; status = "shutdown" }
+                ReplyChannel.Reply reply finalSnap
+        loop Map.empty 0)
+let ingestVehicle veh =
+    async {
+        let baseFrames = Map.find veh baselineMap
+        let netFrames = baseFrames + bandBonus
+        let ack =
+            (Mailbox.PostAndAsyncReply aggregator (RecordFrames (veh, netFrames)): DownlinkSummary)
+        return (veh, netFrames, ack.status)
+    }
+let workerResults =
+    Async.RunSynchronously (Async.Parallel [ingestVehicle "sat-eos-1"; ingestVehicle "sat-leo-2"; ingestVehicle "sat-geo-3"])
+let snapshot =
+    (Mailbox.PostAndAsyncReply aggregator GetSnapshot: DownlinkSummary)
+let finalSnap = (Mailbox.PostAndAsyncReply aggregator Shutdown: DownlinkSummary)
+let workerFrames = workerResults |> List.map (fn (_, n, _) -> n) |> List.sum
+if snapshot.totalFrames <> workerFrames then
+    failwith "snapshot total mismatch"
+else
+    ()
+if finalSnap.vehicles <> 3 then failwith "expected 3 tracked spacecraft" else ()
+printfn $"DownlinkAggregator status={finalSnap.status} vehicles={finalSnap.vehicles} frames={finalSnap.totalFrames} dropped={totalDropped} bands={Set.count activeBands}"

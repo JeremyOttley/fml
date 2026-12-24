@@ -1,28 +1,81 @@
-// Example 3: Compile-Time Type Providers, SML Parametric Functors & AST Quotations
-type ServiceConfig = JsonProvider<"service.json">
-type NodeMetrics = CsvProvider<"metrics.csv">
-type ClusterEnv = EnvProvider<".env">
-module IntEq =
+// Example 3: Aerospace Compile-Time Type Providers, SML Parametric Functors & Symbolic Quotation Simplification
+type StationConfig = JsonProvider<"service.json">
+type VehicleMetrics = CsvProvider<"metrics.csv">
+type MissionEnv = EnvProvider<".env">
+module IntEq = struct
     let eq a b = a == b
+end
 module MakeAuditor (Eq: COMPARABLE) =
     let verify target actual = Eq.eq target actual
 module IntAuditor = MakeAuditor(IntEq)
-let cfg = ServiceConfig.Sample
-let rows = NodeMetrics.Sample
-let env = ClusterEnv.Sample
-let totalRequests = rows |> List.map (fn r -> r.packets) |> List.sum
-let validateRequests n =
-    if IntAuditor.verify 450 n then Ok n else Error "packet_mismatch"
-let auditResult =
+let cfg = StationConfig.Sample
+let rows = VehicleMetrics.Sample
+let env = MissionEnv.Sample
+let totalPackets = rows |> List.map _.packets |> List.sum
+let totalErrors = rows |> List.map _.errors |> List.sum
+let nominalVehicles = rows |> List.filter _.nominal |> List.map _.vehicle
+let validateMission () =
     result {
-        let! verifiedReqs = validateRequests totalRequests
-        return verifiedReqs + cfg.workers + env.TELEMETRY_OFFSET
+        let! verifiedPackets = if IntAuditor.verify 450 totalPackets then
+            Ok totalPackets
+        else
+            Error "packet_count_mismatch"
+        let! tlsStatus = if cfg.tls then
+            Ok "TLS-ENABLED"
+        else
+            Error "insecure_downlink"
+        let! nominalCount = if List.length nominalVehicles ==
+            List.length rows then
+            Ok (List.length nominalVehicles)
+        else
+            Error "non_nominal_vehicle"
+        let auditBonus = if env.ENABLE_AUDIT then env.TELEMETRY_OFFSET else 0
+        return (verifiedPackets + cfg.workers + auditBonus -
+            totalErrors, tlsStatus, nominalCount)
     }
-let formula = <@ 20 + 22 @>
-let quotedVal = Quote.eval formula
-let total =
-    match auditResult with
-    | Ok v -> v + quotedVal
-    | Error _ -> 0
-printfn (Quote.toString formula)
-total
+// Symbolic algebraic simplifier over the quotation Expr ADT
+let rec simplifyExpr expr =
+    match expr with
+    | QInfix (op, l, r) ->
+        let sl = simplifyExpr l
+        let sr = simplifyExpr r
+        match (op, sl, sr) with
+        | ("+", QInt 0, rhs) -> rhs
+        | ("+", lhs, QInt 0) -> lhs
+        | ("-", lhs, QInt 0) -> lhs
+        | ("*", QInt 0, _) -> QInt 0
+        | ("*", _, QInt 0) -> QInt 0
+        | ("*", QInt 1, rhs) -> rhs
+        | ("*", lhs, QInt 1) -> lhs
+        | ("+", QInt a, QInt b) -> QInt (a + b)
+        | ("-", QInt a, QInt b) -> QInt (a - b)
+        | ("*", QInt a, QInt b) -> QInt (a * b)
+        | _ -> QInfix (op, sl, sr)
+    | QApp (fnExpr, argExpr) -> QApp (simplifyExpr fnExpr, simplifyExpr argExpr)
+    | QLambda (param, body) -> QLambda (param, simplifyExpr body)
+    | QLet (name, rhs, body) -> QLet (name, simplifyExpr rhs, simplifyExpr body)
+    | leaf -> leaf
+// Symbolic aerodynamic drag index formula (qDyn * cd * area with redundant identity/zero terms)
+let qDyn = 120
+let cd = 3
+let area = 4
+let bias = 99
+let dragExpr = <@ 1 * qDyn + 0 * bias + (0 + cd * area * 1) @>
+let simplifiedDrag = simplifyExpr dragExpr
+// Constant-foldable lift-to-drag calibration quotation
+let calExpr = <@ 1 * (18 + 0) + 0 * 99 + 24 * 1 @>
+let simplifiedCal = simplifyExpr calExpr
+let calValue = (Quote.eval simplifiedCal: int)
+if calValue <> Quote.eval calExpr then
+    failwith "quotation simplification changed value"
+else
+    ()
+let reportLine =
+    match validateMission () with
+    | Ok (score, tlsState, nomCount) ->
+        let fleet = String.join "," nominalVehicles
+        $"Mission={env.MISSION_NAME} Station={cfg.station}:{cfg.port}({tlsState},workers={cfg.workers}) Audit={env.ENABLE_AUDIT} Vehicles={nomCount}[{fleet}] Packets={totalPackets} Errors={totalErrors} Score={score + calValue}"
+    | Error reason -> $"MissionAuditFailed:{reason}"
+printfn reportLine
+printfn $"DragAST raw={Quote.toString dragExpr} simplified={Quote.toString simplifiedDrag}"
+printfn $"CalAST raw={Quote.toString calExpr} simplified={Quote.toString simplifiedCal} eval={calValue}"
