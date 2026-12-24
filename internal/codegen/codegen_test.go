@@ -1456,7 +1456,7 @@ func TestAOTRuntimeAndCompileErrorParity(t *testing.T) {
 			{
 				name:    "ModuloByZero",
 				src:     "let f x = 10 % x\nprintfn (f 0)\n",
-				wantErr: "division by zero",
+				wantErr: "modulo by zero",
 			},
 			{
 				name:    "UnhandledCustomException",

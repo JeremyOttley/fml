@@ -309,6 +309,8 @@ func runCompWithDisposableBuiltins(t *testing.T, src string, disposed *atomic.In
 		return chk.Types.Add(types.TypeNode{Kind: types.TyArrow, Left: uint32(a), Right: uint32(b)})
 	}
 	optStr := chk.Types.Add(types.TypeNode{Kind: types.TyOption, Left: uint32(types.TypeString)})
+	asyncStart, asyncCount := chk.Types.AddExtra([]types.TypeID{types.TypeString})
+	asyncStr := chk.Types.Add(types.TypeNode{Kind: types.TyADT, Name: s.InternString("Async"), Left: asyncStart, Right: asyncCount})
 	chk.Scopes[0][s.InternString("makeHandle")] = types.Binding{
 		Scheme: types.TypeScheme{Body: arrow(types.TypeUnit, types.TypeString)},
 	}
@@ -316,7 +318,7 @@ func runCompWithDisposableBuiltins(t *testing.T, src string, disposed *atomic.In
 		Scheme: types.TypeScheme{Body: arrow(types.TypeUnit, optStr)},
 	}
 	chk.Scopes[0][s.InternString("openAsyncHandle")] = types.Binding{
-		Scheme: types.TypeScheme{Body: arrow(types.TypeUnit, types.TypeString)},
+		Scheme: types.TypeScheme{Body: arrow(types.TypeUnit, asyncStr)},
 	}
 	if _, err := chk.Infer(root); err != nil {
 		t.Fatalf("type error: %v", err)

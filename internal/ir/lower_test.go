@@ -25,7 +25,7 @@ let dbl x = x * 2
 let comp = inc >> dbl
 let piped = 10 |> comp
 let wf = async {
-    let! v = piped
+    let! v = Async.Return piped
     return v + 1
 }
 `)

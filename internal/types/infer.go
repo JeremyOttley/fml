@@ -323,6 +323,9 @@ func (c *Checker) registerCombinatorTypes() {
 		start, count := c.Types.AddExtra([]TypeID{ret})
 		return c.Types.Add(TypeNode{Kind: TyADT, Name: selectCaseName, Left: start, Right: count})
 	}
+	asyncOf := func(elem TypeID) TypeID {
+		return c.asyncOf(elem)
+	}
 
 	a := c.Types.FreshVar()
 	b := c.Types.FreshVar()
@@ -449,11 +452,11 @@ func (c *Checker) registerCombinatorTypes() {
 	c.define(s.InternString("Result.orElse"), TypeScheme{Vars: []TypeID{a, e}, Body: arrow(resOf(a, e), arrow(resOf(a, e), resOf(a, e)))}, false)
 
 	// Async concurrency combinators
-	c.define(s.InternString("Async.RunSynchronously"), TypeScheme{Vars: []TypeID{a}, Body: arrow(a, a)}, false)
-	c.define(s.InternString("Async.Parallel"), TypeScheme{Vars: []TypeID{a}, Body: arrow(listOf(a), listOf(a))}, false)
-	c.define(s.InternString("Async.Sleep"), TypeScheme{Body: arrow(TypeInt, TypeUnit)}, false)
-	c.define(s.InternString("Async.Start"), TypeScheme{Vars: []TypeID{a}, Body: arrow(a, TypeUnit)}, false)
-	c.define(s.InternString("Async.Return"), TypeScheme{Vars: []TypeID{a}, Body: arrow(a, a)}, false)
+	c.define(s.InternString("Async.RunSynchronously"), TypeScheme{Vars: []TypeID{a}, Body: arrow(asyncOf(a), a)}, false)
+	c.define(s.InternString("Async.Parallel"), TypeScheme{Vars: []TypeID{a}, Body: arrow(listOf(asyncOf(a)), asyncOf(listOf(a)))}, false)
+	c.define(s.InternString("Async.Sleep"), TypeScheme{Body: arrow(TypeInt, asyncOf(TypeUnit))}, false)
+	c.define(s.InternString("Async.Start"), TypeScheme{Body: arrow(asyncOf(TypeUnit), TypeUnit)}, false)
+	c.define(s.InternString("Async.Return"), TypeScheme{Vars: []TypeID{a}, Body: arrow(a, asyncOf(a))}, false)
 
 	// Test & property-testing combinators
 	c.define(s.InternString("Test.assert"), TypeScheme{Body: arrow(TypeString, arrow(TypeBool, TypeUnit))}, false)
@@ -670,17 +673,35 @@ func (c *Checker) registerCombinatorTypes() {
 	c.define(s.InternString("result.Zero"), TypeScheme{Vars: []TypeID{e}, Body: arrow(TypeUnit, resOf(TypeUnit, e))}, false)
 
 	// Async and task computation expression builder modules
-	c.define(s.InternString("async.Bind"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(a, arrow(arrow(a, b), b))}, false)
-	c.define(s.InternString("async.Delay"), TypeScheme{Vars: []TypeID{a}, Body: arrow(arrow(TypeUnit, a), a)}, false)
-	c.define(s.InternString("async.Return"), TypeScheme{Vars: []TypeID{a}, Body: arrow(a, a)}, false)
-	c.define(s.InternString("async.ReturnFrom"), TypeScheme{Vars: []TypeID{a}, Body: arrow(a, a)}, false)
-	c.define(s.InternString("async.Zero"), TypeScheme{Body: arrow(TypeUnit, TypeUnit)}, false)
+	c.define(s.InternString("async.Bind"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(asyncOf(a), arrow(arrow(a, asyncOf(b)), asyncOf(b)))}, false)
+	c.define(s.InternString("async.Delay"), TypeScheme{Vars: []TypeID{a}, Body: arrow(arrow(TypeUnit, asyncOf(a)), asyncOf(a))}, false)
+	c.define(s.InternString("async.Return"), TypeScheme{Vars: []TypeID{a}, Body: arrow(a, asyncOf(a))}, false)
+	c.define(s.InternString("async.ReturnFrom"), TypeScheme{Vars: []TypeID{a}, Body: arrow(asyncOf(a), asyncOf(a))}, false)
+	c.define(s.InternString("async.Zero"), TypeScheme{Body: arrow(TypeUnit, asyncOf(TypeUnit))}, false)
 
-	c.define(s.InternString("task.Bind"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(a, arrow(arrow(a, b), b))}, false)
-	c.define(s.InternString("task.Delay"), TypeScheme{Vars: []TypeID{a}, Body: arrow(arrow(TypeUnit, a), a)}, false)
-	c.define(s.InternString("task.Return"), TypeScheme{Vars: []TypeID{a}, Body: arrow(a, a)}, false)
-	c.define(s.InternString("task.ReturnFrom"), TypeScheme{Vars: []TypeID{a}, Body: arrow(a, a)}, false)
-	c.define(s.InternString("task.Zero"), TypeScheme{Body: arrow(TypeUnit, TypeUnit)}, false)
+	c.define(s.InternString("task.Bind"), TypeScheme{Vars: []TypeID{a, b}, Body: arrow(asyncOf(a), arrow(arrow(a, asyncOf(b)), asyncOf(b)))}, false)
+	c.define(s.InternString("task.Delay"), TypeScheme{Vars: []TypeID{a}, Body: arrow(arrow(TypeUnit, asyncOf(a)), asyncOf(a))}, false)
+	c.define(s.InternString("task.Return"), TypeScheme{Vars: []TypeID{a}, Body: arrow(a, asyncOf(a))}, false)
+	c.define(s.InternString("task.ReturnFrom"), TypeScheme{Vars: []TypeID{a}, Body: arrow(asyncOf(a), asyncOf(a))}, false)
+	c.define(s.InternString("task.Zero"), TypeScheme{Body: arrow(TypeUnit, asyncOf(TypeUnit))}, false)
+}
+
+func (c *Checker) asyncOf(elem TypeID) TypeID {
+	asyncName := c.AST.Strings.InternString("Async")
+	start, count := c.Types.AddExtra([]TypeID{elem})
+	return c.Types.Add(TypeNode{Kind: TyADT, Name: asyncName, Left: start, Right: count})
+}
+
+func (c *Checker) isAsyncType(id TypeID) (TypeID, bool) {
+	r := c.Types.Find(id)
+	if r == NoType || int(r) >= len(c.Types.Nodes) {
+		return NoType, false
+	}
+	n := c.Types.Nodes[r]
+	if n.Kind == TyADT && n.Right == 1 && c.AST.Strings.String(n.Name) == "Async" {
+		return c.Types.Extra[n.Left], true
+	}
+	return NoType, false
 }
 
 func (c *Checker) setNamedType(k token.StringID, v TypeID) {
@@ -2038,6 +2059,21 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 		if err != nil {
 			return NoType, err
 		}
+		builderName := c.AST.Strings.String(c.ActiveBuilder)
+		if builderName == "async" || builderName == "task" {
+			rBody := c.Types.Find(bodyTy)
+			if _, isAsync := c.isAsyncType(rBody); isAsync {
+				return c.recordNodeType(id, rBody), nil
+			}
+			if rBody == TypeUnit {
+				return c.recordNodeType(id, c.asyncOf(TypeUnit)), nil
+			}
+			asyncTy := c.asyncOf(c.Types.FreshVar())
+			if err := c.Types.Unify(rBody, asyncTy); err != nil {
+				return NoType, err
+			}
+			return c.recordNodeType(id, c.Types.Find(asyncTy)), nil
+		}
 		return c.recordNodeType(id, bodyTy), nil
 
 	case ast.KindBindBang:
@@ -2047,9 +2083,23 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 		}
 		rRhs := c.Types.Find(rhsTy)
 		elemTy := rhsTy
-		switch c.Types.Nodes[rRhs].Kind {
-		case TyOption, TyResult:
-			elemTy = TypeID(c.Types.Nodes[rRhs].Left)
+		builderName := c.AST.Strings.String(c.ActiveBuilder)
+		if builderName == "async" || builderName == "task" {
+			elemTy = c.Types.FreshVar()
+			if err := c.Types.Unify(rhsTy, c.asyncOf(elemTy)); err != nil {
+				return NoType, err
+			}
+			elemTy = c.Types.Find(elemTy)
+			if token.TokenKind(n.Op) == token.TokenDoBang {
+				if err := c.Types.Unify(elemTy, TypeUnit); err != nil {
+					return NoType, err
+				}
+			}
+		} else {
+			switch c.Types.Nodes[rRhs].Kind {
+			case TyOption, TyResult:
+				elemTy = TypeID(c.Types.Nodes[rRhs].Left)
+			}
 		}
 		name := token.StringID(n.Data)
 		if name != token.NoString {
@@ -2086,13 +2136,22 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 			}
 			return c.recordNodeType(id, TypeUnit), nil
 		}
+		builderName := c.AST.Strings.String(c.ActiveBuilder)
 		if n.Flags&ast.FlagBang == 0 {
-			switch c.AST.Strings.String(c.ActiveBuilder) {
+			switch builderName {
 			case "option":
 				valTy = c.Types.Add(TypeNode{Kind: TyOption, Left: uint32(valTy)})
 			case "result":
 				valTy = c.Types.Add(TypeNode{Kind: TyResult, Left: uint32(valTy), Right: uint32(c.Types.FreshVar())})
+			case "async", "task":
+				valTy = c.asyncOf(valTy)
 			}
+		} else if builderName == "async" || builderName == "task" {
+			asyncTy := c.asyncOf(c.Types.FreshVar())
+			if err := c.Types.Unify(valTy, asyncTy); err != nil {
+				return NoType, err
+			}
+			valTy = c.Types.Find(valTy)
 		}
 		return c.recordNodeType(id, valTy), nil
 
@@ -4239,7 +4298,8 @@ func (c *Checker) resolveTypeASTWithEnv(nodeID ast.NodeID, subst map[token.Strin
 			}
 			return c.Types.Add(TypeNode{Kind: TyResult, Left: uint32(okTy), Right: uint32(errTy)})
 		case "async", "Async", "task", "Task":
-			return c.resolveTypeASTWithEnv(argNodes[0], subst, envAliases, visiting)
+			elemTy := c.resolveTypeASTWithEnv(argNodes[0], subst, envAliases, visiting)
+			return c.asyncOf(elemTy)
 		case "Map", "Dict":
 			kTy := c.resolveTypeASTWithEnv(argNodes[0], subst, envAliases, visiting)
 			var vTy TypeID

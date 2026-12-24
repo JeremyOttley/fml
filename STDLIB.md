@@ -427,16 +427,16 @@ Code quotations `<@ expr @>` convert FML expressions into the built-in `Expr` al
 
 | Symbol | Signature | Description |
 | :--- | :--- | :--- |
-| `async.Bind` | `'a -> ('a -> 'b) -> 'b` | Evaluates an async workflow and passes its unwrapped result to the continuation. |
-| `async.Delay` | `(unit -> 'a) -> 'a` | Wraps a thunk so an `async { ... }` block stays lazy until execution. |
-| `async.Return` | `'a -> 'a` | Wraps a value in a lazy async workflow. |
-| `async.ReturnFrom` | `'a -> 'a` | Returns an inner async workflow directly for `return!`. |
-| `async.Zero` | `unit -> unit` | Returns a lazy workflow that evaluates to `()` for empty branches. |
-| `task.Bind` | `'a -> ('a -> 'b) -> 'b` | Evaluates a task workflow and passes its unwrapped result to the continuation. |
-| `task.Delay` | `(unit -> 'a) -> 'a` | Wraps a thunk so a `task { ... }` block stays lazy until execution. |
-| `task.Return` | `'a -> 'a` | Wraps a value in a lazy task workflow. |
-| `task.ReturnFrom` | `'a -> 'a` | Returns an inner task workflow directly for `return!`. |
-| `task.Zero` | `unit -> unit` | Returns a lazy workflow that evaluates to `()` for empty branches. |
+| `async.Bind` | `Async<'a> -> ('a -> Async<'b>) -> Async<'b>` | Evaluates an async workflow and passes its unwrapped result to the continuation. |
+| `async.Delay` | `(unit -> Async<'a>) -> Async<'a>` | Wraps a thunk so an `async { ... }` block stays lazy until execution. |
+| `async.Return` | `'a -> Async<'a>` | Wraps a value in a lazy async workflow. |
+| `async.ReturnFrom` | `Async<'a> -> Async<'a>` | Returns an inner async workflow directly for `return!`. |
+| `async.Zero` | `unit -> Async<unit>` | Returns a lazy workflow that evaluates to `()` for empty branches. |
+| `task.Bind` | `Async<'a> -> ('a -> Async<'b>) -> Async<'b>` | Evaluates a task workflow and passes its unwrapped result to the continuation. |
+| `task.Delay` | `(unit -> Async<'a>) -> Async<'a>` | Wraps a thunk so a `task { ... }` block stays lazy until execution. |
+| `task.Return` | `'a -> Async<'a>` | Wraps a value in a lazy task workflow. |
+| `task.ReturnFrom` | `Async<'a> -> Async<'a>` | Returns an inner task workflow directly for `return!`. |
+| `task.Zero` | `unit -> Async<unit>` | Returns a lazy workflow that evaluates to `()` for empty branches. |
 
 ---
 

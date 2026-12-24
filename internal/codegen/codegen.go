@@ -13,7 +13,6 @@ import (
 	"go/format"
 	"io"
 	"io/fs"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -895,6 +894,59 @@ func emitAOTScalarHelpers(buf *bytes.Buffer) {
 	buf.WriteString("\t\treturn\n")
 	buf.WriteString("\t}\n")
 	buf.WriteString("\taotCheckLimitsBatch(1)\n")
+	buf.WriteString("}\n\n")
+
+	buf.WriteString("func aotDivInt(a, b int64) int64 {\n")
+	buf.WriteString("\tif b == 0 {\n")
+	buf.WriteString("\t\tpanic(aotGuardAbort{err: fmt.Errorf(\"division by zero\")})\n")
+	buf.WriteString("\t}\n")
+	buf.WriteString("\treturn a / b\n")
+	buf.WriteString("}\n\n")
+
+	buf.WriteString("func aotModInt(a, b int64) int64 {\n")
+	buf.WriteString("\tif b == 0 {\n")
+	buf.WriteString("\t\tpanic(aotGuardAbort{err: fmt.Errorf(\"modulo by zero\")})\n")
+	buf.WriteString("\t}\n")
+	buf.WriteString("\treturn a % b\n")
+	buf.WriteString("}\n\n")
+
+	buf.WriteString("func aotDivFloat(a, b float64) float64 {\n")
+	buf.WriteString("\treturn a / b\n")
+	buf.WriteString("}\n\n")
+
+	buf.WriteString("func aotListHead[T any](s []T) T {\n")
+	buf.WriteString("\tif len(s) == 0 {\n")
+	buf.WriteString("\t\tpanic(aotGuardAbort{err: fmt.Errorf(\"List.head: empty list\")})\n")
+	buf.WriteString("\t}\n")
+	buf.WriteString("\treturn s[0]\n")
+	buf.WriteString("}\n\n")
+
+	buf.WriteString("func aotLoadListHead[T any](s []T) T {\n")
+	buf.WriteString("\tif len(s) == 0 {\n")
+	buf.WriteString("\t\tpanic(aotGuardAbort{err: fmt.Errorf(\"head of empty list\")})\n")
+	buf.WriteString("\t}\n")
+	buf.WriteString("\treturn s[0]\n")
+	buf.WriteString("}\n\n")
+
+	buf.WriteString("func aotListTail[T any](s []T) []T {\n")
+	buf.WriteString("\tif len(s) == 0 {\n")
+	buf.WriteString("\t\tpanic(aotGuardAbort{err: fmt.Errorf(\"List.tail: empty list\")})\n")
+	buf.WriteString("\t}\n")
+	buf.WriteString("\treturn s[1:]\n")
+	buf.WriteString("}\n\n")
+
+	buf.WriteString("func aotLoadListTail[T any](s []T) []T {\n")
+	buf.WriteString("\tif len(s) == 0 {\n")
+	buf.WriteString("\t\treturn nil\n")
+	buf.WriteString("\t}\n")
+	buf.WriteString("\treturn s[1:]\n")
+	buf.WriteString("}\n\n")
+
+	buf.WriteString("func aotArrayGet[T any](s []T, idx int64) T {\n")
+	buf.WriteString("\tif idx < 0 || int(idx) >= len(s) {\n")
+	buf.WriteString("\t\tpanic(aotGuardAbort{err: fmt.Errorf(\"Array.get: index %d out of bounds [0, %d)\", idx, len(s))})\n")
+	buf.WriteString("\t}\n")
+	buf.WriteString("\treturn s[idx]\n")
 	buf.WriteString("}\n\n")
 
 	buf.WriteString("func aotLoadValue(vm *runtime.VM, env *runtime.Env, sym token.StringID) runtime.Value {\n")
@@ -2741,7 +2793,7 @@ func nativeCompositeExprs(prog *ir.Program, id ir.InstrID, wantShape *aotComposi
 	case ir.IRLoad:
 		if ins.SubOp == ir.LoadListTail && isNativeSliceShape(wantShape) && wantShape.kind == compList {
 			if srcExpr, okS := nativeSliceExpr(prog, ir.InstrID(ins.Arg0), wantShape, scalars, candidates, localVars, compVars); okS {
-				return []string{fmt.Sprintf("%s[1:]", srcExpr)}, true
+				return []string{fmt.Sprintf("aotLoadListTail(%s)", srcExpr)}, true
 			}
 		}
 
@@ -2761,7 +2813,7 @@ func nativeCompositeExprs(prog *ir.Program, id ir.InstrID, wantShape *aotComposi
 		case "List.tail":
 			if wantShape.kind == compList && len(revArgs) == 1 {
 				if srcExpr, okS := nativeSliceExpr(prog, revArgs[0], wantShape, scalars, candidates, localVars, compVars); okS {
-					return []string{fmt.Sprintf("%s[1:]", srcExpr)}, true
+					return []string{fmt.Sprintf("aotListTail(%s)", srcExpr)}, true
 				}
 			}
 		case "List.rev", "Array.rev":
@@ -2900,10 +2952,7 @@ func nativeScalarExpr(prog *ir.Program, id ir.InstrID, wantKind scalarKind, scal
 			}
 		case scalarFloat:
 			if ins.SubOp == ir.ConstFloat {
-				f := math.Float64frombits(ins.Data)
-				if !math.IsNaN(f) && !math.IsInf(f, 0) {
-					return fmt.Sprintf("float64(%s)", strconv.FormatFloat(f, 'g', -1, 64)), true
-				}
+				return fmt.Sprintf("math.Float64frombits(0x%x)", ins.Data), true
 			}
 		case scalarBool:
 			if ins.SubOp == ir.ConstBool {
@@ -2982,7 +3031,7 @@ func nativeScalarExpr(prog *ir.Program, id ir.InstrID, wantKind scalarKind, scal
 			case ir.LoadListHead:
 				if sh.kind == compList && isNativeSliceShape(sh) && sh.components[0] == wantKind {
 					if sExpr, okS := nativeSliceExpr(prog, srcID, sh, scalars, candidates, localVars, cVars); okS {
-						return fmt.Sprintf("%s[0]", sExpr), true
+						return fmt.Sprintf("aotLoadListHead(%s)", sExpr), true
 					}
 				}
 			case ir.LoadListIsEmpty:
@@ -3232,7 +3281,7 @@ func nativeScalarExpr(prog *ir.Program, id ir.InstrID, wantKind scalarKind, scal
 			if len(revArgs) == 1 && int(revArgs[0]) < len(scalars.compInstr) {
 				if sh := scalars.compInstr[revArgs[0]]; isNativeSliceShape(sh) && sh.components[0] == wantKind {
 					if sExpr, okS := nativeSliceExpr(prog, revArgs[0], sh, scalars, candidates, localVars, cVars); okS {
-						return fmt.Sprintf("%s[0]", sExpr), true
+						return fmt.Sprintf("aotListHead(%s)", sExpr), true
 					}
 				}
 			}
@@ -3242,7 +3291,7 @@ func nativeScalarExpr(prog *ir.Program, id ir.InstrID, wantKind scalarKind, scal
 					sExpr, okS := nativeSliceExpr(prog, revArgs[1], sh, scalars, candidates, localVars, cVars)
 					idxExpr, okI := nativeScalarExpr(prog, revArgs[0], scalarInt, scalars, candidates, localVars, cVars)
 					if okS && okI {
-						return fmt.Sprintf("%s[%s]", sExpr, idxExpr), true
+						return fmt.Sprintf("aotArrayGet(%s, %s)", sExpr, idxExpr), true
 					}
 				}
 			}
@@ -3358,11 +3407,10 @@ func nativeScalarExpr(prog *ir.Program, id ir.InstrID, wantKind scalarKind, scal
 					lhs, okL := nativeScalarExpr(prog, ir.InstrID(ins.Arg0), scalarInt, scalars, candidates, localVars, cVars)
 					rhs, okR := nativeScalarExpr(prog, ir.InstrID(ins.Arg1), scalarInt, scalars, candidates, localVars, cVars)
 					if okL && okR {
-						op := "/"
 						if ins.SubOp == ir.PrimMod {
-							op = "%"
+							return fmt.Sprintf("aotModInt(%s, %s)", lhs, rhs), true
 						}
-						return fmt.Sprintf("(%s %s %s)", lhs, op, rhs), true
+						return fmt.Sprintf("aotDivInt(%s, %s)", lhs, rhs), true
 					}
 				}
 			}
@@ -3386,23 +3434,10 @@ func nativeScalarExpr(prog *ir.Program, id ir.InstrID, wantKind scalarKind, scal
 					return fmt.Sprintf("(%s %s %s)", lhs, op, rhs), true
 				}
 			case ir.PrimDiv:
-				if int(ins.Arg1) < len(prog.Instrs) {
-					rIns := prog.Instrs[ins.Arg1]
-					if rIns.Kind == ir.IRConst && rIns.SubOp == ir.ConstFloat {
-						rf := math.Float64frombits(rIns.Data)
-						if rf != 0 && !math.IsNaN(rf) && !math.IsInf(rf, 0) {
-							if lhs, okL := nativeScalarExpr(prog, ir.InstrID(ins.Arg0), scalarFloat, scalars, candidates, localVars, cVars); okL {
-								return fmt.Sprintf("(%s / float64(%s))", lhs, strconv.FormatFloat(rf, 'g', -1, 64)), true
-							}
-						}
-					}
-				}
-				if localVars != nil {
-					lhs, okL := nativeScalarExpr(prog, ir.InstrID(ins.Arg0), scalarFloat, scalars, candidates, localVars, cVars)
-					rhs, okR := nativeScalarExpr(prog, ir.InstrID(ins.Arg1), scalarFloat, scalars, candidates, localVars, cVars)
-					if okL && okR {
-						return fmt.Sprintf("(%s / %s)", lhs, rhs), true
-					}
+				lhs, okL := nativeScalarExpr(prog, ir.InstrID(ins.Arg0), scalarFloat, scalars, candidates, localVars, cVars)
+				rhs, okR := nativeScalarExpr(prog, ir.InstrID(ins.Arg1), scalarFloat, scalars, candidates, localVars, cVars)
+				if okL && okR {
+					return fmt.Sprintf("aotDivFloat(%s, %s)", lhs, rhs), true
 				}
 			}
 
@@ -3939,7 +3974,7 @@ func emitCompiledCase(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 		case ir.ConstInt:
 			fmt.Fprintf(buf, "\t\t\treturn runtime.IntVal{V: %d}, nil\n", int64(ins.Data))
 		case ir.ConstFloat:
-			fmt.Fprintf(buf, "\t\t\treturn runtime.FloatVal{V: %g}, nil\n", math.Float64frombits(ins.Data))
+			fmt.Fprintf(buf, "\t\t\treturn runtime.FloatVal{V: math.Float64frombits(0x%x)}, nil\n", ins.Data)
 		case ir.ConstString:
 			s := prog.Strings.String(token.StringID(ins.Data))
 			fmt.Fprintf(buf, "\t\t\treturn runtime.StringVal{V: %q}, nil\n", s)
@@ -4000,7 +4035,7 @@ func emitCompiledCase(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 		}
 		if hasBody {
 			if ins.Flags&ir.IRFlagDispose != 0 {
-				fmt.Fprintf(buf, "\t\t\tres, err := evalAOTInner(vm, %d, env)\n", ins.Arg1)
+				fmt.Fprintf(buf, "\t\t\tres, err := evalAOT(vm, %d, env)\n", ins.Arg1)
 				buf.WriteString("\t\t\truntime.DisposeValue(val)\n")
 				buf.WriteString("\t\t\treturn res, err\n")
 			} else {
@@ -4050,11 +4085,13 @@ func emitCompiledCase(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 						if lhs, okL := unboxedIntExpr(prog, ir.InstrID(aIns.Arg0), scalars); okL {
 							if rhs, okR := unboxedIntExpr(prog, ir.InstrID(aIns.Arg1), scalars); okR {
 								op := "/"
+								errMsg := "division by zero"
 								if aIns.SubOp == ir.PrimMod {
 									op = "%"
+									errMsg = "modulo by zero"
 								}
 								fmt.Fprintf(buf, "\t\t\trhsInt_%d := %s\n", i, rhs)
-								fmt.Fprintf(buf, "\t\t\tif rhsInt_%d == 0 {\n\t\t\t\treturn nil, fmt.Errorf(\"division by zero\")\n\t\t\t}\n", i)
+								fmt.Fprintf(buf, "\t\t\tif rhsInt_%d == 0 {\n\t\t\t\treturn nil, fmt.Errorf(%q)\n\t\t\t}\n", i, errMsg)
 								fmt.Fprintf(buf, "\t\t\targVal_%d := runtime.Value(runtime.IntVal{V: (%s %s rhsInt_%d)})\n", i, lhs, op, i)
 								continue
 							}
@@ -4374,7 +4411,7 @@ func emitCompiledPrim(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 		return
 
 	case ir.PrimTryFinally:
-		fmt.Fprintf(buf, "\t\t\tres, err := evalAOTInner(vm, %d, env)\n", ins.Arg0)
+		fmt.Fprintf(buf, "\t\t\tres, err := evalAOT(vm, %d, env)\n", ins.Arg0)
 		buf.WriteString("\t\t\tif err != nil && runtime.IsFatalRuntimeError(err) {\n")
 		if ins.Flags&ir.IRFlagDispose != 0 && int(ins.Arg1) < len(prog.Instrs) {
 			disposeSym := token.StringID(prog.Instrs[ins.Arg1].Data)
@@ -4398,7 +4435,7 @@ func emitCompiledPrim(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 		return
 
 	case ir.PrimTryWith:
-		fmt.Fprintf(buf, "\t\t\tres, err := evalAOTInner(vm, %d, env)\n", ins.Arg0)
+		fmt.Fprintf(buf, "\t\t\tres, err := evalAOT(vm, %d, env)\n", ins.Arg0)
 		buf.WriteString("\t\t\tif err != nil {\n")
 		buf.WriteString("\t\t\t\tif runtime.IsFatalRuntimeError(err) {\n\t\t\t\t\treturn nil, err\n\t\t\t\t}\n")
 		if exnSym := token.StringID(ins.Data); exnSym != token.NoString {
@@ -4520,7 +4557,11 @@ func emitCompiledPrim(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 		return
 	}
 	if fExpr, ok := unboxedFloatExpr(prog, id, scalars); ok {
-		buf.WriteString("\t\t\t// Unboxed float64 specialization\n")
+		if ins.SubOp == ir.PrimDiv {
+			buf.WriteString("\t\t\t// Unboxed float64 division specialization\n")
+		} else {
+			buf.WriteString("\t\t\t// Unboxed float64 specialization\n")
+		}
 		fmt.Fprintf(buf, "\t\t\treturn runtime.FloatVal{V: %s}, nil\n", fExpr)
 		return
 	}
@@ -4538,12 +4579,14 @@ func emitCompiledPrim(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 		if lhs, okL := unboxedIntExpr(prog, ir.InstrID(ins.Arg0), scalars); okL {
 			if rhs, okR := unboxedIntExpr(prog, ir.InstrID(ins.Arg1), scalars); okR {
 				op := "/"
+				errMsg := "division by zero"
 				if ins.SubOp == ir.PrimMod {
 					op = "%"
+					errMsg = "modulo by zero"
 				}
 				buf.WriteString("\t\t\t// Unboxed int64 division/modulo specialization\n")
 				fmt.Fprintf(buf, "\t\t\trhsInt := %s\n", rhs)
-				buf.WriteString("\t\t\tif rhsInt == 0 {\n\t\t\t\treturn nil, fmt.Errorf(\"division by zero\")\n\t\t\t}\n")
+				fmt.Fprintf(buf, "\t\t\tif rhsInt == 0 {\n\t\t\t\treturn nil, fmt.Errorf(%q)\n\t\t\t}\n", errMsg)
 				fmt.Fprintf(buf, "\t\t\treturn runtime.IntVal{V: (%s %s rhsInt)}, nil\n", lhs, op)
 				return
 			}
@@ -4551,10 +4594,8 @@ func emitCompiledPrim(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 		if ins.SubOp == ir.PrimDiv {
 			if lhs, okL := unboxedFloatExpr(prog, ir.InstrID(ins.Arg0), scalars); okL {
 				if rhs, okR := unboxedFloatExpr(prog, ir.InstrID(ins.Arg1), scalars); okR {
-					buf.WriteString("\t\t\t// Unboxed float64 division specialization\n")
-					fmt.Fprintf(buf, "\t\t\trhsFloat := %s\n", rhs)
-					buf.WriteString("\t\t\tif rhsFloat == 0 {\n\t\t\t\treturn nil, fmt.Errorf(\"float division by zero\")\n\t\t\t}\n")
-					fmt.Fprintf(buf, "\t\t\treturn runtime.FloatVal{V: (%s / rhsFloat)}, nil\n", lhs)
+					buf.WriteString("\t\t\t// Unboxed float64 division specialization (IEEE-754)\n")
+					fmt.Fprintf(buf, "\t\t\treturn runtime.FloatVal{V: aotDivFloat(%s, %s)}, nil\n", lhs, rhs)
 					return
 				}
 			}
