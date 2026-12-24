@@ -1,0 +1,118 @@
+// Flagship Aerospace Example: Discrete Frechet Distance Trajectory Corridor Analyzer
+// Computes the discrete Frechet distance (Eiter & Mannila, 1994) between planned and flown
+// ENU (East-North-Up) flight paths using a dynamic-programming table and classifies corridor
+// adherence via Active Patterns and Wadler Format reporting.
+[<Measure>] type m
+type Waypoint = { East: float<m>; North: float<m> }
+type CorridorStatus = Nominal | Caution | Abort
+let (|NominalCorridor|CautionCorridor|AbortCorridor|) (dist: float<m>) =
+    if dist <= 50.0<m> then
+        NominalCorridor
+    else
+        if dist <= 150.0<m> then CautionCorridor else AbortCorridor
+let classifyCorridor (dist: float<m>) =
+    match dist with
+    | NominalCorridor -> Nominal
+    | CautionCorridor -> Caution
+    | AbortCorridor -> Abort
+let statusLabel status =
+    match status with
+    | Nominal -> "NOMINAL"
+    | Caution -> "CAUTION"
+    | Abort -> "ABORT"
+let euclidDist (a: Waypoint) (b: Waypoint) =
+    let de = (a.East - b.East) / 1.0<m>
+    let dn = (a.North - b.North) / 1.0<m>
+    Math.sqrt (de * de + dn * dn) * 1.0<m>
+// Bottom-up dynamic programming table over flat Array<float<m>> of size n * cols
+let discreteFrechet (planned: list<Waypoint>) (flown: list<Waypoint>) =
+    let pArr = Array.ofList planned
+    let qArr = Array.ofList flown
+    let n = Array.length pArr
+    let cols = Array.length qArr
+    if n == 0 || cols == 0 then
+        failwith "trajectories must be non-empty"
+    else
+        let dp = Array.init (n * cols) (fn _ -> 0.0<m>)
+        let idx r c = r * cols + c
+        let rec fillCell i j =
+            if i >= n then
+                Array.get dp (idx (n - 1) (cols - 1))
+            else
+                if j >= cols then
+                    fillCell (i + 1) 0
+                else
+                    let d = euclidDist (Array.get pArr i) (Array.get qArr j)
+                    let cellVal =
+                        if i == 0 && j == 0 then
+                            d
+                        else
+                            if i == 0 then
+                                Math.max (Array.get dp (idx 0 (j - 1))) d
+                            else
+                                if j == 0 then
+                                    Math.max (Array.get dp (idx (i - 1) 0)) d
+                                else
+                                    let prevMin =
+                                        Math.min (Array.get dp (idx (i -
+                                            1) j)) (Math.min (Array.get dp (idx (i -
+                                            1) (j -
+                                            1))) (Array.get dp (idx i (j - 1))))
+                                    Math.max prevMin d
+                    Array.set dp (idx i j) cellVal
+                    fillCell i (j + 1)
+        fillCell 0 0
+let assertNear label (expected: float<m>) (actual: float<m>) (tol: float<m>) =
+    let err = Math.abs (actual - expected)
+    if err > tol then
+        failwith $"{label}: expected {expected:0.00}m got {actual:0.00}m"
+    else
+        ()
+let wp e n = { East = e * 1.0<m>; North = n * 1.0<m> }
+// Self-check 1: identical trajectories have zero discrete Frechet distance
+let refPath = [wp 0.0 0.0; wp 100.0 0.0; wp 200.0 0.0]
+let zeroDist = discreteFrechet refPath refPath
+assertNear "identical paths" 0.0<m> zeroDist 0.001<m>
+// Self-check 2: hand-computed 3x3 case -> exact 40.0 m
+let handFlown = [wp 0.0 30.0; wp 100.0 40.0; wp 200.0 0.0]
+let handDist = discreteFrechet refPath handFlown
+assertNear "hand-computed 3x3 case" 40.0<m> handDist 0.001<m>
+// Self-check 3: unequal lengths (3 vs 4 waypoints) & symmetry dF(P, Q) == dF(Q, P)
+let bowedFlown = [wp 0.0 0.0; wp 60.0 80.0; wp 140.0 80.0; wp 200.0 0.0]
+let asymFwd = discreteFrechet refPath bowedFlown
+let asymRev = discreteFrechet bowedFlown refPath
+assertNear "asymmetric exact sqrt(8000)" (Math.sqrt 8000.0 *
+    1.0<m>) asymFwd 0.001<m>
+assertNear "frechet symmetry" asymFwd asymRev 0.001<m>
+// Mission corridor analysis: planned final-approach ground track vs 3 flight tracks
+let plannedApproach =
+    [wp 0.0 0.0; wp 500.0 120.0; wp 1000.0 240.0; wp 1500.0 360.0; wp 2000.0 480.0; wp 2500.0 600.0]
+let nominalTrack =
+    [wp 0.0 8.0; wp 495.0 134.0; wp 1012.0 262.0; wp 1488.0 378.0; wp 2010.0 495.0; wp 2500.0 605.0]
+let crosswindTrack =
+    [wp 0.0 10.0; wp 515.0 185.0; wp 990.0 332.0; wp 1495.0 452.0; wp 2020.0 540.0; wp 2505.0 612.0]
+let guidanceFaultTrack =
+    [wp 0.0 15.0; wp 480.0 210.0; wp 960.0 455.0; wp 1520.0 560.0; wp 2040.0 620.0; wp 2510.0 630.0]
+let evaluateTrack (name, flown) =
+    let dist = discreteFrechet plannedApproach flown
+    let status = classifyCorridor dist
+    (name, List.length flown, dist, status)
+let evaluations =
+    [("AP-01-Nominal", nominalTrack); ("CW-02-Crosswind", crosswindTrack); ("GF-03-GuidanceFault", guidanceFaultTrack)]
+        |> List.map evaluateTrack
+// Verify expected corridor classifications
+let statusList = evaluations |> List.map (fn (_, _, _, s) -> statusLabel s)
+if statusList <> ["NOMINAL"; "CAUTION"; "ABORT"] then
+    failwith "corridor classification mismatch"
+else
+    ()
+// Render formatted report using Wadler Format engine
+let rowDoc (name, pts, dist, status) =
+    Format.concat Format.line (Format.text $"track={name} pts={pts} frechet={dist:0.00}m corridor={statusLabel status}")
+let reportBody =
+    evaluations
+        |> List.fold (fn acc ->
+            fn row -> Format.concat acc (rowDoc row)) Format.empty
+let reportDoc =
+    Format.group (Format.concat (Format.text $"TrajectoryFrechetReport (selfChecks=PASS hand={handDist:0.00}m sym={asymFwd:0.00}m):") (Format.nest 2 reportBody))
+printfn (Format.pretty 50 reportDoc)
