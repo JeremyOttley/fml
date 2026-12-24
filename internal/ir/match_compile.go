@@ -1,6 +1,7 @@
 package ir
 
 import (
+	"fmt"
 	"math"
 
 	"fml/internal/ast"
@@ -8,15 +9,45 @@ import (
 	"fml/internal/types"
 )
 
+// emitMatchFailure emits an IR sequence that raises MatchFailureException.
+func (l *Lowerer) emitMatchFailure(tokIdx uint32) InstrID {
+	msg := "incomplete pattern match"
+	if l.AST != nil && int(tokIdx) < len(l.AST.Tokens) {
+		tk := l.AST.Tokens[tokIdx]
+		if tk.Line > 0 {
+			msg = fmt.Sprintf("incomplete pattern match at line %d, col %d", tk.Line, tk.Col)
+		}
+	}
+	msgConst := l.Prog.Emit(IRInstr{
+		Kind:  IRConst,
+		SubOp: ConstString,
+		Data:  uint64(l.AST.Strings.InternString(msg)),
+	})
+	exnVal := l.Prog.Emit(IRInstr{
+		Kind:  IRAlloc,
+		SubOp: AllocADT,
+		Arg0:  uint32(msgConst),
+		Data:  uint64(l.AST.Strings.InternString("MatchFailureException")),
+	})
+	return l.Prog.Emit(IRInstr{
+		Kind:  IRPrim,
+		SubOp: PrimRaise,
+		Arg0:  uint32(exnVal),
+	})
+}
+
 // compileMatch compiles a KindMatch AST node into an IRSwitch decision tree.
 // It groups compatible arms (including guarded and nested-pattern arms) by outer
 // constructor/literal/list tag into a flat switch table, memoizes fallback DAGs
 // to prevent O(2^k) duplication, and caches active-pattern results and list spines.
 func (l *Lowerer) compileMatch(n ast.Node, tailPos bool) InstrID {
 	prevSeq := l.inSeqGen
+	prevBuilder := l.activeCompBuilder
 	l.inSeqGen = false
+	l.activeCompBuilder = token.NoString
 	scrutInstr := l.lowerNode(ast.NodeID(n.Left), false)
 	l.inSeqGen = prevSeq
+	l.activeCompBuilder = prevBuilder
 	scrutSym := l.freshTemp("scrut")
 	bindScrut := l.Prog.Emit(IRInstr{
 		Kind: IRLet,
@@ -67,7 +98,7 @@ func (l *Lowerer) compileMatch(n ast.Node, tailPos bool) InstrID {
 		dispatchVal = l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(apSym)})
 	}
 
-	treeID := l.buildDecisionTree(arms, scrutVar, dispatchVal, tailPos)
+	treeID := l.buildDecisionTree(arms, scrutVar, dispatchVal, tailPos, n.TokenIdx)
 	seq = append(seq, treeID)
 	start, count := l.Prog.AddExtra(seq)
 	return l.Prog.Emit(IRInstr{
@@ -78,16 +109,16 @@ func (l *Lowerer) compileMatch(n ast.Node, tailPos bool) InstrID {
 	})
 }
 
-func (l *Lowerer) buildDecisionTree(arms []uint32, scrutVar, dispatchVal InstrID, tailPos bool) InstrID {
-	return l.buildDecisionTreeWithFallback(arms, scrutVar, dispatchVal, tailPos, NoInstr)
+func (l *Lowerer) buildDecisionTree(arms []uint32, scrutVar, dispatchVal InstrID, tailPos bool, tokIdx uint32) InstrID {
+	return l.buildDecisionTreeWithFallback(arms, scrutVar, dispatchVal, tailPos, NoInstr, tokIdx)
 }
 
-func (l *Lowerer) buildDecisionTreeWithFallback(arms []uint32, scrutVar, dispatchVal InstrID, tailPos bool, defaultFallback InstrID) InstrID {
+func (l *Lowerer) buildDecisionTreeWithFallback(arms []uint32, scrutVar, dispatchVal InstrID, tailPos bool, defaultFallback InstrID, tokIdx uint32) InstrID {
 	if len(arms) == 0 {
 		if defaultFallback != NoInstr {
 			return defaultFallback
 		}
-		return l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstUnit})
+		return l.emitMatchFailure(tokIdx)
 	}
 
 	// Group consecutive tag-compatible arms (including guarded and nested-pattern arms)
@@ -128,13 +159,13 @@ func (l *Lowerer) buildDecisionTreeWithFallback(arms []uint32, scrutVar, dispatc
 	var postFallback InstrID
 	if idx < len(arms) {
 		if len(tagOrder) == 0 {
-			return l.compileRemainingArmWithFallback(arms, idx, scrutVar, dispatchVal, tailPos, defaultFallback)
+			return l.compileRemainingArmWithFallback(arms, idx, scrutVar, dispatchVal, tailPos, defaultFallback, tokIdx)
 		}
-		postFallback = l.buildDecisionTreeWithFallback(arms[idx:], scrutVar, dispatchVal, tailPos, defaultFallback)
+		postFallback = l.buildDecisionTreeWithFallback(arms[idx:], scrutVar, dispatchVal, tailPos, defaultFallback, tokIdx)
 	} else if defaultFallback != NoInstr {
 		postFallback = defaultFallback
 	} else {
-		postFallback = l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstUnit})
+		postFallback = l.emitMatchFailure(tokIdx)
 	}
 
 	if len(tagOrder) == 0 {
@@ -200,12 +231,17 @@ func (l *Lowerer) compileTagBucket(bucket []uint32, idx int, isADT, isList bool,
 		bindings := l.emitPatternBindingsWithCache(patID, scrutVar, dispatchVal, partialCache)
 		guardNode := l.AST.Get(ast.NodeID(arm.Data))
 		prevSeq := l.inSeqGen
+		prevBuilder := l.activeCompBuilder
 		l.inSeqGen = false
+		l.activeCompBuilder = token.NoString
 		guardExpr := l.lowerNode(ast.NodeID(guardNode.Left), false)
 		l.inSeqGen = prevSeq
+		l.activeCompBuilder = prevBuilder
 		var bodyExpr InstrID
 		if l.inSeqGen {
 			bodyExpr = l.lowerSeqNode(ast.NodeID(arm.Right))
+		} else if l.activeCompBuilder != token.NoString {
+			bodyExpr = l.lowerCompBranch(l.activeCompBuilder, ast.NodeID(arm.Right), tailPos)
 		} else {
 			bodyExpr = l.lowerNode(ast.NodeID(arm.Right), tailPos)
 		}
@@ -244,7 +280,7 @@ func (l *Lowerer) compileTagBucket(bucket []uint32, idx int, isADT, isList bool,
 	})
 }
 
-func (l *Lowerer) compileRemainingArmWithFallback(arms []uint32, idx int, scrutVar, dispatchVal InstrID, tailPos bool, defaultFallback InstrID) InstrID {
+func (l *Lowerer) compileRemainingArmWithFallback(arms []uint32, idx int, scrutVar, dispatchVal InstrID, tailPos bool, defaultFallback InstrID, tokIdx uint32) InstrID {
 	arm := *l.AST.Get(ast.NodeID(arms[idx]))
 	patID := ast.NodeID(arm.Left)
 
@@ -255,11 +291,11 @@ func (l *Lowerer) compileRemainingArmWithFallback(arms []uint32, idx int, scrutV
 			return cachedFB
 		}
 		if idx+1 < len(arms) {
-			cachedFB = l.buildDecisionTreeWithFallback(arms[idx+1:], scrutVar, dispatchVal, tailPos, defaultFallback)
+			cachedFB = l.buildDecisionTreeWithFallback(arms[idx+1:], scrutVar, dispatchVal, tailPos, defaultFallback, tokIdx)
 		} else if defaultFallback != NoInstr {
 			cachedFB = defaultFallback
 		} else {
-			cachedFB = l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstUnit})
+			cachedFB = l.emitMatchFailure(tokIdx)
 		}
 		return cachedFB
 	}
@@ -274,12 +310,17 @@ func (l *Lowerer) compileRemainingArmWithFallback(arms []uint32, idx int, scrutV
 		bindings := l.emitPatternBindingsWithCache(patID, scrutVar, dispatchVal, partialCache)
 		guardNode := l.AST.Get(ast.NodeID(arm.Data))
 		prevSeq := l.inSeqGen
+		prevBuilder := l.activeCompBuilder
 		l.inSeqGen = false
+		l.activeCompBuilder = token.NoString
 		guardExpr := l.lowerNode(ast.NodeID(guardNode.Left), false)
 		l.inSeqGen = prevSeq
+		l.activeCompBuilder = prevBuilder
 		var bodyExpr InstrID
 		if l.inSeqGen {
 			bodyExpr = l.lowerSeqNode(ast.NodeID(arm.Right))
+		} else if l.activeCompBuilder != token.NoString {
+			bodyExpr = l.lowerCompBranch(l.activeCompBuilder, ast.NodeID(arm.Right), tailPos)
 		} else {
 			bodyExpr = l.lowerNode(ast.NodeID(arm.Right), tailPos)
 		}
@@ -332,6 +373,8 @@ func (l *Lowerer) compileArmBodyWithCache(arm ast.Node, scrutVar, dispatchVal In
 	var bodyID InstrID
 	if l.inSeqGen {
 		bodyID = l.lowerSeqNode(ast.NodeID(arm.Right))
+	} else if l.activeCompBuilder != token.NoString {
+		bodyID = l.lowerCompBranch(l.activeCompBuilder, ast.NodeID(arm.Right), tailPos)
 	} else {
 		bodyID = l.lowerNode(ast.NodeID(arm.Right), tailPos)
 	}
@@ -810,10 +853,69 @@ func (l *Lowerer) combineConditions(a, b InstrID) InstrID {
 }
 
 func (l *Lowerer) emitPatternBindings(patID ast.NodeID, valInstr InstrID) []InstrID {
-	return l.emitPatternBindingsWithCache(patID, valInstr, valInstr, nil)
+	return l.emitPatternBindingsWithFlags(patID, valInstr, valInstr, nil, 0)
 }
 
 func (l *Lowerer) emitPatternBindingsWithCache(patID ast.NodeID, valInstr, dispatchVal InstrID, partialCache map[ast.NodeID]InstrID) []InstrID {
+	return l.emitPatternBindingsWithFlags(patID, valInstr, dispatchVal, partialCache, 0)
+}
+
+func (l *Lowerer) collectPatternVarSyms(patID ast.NodeID) []token.StringID {
+	if patID == ast.NoNode {
+		return nil
+	}
+	pat := *l.AST.Get(patID)
+	switch pat.Kind {
+	case ast.KindPatVar:
+		sym := token.StringID(pat.Data)
+		if sym != token.NoString {
+			return []token.StringID{sym}
+		}
+		return nil
+	case ast.KindPatAs:
+		var out []token.StringID
+		if sym := token.StringID(pat.Data); sym != token.NoString {
+			out = append(out, sym)
+		}
+		return append(out, l.collectPatternVarSyms(ast.NodeID(pat.Left))...)
+	case ast.KindPatAnd, ast.KindPatCons:
+		out := l.collectPatternVarSyms(ast.NodeID(pat.Left))
+		return append(out, l.collectPatternVarSyms(ast.NodeID(pat.Right))...)
+	case ast.KindPatDU:
+		tagID := token.StringID(pat.Data)
+		if _, isPartial := l.PartialActivePats[tagID]; isPartial {
+			_, payPat := l.splitActivePatArgs(pat)
+			return l.collectPatternVarSyms(payPat)
+		}
+		if _, isActive := l.ActivePatFns[tagID]; isActive {
+			_, payPat := l.splitActivePatArgs(pat)
+			return l.collectPatternVarSyms(payPat)
+		}
+		if pat.Left != 0 {
+			return l.collectPatternVarSyms(ast.NodeID(pat.Left))
+		}
+		return nil
+	case ast.KindPatTuple, ast.KindPatList, ast.KindPatArray:
+		subs := l.AST.ExtraSlice(pat.Left, pat.Right)
+		var out []token.StringID
+		for _, sub := range subs {
+			out = append(out, l.collectPatternVarSyms(ast.NodeID(sub))...)
+		}
+		return out
+	case ast.KindPatRecord:
+		fields := l.AST.ExtraSlice(pat.Left, pat.Right)
+		var out []token.StringID
+		for _, fID := range fields {
+			fn := l.AST.Get(ast.NodeID(fID))
+			out = append(out, l.collectPatternVarSyms(ast.NodeID(fn.Left))...)
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func (l *Lowerer) emitPatternBindingsWithFlags(patID ast.NodeID, valInstr, dispatchVal InstrID, partialCache map[ast.NodeID]InstrID, bindFlags uint8) []InstrID {
 	if patID == ast.NoNode {
 		return nil
 	}
@@ -823,19 +925,21 @@ func (l *Lowerer) emitPatternBindingsWithCache(patID ast.NodeID, valInstr, dispa
 		l.pushIntSym(token.StringID(pat.Data), false)
 		return []InstrID{
 			l.Prog.Emit(IRInstr{
-				Kind: IRLet,
-				Arg0: uint32(valInstr),
-				Arg1: uint32(NoInstr),
-				Data: pat.Data,
+				Kind:  IRLet,
+				Flags: bindFlags,
+				Arg0:  uint32(valInstr),
+				Arg1:  uint32(NoInstr),
+				Data:  pat.Data,
 			}),
 		}
 	case ast.KindPatAs:
 		l.pushIntSym(token.StringID(pat.Data), false)
 		aliasBind := l.Prog.Emit(IRInstr{
-			Kind: IRLet,
-			Arg0: uint32(valInstr),
-			Arg1: uint32(NoInstr),
-			Data: pat.Data,
+			Kind:  IRLet,
+			Flags: bindFlags,
+			Arg0:  uint32(valInstr),
+			Arg1:  uint32(NoInstr),
+			Data:  pat.Data,
 		})
 		aliasVar := l.Prog.Emit(IRInstr{
 			Kind: IRVar,
@@ -846,7 +950,7 @@ func (l *Lowerer) emitPatternBindingsWithCache(patID ast.NodeID, valInstr, dispa
 		if dispatchVal != valInstr {
 			nextDispatch = dispatchVal
 		}
-		out = append(out, l.emitPatternBindingsWithCache(ast.NodeID(pat.Left), aliasVar, nextDispatch, partialCache)...)
+		out = append(out, l.emitPatternBindingsWithFlags(ast.NodeID(pat.Left), aliasVar, nextDispatch, partialCache, bindFlags)...)
 		return out
 	case ast.KindPatAnd:
 		tmpSym := l.freshTemp("and_pat")
@@ -861,8 +965,8 @@ func (l *Lowerer) emitPatternBindingsWithCache(patID ast.NodeID, valInstr, dispa
 			Data: uint64(tmpSym),
 		})
 		out := []InstrID{tmpBind}
-		out = append(out, l.emitPatternBindingsWithCache(ast.NodeID(pat.Left), tmpVar, tmpVar, partialCache)...)
-		out = append(out, l.emitPatternBindingsWithCache(ast.NodeID(pat.Right), tmpVar, tmpVar, partialCache)...)
+		out = append(out, l.emitPatternBindingsWithFlags(ast.NodeID(pat.Left), tmpVar, tmpVar, partialCache, bindFlags)...)
+		out = append(out, l.emitPatternBindingsWithFlags(ast.NodeID(pat.Right), tmpVar, tmpVar, partialCache, bindFlags)...)
 		return out
 	case ast.KindPatDU:
 		tagID := token.StringID(pat.Data)
@@ -888,7 +992,7 @@ func (l *Lowerer) emitPatternBindingsWithCache(patID ast.NodeID, valInstr, dispa
 				Arg0:  uint32(appRes),
 				Data:  uint64(l.AST.Strings.InternString("Some")),
 			})
-			return l.emitPatternBindingsWithCache(payPat, payload, payload, partialCache)
+			return l.emitPatternBindingsWithFlags(payPat, payload, payload, partialCache, bindFlags)
 		}
 		if aFnSym, isActive := l.ActivePatFns[tagID]; isActive {
 			argNodes, payPat := l.splitActivePatArgs(pat)
@@ -913,7 +1017,7 @@ func (l *Lowerer) emitPatternBindingsWithCache(patID ast.NodeID, valInstr, dispa
 				Arg1:  uint32(valInstr),
 				Data:  pat.Data,
 			})
-			return l.emitPatternBindingsWithCache(payPat, payload, payload, partialCache)
+			return l.emitPatternBindingsWithFlags(payPat, payload, payload, partialCache, bindFlags)
 		}
 		if pat.Left == 0 {
 			return nil
@@ -924,7 +1028,7 @@ func (l *Lowerer) emitPatternBindingsWithCache(patID ast.NodeID, valInstr, dispa
 			Arg0:  uint32(valInstr),
 			Data:  pat.Data,
 		})
-		return l.emitPatternBindingsWithCache(ast.NodeID(pat.Left), payload, payload, partialCache)
+		return l.emitPatternBindingsWithFlags(ast.NodeID(pat.Left), payload, payload, partialCache, bindFlags)
 	case ast.KindPatTuple:
 		subs := l.AST.ExtraSlice(pat.Left, pat.Right)
 		var out []InstrID
@@ -935,7 +1039,7 @@ func (l *Lowerer) emitPatternBindingsWithCache(patID ast.NodeID, valInstr, dispa
 				Arg0:  uint32(valInstr),
 				Arg1:  uint32(i),
 			})
-			out = append(out, l.emitPatternBindingsWithCache(ast.NodeID(sub), elemLoad, elemLoad, partialCache)...)
+			out = append(out, l.emitPatternBindingsWithFlags(ast.NodeID(sub), elemLoad, elemLoad, partialCache, bindFlags)...)
 		}
 		return out
 	case ast.KindPatCons:
@@ -949,8 +1053,8 @@ func (l *Lowerer) emitPatternBindingsWithCache(patID ast.NodeID, valInstr, dispa
 			SubOp: LoadListTail,
 			Arg0:  uint32(valInstr),
 		})
-		out := l.emitPatternBindingsWithCache(ast.NodeID(pat.Left), headLoad, headLoad, partialCache)
-		out = append(out, l.emitPatternBindingsWithCache(ast.NodeID(pat.Right), tailLoad, tailLoad, partialCache)...)
+		out := l.emitPatternBindingsWithFlags(ast.NodeID(pat.Left), headLoad, headLoad, partialCache, bindFlags)
+		out = append(out, l.emitPatternBindingsWithFlags(ast.NodeID(pat.Right), tailLoad, tailLoad, partialCache, bindFlags)...)
 		return out
 	case ast.KindPatArray:
 		subs := l.AST.ExtraSlice(pat.Left, pat.Right)
@@ -961,7 +1065,7 @@ func (l *Lowerer) emitPatternBindingsWithCache(patID ast.NodeID, valInstr, dispa
 			appArr := l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(getFn), Arg1: uint32(valInstr)})
 			idxConst := l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: uint64(i)})
 			elemLoad := l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(appArr), Arg1: uint32(idxConst)})
-			out = append(out, l.emitPatternBindingsWithCache(ast.NodeID(sub), elemLoad, elemLoad, partialCache)...)
+			out = append(out, l.emitPatternBindingsWithFlags(ast.NodeID(sub), elemLoad, elemLoad, partialCache, bindFlags)...)
 		}
 		return out
 	case ast.KindPatList:
@@ -974,7 +1078,7 @@ func (l *Lowerer) emitPatternBindingsWithCache(patID ast.NodeID, valInstr, dispa
 				SubOp: LoadListHead,
 				Arg0:  uint32(curr),
 			})
-			out = append(out, l.emitPatternBindingsWithCache(ast.NodeID(sub), headLoad, headLoad, partialCache)...)
+			out = append(out, l.emitPatternBindingsWithFlags(ast.NodeID(sub), headLoad, headLoad, partialCache, bindFlags)...)
 			if i+1 < len(subs) {
 				tailSym := l.freshTemp("list_tail")
 				tailLoad := l.Prog.Emit(IRInstr{
@@ -1003,7 +1107,7 @@ func (l *Lowerer) emitPatternBindingsWithCache(patID ast.NodeID, valInstr, dispa
 				Arg0:  uint32(valInstr),
 				Data:  fn.Data,
 			})
-			out = append(out, l.emitPatternBindingsWithCache(ast.NodeID(fn.Left), fLoad, fLoad, partialCache)...)
+			out = append(out, l.emitPatternBindingsWithFlags(ast.NodeID(fn.Left), fLoad, fLoad, partialCache, bindFlags)...)
 		}
 		return out
 	default:

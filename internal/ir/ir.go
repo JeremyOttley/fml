@@ -5,7 +5,12 @@
 // and reduces the language to 10 instruction opcodes.
 package ir
 
-import "fml/internal/token"
+import (
+	"errors"
+	"fmt"
+
+	"fml/internal/token"
+)
 
 // InstrID is a 0-based index into Program.Instrs (NoInstr = ^uint32(0)).
 type InstrID uint32
@@ -24,9 +29,9 @@ const (
 	IRApp                  // 4: Function application (fn = Arg0, arg = Arg1)
 	IRSwitch               // 5: Decision-tree tag/value switch & conditional branch
 	IRPrim                 // 6: Primitive arithmetic/logic/sequence/control operation
-	IRAlloc                // 7: Structured allocation (ADT, Tuple, Record, List, Array, Ref)
-	IRLoad                 // 8: Structured field/index/payload/ref load
-	IRStore                // 9: Mutable variable/ref/array store
+	IRAlloc                // 7: Structured allocation (ADT, Tuple, Record, List, Array)
+	IRLoad                 // 8: Structured field/index/payload load
+	IRStore                // 9: Mutable variable/record/array store
 
 	irKindCount // Must remain <= 10
 )
@@ -91,8 +96,6 @@ const (
 	AllocArray
 	AllocRecord
 	AllocADT
-	AllocRef
-	AllocClosure
 )
 
 // Sub-opcodes for IRLoad.
@@ -104,13 +107,11 @@ const (
 	LoadListHead
 	LoadListTail
 	LoadListIsEmpty
-	LoadRef
 )
 
 // Sub-opcodes for IRStore.
 const (
 	StoreVar uint16 = iota
-	StoreRef
 	StoreArrayElem
 	StoreRecordField
 )
@@ -235,11 +236,14 @@ func AppendProgram(dst, src *Program) InstrID {
 				if ins.Flags != 0 {
 					ins.Aux = shift(ins.Aux)
 				}
-			case AllocADT, AllocRef:
+			case AllocADT:
 				ins.Arg0 = shift(ins.Arg0)
 			}
 		case IRLoad:
 			ins.Arg0 = shift(ins.Arg0)
+			if ins.SubOp == LoadADTPayload && ins.Arg1 != 0 && InstrID(ins.Arg1) != NoInstr {
+				ins.Arg1 = shift(ins.Arg1)
+			}
 		case IRStore:
 			switch ins.SubOp {
 			case StoreVar:
@@ -248,7 +252,7 @@ func AppendProgram(dst, src *Program) InstrID {
 				ins.Arg0 = shift(ins.Arg0)
 				ins.Arg1 = shift(ins.Arg1)
 				ins.Aux = shift(ins.Aux)
-			default:
+			case StoreRecordField:
 				ins.Arg0 = shift(ins.Arg0)
 				ins.Arg1 = shift(ins.Arg1)
 			}
@@ -256,6 +260,300 @@ func AppendProgram(dst, src *Program) InstrID {
 	}
 	dst.mutatedFields = nil
 	return InstrID(shift(uint32(src.Root)))
+}
+
+// VisitChildren invokes fn for every child InstrID referenced by instruction id
+// in canonical order. NoInstr operands are skipped.
+func (p *Program) VisitChildren(id InstrID, fn func(InstrID)) {
+	if p == nil || id == NoInstr || int(id) >= len(p.Instrs) {
+		return
+	}
+	ins := p.Instrs[id]
+	visit := func(cid InstrID) {
+		if cid != NoInstr {
+			fn(cid)
+		}
+	}
+	switch ins.Kind {
+	case IRConst, IRVar:
+		return
+	case IRLet, IRApp:
+		visit(InstrID(ins.Arg0))
+		visit(InstrID(ins.Arg1))
+	case IRFn:
+		visit(InstrID(ins.Arg0))
+	case IRSwitch:
+		visit(InstrID(ins.Arg0))
+		visit(InstrID(ins.Aux))
+		count := uint32(ins.Data)
+		for i := uint32(0); i < count; i++ {
+			idx := ins.Arg1 + i*2 + 1
+			if int(idx) < len(p.Extra) {
+				visit(InstrID(p.Extra[idx]))
+			}
+		}
+	case IRPrim:
+		switch ins.SubOp {
+		case PrimSeqBlock:
+			for i := uint32(0); i < ins.Arg1; i++ {
+				idx := ins.Arg0 + i
+				if int(idx) < len(p.Extra) {
+					visit(InstrID(p.Extra[idx]))
+				}
+			}
+		case PrimSprintf:
+			for i := uint32(0); i < ins.Arg1; i += 2 {
+				idx := ins.Arg0 + i
+				if int(idx) < len(p.Extra) {
+					visit(InstrID(p.Extra[idx]))
+				}
+			}
+		case PrimNeg, PrimNot, PrimRaise, PrimSeqGen:
+			visit(InstrID(ins.Arg0))
+		default:
+			visit(InstrID(ins.Arg0))
+			visit(InstrID(ins.Arg1))
+		}
+	case IRAlloc:
+		switch ins.SubOp {
+		case AllocADT:
+			visit(InstrID(ins.Arg0))
+		case AllocRecord:
+			if ins.Flags != 0 {
+				visit(InstrID(ins.Aux))
+			}
+			for i := uint32(0); i+1 < ins.Arg1; i += 2 {
+				idx := ins.Arg0 + i + 1
+				if int(idx) < len(p.Extra) {
+					visit(InstrID(p.Extra[idx]))
+				}
+			}
+		case AllocTuple, AllocList, AllocArray:
+			for i := uint32(0); i < ins.Arg1; i++ {
+				idx := ins.Arg0 + i
+				if int(idx) < len(p.Extra) {
+					visit(InstrID(p.Extra[idx]))
+				}
+			}
+		}
+	case IRLoad:
+		visit(InstrID(ins.Arg0))
+		if ins.SubOp == LoadADTPayload && ins.Arg1 != 0 && InstrID(ins.Arg1) != NoInstr {
+			visit(InstrID(ins.Arg1))
+		}
+	case IRStore:
+		switch ins.SubOp {
+		case StoreVar:
+			visit(InstrID(ins.Arg1))
+		case StoreArrayElem:
+			visit(InstrID(ins.Arg0))
+			visit(InstrID(ins.Arg1))
+			visit(InstrID(ins.Aux))
+		case StoreRecordField:
+			visit(InstrID(ins.Arg0))
+			visit(InstrID(ins.Arg1))
+		}
+	}
+}
+
+// Verify checks structural invariants of prog: valid opcodes/sub-opcodes,
+// in-bounds Extra slices, and in-bounds child InstrID references.
+func Verify(prog *Program) error {
+	if prog == nil {
+		return errors.New("ir.Verify: nil program")
+	}
+	nInstr := uint32(len(prog.Instrs))
+	nExtra := uint32(len(prog.Extra))
+	if prog.Root != NoInstr && uint32(prog.Root) >= nInstr {
+		return fmt.Errorf("ir.Verify: root %d out of bounds (len=%d)", prog.Root, nInstr)
+	}
+	checkChild := func(parent int, field string, cid InstrID, allowNoInstr bool) error {
+		if cid == NoInstr {
+			if allowNoInstr {
+				return nil
+			}
+			return fmt.Errorf("ir.Verify: instr %d %s is NoInstr", parent, field)
+		}
+		if uint32(cid) >= nInstr {
+			return fmt.Errorf("ir.Verify: instr %d %s=%d out of bounds (len=%d)", parent, field, cid, nInstr)
+		}
+		return nil
+	}
+	checkExtra := func(parent int, start, count uint32) error {
+		if uint64(start)+uint64(count) > uint64(nExtra) {
+			return fmt.Errorf("ir.Verify: instr %d extra range [%d:%d] out of bounds (len=%d)", parent, start, uint64(start)+uint64(count), nExtra)
+		}
+		return nil
+	}
+
+	for i, ins := range prog.Instrs {
+		if ins.Kind >= irKindCount {
+			return fmt.Errorf("ir.Verify: instr %d invalid kind %d", i, ins.Kind)
+		}
+		switch ins.Kind {
+		case IRConst:
+			if ins.SubOp > ConstString {
+				return fmt.Errorf("ir.Verify: instr %d invalid IRConst sub-op %d", i, ins.SubOp)
+			}
+		case IRVar:
+			// No child InstrIDs
+		case IRLet:
+			if err := checkChild(i, "Arg0", InstrID(ins.Arg0), false); err != nil {
+				return err
+			}
+			if err := checkChild(i, "Arg1", InstrID(ins.Arg1), true); err != nil {
+				return err
+			}
+		case IRFn:
+			if err := checkChild(i, "Arg0", InstrID(ins.Arg0), false); err != nil {
+				return err
+			}
+			if ins.Aux > 0 {
+				if err := checkExtra(i, ins.Arg1, ins.Aux); err != nil {
+					return err
+				}
+			}
+		case IRApp:
+			if err := checkChild(i, "Arg0", InstrID(ins.Arg0), false); err != nil {
+				return err
+			}
+			if err := checkChild(i, "Arg1", InstrID(ins.Arg1), false); err != nil {
+				return err
+			}
+		case IRSwitch:
+			if err := checkChild(i, "Arg0", InstrID(ins.Arg0), false); err != nil {
+				return err
+			}
+			if err := checkChild(i, "Aux", InstrID(ins.Aux), true); err != nil {
+				return err
+			}
+			count := uint32(ins.Data)
+			if count > 0 {
+				if err := checkExtra(i, ins.Arg1, count*2); err != nil {
+					return err
+				}
+				for c := uint32(0); c < count; c++ {
+					if err := checkChild(i, "case.Target", InstrID(prog.Extra[ins.Arg1+c*2+1]), false); err != nil {
+						return err
+					}
+				}
+			}
+		case IRPrim:
+			if ins.SubOp > PrimSprintf {
+				return fmt.Errorf("ir.Verify: instr %d invalid IRPrim sub-op %d", i, ins.SubOp)
+			}
+			switch ins.SubOp {
+			case PrimSeqBlock:
+				if err := checkExtra(i, ins.Arg0, ins.Arg1); err != nil {
+					return err
+				}
+				for k := uint32(0); k < ins.Arg1; k++ {
+					if err := checkChild(i, "seq.Elem", InstrID(prog.Extra[ins.Arg0+k]), false); err != nil {
+						return err
+					}
+				}
+			case PrimSprintf:
+				if ins.Arg1%2 != 0 {
+					return fmt.Errorf("ir.Verify: instr %d PrimSprintf odd extra count %d", i, ins.Arg1)
+				}
+				if err := checkExtra(i, ins.Arg0, ins.Arg1); err != nil {
+					return err
+				}
+				for k := uint32(0); k < ins.Arg1; k += 2 {
+					if err := checkChild(i, "sprintf.Expr", InstrID(prog.Extra[ins.Arg0+k]), false); err != nil {
+						return err
+					}
+				}
+			case PrimNeg, PrimNot, PrimRaise, PrimSeqGen:
+				if err := checkChild(i, "Arg0", InstrID(ins.Arg0), false); err != nil {
+					return err
+				}
+			default:
+				if err := checkChild(i, "Arg0", InstrID(ins.Arg0), false); err != nil {
+					return err
+				}
+				if err := checkChild(i, "Arg1", InstrID(ins.Arg1), false); err != nil {
+					return err
+				}
+			}
+		case IRAlloc:
+			if ins.SubOp > AllocADT {
+				return fmt.Errorf("ir.Verify: instr %d invalid IRAlloc sub-op %d", i, ins.SubOp)
+			}
+			switch ins.SubOp {
+			case AllocADT:
+				if err := checkChild(i, "Arg0", InstrID(ins.Arg0), true); err != nil {
+					return err
+				}
+			case AllocRecord:
+				if ins.Arg1%2 != 0 {
+					return fmt.Errorf("ir.Verify: instr %d AllocRecord odd extra count %d", i, ins.Arg1)
+				}
+				if err := checkExtra(i, ins.Arg0, ins.Arg1); err != nil {
+					return err
+				}
+				if ins.Flags != 0 {
+					if err := checkChild(i, "Aux", InstrID(ins.Aux), false); err != nil {
+						return err
+					}
+				}
+				for k := uint32(0); k < ins.Arg1; k += 2 {
+					if err := checkChild(i, "record.Val", InstrID(prog.Extra[ins.Arg0+k+1]), false); err != nil {
+						return err
+					}
+				}
+			case AllocTuple, AllocList, AllocArray:
+				if err := checkExtra(i, ins.Arg0, ins.Arg1); err != nil {
+					return err
+				}
+				for k := uint32(0); k < ins.Arg1; k++ {
+					if err := checkChild(i, "alloc.Elem", InstrID(prog.Extra[ins.Arg0+k]), false); err != nil {
+						return err
+					}
+				}
+			}
+		case IRLoad:
+			if ins.SubOp > LoadListIsEmpty {
+				return fmt.Errorf("ir.Verify: instr %d invalid IRLoad sub-op %d", i, ins.SubOp)
+			}
+			if err := checkChild(i, "Arg0", InstrID(ins.Arg0), false); err != nil {
+				return err
+			}
+			if ins.SubOp == LoadADTPayload && ins.Arg1 != 0 && InstrID(ins.Arg1) != NoInstr {
+				if err := checkChild(i, "Arg1", InstrID(ins.Arg1), false); err != nil {
+					return err
+				}
+			}
+		case IRStore:
+			if ins.SubOp > StoreRecordField {
+				return fmt.Errorf("ir.Verify: instr %d invalid IRStore sub-op %d", i, ins.SubOp)
+			}
+			switch ins.SubOp {
+			case StoreVar:
+				if err := checkChild(i, "Arg1", InstrID(ins.Arg1), false); err != nil {
+					return err
+				}
+			case StoreArrayElem:
+				if err := checkChild(i, "Arg0", InstrID(ins.Arg0), false); err != nil {
+					return err
+				}
+				if err := checkChild(i, "Arg1", InstrID(ins.Arg1), false); err != nil {
+					return err
+				}
+				if err := checkChild(i, "Aux", InstrID(ins.Aux), false); err != nil {
+					return err
+				}
+			case StoreRecordField:
+				if err := checkChild(i, "Arg0", InstrID(ins.Arg0), false); err != nil {
+					return err
+				}
+				if err := checkChild(i, "Arg1", InstrID(ins.Arg1), false); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // ComputeMutatedFields returns the set of record field StringIDs targeted by

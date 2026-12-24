@@ -46,7 +46,7 @@ func ConvertClosures(prog *Program) {
 				}
 			}
 		case IRStore:
-			if ins.SubOp == StoreVar || ins.SubOp == StoreRef {
+			if ins.SubOp == StoreVar {
 				if s := int(token.StringID(ins.Data)); s >= maxSym {
 					maxSym = s + 1
 				}
@@ -163,67 +163,15 @@ func (cc *closureConverter) walkReachable(id InstrID, epoch uint32) {
 	cc.visitedStamp[id] = epoch
 
 	ins := cc.prog.Instrs[id]
-	switch ins.Kind {
-	case IRConst, IRVar:
-		return
-	case IRLet:
-		cc.walkReachable(InstrID(ins.Arg0), epoch)
-		cc.walkReachable(InstrID(ins.Arg1), epoch)
-	case IRFn:
+	if ins.Kind == IRFn {
 		if !cc.fnComputed[id] {
 			cc.computeFn(id)
 		}
-	case IRApp:
-		cc.walkReachable(InstrID(ins.Arg0), epoch)
-		cc.walkReachable(InstrID(ins.Arg1), epoch)
-	case IRSwitch:
-		cc.walkReachable(InstrID(ins.Arg0), epoch)
-		cc.walkReachable(InstrID(ins.Aux), epoch)
-		count := uint32(ins.Data)
-		for i := uint32(0); i < count; i++ {
-			cc.walkReachable(InstrID(cc.prog.Extra[ins.Arg1+i*2+1]), epoch)
-		}
-	case IRPrim:
-		if ins.SubOp == PrimSeqBlock {
-			for i := uint32(0); i < ins.Arg1; i++ {
-				cc.walkReachable(InstrID(cc.prog.Extra[ins.Arg0+i]), epoch)
-			}
-			return
-		}
-		if ins.SubOp == PrimSprintf {
-			for i := uint32(0); i < ins.Arg1; i += 2 {
-				cc.walkReachable(InstrID(cc.prog.Extra[ins.Arg0+i]), epoch)
-			}
-			return
-		}
-		cc.walkReachable(InstrID(ins.Arg0), epoch)
-		cc.walkReachable(InstrID(ins.Arg1), epoch)
-	case IRAlloc:
-		if ins.SubOp == AllocADT {
-			cc.walkReachable(InstrID(ins.Arg0), epoch)
-			return
-		}
-		if ins.SubOp == AllocRecord {
-			if ins.Flags != 0 {
-				cc.walkReachable(InstrID(ins.Aux), epoch)
-			}
-			for i := uint32(0); i < ins.Arg1; i += 2 {
-				cc.walkReachable(InstrID(cc.prog.Extra[ins.Arg0+i+1]), epoch)
-			}
-			return
-		}
-		for i := uint32(0); i < ins.Arg1; i++ {
-			cc.walkReachable(InstrID(cc.prog.Extra[ins.Arg0+i]), epoch)
-		}
-	case IRLoad:
-		cc.walkReachable(InstrID(ins.Arg0), epoch)
-	case IRStore:
-		cc.walkReachable(InstrID(ins.Arg0), epoch)
-		cc.walkReachable(InstrID(ins.Arg1), epoch)
-		if ins.SubOp == StoreArrayElem {
-			cc.walkReachable(InstrID(ins.Aux), epoch)
-		}
+		return
 	}
+	cc.prog.VisitChildren(id, func(cid InstrID) {
+		cc.walkReachable(cid, epoch)
+	})
 }
 
 func (cc *closureConverter) computeFn(fnID InstrID) {
@@ -399,6 +347,10 @@ func (cc *closureConverter) collectFree(id InstrID, epoch uint32, selfSym token.
 		}
 	case IRLoad:
 		if ins.SubOp == LoadRecordField && ins.Aux != 0 {
+			qualSym := token.StringID(ins.Aux)
+			if cc.isLexBound(qualSym) {
+				cc.recordFree(qualSym, epoch, selfSym, out)
+			}
 			arg0 := InstrID(ins.Arg0)
 			if arg0 != NoInstr && int(arg0) < len(cc.prog.Instrs) {
 				recv := cc.prog.Instrs[arg0]
@@ -408,9 +360,14 @@ func (cc *closureConverter) collectFree(id InstrID, epoch uint32, selfSym token.
 			}
 		}
 		cc.collectFree(InstrID(ins.Arg0), epoch, selfSym, out)
+		if ins.SubOp == LoadADTPayload && ins.Arg1 != 0 && InstrID(ins.Arg1) != NoInstr {
+			cc.collectFree(InstrID(ins.Arg1), epoch, selfSym, out)
+		}
 	case IRStore:
-		if ins.SubOp == StoreVar || ins.SubOp == StoreRef {
+		if ins.SubOp == StoreVar {
 			cc.recordFree(token.StringID(ins.Data), epoch, selfSym, out)
+			cc.collectFree(InstrID(ins.Arg1), epoch, selfSym, out)
+			return
 		}
 		cc.collectFree(InstrID(ins.Arg0), epoch, selfSym, out)
 		cc.collectFree(InstrID(ins.Arg1), epoch, selfSym, out)

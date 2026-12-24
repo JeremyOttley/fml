@@ -8,23 +8,31 @@ import (
 	"math"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"fml/internal/ir"
 	"fml/internal/token"
 )
 
+// DefaultMaxCallDepth is the default maximum non-tail call stack depth enforced
+// by both the Tree VM and Bytecode VM to prevent host stack overflow crashes.
+const DefaultMaxCallDepth = 10000
+
 // Sentinel errors returned when execution exceeds configured runtime safety bounds.
 var (
 	ErrStepLimitExceeded  = errors.New("vm instruction step limit exceeded")
+	ErrCallDepthExceeded  = errors.New("vm call stack depth exceeded")
 	ErrExecutionCancelled = errors.New("vm execution cancelled")
 )
 
 // IsFatalRuntimeError reports whether err is a non-catchable VM execution
-// guard error (step limit exceeded or context cancellation/timeout) that must
-// propagate past user `try...with` handlers.
+// guard error (step limit exceeded, call depth exceeded, or context
+// cancellation/timeout) that must propagate past user `try...with` handlers.
 func IsFatalRuntimeError(err error) bool {
-	return errors.Is(err, ErrStepLimitExceeded) || errors.Is(err, ErrExecutionCancelled)
+	return errors.Is(err, ErrStepLimitExceeded) ||
+		errors.Is(err, ErrCallDepthExceeded) ||
+		errors.Is(err, ErrExecutionCancelled)
 }
 
 // VM runs a lowered 10-opcode ir.Program with tail-call optimization.
@@ -38,7 +46,10 @@ type VM struct {
 	Steps         int64
 	Allocs        int64
 	MaxSteps      int64           // 0 means unlimited
+	MaxCallDepth  int             // 0 uses DefaultMaxCallDepth; <0 means unlimited
 	Ctx           context.Context // nil means no timeout/cancellation
+	callDepth     int
+	rootEnv       *Env
 	mutatedFields map[token.StringID]bool
 	symNames      []string // read-only cache of record field StringID -> string
 	failureTag    token.StringID
@@ -52,6 +63,23 @@ type VM struct {
 // before Eval aborts with ErrStepLimitExceeded (0 disables the limit).
 func (vm *VM) SetStepLimit(limit int64) {
 	vm.MaxSteps = limit
+}
+
+// SetCallDepthLimit configures the maximum non-tail call depth permitted before
+// execution aborts with ErrCallDepthExceeded (<= 0 disables or resets to default:
+// negative disables, 0 uses DefaultMaxCallDepth).
+func (vm *VM) SetCallDepthLimit(limit int) {
+	vm.MaxCallDepth = limit
+}
+
+func (vm *VM) effectiveMaxCallDepth() int {
+	if vm.MaxCallDepth < 0 {
+		return 0
+	}
+	if vm.MaxCallDepth == 0 {
+		return DefaultMaxCallDepth
+	}
+	return vm.MaxCallDepth
 }
 
 // SetContext attaches a cancellation/deadline context to the VM.
@@ -73,11 +101,25 @@ func (vm *VM) SetTimeout(d time.Duration) context.CancelFunc {
 
 // CheckLimits increments the step counter and enforces MaxSteps and Ctx bounds.
 func (vm *VM) CheckLimits() error {
-	vm.Steps++
-	if vm.MaxSteps > 0 && vm.Steps > vm.MaxSteps {
+	steps := atomic.AddInt64(&vm.Steps, 1)
+	if vm.MaxSteps > 0 && steps > vm.MaxSteps {
 		return fmt.Errorf("%w (limit: %d)", ErrStepLimitExceeded, vm.MaxSteps)
 	}
-	if vm.Ctx != nil && (vm.Steps&1023 == 0 || vm.Steps == 1) {
+	if vm.Ctx != nil && (steps&1023 == 0 || steps == 1) {
+		if err := vm.Ctx.Err(); err != nil {
+			return fmt.Errorf("%w: %v", ErrExecutionCancelled, err)
+		}
+	}
+	return nil
+}
+
+// CheckLimitsBatch atomically adds delta steps to vm.Steps and enforces MaxSteps and Ctx bounds.
+func (vm *VM) CheckLimitsBatch(delta int64) error {
+	steps := atomic.AddInt64(&vm.Steps, delta)
+	if vm.MaxSteps > 0 && steps > vm.MaxSteps {
+		return fmt.Errorf("%w (limit: %d)", ErrStepLimitExceeded, vm.MaxSteps)
+	}
+	if vm.Ctx != nil {
 		if err := vm.Ctx.Err(); err != nil {
 			return fmt.Errorf("%w: %v", ErrExecutionCancelled, err)
 		}
@@ -88,9 +130,10 @@ func (vm *VM) CheckLimits() error {
 // NewVM initializes a VM for prog with core built-in functions registered.
 func NewVM(prog *ir.Program) *VM {
 	vm := &VM{
-		Prog:    prog,
-		Globals: make(map[token.StringID]Value),
-		Stdout:  os.Stdout,
+		Prog:         prog,
+		Globals:      make(map[token.StringID]Value),
+		Stdout:       os.Stdout,
+		MaxCallDepth: DefaultMaxCallDepth,
 	}
 	vm.RefreshProgram()
 	if prog != nil {
@@ -165,6 +208,7 @@ func (vm *VM) CloneForWorker() *VM {
 		Args:          vm.Args,
 		CustomEval:    vm.CustomEval,
 		MaxSteps:      vm.MaxSteps,
+		MaxCallDepth:  vm.MaxCallDepth,
 		Ctx:           vm.Ctx,
 		mutatedFields: vm.mutatedFields,
 		symNames:      vm.symNames,
@@ -277,6 +321,9 @@ func (vm *VM) RunTreeWalk() (Value, error) {
 		return Unit, nil
 	}
 	env := &Env{}
+	prevRoot := vm.rootEnv
+	vm.rootEnv = env
+	defer func() { vm.rootEnv = prevRoot }()
 	val, err := vm.Eval(vm.Prog.Root, env)
 	if err != nil {
 		return nil, err
@@ -292,6 +339,12 @@ func (vm *VM) Apply(fnVal, argVal Value) (Value, error) {
 
 	switch fn := fnVal.(type) {
 	case *ClosureVal:
+		maxDepth := vm.effectiveMaxCallDepth()
+		if maxDepth > 0 && vm.callDepth >= maxDepth {
+			return nil, fmt.Errorf("%w (limit: %d)", ErrCallDepthExceeded, maxDepth)
+		}
+		vm.callDepth++
+		defer func() { vm.callDepth-- }()
 		if vm.CustomEval != nil {
 			callEnv := &Env{Captures: fn.Captures}
 			if fn.SelfSym != token.NoString {
@@ -614,7 +667,10 @@ tcoLoop:
 				lastArg = DerefCell(lastArg)
 				if ins.Flags&ir.IRFlagTailCall != 0 {
 					if clos, ok := cur.(*ClosureVal); ok {
-						if env.Escaped {
+						if env == vm.rootEnv {
+							env.CommitToGlobals(vm.Globals)
+							env = &Env{}
+						} else if env.Escaped {
 							env = &Env{}
 						} else {
 							env.N = 0
@@ -648,7 +704,10 @@ tcoLoop:
 			// Tail-call optimization for ClosureVal (0 heap allocs when !env.Escaped)
 			if ins.Flags&ir.IRFlagTailCall != 0 {
 				if clos, ok := fnVal.(*ClosureVal); ok {
-					if env.Escaped {
+					if env == vm.rootEnv {
+						env.CommitToGlobals(vm.Globals)
+						env = &Env{}
+					} else if env.Escaped {
 						env = &Env{}
 					} else {
 						env.N = 0
@@ -1059,13 +1118,13 @@ func EvalBinaryPrim(subOp uint16, flags uint8, lhs, rhs Value) (Value, error) {
 	case ir.PrimNeq:
 		return BoolVal{V: !ValuesEqual(lhs, rhs)}, nil
 	case ir.PrimLt:
-		return BoolVal{V: CompareValues(lhs, rhs) < 0}, nil
+		return BoolVal{V: ValuesLt(lhs, rhs)}, nil
 	case ir.PrimLe:
-		return BoolVal{V: CompareValues(lhs, rhs) <= 0}, nil
+		return BoolVal{V: ValuesLe(lhs, rhs)}, nil
 	case ir.PrimGt:
-		return BoolVal{V: CompareValues(lhs, rhs) > 0}, nil
+		return BoolVal{V: ValuesGt(lhs, rhs)}, nil
 	case ir.PrimGe:
-		return BoolVal{V: CompareValues(lhs, rhs) >= 0}, nil
+		return BoolVal{V: ValuesGe(lhs, rhs)}, nil
 	case ir.PrimAnd:
 		l, okL := lhs.(BoolVal)
 		r, okR := rhs.(BoolVal)
@@ -1133,7 +1192,7 @@ func (vm *VM) evalAlloc(ins ir.IRInstr, env *Env) (Value, error) {
 			if err != nil {
 				return nil, err
 			}
-			elems[i] = Deref(v)
+			elems[i] = DerefCell(v)
 		}
 		if ins.SubOp == ir.AllocArray {
 			return &ArrayVal{Elems: elems}, nil
@@ -1148,7 +1207,7 @@ func (vm *VM) evalAlloc(ins ir.IRInstr, env *Env) (Value, error) {
 			if err != nil {
 				return nil, err
 			}
-			elems[i] = Deref(v)
+			elems[i] = DerefCell(v)
 		}
 		return SliceToList(elems), nil
 
@@ -1182,7 +1241,7 @@ func (vm *VM) evalAlloc(ins ir.IRInstr, env *Env) (Value, error) {
 			if hasMut && vm.mutatedFields[fID] {
 				immutable = false
 			}
-			dv := Deref(v)
+			dv := DerefCell(v)
 			fName := vm.fieldName(fID)
 			if ins.Flags == 0 {
 				rec.Fields = append(rec.Fields, RecordField{ID: fID, Name: fName, Val: dv})
@@ -1221,8 +1280,19 @@ func (vm *VM) evalLoad(ins ir.IRInstr, env *Env) (Value, error) {
 		if v, ok := env.Get(qualSym); ok {
 			return Deref(v), nil
 		}
-		if v, ok := vm.Globals[qualSym]; ok {
-			return Deref(v), nil
+		recvShadowed := false
+		if int(ins.Arg0) < len(vm.Prog.Instrs) && vm.Prog.Instrs[ins.Arg0].Kind == ir.IRVar {
+			recvSym := token.StringID(vm.Prog.Instrs[ins.Arg0].Data)
+			if _, ok := env.Get(recvSym); ok {
+				recvShadowed = true
+			} else if _, ok := vm.Globals[recvSym]; ok {
+				recvShadowed = true
+			}
+		}
+		if !recvShadowed {
+			if v, ok := vm.Globals[qualSym]; ok {
+				return Deref(v), nil
+			}
 		}
 	}
 

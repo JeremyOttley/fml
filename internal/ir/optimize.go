@@ -36,24 +36,36 @@ func Optimize(prog *Program) {
 		userSyms := make(map[token.StringID]bool)
 		liveUses, reachable := computeLiveSymbolUsesAndReachable(prog)
 
-		// Collect single-assignment immutable IRLet bindings across reachable nodes first
-		// so scoped `let ... in body` bindings propagate in a single pass.
+		// Pre-collect all user-bound symbols so purity checks know every shadowed module name.
 		origLen := len(prog.Instrs)
 		for i := 0; i < origLen; i++ {
 			if !reachable[i] {
 				continue
 			}
 			ins := prog.Instrs[i]
-			if ins.Kind == IRFn && ins.Data != 0 {
-				userSyms[token.StringID(ins.Data)] = true
+			switch ins.Kind {
+			case IRFn, IRLet:
+				if ins.Data != 0 {
+					userSyms[token.StringID(ins.Data)] = true
+				}
+			case IRPrim:
+				if (ins.SubOp == PrimForIn || ins.SubOp == PrimForTo || ins.SubOp == PrimTryWith) && ins.Data != 0 {
+					userSyms[token.StringID(ins.Data)] = true
+				}
 			}
+		}
+
+		// Collect single-assignment immutable IRLet bindings across reachable nodes first
+		// so scoped `let ... in body` bindings propagate in a single pass.
+		for i := 0; i < origLen; i++ {
+			if !reachable[i] {
+				continue
+			}
+			ins := prog.Instrs[i]
 			if ins.Kind != IRLet {
 				continue
 			}
 			sym := token.StringID(ins.Data)
-			if sym != token.NoString {
-				userSyms[sym] = true
-			}
 			if sym != token.NoString && ins.Flags == 0 && !nonFlatSyms[sym] && int(ins.Arg0) < len(prog.Instrs) {
 				rhs := prog.Instrs[ins.Arg0]
 				switch rhs.Kind {
@@ -74,7 +86,7 @@ func Optimize(prog *Program) {
 				case IRFn:
 					fnEnv[sym] = rhs
 				case IRAlloc:
-					if isPureExpr(prog, rhs, fnEnv, mutableSyms) {
+					if isPureExpr(prog, rhs, fnEnv, userSyms, mutableSyms) {
 						allocEnv[sym] = rhs
 					}
 				case IRApp:
@@ -108,19 +120,19 @@ func Optimize(prog *Program) {
 				}
 
 			case IRPrim:
-				if folded, ok := tryFoldPrim(prog, ins, mutableSyms); ok {
+				if folded, ok := tryFoldPrim(prog, ins, userSyms, mutableSyms); ok {
 					prog.Instrs[i] = folded
 					changed = true
 				}
 
 			case IRLoad:
-				if folded, ok := tryFoldLoad(prog, ins, fnEnv, allocEnv, nonFlatSyms, mutableSyms); ok {
+				if folded, ok := tryFoldLoad(prog, ins, fnEnv, allocEnv, userSyms, nonFlatSyms, mutableSyms); ok {
 					prog.Instrs[i] = folded
 					changed = true
 				}
 
 			case IRSwitch:
-				if folded, ok := tryFoldSwitchInstr(prog, ins, fnEnv, allocEnv, nonFlatSyms, mutableSyms); ok {
+				if folded, ok := tryFoldSwitchInstr(prog, ins, fnEnv, allocEnv, userSyms, nonFlatSyms, mutableSyms); ok {
 					prog.Instrs[i] = folded
 					changed = true
 				}
@@ -130,7 +142,7 @@ func Optimize(prog *Program) {
 		if runCSE(prog, nonFlatSyms, mutableSyms) {
 			changed = true
 		}
-		if eliminateDeadBindings(prog, fnEnv, nonFlatSyms, mutableSyms) {
+		if eliminateDeadBindings(prog, fnEnv, userSyms, nonFlatSyms, mutableSyms) {
 			changed = true
 		}
 		if !changed {
@@ -446,13 +458,18 @@ func (ar *alphaRenamer) walk(id InstrID) {
 
 	case IRLoad:
 		ar.walk(InstrID(ins.Arg0))
+		if ins.SubOp == LoadADTPayload && ins.Arg1 != 0 && InstrID(ins.Arg1) != NoInstr {
+			ar.walk(InstrID(ins.Arg1))
+		}
 
 	case IRStore:
-		if ins.SubOp == StoreVar || ins.SubOp == StoreRef {
+		if ins.SubOp == StoreVar {
 			sym := token.StringID(ins.Data)
 			if mapped, ok := ar.renameMap[sym]; ok && mapped != token.NoString {
 				ar.prog.Instrs[id].Data = uint64(mapped)
 			}
+			ar.walk(InstrID(ins.Arg1))
+			return
 		}
 		ar.walk(InstrID(ins.Arg0))
 		ar.walk(InstrID(ins.Arg1))
@@ -501,7 +518,7 @@ func collectSymbolSafety(prog *Program) (mutableSyms map[token.StringID]bool, no
 				}
 			}
 		case IRStore:
-			if ins.SubOp == StoreVar || ins.SubOp == StoreRef {
+			if ins.SubOp == StoreVar {
 				sym := token.StringID(ins.Data)
 				if sym != token.NoString {
 					mutableSyms[sym] = true
@@ -532,7 +549,7 @@ func collectMutatedFields(prog *Program) map[token.StringID]bool {
 	return mutated
 }
 
-func resolveKnownAlloc(prog *Program, id InstrID, fnEnv, allocEnv map[token.StringID]IRInstr, nonFlatSyms, mutableSyms map[token.StringID]bool) (IRInstr, bool) {
+func resolveKnownAlloc(prog *Program, id InstrID, fnEnv, allocEnv map[token.StringID]IRInstr, userSyms, nonFlatSyms, mutableSyms map[token.StringID]bool) (IRInstr, bool) {
 	if id == NoInstr || int(id) >= len(prog.Instrs) {
 		return IRInstr{}, false
 	}
@@ -545,10 +562,32 @@ func resolveKnownAlloc(prog *Program, id InstrID, fnEnv, allocEnv map[token.Stri
 			}
 		}
 	}
-	if ins.Kind == IRAlloc && isPureExpr(prog, ins, fnEnv, mutableSyms) {
+	if ins.Kind == IRAlloc && isPureExpr(prog, ins, fnEnv, userSyms, mutableSyms) {
 		return ins, true
 	}
 	return IRInstr{}, false
+}
+
+func resolveStdlibQualName(prog *Program, ins IRInstr, userSyms, nonFlatSyms map[token.StringID]bool) string {
+	if prog == nil || prog.Strings == nil {
+		return ""
+	}
+	var qSym token.StringID
+	if ins.Kind == IRLoad && ins.SubOp == LoadRecordField && ins.Aux != 0 {
+		if int(ins.Arg0) < len(prog.Instrs) && prog.Instrs[ins.Arg0].Kind == IRVar {
+			recvSym := token.StringID(prog.Instrs[ins.Arg0].Data)
+			if recvSym != token.NoString && (userSyms[recvSym] || nonFlatSyms[recvSym]) {
+				return ""
+			}
+		}
+		qSym = token.StringID(ins.Aux)
+	} else if ins.Kind == IRVar && ins.Data != 0 {
+		qSym = token.StringID(ins.Data)
+	}
+	if qSym != token.NoString && !userSyms[qSym] && !nonFlatSyms[qSym] {
+		return prog.Strings.String(qSym)
+	}
+	return ""
 }
 
 func unwindStdlibApp(prog *Program, appIns IRInstr, userSyms, nonFlatSyms map[token.StringID]bool) (qualName string, headID InstrID, revArgs []InstrID, ok bool) {
@@ -568,15 +607,7 @@ func unwindStdlibApp(prog *Program, appIns IRInstr, userSyms, nonFlatSyms map[to
 			continue
 		}
 		headID = nextID
-		var qSym token.StringID
-		if nextIns.Kind == IRLoad && nextIns.SubOp == LoadRecordField && nextIns.Aux != 0 {
-			qSym = token.StringID(nextIns.Aux)
-		} else if nextIns.Kind == IRVar && nextIns.Data != 0 {
-			qSym = token.StringID(nextIns.Data)
-		}
-		if qSym != token.NoString && !userSyms[qSym] && !nonFlatSyms[qSym] {
-			qualName = prog.Strings.String(qSym)
-		}
+		qualName = resolveStdlibQualName(prog, nextIns, userSyms, nonFlatSyms)
 		break
 	}
 	if qualName == "" || len(revArgs) == 0 {
@@ -606,15 +637,15 @@ func resolveStdlibApp(prog *Program, id InstrID, allowAppEnv bool, appEnv map[to
 	return qualName, headID, revArgs, consumedSym, true
 }
 
-func isPureCallback(prog *Program, fnID InstrID, fnEnv map[token.StringID]IRInstr, mutableSyms map[token.StringID]bool) bool {
-	return isPureCurriedCallbackDepth(prog, fnID, 1, fnEnv, mutableSyms, 0)
+func isPureCallback(prog *Program, fnID InstrID, fnEnv map[token.StringID]IRInstr, userSyms, mutableSyms map[token.StringID]bool) bool {
+	return isPureCurriedCallbackDepth(prog, fnID, 1, fnEnv, userSyms, mutableSyms, 0)
 }
 
-func isPureCurriedCallback(prog *Program, fnID InstrID, arity int, fnEnv map[token.StringID]IRInstr, mutableSyms map[token.StringID]bool) bool {
-	return isPureCurriedCallbackDepth(prog, fnID, arity, fnEnv, mutableSyms, 0)
+func isPureCurriedCallback(prog *Program, fnID InstrID, arity int, fnEnv map[token.StringID]IRInstr, userSyms, mutableSyms map[token.StringID]bool) bool {
+	return isPureCurriedCallbackDepth(prog, fnID, arity, fnEnv, userSyms, mutableSyms, 0)
 }
 
-func isPureCurriedCallbackDepth(prog *Program, fnID InstrID, arity int, fnEnv map[token.StringID]IRInstr, mutableSyms map[token.StringID]bool, depth int) bool {
+func isPureCurriedCallbackDepth(prog *Program, fnID InstrID, arity int, fnEnv map[token.StringID]IRInstr, userSyms, mutableSyms map[token.StringID]bool, depth int) bool {
 	if depth > 8 || fnID == NoInstr || int(fnID) >= len(prog.Instrs) {
 		return false
 	}
@@ -637,7 +668,7 @@ func isPureCurriedCallbackDepth(prog *Program, fnID InstrID, arity int, fnEnv ma
 		}
 		fnIns = prog.Instrs[fnIns.Arg0]
 	}
-	return isPureExprDepth(prog, fnIns, fnEnv, mutableSyms, depth+1)
+	return isPureExprDepth(prog, fnIns, fnEnv, userSyms, mutableSyms, depth+1)
 }
 
 const inlineNodeBudget = 24
@@ -686,23 +717,9 @@ func tryInlineApp(prog *Program, appIns IRInstr, isReachable bool, fnEnv, allocE
 	}
 
 	// Option / Result / List / Array stdlib intrinsic & combinator chain fusion
-	if prog.Strings != nil {
-		var qualName string
-		if headIns.Kind == IRLoad && headIns.SubOp == LoadRecordField && headIns.Aux != 0 {
-			qSym := token.StringID(headIns.Aux)
-			if !userSyms[qSym] && !nonFlatSyms[qSym] {
-				qualName = prog.Strings.String(qSym)
-			}
-		} else if headIns.Kind == IRVar && headIns.Data != 0 {
-			qSym := token.StringID(headIns.Data)
-			if !userSyms[qSym] && !nonFlatSyms[qSym] {
-				qualName = prog.Strings.String(qSym)
-			}
-		}
-		if qualName != "" {
-			if fused, ok := tryFuseStdlibCombinator(prog, qualName, headID, revArgs, isReachable, fnEnv, allocEnv, appEnv, userSyms, nonFlatSyms, mutableSyms); ok {
-				return fused, true
-			}
+	if qualName := resolveStdlibQualName(prog, headIns, userSyms, nonFlatSyms); qualName != "" {
+		if fused, ok := tryFuseStdlibCombinator(prog, qualName, headID, revArgs, isReachable, fnEnv, allocEnv, appEnv, userSyms, nonFlatSyms, mutableSyms); ok {
+			return fused, true
 		}
 	}
 
@@ -738,7 +755,7 @@ func tryInlineApp(prog *Program, appIns IRInstr, isReachable bool, fnEnv, allocE
 		if _, dup := paramToArg[param]; dup {
 			return IRInstr{}, false
 		}
-		if !isPureExpr(prog, prog.Instrs[argID], fnEnv, mutableSyms) {
+		if !isPureExpr(prog, prog.Instrs[argID], fnEnv, userSyms, mutableSyms) {
 			// Direct single-arg beta-reduction `(fn x -> body) impureArg` -> `let x = impureArg in body`
 			// is CBV-exact when the body fits within budget and tail-call flags are sanitized.
 			if !(isDirectLambda && len(argIDs) == 1) {
@@ -755,8 +772,20 @@ func tryInlineApp(prog *Program, appIns IRInstr, isReachable bool, fnEnv, allocE
 
 	bodyIns := prog.Instrs[bodyID]
 	if bodyIns.Kind == IRFn {
-		// Partial application waits for the outer spine to supply remaining arguments.
-		return IRInstr{}, false
+		// Partial application of a pure curried lambda (`fn a -> fn b -> body`) with
+		// pure leaf arguments (e.g. `add 5`) safely specializes into `fn b -> body[5/a]`
+		// without moving any work inside the returned closure.
+		allPureLeaf := true
+		for _, argID := range argIDs {
+			a := prog.Instrs[argID]
+			if !(a.Kind == IRConst || (a.Kind == IRVar && !mutableSyms[token.StringID(a.Data)])) {
+				allPureLeaf = false
+				break
+			}
+		}
+		if !allPureLeaf {
+			return IRInstr{}, false
+		}
 	}
 
 	// Count nodes & check inlinability within budget (24 nodes).
@@ -781,7 +810,7 @@ func tryInlineApp(prog *Program, appIns IRInstr, isReachable bool, fnEnv, allocE
 		argIns := prog.Instrs[argID]
 		uses := paramUses[param]
 		isPureLeaf := argIns.Kind == IRConst || (argIns.Kind == IRVar && !mutableSyms[token.StringID(argIns.Data)])
-		isPure := isPureExpr(prog, argIns, fnEnv, mutableSyms)
+		isPure := isPureExpr(prog, argIns, fnEnv, userSyms, mutableSyms)
 
 		if isPureLeaf {
 			subst[param] = argID
@@ -820,7 +849,7 @@ func tryInlineApp(prog *Program, appIns IRInstr, isReachable bool, fnEnv, allocE
 	}
 	res := prog.Instrs[clonedID]
 	if res.Kind == IRPrim {
-		if folded, ok := tryFoldPrim(prog, res, mutableSyms); ok {
+		if folded, ok := tryFoldPrim(prog, res, userSyms, mutableSyms); ok {
 			return folded, true
 		}
 	}
@@ -914,8 +943,6 @@ func isBodyInlinable(prog *Program, rootID InstrID, budget int, mutableSyms map[
 			}
 		case IRAlloc:
 			switch ins.SubOp {
-			case AllocRef, AllocClosure:
-				return false
 			case AllocADT:
 				return walk(InstrID(ins.Arg0))
 			case AllocRecord:
@@ -939,10 +966,13 @@ func isBodyInlinable(prog *Program, rootID InstrID, budget int, mutableSyms map[
 				return true
 			}
 		case IRLoad:
-			if ins.SubOp == LoadRef {
+			if !walk(InstrID(ins.Arg0)) {
 				return false
 			}
-			return walk(InstrID(ins.Arg0))
+			if ins.SubOp == LoadADTPayload && ins.Arg1 != 0 && InstrID(ins.Arg1) != NoInstr {
+				return walk(InstrID(ins.Arg1))
+			}
+			return true
 		case IRStore:
 			return false
 		}
@@ -1026,6 +1056,9 @@ func countParamUses(prog *Program, id InstrID, params map[token.StringID]InstrID
 		}
 	case IRLoad:
 		countParamUses(prog, InstrID(ins.Arg0), params, uses, inClosure, insideFn, visited)
+		if ins.SubOp == LoadADTPayload && ins.Arg1 != 0 && InstrID(ins.Arg1) != NoInstr {
+			countParamUses(prog, InstrID(ins.Arg1), params, uses, inClosure, insideFn, visited)
+		}
 	}
 }
 
@@ -1148,7 +1181,20 @@ func cloneAndSubstitute(prog *Program, id InstrID, paramToArg map[token.StringID
 		if !ok {
 			return NoInstr, false
 		}
+		savedSwitch := make(map[token.StringID]token.StringID, len(localRenames))
+		for k, v := range localRenames {
+			savedSwitch[k] = v
+		}
+		restoreRenames := func() {
+			for k := range localRenames {
+				delete(localRenames, k)
+			}
+			for k, v := range savedSwitch {
+				localRenames[k] = v
+			}
+		}
 		aux, ok := cloneAndSubstitute(prog, InstrID(ins.Aux), paramToArg, localRenames, allowTail, memo)
+		restoreRenames()
 		if !ok {
 			return NoInstr, false
 		}
@@ -1158,6 +1204,7 @@ func cloneAndSubstitute(prog *Program, id InstrID, paramToArg map[token.StringID
 			tag := prog.Extra[ins.Arg1+i*2]
 			origT := InstrID(prog.Extra[ins.Arg1+i*2+1])
 			clonedT, ok := cloneAndSubstitute(prog, origT, paramToArg, localRenames, allowTail, memo)
+			restoreRenames()
 			if !ok {
 				return NoInstr, false
 			}
@@ -1177,10 +1224,8 @@ func cloneAndSubstitute(prog *Program, id InstrID, paramToArg map[token.StringID
 		return res, true
 	case IRPrim:
 		if ins.SubOp == PrimSeqBlock {
-			// NOTE: PrimSeqBlock executes in the enclosing lexical scope, so
-			// sequential IRLets inside nested blocks (e.g. `open Module` or
-			// pattern bindings) must remain visible in localRenames to
-			// subsequent statements. Only restore on error.
+			// Exporting PrimSeqBlocks (e.g. `open Module` or pattern-let statements)
+			// execute in the enclosing lexical scope; value-producing blocks unwind on exit.
 			saved := make(map[token.StringID]token.StringID, len(localRenames))
 			for k, v := range localRenames {
 				saved[k] = v
@@ -1199,6 +1244,14 @@ func cloneAndSubstitute(prog *Program, id InstrID, paramToArg map[token.StringID
 					return NoInstr, false
 				}
 				children[i] = ch
+			}
+			if !SeqBlockExportsLets(prog, ins) {
+				for k := range localRenames {
+					delete(localRenames, k)
+				}
+				for k, v := range saved {
+					localRenames[k] = v
+				}
 			}
 			start, count := prog.AddExtra(children)
 			res := prog.Emit(IRInstr{
@@ -1324,12 +1377,20 @@ func cloneAndSubstitute(prog *Program, id InstrID, paramToArg map[token.StringID
 		if !ok {
 			return NoInstr, false
 		}
+		a1 := ins.Arg1
+		if ins.SubOp == LoadADTPayload && ins.Arg1 != 0 && InstrID(ins.Arg1) != NoInstr {
+			clonedA1, ok1 := cloneAndSubstitute(prog, InstrID(ins.Arg1), paramToArg, localRenames, false, memo)
+			if !ok1 {
+				return NoInstr, false
+			}
+			a1 = uint32(clonedA1)
+		}
 		res := prog.Emit(IRInstr{
 			Kind:  IRLoad,
 			Flags: ins.Flags,
 			SubOp: ins.SubOp,
 			Arg0:  uint32(a0),
-			Arg1:  ins.Arg1,
+			Arg1:  a1,
 			Aux:   ins.Aux,
 			Data:  ins.Data,
 		})
@@ -1348,21 +1409,21 @@ func tryFuseStdlibCombinator(prog *Program, qualName string, headID InstrID, rev
 			if argIns.Kind == IRPrim && argIns.SubOp == PrimCons && int(argIns.Arg0) < len(prog.Instrs) && int(argIns.Arg1) < len(prog.Instrs) {
 				switch qualName {
 				case "List.isEmpty":
-					if isPureExpr(prog, prog.Instrs[argIns.Arg0], fnEnv, mutableSyms) && isPureExpr(prog, prog.Instrs[argIns.Arg1], fnEnv, mutableSyms) {
+					if isPureExpr(prog, prog.Instrs[argIns.Arg0], fnEnv, userSyms, mutableSyms) && isPureExpr(prog, prog.Instrs[argIns.Arg1], fnEnv, userSyms, mutableSyms) {
 						return boolConstInstr(false), true
 					}
 				case "List.head":
-					if isPureExpr(prog, prog.Instrs[argIns.Arg1], fnEnv, mutableSyms) {
+					if isPureExpr(prog, prog.Instrs[argIns.Arg1], fnEnv, userSyms, mutableSyms) {
 						return prog.Instrs[argIns.Arg0], true
 					}
 				case "List.tail":
-					if isPureExpr(prog, prog.Instrs[argIns.Arg0], fnEnv, mutableSyms) {
+					if isPureExpr(prog, prog.Instrs[argIns.Arg0], fnEnv, userSyms, mutableSyms) {
 						return prog.Instrs[argIns.Arg1], true
 					}
 				}
 			}
 		}
-		if allocIns, ok := resolveKnownAlloc(prog, argID, fnEnv, allocEnv, nonFlatSyms, mutableSyms); ok {
+		if allocIns, ok := resolveKnownAlloc(prog, argID, fnEnv, allocEnv, userSyms, nonFlatSyms, mutableSyms); ok {
 			switch qualName {
 			case "Option.isSome":
 				if allocIns.SubOp == AllocADT {
@@ -1418,7 +1479,7 @@ func tryFuseStdlibCombinator(prog *Program, qualName string, headID InstrID, rev
 					return IRInstr{Kind: IRApp, Arg0: uint32(headID), Arg1: uint32(innerRevArgs[0])}, true
 				}
 				if innerQual == "List.map" && len(innerRevArgs) == 2 && headID != NoInstr &&
-					isPureCallback(prog, innerRevArgs[1], fnEnv, mutableSyms) {
+					isPureCallback(prog, innerRevArgs[1], fnEnv, userSyms, mutableSyms) {
 					delete(appEnv, consumedSym)
 					return IRInstr{Kind: IRApp, Arg0: uint32(headID), Arg1: uint32(innerRevArgs[0])}, true
 				}
@@ -1428,17 +1489,12 @@ func tryFuseStdlibCombinator(prog *Program, qualName string, headID InstrID, rev
 					return IRInstr{Kind: IRApp, Arg0: uint32(headID), Arg1: uint32(innerRevArgs[0])}, true
 				}
 				if innerQual == "Array.map" && len(innerRevArgs) == 2 && headID != NoInstr &&
-					isPureCallback(prog, innerRevArgs[1], fnEnv, mutableSyms) {
+					isPureCallback(prog, innerRevArgs[1], fnEnv, userSyms, mutableSyms) {
 					delete(appEnv, consumedSym)
 					return IRInstr{Kind: IRApp, Arg0: uint32(headID), Arg1: uint32(innerRevArgs[0])}, true
 				}
 			case "List.rev":
 				if innerQual == "List.rev" && len(innerRevArgs) == 1 && int(innerRevArgs[0]) < len(prog.Instrs) {
-					delete(appEnv, consumedSym)
-					return prog.Instrs[innerRevArgs[0]], true
-				}
-			case "Array.rev":
-				if innerQual == "Array.rev" && len(innerRevArgs) == 1 && int(innerRevArgs[0]) < len(prog.Instrs) {
 					delete(appEnv, consumedSym)
 					return prog.Instrs[innerRevArgs[0]], true
 				}
@@ -1459,7 +1515,7 @@ func tryFuseStdlibCombinator(prog *Program, qualName string, headID InstrID, rev
 				innerQual == qualName && len(innerRevArgs) == 2 && headID != NoInstr {
 				innerFn := innerRevArgs[1]
 				innerSrc := innerRevArgs[0]
-				if isPureCallback(prog, firstArg, fnEnv, mutableSyms) && isPureCallback(prog, innerFn, fnEnv, mutableSyms) {
+				if isPureCallback(prog, firstArg, fnEnv, userSyms, mutableSyms) && isPureCallback(prog, innerFn, fnEnv, userSyms, mutableSyms) {
 					delete(appEnv, consumedSym)
 					paramSym := freshOptSym(prog, prog.Strings.InternString("__fuse"))
 					varRef := prog.Emit(IRInstr{Kind: IRVar, Data: uint64(paramSym)})
@@ -1489,7 +1545,7 @@ func tryFuseStdlibCombinator(prog *Program, qualName string, headID InstrID, rev
 				innerQual == qualName && len(innerRevArgs) == 2 && headID != NoInstr {
 				innerPred := innerRevArgs[1]
 				innerSrc := innerRevArgs[0]
-				if isPureCallback(prog, firstArg, fnEnv, mutableSyms) && isPureCallback(prog, innerPred, fnEnv, mutableSyms) {
+				if isPureCallback(prog, firstArg, fnEnv, userSyms, mutableSyms) && isPureCallback(prog, innerPred, fnEnv, userSyms, mutableSyms) {
 					delete(appEnv, consumedSym)
 					paramSym := freshOptSym(prog, prog.Strings.InternString("__flt"))
 					varRef := prog.Emit(IRInstr{Kind: IRVar, Data: uint64(paramSym)})
@@ -1533,7 +1589,7 @@ func tryFuseStdlibCombinator(prog *Program, qualName string, headID InstrID, rev
 				innerQual == wantMap && len(innerRevArgs) == 2 && headID != NoInstr {
 				mapFn := innerRevArgs[1]
 				innerSrc := innerRevArgs[0]
-				if isPureCallback(prog, firstArg, fnEnv, mutableSyms) && isPureCallback(prog, mapFn, fnEnv, mutableSyms) {
+				if isPureCallback(prog, firstArg, fnEnv, userSyms, mutableSyms) && isPureCallback(prog, mapFn, fnEnv, userSyms, mutableSyms) {
 					delete(appEnv, consumedSym)
 					paramSym := freshOptSym(prog, prog.Strings.InternString("__pred"))
 					varRef := prog.Emit(IRInstr{Kind: IRVar, Data: uint64(paramSym)})
@@ -1559,11 +1615,11 @@ func tryFuseStdlibCombinator(prog *Program, qualName string, headID InstrID, rev
 			}
 		}
 
-		allocIns, ok := resolveKnownAlloc(prog, secondArg, fnEnv, allocEnv, nonFlatSyms, mutableSyms)
+		allocIns, ok := resolveKnownAlloc(prog, secondArg, fnEnv, allocEnv, userSyms, nonFlatSyms, mutableSyms)
 		if !ok {
 			return IRInstr{}, false
 		}
-		if qualName == "List.map" && allocIns.SubOp == AllocList && allocIns.Arg1 == 0 && isPureCallback(prog, firstArg, fnEnv, mutableSyms) {
+		if qualName == "List.map" && allocIns.SubOp == AllocList && allocIns.Arg1 == 0 && isPureCallback(prog, firstArg, fnEnv, userSyms, mutableSyms) {
 			return allocIns, true
 		}
 		if allocIns.SubOp != AllocADT {
@@ -1573,28 +1629,28 @@ func tryFuseStdlibCombinator(prog *Program, qualName string, headID InstrID, rev
 		tag := prog.Strings.String(token.StringID(adtIns.Data))
 		switch qualName {
 		case "Option.defaultValue":
-			if tag == "Some" && InstrID(adtIns.Arg0) != NoInstr && int(adtIns.Arg0) < len(prog.Instrs) && isPureExpr(prog, firstIns, fnEnv, mutableSyms) {
+			if tag == "Some" && InstrID(adtIns.Arg0) != NoInstr && int(adtIns.Arg0) < len(prog.Instrs) && isPureExpr(prog, firstIns, fnEnv, userSyms, mutableSyms) {
 				return prog.Instrs[adtIns.Arg0], true
 			}
 			if tag == "None" {
 				return firstIns, true
 			}
 		case "Result.defaultValue":
-			if tag == "Ok" && InstrID(adtIns.Arg0) != NoInstr && int(adtIns.Arg0) < len(prog.Instrs) && isPureExpr(prog, firstIns, fnEnv, mutableSyms) {
+			if tag == "Ok" && InstrID(adtIns.Arg0) != NoInstr && int(adtIns.Arg0) < len(prog.Instrs) && isPureExpr(prog, firstIns, fnEnv, userSyms, mutableSyms) {
 				return prog.Instrs[adtIns.Arg0], true
 			}
 			if tag == "Error" {
 				return firstIns, true
 			}
 		case "Option.orElse":
-			if tag == "Some" && isPureExpr(prog, firstIns, fnEnv, mutableSyms) {
+			if tag == "Some" && isPureExpr(prog, firstIns, fnEnv, userSyms, mutableSyms) {
 				return adtIns, true
 			}
 			if tag == "None" {
 				return firstIns, true
 			}
 		case "Result.orElse":
-			if tag == "Ok" && isPureExpr(prog, firstIns, fnEnv, mutableSyms) {
+			if tag == "Ok" && isPureExpr(prog, firstIns, fnEnv, userSyms, mutableSyms) {
 				return adtIns, true
 			}
 			if tag == "Error" {
@@ -1608,7 +1664,7 @@ func tryFuseStdlibCombinator(prog *Program, qualName string, headID InstrID, rev
 				}
 				return app, true
 			}
-			if tag == "None" && isPureExpr(prog, firstIns, fnEnv, mutableSyms) {
+			if tag == "None" && isPureExpr(prog, firstIns, fnEnv, userSyms, mutableSyms) {
 				return adtIns, true
 			}
 		case "Result.bind":
@@ -1619,11 +1675,11 @@ func tryFuseStdlibCombinator(prog *Program, qualName string, headID InstrID, rev
 				}
 				return app, true
 			}
-			if tag == "Error" && isPureExpr(prog, firstIns, fnEnv, mutableSyms) {
+			if tag == "Error" && isPureExpr(prog, firstIns, fnEnv, userSyms, mutableSyms) {
 				return adtIns, true
 			}
 		case "Option.map":
-			if tag == "None" && isPureExpr(prog, firstIns, fnEnv, mutableSyms) {
+			if tag == "None" && isPureExpr(prog, firstIns, fnEnv, userSyms, mutableSyms) {
 				return adtIns, true
 			}
 			if tag == "Some" && InstrID(adtIns.Arg0) != NoInstr {
@@ -1634,7 +1690,7 @@ func tryFuseStdlibCombinator(prog *Program, qualName string, headID InstrID, rev
 				}
 			}
 		case "Result.map":
-			if tag == "Error" && isPureExpr(prog, firstIns, fnEnv, mutableSyms) {
+			if tag == "Error" && isPureExpr(prog, firstIns, fnEnv, userSyms, mutableSyms) {
 				return adtIns, true
 			}
 			if tag == "Ok" && InstrID(adtIns.Arg0) != NoInstr {
@@ -1673,7 +1729,7 @@ func tryFuseStdlibCombinator(prog *Program, qualName string, headID InstrID, rev
 		}
 		innerCb := innerRevArgs[1]
 		innerSrc := innerRevArgs[0]
-		if !isPureCallback(prog, innerCb, fnEnv, mutableSyms) || !isPureCurriedCallback(prog, foldFn, 2, fnEnv, mutableSyms) {
+		if !isPureCallback(prog, innerCb, fnEnv, userSyms, mutableSyms) || !isPureCurriedCallback(prog, foldFn, 2, fnEnv, userSyms, mutableSyms) {
 			return IRInstr{}, false
 		}
 		delete(appEnv, consumedSym)
@@ -1767,7 +1823,7 @@ func evalInlineConstExpr(prog *Program, id InstrID, paramToArg map[token.StringI
 	return IRInstr{}, false
 }
 
-func eliminateDeadBindings(prog *Program, fnEnv map[token.StringID]IRInstr, nonFlatSyms, mutableSyms map[token.StringID]bool) bool {
+func eliminateDeadBindings(prog *Program, fnEnv map[token.StringID]IRInstr, userSyms, nonFlatSyms, mutableSyms map[token.StringID]bool) bool {
 	changed := false
 	liveUses, reachable := computeLiveSymbolUsesAndReachable(prog)
 
@@ -1787,7 +1843,7 @@ func eliminateDeadBindings(prog *Program, fnEnv map[token.StringID]IRInstr, nonF
 					changed = true
 					continue
 				}
-				if isPureExpr(prog, prog.Instrs[ins.Arg0], fnEnv, mutableSyms) {
+				if isPureExpr(prog, prog.Instrs[ins.Arg0], fnEnv, userSyms, mutableSyms) {
 					uses := liveUses[sym]
 					if uses == 0 {
 						prog.Instrs[i] = prog.Instrs[ins.Arg1]
@@ -1795,7 +1851,7 @@ func eliminateDeadBindings(prog *Program, fnEnv map[token.StringID]IRInstr, nonF
 						continue
 					}
 					rhs := prog.Instrs[ins.Arg0]
-					if uses == 1 && isInlinablePurePrim(prog, rhs, fnEnv, mutableSyms) &&
+					if uses == 1 && isInlinablePurePrim(prog, rhs, fnEnv, userSyms, mutableSyms) &&
 						countSameScopeVarUses(prog, InstrID(ins.Arg1), sym, make(map[InstrID]bool)) == 1 {
 						replaceSameScopeVar(prog, InstrID(ins.Arg1), sym, rhs, make(map[InstrID]bool))
 						prog.Instrs[i] = prog.Instrs[ins.Arg1]
@@ -1844,11 +1900,11 @@ func eliminateDeadBindings(prog *Program, fnEnv map[token.StringID]IRInstr, nonF
 					int(chIns.Arg0) < len(prog.Instrs) {
 					sym := token.StringID(chIns.Data)
 					rhs := prog.Instrs[chIns.Arg0]
-					if !nonFlatSyms[sym] && usedSyms[sym] == 0 && isPureExpr(prog, rhs, fnEnv, mutableSyms) {
+					if !nonFlatSyms[sym] && usedSyms[sym] == 0 && isPureExpr(prog, rhs, fnEnv, userSyms, mutableSyms) {
 						changed = true
 						continue
 					}
-					if !nonFlatSyms[sym] && usedSyms[sym] == 1 && isInlinablePurePrim(prog, rhs, fnEnv, mutableSyms) {
+					if !nonFlatSyms[sym] && usedSyms[sym] == 1 && isInlinablePurePrim(prog, rhs, fnEnv, userSyms, mutableSyms) {
 						remUses := 0
 						cntVisited := make(map[InstrID]bool)
 						for k := j + 1; k < ins.Arg1; k++ {
@@ -1915,13 +1971,13 @@ func eliminateDeadBindings(prog *Program, fnEnv map[token.StringID]IRInstr, nonF
 	return changed
 }
 
-func isInlinablePurePrim(prog *Program, ins IRInstr, fnEnv map[token.StringID]IRInstr, mutableSyms map[token.StringID]bool) bool {
+func isInlinablePurePrim(prog *Program, ins IRInstr, fnEnv map[token.StringID]IRInstr, userSyms, mutableSyms map[token.StringID]bool) bool {
 	if ins.Kind != IRPrim {
 		return false
 	}
 	switch ins.SubOp {
 	case PrimNeg, PrimNot, PrimAdd, PrimSub, PrimMul, PrimEq, PrimNeq, PrimLt, PrimLe, PrimGt, PrimGe, PrimAnd, PrimOr:
-		return isPureExpr(prog, ins, fnEnv, mutableSyms)
+		return isPureExpr(prog, ins, fnEnv, userSyms, mutableSyms)
 	}
 	return false
 }
@@ -2013,7 +2069,11 @@ func countSameScopeVarUses(prog *Program, id InstrID, target token.StringID, vis
 		}
 		return c
 	case IRLoad:
-		return countSameScopeVarUses(prog, InstrID(ins.Arg0), target, visited)
+		c := countSameScopeVarUses(prog, InstrID(ins.Arg0), target, visited)
+		if ins.SubOp == LoadADTPayload && ins.Arg1 != 0 && InstrID(ins.Arg1) != NoInstr {
+			c += countSameScopeVarUses(prog, InstrID(ins.Arg1), target, visited)
+		}
+		return c
 	}
 	return 0
 }
@@ -2098,10 +2158,13 @@ func replaceSameScopeVar(prog *Program, id InstrID, target token.StringID, repla
 		}
 	case IRLoad:
 		replaceSameScopeVar(prog, InstrID(ins.Arg0), target, replacement, visited)
+		if ins.SubOp == LoadADTPayload && ins.Arg1 != 0 && InstrID(ins.Arg1) != NoInstr {
+			replaceSameScopeVar(prog, InstrID(ins.Arg1), target, replacement, visited)
+		}
 	}
 }
 
-func tryFoldLoad(prog *Program, ins IRInstr, fnEnv, allocEnv map[token.StringID]IRInstr, nonFlatSyms, mutableSyms map[token.StringID]bool) (IRInstr, bool) {
+func tryFoldLoad(prog *Program, ins IRInstr, fnEnv, allocEnv map[token.StringID]IRInstr, userSyms, nonFlatSyms, mutableSyms map[token.StringID]bool) (IRInstr, bool) {
 	if int(ins.Arg0) >= len(prog.Instrs) {
 		return IRInstr{}, false
 	}
@@ -2119,21 +2182,21 @@ func tryFoldLoad(prog *Program, ins IRInstr, fnEnv, allocEnv map[token.StringID]
 	if srcIns.Kind == IRPrim && srcIns.SubOp == PrimCons && int(srcIns.Arg0) < len(prog.Instrs) && int(srcIns.Arg1) < len(prog.Instrs) {
 		switch ins.SubOp {
 		case LoadListIsEmpty:
-			if isPureExpr(prog, prog.Instrs[srcIns.Arg0], fnEnv, mutableSyms) && isPureExpr(prog, prog.Instrs[srcIns.Arg1], fnEnv, mutableSyms) {
+			if isPureExpr(prog, prog.Instrs[srcIns.Arg0], fnEnv, userSyms, mutableSyms) && isPureExpr(prog, prog.Instrs[srcIns.Arg1], fnEnv, userSyms, mutableSyms) {
 				return IRInstr{Kind: IRConst, SubOp: ConstInt, Data: 0}, true
 			}
 		case LoadListHead:
-			if isPureExpr(prog, prog.Instrs[srcIns.Arg1], fnEnv, mutableSyms) {
+			if isPureExpr(prog, prog.Instrs[srcIns.Arg1], fnEnv, userSyms, mutableSyms) {
 				return prog.Instrs[srcIns.Arg0], true
 			}
 		case LoadListTail:
-			if isPureExpr(prog, prog.Instrs[srcIns.Arg0], fnEnv, mutableSyms) {
+			if isPureExpr(prog, prog.Instrs[srcIns.Arg0], fnEnv, userSyms, mutableSyms) {
 				return prog.Instrs[srcIns.Arg1], true
 			}
 		}
 	}
 
-	if srcIns.Kind != IRAlloc || !isPureExpr(prog, srcIns, fnEnv, mutableSyms) {
+	if srcIns.Kind != IRAlloc || !isPureExpr(prog, srcIns, fnEnv, userSyms, mutableSyms) {
 		return IRInstr{}, false
 	}
 
@@ -2164,10 +2227,10 @@ func tryFoldLoad(prog *Program, ins IRInstr, fnEnv, allocEnv map[token.StringID]
 				if cur.Flags == 0 {
 					break
 				}
-				baseIns, ok := resolveKnownAlloc(prog, InstrID(cur.Aux), fnEnv, allocEnv, nonFlatSyms, mutableSyms)
+				baseIns, ok := resolveKnownAlloc(prog, InstrID(cur.Aux), fnEnv, allocEnv, userSyms, nonFlatSyms, mutableSyms)
 				if !ok {
 					// Forward un-overridden immutable field directly to unknown base record.
-					if int(cur.Aux) < len(prog.Instrs) && isPureExpr(prog, cur, fnEnv, mutableSyms) {
+					if int(cur.Aux) < len(prog.Instrs) && isPureExpr(prog, cur, fnEnv, userSyms, mutableSyms) {
 						return IRInstr{Kind: IRLoad, SubOp: LoadRecordField, Arg0: cur.Aux, Data: ins.Data}, true
 					}
 					break
@@ -2206,11 +2269,11 @@ func tryFoldLoad(prog *Program, ins IRInstr, fnEnv, allocEnv map[token.StringID]
 	return IRInstr{}, false
 }
 
-func isPureExpr(prog *Program, ins IRInstr, fnEnv map[token.StringID]IRInstr, mutableSyms map[token.StringID]bool) bool {
-	return isPureExprDepth(prog, ins, fnEnv, mutableSyms, 0)
+func isPureExpr(prog *Program, ins IRInstr, fnEnv map[token.StringID]IRInstr, userSyms, mutableSyms map[token.StringID]bool) bool {
+	return isPureExprDepth(prog, ins, fnEnv, userSyms, mutableSyms, 0)
 }
 
-func isPureExprDepth(prog *Program, ins IRInstr, fnEnv map[token.StringID]IRInstr, mutableSyms map[token.StringID]bool, depth int) bool {
+func isPureExprDepth(prog *Program, ins IRInstr, fnEnv map[token.StringID]IRInstr, userSyms, mutableSyms map[token.StringID]bool, depth int) bool {
 	if depth > 8 {
 		return false
 	}
@@ -2220,27 +2283,27 @@ func isPureExprDepth(prog *Program, ins IRInstr, fnEnv map[token.StringID]IRInst
 	case IRVar:
 		return !mutableSyms[token.StringID(ins.Data)]
 	case IRLet:
-		if ins.Flags != 0 || int(ins.Arg0) >= len(prog.Instrs) || !isPureExprDepth(prog, prog.Instrs[ins.Arg0], fnEnv, mutableSyms, depth+1) {
+		if ins.Flags != 0 || int(ins.Arg0) >= len(prog.Instrs) || !isPureExprDepth(prog, prog.Instrs[ins.Arg0], fnEnv, userSyms, mutableSyms, depth+1) {
 			return false
 		}
 		if InstrID(ins.Arg1) != NoInstr {
-			return int(ins.Arg1) < len(prog.Instrs) && isPureExprDepth(prog, prog.Instrs[ins.Arg1], fnEnv, mutableSyms, depth+1)
+			return int(ins.Arg1) < len(prog.Instrs) && isPureExprDepth(prog, prog.Instrs[ins.Arg1], fnEnv, userSyms, mutableSyms, depth+1)
 		}
 		return true
 	case IRSwitch:
-		if int(ins.Arg0) >= len(prog.Instrs) || !isPureExprDepth(prog, prog.Instrs[ins.Arg0], fnEnv, mutableSyms, depth+1) {
+		if int(ins.Arg0) >= len(prog.Instrs) || !isPureExprDepth(prog, prog.Instrs[ins.Arg0], fnEnv, userSyms, mutableSyms, depth+1) {
 			return false
 		}
 		count := uint32(ins.Data)
 		for i := uint32(0); i < count; i++ {
 			idx := ins.Arg1 + i*2 + 1
 			if int(idx) >= len(prog.Extra) || int(prog.Extra[idx]) >= len(prog.Instrs) ||
-				!isPureExprDepth(prog, prog.Instrs[prog.Extra[idx]], fnEnv, mutableSyms, depth+1) {
+				!isPureExprDepth(prog, prog.Instrs[prog.Extra[idx]], fnEnv, userSyms, mutableSyms, depth+1) {
 				return false
 			}
 		}
 		if InstrID(ins.Aux) != NoInstr {
-			return int(ins.Aux) < len(prog.Instrs) && isPureExprDepth(prog, prog.Instrs[ins.Aux], fnEnv, mutableSyms, depth+1)
+			return int(ins.Aux) < len(prog.Instrs) && isPureExprDepth(prog, prog.Instrs[ins.Aux], fnEnv, userSyms, mutableSyms, depth+1)
 		}
 		return true
 	case IRPrim:
@@ -2249,7 +2312,7 @@ func isPureExprDepth(prog *Program, ins IRInstr, fnEnv map[token.StringID]IRInst
 			for i := uint32(0); i < ins.Arg1; i++ {
 				idx := ins.Arg0 + i
 				if int(idx) >= len(prog.Extra) || int(prog.Extra[idx]) >= len(prog.Instrs) ||
-					!isPureExprDepth(prog, prog.Instrs[prog.Extra[idx]], fnEnv, mutableSyms, depth+1) {
+					!isPureExprDepth(prog, prog.Instrs[prog.Extra[idx]], fnEnv, userSyms, mutableSyms, depth+1) {
 					return false
 				}
 			}
@@ -2258,17 +2321,17 @@ func isPureExprDepth(prog *Program, ins IRInstr, fnEnv map[token.StringID]IRInst
 			for i := uint32(0); i < ins.Arg1; i += 2 {
 				idx := ins.Arg0 + i
 				if int(idx) >= len(prog.Extra) || int(prog.Extra[idx]) >= len(prog.Instrs) ||
-					!isPureExprDepth(prog, prog.Instrs[prog.Extra[idx]], fnEnv, mutableSyms, depth+1) {
+					!isPureExprDepth(prog, prog.Instrs[prog.Extra[idx]], fnEnv, userSyms, mutableSyms, depth+1) {
 					return false
 				}
 			}
 			return true
 		case PrimNeg, PrimNot:
-			return int(ins.Arg0) < len(prog.Instrs) && isPureExprDepth(prog, prog.Instrs[ins.Arg0], fnEnv, mutableSyms, depth+1)
+			return int(ins.Arg0) < len(prog.Instrs) && isPureExprDepth(prog, prog.Instrs[ins.Arg0], fnEnv, userSyms, mutableSyms, depth+1)
 		case PrimAdd, PrimSub, PrimMul, PrimEq, PrimNeq, PrimLt, PrimLe, PrimGt, PrimGe, PrimAnd, PrimOr, PrimCons:
 			return int(ins.Arg0) < len(prog.Instrs) && int(ins.Arg1) < len(prog.Instrs) &&
-				isPureExprDepth(prog, prog.Instrs[ins.Arg0], fnEnv, mutableSyms, depth+1) &&
-				isPureExprDepth(prog, prog.Instrs[ins.Arg1], fnEnv, mutableSyms, depth+1)
+				isPureExprDepth(prog, prog.Instrs[ins.Arg0], fnEnv, userSyms, mutableSyms, depth+1) &&
+				isPureExprDepth(prog, prog.Instrs[ins.Arg1], fnEnv, userSyms, mutableSyms, depth+1)
 		}
 	case IRAlloc:
 		switch ins.SubOp {
@@ -2276,26 +2339,26 @@ func isPureExprDepth(prog *Program, ins IRInstr, fnEnv map[token.StringID]IRInst
 			if InstrID(ins.Arg0) == NoInstr {
 				return true
 			}
-			return int(ins.Arg0) < len(prog.Instrs) && isPureExprDepth(prog, prog.Instrs[ins.Arg0], fnEnv, mutableSyms, depth+1)
-		case AllocTuple, AllocList, AllocArray:
+			return int(ins.Arg0) < len(prog.Instrs) && isPureExprDepth(prog, prog.Instrs[ins.Arg0], fnEnv, userSyms, mutableSyms, depth+1)
+		case AllocTuple, AllocList:
 			for i := uint32(0); i < ins.Arg1; i++ {
 				idx := ins.Arg0 + i
 				if int(idx) >= len(prog.Extra) || int(prog.Extra[idx]) >= len(prog.Instrs) ||
-					!isPureExprDepth(prog, prog.Instrs[prog.Extra[idx]], fnEnv, mutableSyms, depth+1) {
+					!isPureExprDepth(prog, prog.Instrs[prog.Extra[idx]], fnEnv, userSyms, mutableSyms, depth+1) {
 					return false
 				}
 			}
 			return true
 		case AllocRecord:
 			if ins.Flags != 0 {
-				if int(ins.Aux) >= len(prog.Instrs) || !isPureExprDepth(prog, prog.Instrs[ins.Aux], fnEnv, mutableSyms, depth+1) {
+				if int(ins.Aux) >= len(prog.Instrs) || !isPureExprDepth(prog, prog.Instrs[ins.Aux], fnEnv, userSyms, mutableSyms, depth+1) {
 					return false
 				}
 			}
 			for i := uint32(0); i+1 < ins.Arg1; i += 2 {
 				valIdx := ins.Arg0 + i + 1
 				if int(valIdx) >= len(prog.Extra) || int(prog.Extra[valIdx]) >= len(prog.Instrs) ||
-					!isPureExprDepth(prog, prog.Instrs[prog.Extra[valIdx]], fnEnv, mutableSyms, depth+1) {
+					!isPureExprDepth(prog, prog.Instrs[prog.Extra[valIdx]], fnEnv, userSyms, mutableSyms, depth+1) {
 					return false
 				}
 			}
@@ -2307,25 +2370,33 @@ func isPureExprDepth(prog *Program, ins IRInstr, fnEnv map[token.StringID]IRInst
 			if prog.mutatedFields[token.StringID(ins.Data)] {
 				return false
 			}
-			return int(ins.Arg0) < len(prog.Instrs) && isPureExprDepth(prog, prog.Instrs[ins.Arg0], fnEnv, mutableSyms, depth+1)
-		case LoadTupleElem, LoadADTPayload, LoadADTTag, LoadListHead, LoadListTail, LoadListIsEmpty:
-			return int(ins.Arg0) < len(prog.Instrs) && isPureExprDepth(prog, prog.Instrs[ins.Arg0], fnEnv, mutableSyms, depth+1)
+			return int(ins.Arg0) < len(prog.Instrs) && isPureExprDepth(prog, prog.Instrs[ins.Arg0], fnEnv, userSyms, mutableSyms, depth+1)
+		case LoadADTPayload:
+			if int(ins.Arg0) >= len(prog.Instrs) || !isPureExprDepth(prog, prog.Instrs[ins.Arg0], fnEnv, userSyms, mutableSyms, depth+1) {
+				return false
+			}
+			if ins.Arg1 != 0 && InstrID(ins.Arg1) != NoInstr {
+				return int(ins.Arg1) < len(prog.Instrs) && isPureExprDepth(prog, prog.Instrs[ins.Arg1], fnEnv, userSyms, mutableSyms, depth+1)
+			}
+			return true
+		case LoadTupleElem, LoadADTTag, LoadListHead, LoadListTail, LoadListIsEmpty:
+			return int(ins.Arg0) < len(prog.Instrs) && isPureExprDepth(prog, prog.Instrs[ins.Arg0], fnEnv, userSyms, mutableSyms, depth+1)
 		}
 	case IRApp:
-		if qualName, _, revArgs, ok := unwindStdlibApp(prog, ins, nil, mutableSyms); ok {
+		if qualName, _, revArgs, ok := unwindStdlibApp(prog, ins, userSyms, mutableSyms); ok {
 			switch len(revArgs) {
 			case 1:
 				switch qualName {
 				case "Option.isSome", "Option.isNone", "Result.isOk", "Result.isError",
-					"List.isEmpty", "List.length", "List.rev", "Array.length", "Array.rev":
-					return int(revArgs[0]) < len(prog.Instrs) && isPureExprDepth(prog, prog.Instrs[revArgs[0]], fnEnv, mutableSyms, depth+1)
+					"List.isEmpty", "List.length", "List.rev":
+					return int(revArgs[0]) < len(prog.Instrs) && isPureExprDepth(prog, prog.Instrs[revArgs[0]], fnEnv, userSyms, mutableSyms, depth+1)
 				}
 			case 2:
 				switch qualName {
-				case "List.map", "Array.map", "Option.map", "Result.map", "List.filter", "Array.filter":
+				case "List.map", "Option.map", "Result.map", "List.filter":
 					return int(revArgs[0]) < len(prog.Instrs) && int(revArgs[1]) < len(prog.Instrs) &&
-						isPureExprDepth(prog, prog.Instrs[revArgs[0]], fnEnv, mutableSyms, depth+1) &&
-						isPureCurriedCallbackDepth(prog, revArgs[1], 1, fnEnv, mutableSyms, depth+1)
+						isPureExprDepth(prog, prog.Instrs[revArgs[0]], fnEnv, userSyms, mutableSyms, depth+1) &&
+						isPureCurriedCallbackDepth(prog, revArgs[1], 1, fnEnv, userSyms, mutableSyms, depth+1)
 				}
 			}
 		}
@@ -2365,91 +2436,26 @@ func markReachableUses(prog *Program, id InstrID, uses map[token.StringID]int, v
 	ins := prog.Instrs[id]
 
 	switch ins.Kind {
-	case IRConst:
-		return
 	case IRVar:
 		sym := token.StringID(ins.Data)
 		if sym != token.NoString {
 			uses[sym]++
 		}
-	case IRLet:
-		markReachableUses(prog, InstrID(ins.Arg0), uses, visited)
-		markReachableUses(prog, InstrID(ins.Arg1), uses, visited)
-	case IRFn:
-		markReachableUses(prog, InstrID(ins.Arg0), uses, visited)
-	case IRApp:
-		markReachableUses(prog, InstrID(ins.Arg0), uses, visited)
-		markReachableUses(prog, InstrID(ins.Arg1), uses, visited)
-	case IRSwitch:
-		markReachableUses(prog, InstrID(ins.Arg0), uses, visited)
-		count := uint32(ins.Data)
-		for i := uint32(0); i < count; i++ {
-			idx := ins.Arg1 + i*2 + 1
-			if int(idx) < len(prog.Extra) {
-				markReachableUses(prog, InstrID(prog.Extra[idx]), uses, visited)
-			}
-		}
-		markReachableUses(prog, InstrID(ins.Aux), uses, visited)
-	case IRPrim:
-		if ins.SubOp == PrimSeqBlock {
-			for i := uint32(0); i < ins.Arg1; i++ {
-				idx := ins.Arg0 + i
-				if int(idx) < len(prog.Extra) {
-					markReachableUses(prog, InstrID(prog.Extra[idx]), uses, visited)
-				}
-			}
-			return
-		}
-		if ins.SubOp == PrimSprintf {
-			for i := uint32(0); i < ins.Arg1; i += 2 {
-				idx := ins.Arg0 + i
-				if int(idx) < len(prog.Extra) {
-					markReachableUses(prog, InstrID(prog.Extra[idx]), uses, visited)
-				}
-			}
-			return
-		}
-		markReachableUses(prog, InstrID(ins.Arg0), uses, visited)
-		markReachableUses(prog, InstrID(ins.Arg1), uses, visited)
-	case IRAlloc:
-		if ins.SubOp == AllocADT {
-			markReachableUses(prog, InstrID(ins.Arg0), uses, visited)
-			return
-		}
-		if ins.SubOp == AllocRecord {
-			if ins.Flags != 0 {
-				markReachableUses(prog, InstrID(ins.Aux), uses, visited)
-			}
-			for i := uint32(0); i < ins.Arg1; i += 2 {
-				idx := ins.Arg0 + i + 1
-				if int(idx) < len(prog.Extra) {
-					markReachableUses(prog, InstrID(prog.Extra[idx]), uses, visited)
-				}
-			}
-			return
-		}
-		for i := uint32(0); i < ins.Arg1; i++ {
-			idx := ins.Arg0 + i
-			if int(idx) < len(prog.Extra) {
-				markReachableUses(prog, InstrID(prog.Extra[idx]), uses, visited)
-			}
-		}
 	case IRLoad:
 		if ins.SubOp == LoadRecordField && ins.Aux != 0 {
 			uses[token.StringID(ins.Aux)]++
 		}
-		markReachableUses(prog, InstrID(ins.Arg0), uses, visited)
 	case IRStore:
-		if ins.SubOp == StoreVar || ins.SubOp == StoreRef {
+		if ins.SubOp == StoreVar {
 			sym := token.StringID(ins.Data)
 			if sym != token.NoString {
 				uses[sym]++
 			}
 		}
-		markReachableUses(prog, InstrID(ins.Arg0), uses, visited)
-		markReachableUses(prog, InstrID(ins.Arg1), uses, visited)
-		markReachableUses(prog, InstrID(ins.Aux), uses, visited)
 	}
+	prog.VisitChildren(id, func(cid InstrID) {
+		markReachableUses(prog, cid, uses, visited)
+	})
 }
 
 type cseKey struct {
@@ -2782,7 +2788,7 @@ func isNegationOf(prog *Program, cand, other IRInstr, unsafeSyms map[token.Strin
 	return samePureExpr(prog, prog.Instrs[cand.Arg0], other, unsafeSyms)
 }
 
-func tryFoldPrim(prog *Program, ins IRInstr, unsafeSyms map[token.StringID]bool) (IRInstr, bool) {
+func tryFoldPrim(prog *Program, ins IRInstr, userSyms, unsafeSyms map[token.StringID]bool) (IRInstr, bool) {
 	if ins.SubOp == PrimSeqBlock && ins.Arg1 == 1 {
 		childID := prog.Extra[ins.Arg0]
 		if int(childID) < len(prog.Instrs) {
@@ -2820,7 +2826,7 @@ func tryFoldPrim(prog *Program, ins IRInstr, unsafeSyms map[token.StringID]bool)
 	if folded, ok := evalFoldedOperands(prog, ins.SubOp, lhs, rhs, true); ok {
 		return folded, true
 	}
-	return tryAlgebraicSimplify(prog, ins, lhs, rhs, unsafeSyms)
+	return tryAlgebraicSimplify(prog, ins, lhs, rhs, userSyms, unsafeSyms)
 }
 
 func isProvenIntInstr(ins IRInstr) bool {
@@ -2840,7 +2846,7 @@ func isProvenIntOp(ins, lhs, rhs IRInstr) bool {
 	return ins.Flags&IRFlagIntOp != 0 || isProvenIntInstr(lhs) || isProvenIntInstr(rhs)
 }
 
-func tryAlgebraicSimplify(prog *Program, ins IRInstr, lhs, rhs IRInstr, unsafeSyms map[token.StringID]bool) (IRInstr, bool) {
+func tryAlgebraicSimplify(prog *Program, ins IRInstr, lhs, rhs IRInstr, userSyms, unsafeSyms map[token.StringID]bool) (IRInstr, bool) {
 	provenInt := isProvenIntOp(ins, lhs, rhs)
 	switch ins.SubOp {
 	case PrimAdd:
@@ -2854,7 +2860,7 @@ func tryAlgebraicSimplify(prog *Program, ins IRInstr, lhs, rhs IRInstr, unsafeSy
 		if provenInt && lhs.Kind == IRPrim && lhs.SubOp == PrimSub && (lhs.Flags&^IRFlagIntOp) == 0 &&
 			int(lhs.Arg0) < len(prog.Instrs) && int(lhs.Arg1) < len(prog.Instrs) &&
 			samePureOperand(prog.Instrs[lhs.Arg1], rhs, unsafeSyms) &&
-			isPureExpr(prog, prog.Instrs[lhs.Arg0], nil, unsafeSyms) {
+			isPureExpr(prog, prog.Instrs[lhs.Arg0], nil, userSyms, unsafeSyms) {
 			return prog.Instrs[lhs.Arg0], true
 		}
 		// (x + c1) + c2 -> x + (c1 + c2) when c1, c2 are int constants
@@ -2889,10 +2895,10 @@ func tryAlgebraicSimplify(prog *Program, ins IRInstr, lhs, rhs IRInstr, unsafeSy
 			int(lhs.Arg0) < len(prog.Instrs) && int(lhs.Arg1) < len(prog.Instrs) {
 			l0 := prog.Instrs[lhs.Arg0]
 			l1 := prog.Instrs[lhs.Arg1]
-			if samePureOperand(l1, rhs, unsafeSyms) && isPureExpr(prog, l0, nil, unsafeSyms) {
+			if samePureOperand(l1, rhs, unsafeSyms) && isPureExpr(prog, l0, nil, userSyms, unsafeSyms) {
 				return l0, true
 			}
-			if samePureOperand(l0, rhs, unsafeSyms) && isPureExpr(prog, l1, nil, unsafeSyms) {
+			if samePureOperand(l0, rhs, unsafeSyms) && isPureExpr(prog, l1, nil, userSyms, unsafeSyms) {
 				return l1, true
 			}
 		}
@@ -2922,10 +2928,10 @@ func tryAlgebraicSimplify(prog *Program, ins IRInstr, lhs, rhs IRInstr, unsafeSy
 		if isIntConstVal(lhs, 1) || isFloatConstVal(lhs, 1) {
 			return rhs, true
 		}
-		if isIntConstVal(rhs, 0) && isPureExpr(prog, lhs, nil, unsafeSyms) {
+		if isIntConstVal(rhs, 0) && isPureExpr(prog, lhs, nil, userSyms, unsafeSyms) {
 			return rhs, true
 		}
-		if isIntConstVal(lhs, 0) && isPureExpr(prog, rhs, nil, unsafeSyms) {
+		if isIntConstVal(lhs, 0) && isPureExpr(prog, rhs, nil, userSyms, unsafeSyms) {
 			return lhs, true
 		}
 	case PrimDiv:
@@ -2942,7 +2948,7 @@ func tryAlgebraicSimplify(prog *Program, ins IRInstr, lhs, rhs IRInstr, unsafeSy
 		if isBoolConstVal(lhs, false) {
 			return lhs, true
 		}
-		if isBoolConstVal(rhs, false) && isPureExpr(prog, lhs, nil, unsafeSyms) {
+		if isBoolConstVal(rhs, false) && isPureExpr(prog, lhs, nil, userSyms, unsafeSyms) {
 			return rhs, true
 		}
 		if samePureOperand(lhs, rhs, unsafeSyms) {
@@ -2961,7 +2967,7 @@ func tryAlgebraicSimplify(prog *Program, ins IRInstr, lhs, rhs IRInstr, unsafeSy
 		if isBoolConstVal(lhs, true) {
 			return lhs, true
 		}
-		if isBoolConstVal(rhs, true) && isPureExpr(prog, lhs, nil, unsafeSyms) {
+		if isBoolConstVal(rhs, true) && isPureExpr(prog, lhs, nil, userSyms, unsafeSyms) {
 			return rhs, true
 		}
 		if samePureOperand(lhs, rhs, unsafeSyms) {
@@ -3137,8 +3143,8 @@ func evalFoldedOperands(prog *Program, subOp uint16, lhs, rhs IRInstr, isBinary 
 	return IRInstr{}, false
 }
 
-func tryFoldSwitchInstr(prog *Program, ins IRInstr, fnEnv, allocEnv map[token.StringID]IRInstr, nonFlatSyms, mutableSyms map[token.StringID]bool) (IRInstr, bool) {
-	if target, ok := tryFoldSwitch(prog, ins, fnEnv, allocEnv, nonFlatSyms, mutableSyms); ok && int(target) < len(prog.Instrs) {
+func tryFoldSwitchInstr(prog *Program, ins IRInstr, fnEnv, allocEnv map[token.StringID]IRInstr, userSyms, nonFlatSyms, mutableSyms map[token.StringID]bool) (IRInstr, bool) {
+	if target, ok := tryFoldSwitch(prog, ins, fnEnv, allocEnv, userSyms, nonFlatSyms, mutableSyms); ok && int(target) < len(prog.Instrs) {
 		return prog.Instrs[target], true
 	}
 	if int(ins.Arg0) >= len(prog.Instrs) || uint32(ins.Data) != 1 || int(ins.Arg1+1) >= len(prog.Extra) || int(ins.Aux) >= len(prog.Instrs) {
@@ -3159,7 +3165,7 @@ func tryFoldSwitchInstr(prog *Program, ins IRInstr, fnEnv, allocEnv map[token.St
 	elseIns := prog.Instrs[elseID]
 
 	// if cond then x else x -> x (when cond is pure)
-	if samePureOperand(thenIns, elseIns, mutableSyms) && isPureExpr(prog, condIns, fnEnv, mutableSyms) {
+	if samePureOperand(thenIns, elseIns, mutableSyms) && isPureExpr(prog, condIns, fnEnv, userSyms, mutableSyms) {
 		return thenIns, true
 	}
 
@@ -3174,7 +3180,7 @@ func tryFoldSwitchInstr(prog *Program, ins IRInstr, fnEnv, allocEnv map[token.St
 		if isBoolConstVal(thenIns, false) && isBoolConstVal(elseIns, true) {
 			return IRInstr{Kind: IRPrim, SubOp: PrimNot, Arg0: ins.Arg0, Arg1: uint32(NoInstr)}, true
 		}
-		if isPureExpr(prog, condIns, fnEnv, mutableSyms) {
+		if isPureExpr(prog, condIns, fnEnv, userSyms, mutableSyms) {
 			if isBoolConstVal(thenIns, true) {
 				if isNegationOf(prog, elseIns, condIns, mutableSyms) || isNegationOf(prog, condIns, elseIns, mutableSyms) {
 					return boolConstInstr(true), true
@@ -3209,7 +3215,7 @@ func tryFoldSwitchInstr(prog *Program, ins IRInstr, fnEnv, allocEnv map[token.St
 	return IRInstr{}, false
 }
 
-func tryFoldSwitch(prog *Program, ins IRInstr, fnEnv, allocEnv map[token.StringID]IRInstr, nonFlatSyms, mutableSyms map[token.StringID]bool) (InstrID, bool) {
+func tryFoldSwitch(prog *Program, ins IRInstr, fnEnv, allocEnv map[token.StringID]IRInstr, userSyms, nonFlatSyms, mutableSyms map[token.StringID]bool) (InstrID, bool) {
 	if int(ins.Arg0) >= len(prog.Instrs) {
 		return NoInstr, false
 	}
@@ -3230,7 +3236,7 @@ func tryFoldSwitch(prog *Program, ins IRInstr, fnEnv, allocEnv map[token.StringI
 		tag = uint32(v)
 		hasTag = true
 	} else if scrut.Kind == IRLoad && scrut.SubOp == LoadADTTag {
-		if adtIns, ok := resolveKnownAlloc(prog, InstrID(scrut.Arg0), fnEnv, allocEnv, nonFlatSyms, mutableSyms); ok && adtIns.SubOp == AllocADT {
+		if adtIns, ok := resolveKnownAlloc(prog, InstrID(scrut.Arg0), fnEnv, allocEnv, userSyms, nonFlatSyms, mutableSyms); ok && adtIns.SubOp == AllocADT {
 			tag = uint32(adtIns.Data)
 			hasTag = true
 		}

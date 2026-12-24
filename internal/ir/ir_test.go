@@ -95,17 +95,16 @@ let clo = fn z -> z + b.Count + acc
 	if got := nilProg.ComputeMutatedFields(); got != nil {
 		t.Fatalf("expected nil mutated fields for nil program, got %v", got)
 	}
-	// Cover AppendProgram relocation for AllocRef and StoreArrayElem
+	// Cover AppendProgram relocation for AllocArray, LoadADTPayload.Arg1, and StoreArrayElem
 	srcRef := NewProgram(16, st)
 	c0 := srcRef.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: 0})
 	c9 := srcRef.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: 9})
-	refVal := srcRef.Emit(IRInstr{Kind: IRAlloc, SubOp: AllocRef, Arg0: uint32(c9)})
 	arrVal := srcRef.Emit(IRInstr{Kind: IRAlloc, SubOp: AllocArray, Arg0: 0, Arg1: 0})
 	stArr := srcRef.Emit(IRInstr{Kind: IRStore, SubOp: StoreArrayElem, Arg0: uint32(arrVal), Arg1: uint32(c0), Aux: uint32(c9)})
-	sIdx, sCnt := srcRef.AddExtra([]InstrID{refVal, stArr})
+	sIdx, sCnt := srcRef.AddExtra([]InstrID{arrVal, stArr})
 	srcRef.Root = srcRef.Emit(IRInstr{Kind: IRPrim, SubOp: PrimSeqBlock, Arg0: sIdx, Arg1: sCnt})
 	if AppendProgram(dst, srcRef) == NoInstr {
-		t.Fatalf("expected valid relocated root for AllocRef/StoreArrayElem")
+		t.Fatalf("expected valid relocated root for AllocArray/StoreArrayElem")
 	}
 }
 

@@ -5,10 +5,12 @@
 package runtime
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -707,6 +709,129 @@ func fnvHashString(h uint64, s string) uint64 {
 	return h
 }
 
+// nanKey is a canonical map key sentinel used inside DictVal.Data so NaN float
+// keys match, update, and delete cleanly without leaking duplicate map entries.
+type nanKey struct{}
+
+func normalizeDictKey(v Value) any {
+	if fv, ok := v.(FloatVal); ok {
+		if math.IsNaN(fv.V) {
+			return nanKey{}
+		}
+		if fv.V == 0 {
+			return FloatVal{V: 0}
+		}
+	}
+	return v
+}
+
+func denormalizeDictKey(k any) (Value, bool) {
+	if _, isNaN := k.(nanKey); isNaN {
+		return FloatVal{V: math.NaN()}, true
+	}
+	kv, ok := k.(Value)
+	return kv, ok
+}
+
+func dictKeysEqual(a, b Value) bool {
+	a = Deref(a)
+	b = Deref(b)
+	switch va := a.(type) {
+	case FloatVal:
+		vb, ok := b.(FloatVal)
+		if !ok {
+			return false
+		}
+		if math.IsNaN(va.V) && math.IsNaN(vb.V) {
+			return true
+		}
+		return va.V == vb.V
+	case TupleVal:
+		vb, ok := b.(TupleVal)
+		if !ok || len(va.Elems) != len(vb.Elems) {
+			return false
+		}
+		for i := range va.Elems {
+			if !dictKeysEqual(va.Elems[i], vb.Elems[i]) {
+				return false
+			}
+		}
+		return true
+	case *ListVal:
+		vb, ok := b.(*ListVal)
+		if !ok {
+			return false
+		}
+		ca, cb := va, vb
+		for ca != nil && !ca.Empty && cb != nil && !cb.Empty {
+			if !dictKeysEqual(ca.Head, cb.Head) {
+				return false
+			}
+			ca = ca.Tail
+			cb = cb.Tail
+		}
+		return (ca == nil || ca.Empty) && (cb == nil || cb.Empty)
+	case *ArrayVal:
+		vb, ok := b.(*ArrayVal)
+		if !ok || len(va.Elems) != len(vb.Elems) {
+			return false
+		}
+		for i := range va.Elems {
+			if !dictKeysEqual(va.Elems[i], vb.Elems[i]) {
+				return false
+			}
+		}
+		return true
+	case ADTVal:
+		vb, ok := b.(ADTVal)
+		if !ok || va.Tag != vb.Tag {
+			return false
+		}
+		if va.Payload == nil && vb.Payload == nil {
+			return true
+		}
+		if va.Payload == nil || vb.Payload == nil {
+			return false
+		}
+		return dictKeysEqual(va.Payload, vb.Payload)
+	case *RecordVal:
+		vb, ok := b.(*RecordVal)
+		if !ok {
+			return false
+		}
+		if va == vb {
+			return true
+		}
+		var bufA, bufB [8]RecordField
+		fieldsA := va.snapshotFields(&bufA)
+		fieldsB := vb.snapshotFields(&bufB)
+		if len(fieldsA) != len(fieldsB) {
+			return false
+		}
+		for i := range fieldsA {
+			fa := &fieldsA[i]
+			matched := false
+			for j := range fieldsB {
+				fb := &fieldsB[j]
+				if (fa.Name != "" && fb.Name != "" && fa.Name == fb.Name) ||
+					(fa.Name == "" && fb.Name == "" && fa.ID != token.NoString && fa.ID == fb.ID) {
+					if !dictKeysEqual(fa.Val, fb.Val) {
+						return false
+					}
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return false
+			}
+		}
+		return true
+	default:
+		return ValuesEqual(a, b)
+	}
+}
+
 func hashValue(v Value) uint64 {
 	v = Deref(v)
 	const fnvOffset = 14695981039346656037
@@ -723,6 +848,9 @@ func hashValue(v Value) uint64 {
 		return fnvMix(fnvMix(h, 4), uint64(tv.V))
 	case FloatVal:
 		f := tv.V
+		if math.IsNaN(f) {
+			return fnvMix(fnvMix(h, 5), 0x7ff8000000000001)
+		}
 		if f == 0 {
 			f = 0 // normalize -0.0 to +0.0
 		}
@@ -761,6 +889,13 @@ func hashValue(v Value) uint64 {
 			xorAcc ^= fh
 		}
 		return fnvMix(h, xorAcc)
+	case *ArrayVal:
+		h = fnvMix(h, 12)
+		h = fnvMix(h, uint64(len(tv.Elems)))
+		for _, e := range tv.Elems {
+			h = fnvMix(h, hashValue(e))
+		}
+		return h
 	default:
 		return fnvHashString(fnvMix(h, 11), fmt.Sprintf("%p", v))
 	}
@@ -776,7 +911,7 @@ func (d *DictVal) Set(k, v Value) {
 		if d.Data == nil {
 			d.Data = make(map[any]Value)
 		}
-		d.Data[k] = v
+		d.Data[normalizeDictKey(k)] = v
 		return
 	}
 	if d.fallback == nil {
@@ -785,7 +920,7 @@ func (d *DictVal) Set(k, v Value) {
 	h := hashValue(k)
 	bucket := d.fallback[h]
 	for i := range bucket {
-		if ValuesEqual(bucket[i].Key, k) {
+		if dictKeysEqual(bucket[i].Key, k) {
 			bucket[i].Val = v
 			return
 		}
@@ -800,7 +935,7 @@ func (d *DictVal) Get(k Value) (Value, bool) {
 	d.Lock.RLock()
 	defer d.Lock.RUnlock()
 	if isScalarHashKey(k) {
-		v, ok := d.Data[k]
+		v, ok := d.Data[normalizeDictKey(k)]
 		return v, ok
 	}
 	if d.fallback == nil {
@@ -808,7 +943,7 @@ func (d *DictVal) Get(k Value) (Value, bool) {
 	}
 	h := hashValue(k)
 	for _, entry := range d.fallback[h] {
-		if ValuesEqual(entry.Key, k) {
+		if dictKeysEqual(entry.Key, k) {
 			return entry.Val, true
 		}
 	}
@@ -821,10 +956,11 @@ func (d *DictVal) Remove(k Value) bool {
 	d.Lock.Lock()
 	defer d.Lock.Unlock()
 	if isScalarHashKey(k) {
-		if _, ok := d.Data[k]; !ok {
+		nk := normalizeDictKey(k)
+		if _, ok := d.Data[nk]; !ok {
 			return false
 		}
-		delete(d.Data, k)
+		delete(d.Data, nk)
 		return true
 	}
 	if d.fallback == nil {
@@ -833,7 +969,7 @@ func (d *DictVal) Remove(k Value) bool {
 	h := hashValue(k)
 	bucket := d.fallback[h]
 	for i := range bucket {
-		if ValuesEqual(bucket[i].Key, k) {
+		if dictKeysEqual(bucket[i].Key, k) {
 			last := len(bucket) - 1
 			bucket[i] = bucket[last]
 			bucket[last] = DictEntry{}
@@ -878,7 +1014,7 @@ func (d *DictVal) Entries() []DictEntry {
 	d.Lock.RLock()
 	out := make([]DictEntry, 0, len(d.Data)+d.fbCount)
 	for k, v := range d.Data {
-		if kv, ok := k.(Value); ok {
+		if kv, ok := denormalizeDictKey(k); ok {
 			out = append(out, DictEntry{Key: kv, Val: v})
 		}
 	}
@@ -894,7 +1030,7 @@ func (d *DictVal) Keys() []Value {
 	d.Lock.RLock()
 	out := make([]Value, 0, len(d.Data)+d.fbCount)
 	for k := range d.Data {
-		if kv, ok := k.(Value); ok {
+		if kv, ok := denormalizeDictKey(k); ok {
 			out = append(out, kv)
 		}
 	}
@@ -1204,6 +1340,23 @@ func ValuesEqual(a, b Value) bool {
 			return false
 		}
 		return ValuesEqual(va.Payload, vb.Payload)
+	case *ArrayVal:
+		vb, ok := b.(*ArrayVal)
+		if !ok {
+			return false
+		}
+		if va == vb {
+			return true
+		}
+		if len(va.Elems) != len(vb.Elems) {
+			return false
+		}
+		for i := range va.Elems {
+			if !ValuesEqual(va.Elems[i], vb.Elems[i]) {
+				return false
+			}
+		}
+		return true
 	case *RecordVal:
 		vb, ok := b.(*RecordVal)
 		if !ok {
@@ -1242,50 +1395,194 @@ func ValuesEqual(a, b Value) bool {
 	}
 }
 
-// CompareValues orders two FML values (-1 if a < b, 0 if a == b, +1 if a > b).
+// CompareValuesOrdered structurally compares two FML values, returning
+// (cmp, true) where cmp is -1, 0, or +1 when ordered, or (0, false) when
+// unordered under IEEE-754 semantics (e.g. either side contains NaN).
+func CompareValuesOrdered(a, b Value) (int, bool) {
+	return compareValuesImpl(a, b, false)
+}
+
+// CompareValues structurally orders two FML values (-1 if a < b, 0 if a == b,
+// +1 if a > b) using a deterministic total order (NaN < non-NaN) suitable for
+// sorting and ordered collections.
 func CompareValues(a, b Value) int {
+	c, _ := compareValuesImpl(a, b, true)
+	return c
+}
+
+// ValuesLt reports whether a < b under structural ordering with IEEE-754 NaN semantics.
+func ValuesLt(a, b Value) bool {
+	c, ok := CompareValuesOrdered(a, b)
+	return ok && c < 0
+}
+
+// ValuesLe reports whether a <= b under structural ordering with IEEE-754 NaN semantics.
+func ValuesLe(a, b Value) bool {
+	c, ok := CompareValuesOrdered(a, b)
+	return ok && c <= 0
+}
+
+// ValuesGt reports whether a > b under structural ordering with IEEE-754 NaN semantics.
+func ValuesGt(a, b Value) bool {
+	c, ok := CompareValuesOrdered(a, b)
+	return ok && c > 0
+}
+
+// ValuesGe reports whether a >= b under structural ordering with IEEE-754 NaN semantics.
+func ValuesGe(a, b Value) bool {
+	c, ok := CompareValuesOrdered(a, b)
+	return ok && c >= 0
+}
+
+func compareValuesImpl(a, b Value, totalOrder bool) (int, bool) {
 	a = Deref(a)
 	b = Deref(b)
 	switch va := a.(type) {
-	case IntVal:
-		if vb, ok := b.(IntVal); ok {
-			if va.V < vb.V {
-				return -1
-			}
-			if va.V > vb.V {
-				return 1
-			}
-			return 0
-		}
-	case FloatVal:
-		if vb, ok := b.(FloatVal); ok {
-			if va.V < vb.V {
-				return -1
-			}
-			if va.V > vb.V {
-				return 1
-			}
-			return 0
-		}
-	case StringVal:
-		if vb, ok := b.(StringVal); ok {
-			return strings.Compare(va.V, vb.V)
+	case UnitVal:
+		if _, ok := b.(UnitVal); ok {
+			return 0, true
 		}
 	case BoolVal:
 		if vb, ok := b.(BoolVal); ok {
 			if va.V == vb.V {
-				return 0
+				return 0, true
 			}
 			if !va.V && vb.V {
-				return -1
+				return -1, true
 			}
-			return 1
+			return 1, true
+		}
+	case IntVal:
+		if vb, ok := b.(IntVal); ok {
+			return cmp.Compare(va.V, vb.V), true
+		}
+	case FloatVal:
+		if vb, ok := b.(FloatVal); ok {
+			if math.IsNaN(va.V) || math.IsNaN(vb.V) {
+				if !totalOrder {
+					return 0, false
+				}
+				return cmp.Compare(va.V, vb.V), true
+			}
+			if va.V < vb.V {
+				return -1, true
+			}
+			if va.V > vb.V {
+				return 1, true
+			}
+			return 0, true
+		}
+	case StringVal:
+		if vb, ok := b.(StringVal); ok {
+			return strings.Compare(va.V, vb.V), true
+		}
+	case TupleVal:
+		if vb, ok := b.(TupleVal); ok {
+			n := len(va.Elems)
+			if len(vb.Elems) < n {
+				n = len(vb.Elems)
+			}
+			for i := 0; i < n; i++ {
+				c, ok := compareValuesImpl(va.Elems[i], vb.Elems[i], totalOrder)
+				if !ok {
+					return 0, false
+				}
+				if c != 0 {
+					return c, true
+				}
+			}
+			return cmp.Compare(len(va.Elems), len(vb.Elems)), true
+		}
+	case *ListVal:
+		if vb, ok := b.(*ListVal); ok {
+			ca, cb := va, vb
+			for ca != nil && !ca.Empty && cb != nil && !cb.Empty {
+				c, ok := compareValuesImpl(ca.Head, cb.Head, totalOrder)
+				if !ok {
+					return 0, false
+				}
+				if c != 0 {
+					return c, true
+				}
+				ca = ca.Tail
+				cb = cb.Tail
+			}
+			aEmpty := ca == nil || ca.Empty
+			bEmpty := cb == nil || cb.Empty
+			if aEmpty && bEmpty {
+				return 0, true
+			}
+			if aEmpty {
+				return -1, true
+			}
+			return 1, true
+		}
+	case *ArrayVal:
+		if vb, ok := b.(*ArrayVal); ok {
+			n := len(va.Elems)
+			if len(vb.Elems) < n {
+				n = len(vb.Elems)
+			}
+			for i := 0; i < n; i++ {
+				c, ok := compareValuesImpl(va.Elems[i], vb.Elems[i], totalOrder)
+				if !ok {
+					return 0, false
+				}
+				if c != 0 {
+					return c, true
+				}
+			}
+			return cmp.Compare(len(va.Elems), len(vb.Elems)), true
+		}
+	case ADTVal:
+		if vb, ok := b.(ADTVal); ok {
+			if va.TagName != vb.TagName {
+				return strings.Compare(va.TagName, vb.TagName), true
+			}
+			if va.TagName == "" && va.Tag != vb.Tag {
+				return cmp.Compare(va.Tag, vb.Tag), true
+			}
+			if va.Payload == nil && vb.Payload == nil {
+				return 0, true
+			}
+			if va.Payload == nil {
+				return -1, true
+			}
+			if vb.Payload == nil {
+				return 1, true
+			}
+			return compareValuesImpl(va.Payload, vb.Payload, totalOrder)
+		}
+	case *RecordVal:
+		if vb, ok := b.(*RecordVal); ok {
+			var bufA, bufB [8]RecordField
+			fa := append([]RecordField(nil), va.snapshotFields(&bufA)...)
+			fb := append([]RecordField(nil), vb.snapshotFields(&bufB)...)
+			sort.Slice(fa, func(i, j int) bool { return fa[i].Name < fa[j].Name })
+			sort.Slice(fb, func(i, j int) bool { return fb[i].Name < fb[j].Name })
+			n := len(fa)
+			if len(fb) < n {
+				n = len(fb)
+			}
+			for i := 0; i < n; i++ {
+				if fa[i].Name != fb[i].Name {
+					return strings.Compare(fa[i].Name, fb[i].Name), true
+				}
+				c, ok := compareValuesImpl(fa[i].Val, fb[i].Val, totalOrder)
+				if !ok {
+					return 0, false
+				}
+				if c != 0 {
+					return c, true
+				}
+			}
+			return cmp.Compare(len(fa), len(fb)), true
 		}
 	}
 	if ValuesEqual(a, b) {
-		return 0
+		return 0, true
 	}
-	return strings.Compare(a.String(), b.String())
+	return strings.Compare(a.String(), b.String()), true
 }
 
 // Deref unwraps a RefCell or DisposableVal to its underlying Value.

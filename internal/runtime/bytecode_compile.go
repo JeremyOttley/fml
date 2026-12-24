@@ -247,6 +247,7 @@ type BCProto struct {
 	Switches      []BCSwitchTable
 	Records       []BCRecordSpec
 	Formats       [][]string
+	QualRecvs     []token.StringID
 	Captures      []BCCaptureSpec
 	TopLevelSlots []BCTopLevelSlot
 	RecSlots      []uint16
@@ -418,16 +419,16 @@ func (pc *protoCompiler) scanEscaped(rootID ir.InstrID) {
 				for i := uint32(0); i < ins.Arg1; i += 2 {
 					walk(ir.InstrID(prog.Extra[ins.Arg0+i+1]))
 				}
-			case ir.AllocADT, ir.AllocRef:
+			case ir.AllocADT:
 				walk(ir.InstrID(ins.Arg0))
 			}
 		case ir.IRLoad:
 			walk(ir.InstrID(ins.Arg0))
-			if ins.SubOp == ir.LoadADTPayload && ins.Arg1 != 0 {
+			if ins.SubOp == ir.LoadADTPayload && ins.Arg1 != 0 && ir.InstrID(ins.Arg1) != ir.NoInstr {
 				walk(ir.InstrID(ins.Arg1))
 			}
 		case ir.IRStore:
-			if ins.SubOp == ir.StoreVar || ins.SubOp == ir.StoreRef {
+			if ins.SubOp == ir.StoreVar {
 				walk(ir.InstrID(ins.Arg1))
 			} else {
 				walk(ir.InstrID(ins.Arg0))
@@ -1257,6 +1258,7 @@ func (pc *protoCompiler) compileAlloc(ins ir.IRInstr) {
 }
 
 func (pc *protoCompiler) compileLoad(ins ir.IRInstr) {
+	prog := pc.root.prog
 	if ins.SubOp == ir.LoadRecordField && ins.Aux != 0 {
 		qualSym := token.StringID(ins.Aux)
 		if slot, ok := pc.resolveLocal(qualSym); ok {
@@ -1267,13 +1269,28 @@ func (pc *protoCompiler) compileLoad(ins ir.IRInstr) {
 			pc.emit(BCInstr{Op: OpGetCapture, A: capIdx})
 			return
 		}
-		tryIdx := pc.emit(BCInstr{Op: OpTryLoadQual, B: uint32(qualSym)})
-		pc.compileNode(ir.InstrID(ins.Arg0), false)
-		fID := token.StringID(ins.Data)
-		nameIdx := pc.addString(pc.root.symName(fID))
-		pc.emit(BCInstr{Op: OpLoadRecordField, B: uint32(fID), C: nameIdx})
-		pc.proto.Code[tryIdx].C = pc.currentPC()
-		return
+		recvShadowed := false
+		var recvIdx uint16
+		if int(ins.Arg0) < len(prog.Instrs) && prog.Instrs[ins.Arg0].Kind == ir.IRVar {
+			recvSym := token.StringID(prog.Instrs[ins.Arg0].Data)
+			if _, ok := pc.resolveLocal(recvSym); ok {
+				recvShadowed = true
+			} else if _, ok := pc.resolveCapture(recvSym); ok {
+				recvShadowed = true
+			} else if recvSym != token.NoString {
+				pc.proto.QualRecvs = append(pc.proto.QualRecvs, recvSym)
+				recvIdx = uint16(len(pc.proto.QualRecvs))
+			}
+		}
+		if !recvShadowed {
+			tryIdx := pc.emit(BCInstr{Op: OpTryLoadQual, A: recvIdx, B: uint32(qualSym)})
+			pc.compileNode(ir.InstrID(ins.Arg0), false)
+			fID := token.StringID(ins.Data)
+			nameIdx := pc.addString(pc.root.symName(fID))
+			pc.emit(BCInstr{Op: OpLoadRecordField, B: uint32(fID), C: nameIdx})
+			pc.proto.Code[tryIdx].C = pc.currentPC()
+			return
+		}
 	}
 
 	pc.compileNode(ir.InstrID(ins.Arg0), false)

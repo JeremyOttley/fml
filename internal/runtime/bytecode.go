@@ -112,6 +112,26 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 	var forIters []bcForIterState
 	var finallies []bcFinallyState
 
+	maxCallDepth := vm.effectiveMaxCallDepth()
+	commitTopLevelGlobals := func() {
+		if !commitGlobals {
+			return
+		}
+		commitGlobals = false
+		for _, tls := range entry.TopLevelSlots {
+			sv := stack[int(tls.Slot)]
+			if sv.kind != bcNil {
+				val := bcToValue(sv)
+				if tls.Mutable {
+					if _, isCell := val.(*RefCell); !isCell {
+						val = &RefCell{Val: DerefCell(val)}
+					}
+				}
+				vm.Globals[tls.Sym] = val
+			}
+		}
+	}
+
 	proto := entry
 	captures := entryCaptures
 	bp := 0
@@ -345,10 +365,18 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 
 		case OpTryLoadQual:
 			sym := token.StringID(ins.B)
-			if v, ok := vm.Globals[sym]; ok {
-				stack[sp] = bcFromValue(Deref(v))
-				sp++
-				pc = ins.C
+			shadowed := false
+			if ins.A > 0 && int(ins.A-1) < len(proto.QualRecvs) {
+				if _, exists := vm.Globals[proto.QualRecvs[ins.A-1]]; exists {
+					shadowed = true
+				}
+			}
+			if !shadowed {
+				if v, ok := vm.Globals[sym]; ok {
+					stack[sp] = bcFromValue(Deref(v))
+					sp++
+					pc = ins.C
+				}
 			}
 
 		case OpClosure:
@@ -401,6 +429,9 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 				if clos, ok := fnVal.(*ClosureVal); ok && clos.Proto != nil && vm.CustomEval == nil {
 					target := clos.Proto
 					if ins.Op == OpTailCall {
+						if len(frames) == 0 && commitGlobals {
+							commitTopLevelGlobals()
+						}
 						nLoc := int(target.MaxLocals)
 						if need := bp + nLoc + int(target.MaxStack) + 8; need > len(stack) {
 							stack = growBCStack(stack, need)
@@ -420,6 +451,13 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 						consts = target.Consts
 						sp = bp + nLoc
 						pc = 0
+						continue
+					}
+					if maxCallDepth > 0 && vm.callDepth+len(frames)+1 > maxCallDepth {
+						err := fmt.Errorf("%w (limit: %d)", ErrCallDepthExceeded, maxCallDepth)
+						if caught, outErr := handleErr(err); !caught {
+							return nil, outErr
+						}
 						continue
 					}
 					frames = append(frames, bcFrame{
@@ -451,7 +489,10 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 					pc = 0
 					continue
 				}
+				prevDepth := vm.callDepth
+				vm.callDepth += len(frames)
 				res, err := vm.Apply(fnVal, bcToValue(arg))
+				vm.callDepth = prevDepth
 				if err != nil {
 					if caught, outErr := handleErr(err); !caught {
 						return nil, outErr
@@ -472,6 +513,9 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 					argCopy[i] = bcDerefCell(stack[fnIdx+1+i])
 				}
 				if ins.Op == OpTailCall {
+					if len(frames) == 0 && commitGlobals {
+						commitTopLevelGlobals()
+					}
 					nLoc := int(target.MaxLocals)
 					if need := bp + nLoc + int(target.MaxStack) + 8; need > len(stack) {
 						stack = growBCStack(stack, need)
@@ -493,6 +537,13 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 					consts = target.Consts
 					sp = bp + nLoc
 					pc = 0
+					continue
+				}
+				if maxCallDepth > 0 && vm.callDepth+len(frames)+1 > maxCallDepth {
+					err := fmt.Errorf("%w (limit: %d)", ErrCallDepthExceeded, maxCallDepth)
+					if caught, outErr := handleErr(err); !caught {
+						return nil, outErr
+					}
 					continue
 				}
 				frames = append(frames, bcFrame{
@@ -533,7 +584,10 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 				for i := 0; i < nArgs; i++ {
 					boxedArgs[i] = bcToValue(bcDerefCell(stack[fnIdx+1+i]))
 				}
+				prevDepth := vm.callDepth
+				vm.callDepth += len(frames)
 				res, err := vm.ApplyN(b, boxedArgs[:nArgs])
+				vm.callDepth = prevDepth
 				if err != nil {
 					if caught, outErr := handleErr(err); !caught {
 						return nil, outErr
@@ -548,12 +602,15 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 			// General curried application for nArgs-1 args, then last arg with TCO check.
 			cur := fnVal
 			var callErr error
+			prevDepth := vm.callDepth
+			vm.callDepth += len(frames)
 			for i := 0; i < nArgs-1; i++ {
 				cur, callErr = vm.Apply(cur, bcToValue(bcDerefCell(stack[fnIdx+1+i])))
 				if callErr != nil {
 					break
 				}
 			}
+			vm.callDepth = prevDepth
 			if callErr != nil {
 				if caught, outErr := handleErr(callErr); !caught {
 					return nil, outErr
@@ -565,6 +622,9 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 			if clos, ok := cur.(*ClosureVal); ok && clos.Proto != nil && vm.CustomEval == nil {
 				target := clos.Proto
 				if ins.Op == OpTailCall {
+					if len(frames) == 0 && commitGlobals {
+						commitTopLevelGlobals()
+					}
 					nLoc := int(target.MaxLocals)
 					if need := bp + nLoc + int(target.MaxStack) + 8; need > len(stack) {
 						stack = growBCStack(stack, need)
@@ -584,6 +644,13 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 					consts = target.Consts
 					sp = bp + nLoc
 					pc = 0
+					continue
+				}
+				if maxCallDepth > 0 && vm.callDepth+len(frames)+1 > maxCallDepth {
+					err := fmt.Errorf("%w (limit: %d)", ErrCallDepthExceeded, maxCallDepth)
+					if caught, outErr := handleErr(err); !caught {
+						return nil, outErr
+					}
 					continue
 				}
 				frames = append(frames, bcFrame{
@@ -615,7 +682,10 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 				pc = 0
 				continue
 			}
+			prevDepth = vm.callDepth
+			vm.callDepth += len(frames)
 			res, err := vm.Apply(cur, bcToValue(lastArg))
+			vm.callDepth = prevDepth
 			if err != nil {
 				if caught, outErr := handleErr(err); !caught {
 					return nil, outErr
@@ -628,20 +698,7 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 		case OpReturn:
 			retVal := stack[sp-1]
 			if len(frames) == 0 {
-				if commitGlobals {
-					for _, tls := range entry.TopLevelSlots {
-						sv := stack[int(tls.Slot)]
-						if sv.kind != bcNil {
-							val := bcToValue(sv)
-							if tls.Mutable {
-								if _, isCell := val.(*RefCell); !isCell {
-									val = &RefCell{Val: DerefCell(val)}
-								}
-							}
-							vm.Globals[tls.Sym] = val
-						}
-					}
-				}
+				commitTopLevelGlobals()
 				return bcDerefValue(retVal), nil
 			}
 			caller := frames[len(frames)-1]
@@ -947,7 +1004,11 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 				stack[sp-1] = bcFromBool(a.bits < b.bits)
 				continue
 			}
-			stack[sp-1] = bcFromBool(CompareValues(bcDerefValue(a), bcDerefValue(b)) < 0)
+			if a.kind == bcFloat && b.kind == bcFloat {
+				stack[sp-1] = bcFromBool(math.Float64frombits(uint64(a.bits)) < math.Float64frombits(uint64(b.bits)))
+				continue
+			}
+			stack[sp-1] = bcFromBool(ValuesLt(bcDerefValue(a), bcDerefValue(b)))
 
 		case OpLe:
 			b := stack[sp-1]
@@ -957,7 +1018,11 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 				stack[sp-1] = bcFromBool(a.bits <= b.bits)
 				continue
 			}
-			stack[sp-1] = bcFromBool(CompareValues(bcDerefValue(a), bcDerefValue(b)) <= 0)
+			if a.kind == bcFloat && b.kind == bcFloat {
+				stack[sp-1] = bcFromBool(math.Float64frombits(uint64(a.bits)) <= math.Float64frombits(uint64(b.bits)))
+				continue
+			}
+			stack[sp-1] = bcFromBool(ValuesLe(bcDerefValue(a), bcDerefValue(b)))
 
 		case OpGt:
 			b := stack[sp-1]
@@ -967,7 +1032,11 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 				stack[sp-1] = bcFromBool(a.bits > b.bits)
 				continue
 			}
-			stack[sp-1] = bcFromBool(CompareValues(bcDerefValue(a), bcDerefValue(b)) > 0)
+			if a.kind == bcFloat && b.kind == bcFloat {
+				stack[sp-1] = bcFromBool(math.Float64frombits(uint64(a.bits)) > math.Float64frombits(uint64(b.bits)))
+				continue
+			}
+			stack[sp-1] = bcFromBool(ValuesGt(bcDerefValue(a), bcDerefValue(b)))
 
 		case OpGe:
 			b := stack[sp-1]
@@ -977,7 +1046,11 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 				stack[sp-1] = bcFromBool(a.bits >= b.bits)
 				continue
 			}
-			stack[sp-1] = bcFromBool(CompareValues(bcDerefValue(a), bcDerefValue(b)) >= 0)
+			if a.kind == bcFloat && b.kind == bcFloat {
+				stack[sp-1] = bcFromBool(math.Float64frombits(uint64(a.bits)) >= math.Float64frombits(uint64(b.bits)))
+				continue
+			}
+			stack[sp-1] = bcFromBool(ValuesGe(bcDerefValue(a), bcDerefValue(b)))
 
 		case OpAnd:
 			b := stack[sp-1]
@@ -1087,7 +1160,7 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 			base := sp - n
 			elems := make([]Value, n)
 			for i := 0; i < n; i++ {
-				elems[i] = bcDerefValue(stack[base+i])
+				elems[i] = bcToValue(bcDerefCell(stack[base+i]))
 			}
 			sp = base
 			stack[sp] = bcVal{kind: bcBoxed, obj: TupleVal{Elems: elems}}
@@ -1136,7 +1209,7 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 					}
 				}
 				for i := 0; i < n; i++ {
-					rec.PutFieldInit(spec.FieldIDs[i], spec.FieldNames[i], bcDerefValue(stack[valBase+i]))
+					rec.PutFieldInit(spec.FieldIDs[i], spec.FieldNames[i], bcToValue(bcDerefCell(stack[valBase+i])))
 				}
 				sp = valBase - 1
 			} else {
@@ -1144,7 +1217,7 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 					rec.Fields = append(rec.Fields, RecordField{
 						ID:   spec.FieldIDs[i],
 						Name: spec.FieldNames[i],
-						Val:  bcDerefValue(stack[valBase+i]),
+						Val:  bcToValue(bcDerefCell(stack[valBase+i])),
 					})
 				}
 				sp = valBase

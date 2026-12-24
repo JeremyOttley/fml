@@ -314,7 +314,7 @@ func TestCombinatorChainFusionAndRecordUpdateProjection(t *testing.T) {
 	t.Parallel()
 	// 1. Verify record copy-and-update (`{ r with ... }`) field projection forwarding
 	// (both overridden and inherited fields across chains) and length/isEmpty/rev
-	// combinator elimination over List.map, List.rev, Array.map, and Array.rev.
+	// combinator elimination over immutable List.map and List.rev.
 	srcConst := []byte(`
 let r0 = { x = 10; y = 20; z = 30 }
 let r1 = { r0 with y = 200 }
@@ -327,12 +327,8 @@ let listLen = List.length mappedList
 let listNotEmpty = not (List.isEmpty (List.map (fn x -> x * 2) xs))
 let revTwiceHead = List.head (List.rev (List.rev [7; 8; 9]))
 
-let arr = [| 10; 20; 30 |]
-let mappedArr = Array.map (fn x -> x * 3) (Array.rev arr)
-let arrLen = Array.length mappedArr
-
 if listNotEmpty then
-    recSum + listLen + revTwiceHead + arrLen
+    recSum + listLen + revTwiceHead
 else
     0
 `)
@@ -348,11 +344,11 @@ else
 	Optimize(prog)
 
 	// recSum = 10 + 200 + 300 = 510
-	// listLen = 4, revTwiceHead = 7, arrLen = 3
-	// total = 510 + 4 + 7 + 3 = 524
+	// listLen = 4, revTwiceHead = 7
+	// total = 510 + 4 + 7 = 521
 	rootInstr := prog.Instrs[prog.Root]
-	if rootInstr.Kind != IRConst || rootInstr.SubOp != ConstInt || int64(rootInstr.Data) != 524 {
-		t.Fatalf("expected record update projection & combinator length/rev folding to produce IRConst(524), got %+v", rootInstr)
+	if rootInstr.Kind != IRConst || rootInstr.SubOp != ConstInt || int64(rootInstr.Data) != 521 {
+		t.Fatalf("expected record update projection & combinator length/rev folding to produce IRConst(521), got %+v", rootInstr)
 	}
 
 	// 2. Verify multi-stage List.map pipeline (`xs |> List.map f |> List.map g |> List.map h`)
@@ -832,7 +828,7 @@ let switchAndLoadFold (c: bool) (n: int) (xs: int list) =
 	c1 := prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: 77})
 	s, cnt := prog.AddExtra([]InstrID{c1})
 	singleSeq := IRInstr{Kind: IRPrim, SubOp: PrimSeqBlock, Arg0: s, Arg1: cnt}
-	if folded, ok := tryFoldPrim(prog, singleSeq, nil); !ok || folded.Kind != IRConst || folded.Data != 77 {
+	if folded, ok := tryFoldPrim(prog, singleSeq, nil, nil); !ok || folded.Kind != IRConst || folded.Data != 77 {
 		t.Fatalf("expected 1-elem PrimSeqBlock to fold to ConstInt(77), got ok=%v %+v", ok, folded)
 	}
 }

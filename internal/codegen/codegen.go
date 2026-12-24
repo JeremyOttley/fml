@@ -367,8 +367,12 @@ func EmitGoSourceWithOptions(prog *ir.Program, opts AOTOptions) ([]byte, error) 
 	buf.WriteString("\treturn evalAOTInner(vm, id, env)\n")
 	buf.WriteString("}\n\n")
 	buf.WriteString("func evalAOTInner(vm *runtime.VM, id ir.InstrID, env *runtime.Env) (runtime.Value, error) {\n")
+	reachable := computeReachableInstrs(prog)
 	var switchBuf bytes.Buffer
 	for i, ins := range prog.Instrs {
+		if !reachable[i] {
+			continue
+		}
 		emitCompiledCase(&switchBuf, prog, ir.InstrID(i), ins, selfTailCalls, scalars)
 	}
 	if bytes.Contains(switchBuf.Bytes(), []byte("continue tcoLoop")) {
@@ -399,10 +403,10 @@ func EmitGoSourceWithOptions(prog *ir.Program, opts AOTOptions) ([]byte, error) 
 	buf.WriteString("func parseAOTGuardFlags(args []string, defaultMaxSteps int64, defaultTimeout time.Duration) (int64, time.Duration, []string, error) {\n")
 	buf.WriteString("\tmaxSteps := defaultMaxSteps\n")
 	buf.WriteString("\ttimeout := defaultTimeout\n")
-	buf.WriteString("\tvar userArgs []string\n")
+	buf.WriteString("\tuserArgs := []string{}\n")
 	buf.WriteString("\tfor i := 0; i < len(args); i++ {\n")
 	buf.WriteString("\t\targ := args[i]\n")
-	buf.WriteString("\t\tif arg == \"--\" {\n\t\t\tuserArgs = append([]string{}, args[i+1:]...)\n\t\t\tbreak\n\t\t}\n")
+	buf.WriteString("\t\tif arg == \"--\" {\n\t\t\tuserArgs = append(userArgs, args[i+1:]...)\n\t\t\tbreak\n\t\t}\n")
 	buf.WriteString("\t\tswitch {\n")
 	buf.WriteString("\t\tcase arg == \"--max-steps\":\n")
 	buf.WriteString("\t\t\tif i+1 >= len(args) {\n\t\t\t\treturn 0, 0, nil, fmt.Errorf(\"missing value for --max-steps\")\n\t\t\t}\n")
@@ -424,6 +428,8 @@ func EmitGoSourceWithOptions(prog *ir.Program, opts AOTOptions) ([]byte, error) 
 	buf.WriteString("\t\t\td, err := time.ParseDuration(raw)\n")
 	buf.WriteString("\t\t\tif err != nil || d < 0 {\n\t\t\t\treturn 0, 0, nil, fmt.Errorf(\"invalid --timeout value %q\", raw)\n\t\t\t}\n")
 	buf.WriteString("\t\t\ttimeout = d\n")
+	buf.WriteString("\t\tdefault:\n")
+	buf.WriteString("\t\t\tuserArgs = append(userArgs, arg)\n")
 	buf.WriteString("\t\t}\n")
 	buf.WriteString("\t}\n")
 	buf.WriteString("\treturn maxSteps, timeout, userArgs, nil\n")
@@ -437,7 +443,8 @@ func EmitGoSourceWithOptions(prog *ir.Program, opts AOTOptions) ([]byte, error) 
 	buf.WriteString("\t}\n")
 	buf.WriteString("\tprog := buildProgram()\n")
 	buf.WriteString("\tvm := runtime.NewVM(prog)\n")
-	buf.WriteString("\tif userArgs != nil {\n\t\tvm.Args = userArgs\n\t}\n")
+	buf.WriteString("\taotVM = vm\n")
+	buf.WriteString("\tvm.Args = userArgs\n")
 	buf.WriteString("\tvm.CustomEval = evalAOT\n")
 	buf.WriteString("\tif maxSteps > 0 {\n\t\tvm.SetStepLimit(maxSteps)\n\t\taotMaxSteps = maxSteps\n\t\tif maxSteps < 64 {\n\t\t\taotBatchMask = 0\n\t\t}\n\t}\n")
 	buf.WriteString("\tif timeout > 0 {\n\t\tcancel := vm.SetTimeout(timeout)\n\t\tdefer cancel()\n\t\taotCtx = vm.Ctx\n\t\tstop := context.AfterFunc(vm.Ctx, func() { aotTimedOut.Store(true) })\n\t\tdefer stop()\n\t}\n")
@@ -874,11 +881,11 @@ type aotScalarInfo struct {
 
 func emitAOTScalarHelpers(buf *bytes.Buffer) {
 	buf.WriteString("type aotGuardAbort struct {\n\terr error\n}\n\n")
-	buf.WriteString("var (\n\taotSteps     atomic.Int64\n\taotMaxSteps  int64\n\taotCtx       context.Context\n\taotTimedOut  atomic.Bool\n\taotBatchMask int64 = 63\n)\n\n")
+	buf.WriteString("var (\n\taotVM        *runtime.VM\n\taotMaxSteps  int64\n\taotCtx       context.Context\n\taotTimedOut  atomic.Bool\n\taotBatchMask int64 = 63\n)\n\n")
 	buf.WriteString("func aotCheckLimitsBatch(delta int64) {\n")
-	buf.WriteString("\tif aotMaxSteps > 0 {\n")
-	buf.WriteString("\t\tif steps := aotSteps.Add(delta); steps > aotMaxSteps {\n")
-	buf.WriteString("\t\t\tpanic(aotGuardAbort{err: fmt.Errorf(\"%w (limit: %d)\", runtime.ErrStepLimitExceeded, aotMaxSteps)})\n")
+	buf.WriteString("\tif aotVM != nil {\n")
+	buf.WriteString("\t\tif err := aotVM.CheckLimitsBatch(delta); err != nil {\n")
+	buf.WriteString("\t\t\tpanic(aotGuardAbort{err: err})\n")
 	buf.WriteString("\t\t}\n")
 	buf.WriteString("\t}\n")
 	buf.WriteString("\tif aotTimedOut.Load() {\n")
@@ -1063,15 +1070,42 @@ func emitAOTScalarHelpers(buf *bytes.Buffer) {
 	buf.WriteString("}\n\n")
 }
 
-func resolveMathSymbol(prog *ir.Program, id ir.InstrID) string {
+func computeReachableInstrs(prog *ir.Program) []bool {
+	reachable := make([]bool, len(prog.Instrs))
+	if prog == nil || prog.Root == ir.NoInstr || int(prog.Root) >= len(prog.Instrs) {
+		return reachable
+	}
+	var walk func(id ir.InstrID)
+	walk = func(id ir.InstrID) {
+		if id == ir.NoInstr || int(id) >= len(prog.Instrs) || reachable[id] {
+			return
+		}
+		reachable[id] = true
+		prog.VisitChildren(id, walk)
+	}
+	walk(prog.Root)
+	return reachable
+}
+
+func resolveMathSymbol(prog *ir.Program, id ir.InstrID, scalars *aotScalarInfo) string {
 	if prog == nil || id == ir.NoInstr || int(id) >= len(prog.Instrs) {
 		return ""
 	}
 	ins := prog.Instrs[id]
 	if ins.Kind == ir.IRLoad && ins.SubOp == ir.LoadRecordField && ins.Aux != 0 {
+		if scalars != nil {
+			if _, shadowed := scalars.varDef[ir.InstrID(ins.Arg0)]; shadowed {
+				return ""
+			}
+		}
 		return prog.Strings.String(token.StringID(ins.Aux))
 	}
 	if ins.Kind == ir.IRVar && ins.Data != 0 {
+		if scalars != nil {
+			if _, shadowed := scalars.varDef[id]; shadowed {
+				return ""
+			}
+		}
 		return prog.Strings.String(token.StringID(ins.Data))
 	}
 	return ""
@@ -1316,7 +1350,7 @@ func analyzeAOTScalars(prog *ir.Program) *aotScalarInfo {
 					revArgs = append(revArgs, ir.InstrID(prog.Instrs[spine].Arg1))
 					spine = ir.InstrID(prog.Instrs[spine].Arg0)
 				}
-				switch resolveMathSymbol(prog, spine) {
+				switch resolveMathSymbol(prog, spine, info) {
 				case "Math.sqrt", "Math.sin", "Math.cos", "Math.floor", "Math.ceil", "Math.round":
 					if len(revArgs) == 1 {
 						changed = setInstr(revArgs[0], scalarFloat) || changed
@@ -1450,7 +1484,7 @@ func analyzeAOTScalars(prog *ir.Program) *aotScalarInfo {
 							changed = setDef(pDefs[0], scalarInt) || changed
 							if int(bodyID) < len(info.instr) && isNativeScalarKind(info.instr[bodyID]) {
 								outKind := compList
-								if resolveMathSymbol(prog, spine) == "Array.init" {
+								if resolveMathSymbol(prog, spine, info) == "Array.init" {
 									outKind = compArray
 								}
 								changed = setInstr(id, scalarConflict) || changed
@@ -1465,7 +1499,7 @@ func analyzeAOTScalars(prog *ir.Program) *aotScalarInfo {
 							changed = setDef(pDefs[0], inSh.components[0]) || changed
 							if int(bodyID) < len(info.instr) && isNativeScalarKind(info.instr[bodyID]) {
 								outKind := compList
-								if resolveMathSymbol(prog, spine) == "Array.map" {
+								if resolveMathSymbol(prog, spine, info) == "Array.map" {
 									outKind = compArray
 								}
 								changed = setInstr(id, scalarConflict) || changed
@@ -1531,7 +1565,7 @@ func analyzeAOTScalars(prog *ir.Program) *aotScalarInfo {
 					if sh := info.compDef[defID]; sh != nil {
 						changed = setCompInstr(id, sh) || changed
 					}
-				} else if resolveMathSymbol(prog, id) == "Math.pi" {
+				} else if resolveMathSymbol(prog, id, info) == "Math.pi" {
 					changed = setInstr(id, scalarFloat) || changed
 				}
 
@@ -1563,7 +1597,7 @@ func analyzeAOTScalars(prog *ir.Program) *aotScalarInfo {
 				}
 
 			case ir.IRStore:
-				if ins.SubOp == ir.StoreVar || ins.SubOp == ir.StoreRef {
+				if ins.SubOp == ir.StoreVar {
 					if defID, ok := info.storeDef[id]; ok && defID != ir.NoInstr && int(ins.Arg1) < len(info.instr) {
 						arg1 := ir.InstrID(ins.Arg1)
 						m := joinScalar(info.def[defID], info.instr[arg1])
@@ -1575,7 +1609,7 @@ func analyzeAOTScalars(prog *ir.Program) *aotScalarInfo {
 			case ir.IRLoad:
 				if ins.SubOp == ir.LoadADTTag || ins.SubOp == ir.LoadListIsEmpty {
 					changed = setInstr(id, scalarInt) || changed
-				} else if resolveMathSymbol(prog, id) == "Math.pi" {
+				} else if resolveMathSymbol(prog, id, info) == "Math.pi" {
 					changed = setInstr(id, scalarFloat) || changed
 				} else if int(ins.Arg0) < len(info.compInstr) && info.compInstr[ins.Arg0] != nil {
 					sh := info.compInstr[ins.Arg0]
@@ -2132,7 +2166,7 @@ func emitNativeStmt(prog *ir.Program, id ir.InstrID, scalars *aotScalarInfo, can
 		return bindCode + restCode, true
 
 	case ir.IRStore:
-		if ins.SubOp != ir.StoreVar && ins.SubOp != ir.StoreRef {
+		if ins.SubOp != ir.StoreVar {
 			return "", false
 		}
 		defID, ok := scalars.storeDef[id]
@@ -2809,7 +2843,7 @@ func nativeCompositeExprs(prog *ir.Program, id ir.InstrID, wantShape *aotComposi
 			revArgs = append(revArgs, ir.InstrID(prog.Instrs[spine].Arg1))
 			spine = ir.InstrID(prog.Instrs[spine].Arg0)
 		}
-		switch mathSym := resolveMathSymbol(prog, spine); mathSym {
+		switch mathSym := resolveMathSymbol(prog, spine, scalars); mathSym {
 		case "List.tail":
 			if wantShape.kind == compList && len(revArgs) == 1 {
 				if srcExpr, okS := nativeSliceExpr(prog, revArgs[0], wantShape, scalars, candidates, localVars, compVars); okS {
@@ -2965,7 +2999,7 @@ func nativeScalarExpr(prog *ir.Program, id ir.InstrID, wantKind scalarKind, scal
 		}
 
 	case ir.IRVar:
-		if wantKind == scalarFloat && resolveMathSymbol(prog, id) == "Math.pi" {
+		if wantKind == scalarFloat && resolveMathSymbol(prog, id, scalars) == "Math.pi" {
 			return "float64(math.Pi)", true
 		}
 		defID, ok := scalars.varDef[id]
@@ -2988,7 +3022,7 @@ func nativeScalarExpr(prog *ir.Program, id ir.InstrID, wantKind scalarKind, scal
 		}
 
 	case ir.IRLoad:
-		if wantKind == scalarFloat && resolveMathSymbol(prog, id) == "Math.pi" {
+		if wantKind == scalarFloat && resolveMathSymbol(prog, id, scalars) == "Math.pi" {
 			return "float64(math.Pi)", true
 		}
 		srcID := ir.InstrID(ins.Arg0)
@@ -3084,7 +3118,7 @@ func nativeScalarExpr(prog *ir.Program, id ir.InstrID, wantKind scalarKind, scal
 			revArgs = append(revArgs, ir.InstrID(prog.Instrs[spine].Arg1))
 			spine = ir.InstrID(prog.Instrs[spine].Arg0)
 		}
-		switch mathSym := resolveMathSymbol(prog, spine); mathSym {
+		switch mathSym := resolveMathSymbol(prog, spine, scalars); mathSym {
 		case "Math.sqrt", "Math.sin", "Math.cos", "Math.floor", "Math.ceil", "Math.round":
 			if wantKind == scalarFloat && len(revArgs) == 1 {
 				if a0, ok0 := nativeScalarExpr(prog, revArgs[0], scalarFloat, scalars, candidates, localVars, cVars); ok0 {
@@ -3787,18 +3821,25 @@ func resolveLexicalDefs(prog *ir.Program, id ir.InstrID, scope map[token.StringI
 		}
 	case ir.IRLoad:
 		resolveLexicalDefs(prog, ir.InstrID(ins.Arg0), scope, enclosingFn, defOwnerFn, info, visited)
+		if ins.SubOp == ir.LoadADTPayload && ins.Arg1 != 0 && ir.InstrID(ins.Arg1) != ir.NoInstr {
+			resolveLexicalDefs(prog, ir.InstrID(ins.Arg1), scope, enclosingFn, defOwnerFn, info, visited)
+		}
 	case ir.IRStore:
-		if ins.SubOp == ir.StoreVar || ins.SubOp == ir.StoreRef {
+		if ins.SubOp == ir.StoreVar {
 			if defID, ok := scope[token.StringID(ins.Data)]; ok {
 				info.storeDef[id] = defID
 				if owner, hasOwner := defOwnerFn[defID]; hasOwner && owner != enclosingFn {
 					info.capturedDefs[defID] = true
 				}
 			}
+			resolveLexicalDefs(prog, ir.InstrID(ins.Arg1), scope, enclosingFn, defOwnerFn, info, visited)
+			return
 		}
 		resolveLexicalDefs(prog, ir.InstrID(ins.Arg0), scope, enclosingFn, defOwnerFn, info, visited)
 		resolveLexicalDefs(prog, ir.InstrID(ins.Arg1), scope, enclosingFn, defOwnerFn, info, visited)
-		resolveLexicalDefs(prog, ir.InstrID(ins.Aux), scope, enclosingFn, defOwnerFn, info, visited)
+		if ins.SubOp == ir.StoreArrayElem {
+			resolveLexicalDefs(prog, ir.InstrID(ins.Aux), scope, enclosingFn, defOwnerFn, info, visited)
+		}
 	}
 }
 
@@ -4632,7 +4673,7 @@ func emitCompiledAlloc(buf *bytes.Buffer, prog *ir.Program, ins ir.IRInstr, scal
 			} else {
 				fmt.Fprintf(buf, "\t\t\tv, err = evalAOTInner(vm, %d, env)\n", ch)
 				buf.WriteString("\t\t\tif err != nil {\n\t\t\t\treturn nil, err\n\t\t\t}\n")
-				fmt.Fprintf(buf, "\t\t\telems[%d] = runtime.Deref(v)\n", i)
+				fmt.Fprintf(buf, "\t\t\telems[%d] = runtime.DerefCell(v)\n", i)
 			}
 		}
 		switch ins.SubOp {
@@ -4692,7 +4733,7 @@ func emitCompiledAlloc(buf *bytes.Buffer, prog *ir.Program, ins ir.IRInstr, scal
 			} else {
 				fmt.Fprintf(buf, "\t\t\tfv, fErr = evalAOTInner(vm, %d, env)\n", valInstr)
 				buf.WriteString("\t\t\tif fErr != nil {\n\t\t\t\treturn nil, fErr\n\t\t\t}\n")
-				buf.WriteString("\t\t\tfv = runtime.Deref(fv)\n")
+				buf.WriteString("\t\t\tfv = runtime.DerefCell(fv)\n")
 				if ins.Flags == 0 {
 					fmt.Fprintf(buf, "\t\t\trec.Fields = append(rec.Fields, runtime.RecordField{ID: token.StringID(%d), Name: %q, Val: fv})\n", fID, fName)
 				} else {
@@ -4727,8 +4768,16 @@ func emitCompiledLoad(buf *bytes.Buffer, prog *ir.Program, id ir.InstrID, ins ir
 		qualSym := token.StringID(ins.Aux)
 		fmt.Fprintf(buf, "\t\t\tif v, ok := env.Get(token.StringID(%d)); ok {\n", qualSym)
 		buf.WriteString("\t\t\t\treturn runtime.Deref(v), nil\n\t\t\t}\n")
-		fmt.Fprintf(buf, "\t\t\tif v, ok := vm.Globals[token.StringID(%d)]; ok {\n", qualSym)
-		buf.WriteString("\t\t\t\treturn runtime.Deref(v), nil\n\t\t\t}\n")
+		if int(ins.Arg0) < len(prog.Instrs) && prog.Instrs[ins.Arg0].Kind == ir.IRVar {
+			recvSym := token.StringID(prog.Instrs[ins.Arg0].Data)
+			fmt.Fprintf(buf, "\t\t\tif _, shadowed := env.Get(token.StringID(%d)); !shadowed {\n", recvSym)
+			fmt.Fprintf(buf, "\t\t\t\tif _, gShadowed := vm.Globals[token.StringID(%d)]; !gShadowed {\n", recvSym)
+			fmt.Fprintf(buf, "\t\t\t\t\tif v, ok := vm.Globals[token.StringID(%d)]; ok {\n", qualSym)
+			buf.WriteString("\t\t\t\t\t\treturn runtime.Deref(v), nil\n\t\t\t\t\t}\n\t\t\t\t}\n\t\t\t}\n")
+		} else {
+			fmt.Fprintf(buf, "\t\t\tif v, ok := vm.Globals[token.StringID(%d)]; ok {\n", qualSym)
+			buf.WriteString("\t\t\t\treturn runtime.Deref(v), nil\n\t\t\t}\n")
+		}
 	} else if uVal, ok := unboxedValueExpr(prog, id, scalars); ok {
 		buf.WriteString("\t\t\t// Unboxed composite/ADT load specialization\n")
 		fmt.Fprintf(buf, "\t\t\treturn %s, nil\n", uVal)
@@ -4873,7 +4922,14 @@ func buildGoBinary(goSrc []byte, absOut, modRoot string, modErr error, embeddedF
 
 	if modErr == nil {
 		if err := stageModuleRootWorkspace(tmpDir, modRoot); err != nil {
-			return err
+			// Fallback when os.Symlink fails (e.g. Windows without symlink privilege).
+			if embeddedFS != nil {
+				if embErr := stageEmbeddedRuntimeWorkspace(tmpDir, embeddedFS); embErr != nil {
+					return fmt.Errorf("%w (embedded fallback failed: %v)", err, embErr)
+				}
+			} else if copyErr := copyModuleRootWorkspace(tmpDir, modRoot); copyErr != nil {
+				return fmt.Errorf("%w (copy fallback failed: %v)", err, copyErr)
+			}
 		}
 	} else {
 		if err := stageEmbeddedRuntimeWorkspace(tmpDir, embeddedFS); err != nil {
@@ -4894,6 +4950,10 @@ func buildGoBinary(goSrc []byte, absOut, modRoot string, modErr error, embeddedF
 	return nil
 }
 
+// symlinkFunc allows tests to simulate environments where os.Symlink fails
+// (such as unprivileged Windows setups).
+var symlinkFunc = os.Symlink
+
 // stageModuleRootWorkspace creates a temporary `module fml` workspace in tmpDir
 // that symlinks `<modRoot>/internal` so `go build` can import `fml/internal/*`
 // without writing temporary files into a potentially read-only source tree.
@@ -4905,10 +4965,44 @@ func stageModuleRootWorkspace(tmpDir, modRoot string) error {
 	if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), goModBytes, 0o600); err != nil {
 		return fmt.Errorf("write temp go.mod: %w", err)
 	}
-	if err := os.Symlink(filepath.Join(modRoot, "internal"), filepath.Join(tmpDir, "internal")); err != nil {
+	if err := symlinkFunc(filepath.Join(modRoot, "internal"), filepath.Join(tmpDir, "internal")); err != nil {
 		return fmt.Errorf("link fml internal packages: %w", err)
 	}
 	return nil
+}
+
+// copyModuleRootWorkspace copies go.mod and non-test Go source files under
+// `<modRoot>/internal` into tmpDir as a fallback when os.Symlink is unavailable.
+func copyModuleRootWorkspace(tmpDir, modRoot string) error {
+	goModBytes, err := os.ReadFile(filepath.Join(modRoot, "go.mod"))
+	if err != nil {
+		goModBytes = []byte("module fml\n\ngo 1.24\n")
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "go.mod"), goModBytes, 0o600); err != nil {
+		return fmt.Errorf("write temp go.mod: %w", err)
+	}
+	internalRoot := filepath.Join(modRoot, "internal")
+	return filepath.WalkDir(internalRoot, func(srcPath string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(modRoot, srcPath)
+		if err != nil {
+			return err
+		}
+		dstPath := filepath.Join(tmpDir, rel)
+		if d.IsDir() {
+			return os.MkdirAll(dstPath, 0o700)
+		}
+		if !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+			return nil
+		}
+		data, err := os.ReadFile(srcPath)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(dstPath, data, 0o600)
+	})
 }
 
 // stageEmbeddedRuntimeWorkspace extracts go.mod and non-test Go source files
