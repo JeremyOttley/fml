@@ -253,9 +253,6 @@ func (p *Parser) parseTypeDeclRHS(tokIdx uint32, nameID token.StringID, tpMark, 
 				}
 			} else {
 				argNode = p.parsePrimary()
-				for !p.isEOF() && p.peek().Kind != token.TokenGt {
-					p.advance()
-				}
 			}
 		}
 		p.expect(token.TokenGt)
@@ -414,6 +411,29 @@ func (p *Parser) expectTypeGt() {
 	}
 	if tk.Kind == token.TokenComposeRight {
 		p.tokens[p.pos].Kind = token.TokenGt
+		p.tokens[p.pos].Start++
+		p.tokens[p.pos].Col++
+		return
+	}
+	if tk.Kind == token.TokenRAttr {
+		p.tokens[p.pos].Kind = token.TokenRBrack
+		p.tokens[p.pos].Start++
+		p.tokens[p.pos].Col++
+		return
+	}
+	p.expect(token.TokenGt)
+}
+
+func (p *Parser) expectMeasureGt() {
+	tk := p.peek()
+	if tk.Kind == token.TokenGt {
+		p.advance()
+		return
+	}
+	if tk.Kind == token.TokenRAttr {
+		p.tokens[p.pos].Kind = token.TokenRBrack
+		p.tokens[p.pos].Start++
+		p.tokens[p.pos].Col++
 		return
 	}
 	p.expect(token.TokenGt)
@@ -478,7 +498,7 @@ func (p *Parser) parseAtomicType() ast.NodeID {
 		})
 		// Check for generic or unit-of-measure application: `float<kg>` or `Result<'a, string>`
 		if p.peek().Kind == token.TokenLt {
-			if (string(rawName) == "float" || string(rawName) == "int") && p.looksLikeMeasureSuffix() {
+			if (string(rawName) == "float" || string(rawName) == "int") && p.looksLikeMeasureSuffix(true) {
 				p.advance()
 				unitOrArg := p.parseMeasureUnitExpr()
 				p.expectTypeGt()
@@ -568,27 +588,45 @@ func (p *Parser) parseMeasureUnitExpr() ast.NodeID {
 func (p *Parser) parseMeasureAtom() ast.NodeID {
 	atomTokIdx := p.curTokIdx()
 	tk := p.peek()
-	if tk.Kind == token.TokenInt {
+	var atom ast.NodeID
+	if p.match(token.TokenLParen) {
+		atom = p.parseMeasureUnitExpr()
+		p.expect(token.TokenRParen)
+	} else if tk.Kind == token.TokenApostrophe {
+		p.advance()
+		tvTok := p.expect(token.TokenIdent)
+		sid := p.internTypeVar(tvTok)
+		atom = p.Arena.Add(ast.Node{
+			Kind:     ast.KindMeasureUnit,
+			TokenIdx: atomTokIdx,
+			Data:     uint64(sid),
+		})
+	} else if tk.Kind == token.TokenInt {
 		p.advance()
 		val := p.parseIntTok(tk)
-		return p.Arena.Add(ast.Node{
+		atom = p.Arena.Add(ast.Node{
 			Kind:     ast.KindInt,
 			TokenIdx: atomTokIdx,
 			Data:     uint64(val),
 		})
+	} else {
+		idTok := p.expect(token.TokenIdent)
+		sid := p.internTok(idTok)
+		atom = p.Arena.Add(ast.Node{
+			Kind:     ast.KindMeasureUnit,
+			TokenIdx: atomTokIdx,
+			Data:     uint64(sid),
+		})
 	}
-	idTok := p.expect(token.TokenIdent)
-	sid := p.internTok(idTok)
-	atom := p.Arena.Add(ast.Node{
-		Kind:     ast.KindMeasureUnit,
-		TokenIdx: atomTokIdx,
-		Data:     uint64(sid),
-	})
 	if p.match(token.TokenCaret) {
 		caretTokIdx := p.prevTokIdx()
+		neg := p.match(token.TokenMinus)
 		expTokIdx := p.curTokIdx()
 		expTok := p.expect(token.TokenInt)
 		expVal := p.parseIntTok(expTok)
+		if neg {
+			expVal = -expVal
+		}
 		expNode := p.Arena.Add(ast.Node{
 			Kind:     ast.KindInt,
 			TokenIdx: expTokIdx,
@@ -605,23 +643,41 @@ func (p *Parser) parseMeasureAtom() ast.NodeID {
 	return atom
 }
 
-func (p *Parser) looksLikeMeasureSuffix() bool {
-	// Look ahead from `<` for matching `>` on the same line containing only measure tokens
+func (p *Parser) looksLikeMeasureSuffix(allowSplitGt bool) bool {
+	// Look ahead from `<` for matching `>` (or `>>` in nested generic types, or `>]` at list end)
+	// on the same line containing only valid measure tokens.
 	if p.peek().Kind != token.TokenLt {
 		return false
 	}
 	line := p.peek().Line
-	for i := 1; i <= 10; i++ {
+	parenDepth := 0
+	prevKind := token.TokenLt
+	for i := 1; i <= 64; i++ {
 		tk := p.peekAt(i)
 		if tk.Kind == token.TokenEOF || tk.Line != line {
 			return false
 		}
-		if tk.Kind == token.TokenGt {
-			return i > 1
+		if tk.Kind == token.TokenGt || tk.Kind == token.TokenRAttr || (allowSplitGt && tk.Kind == token.TokenComposeRight) {
+			return i > 1 && parenDepth == 0
 		}
 		switch tk.Kind {
-		case token.TokenIdent, token.TokenInt, token.TokenStar, token.TokenSlash, token.TokenCaret:
-			continue
+		case token.TokenIdent, token.TokenInt, token.TokenStar, token.TokenSlash, token.TokenCaret, token.TokenApostrophe:
+			prevKind = tk.Kind
+		case token.TokenMinus:
+			// Only allow unary minus directly after `^` (e.g. `s^-2`) so comparisons like `1 < x - y` aren't misparsed.
+			if prevKind != token.TokenCaret {
+				return false
+			}
+			prevKind = tk.Kind
+		case token.TokenLParen:
+			parenDepth++
+			prevKind = tk.Kind
+		case token.TokenRParen:
+			if parenDepth == 0 {
+				return false
+			}
+			parenDepth--
+			prevKind = tk.Kind
 		default:
 			return false
 		}

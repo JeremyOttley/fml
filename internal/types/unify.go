@@ -33,7 +33,7 @@ func (ta *TypeArena) Unify(a, b TypeID) error {
 			if ta.occursAndAdjustLevel(rb, ra, minLevel) {
 				return fmt.Errorf("occurs check failed: infinite type %s in %s", ta.Format(rb), ta.Format(ra))
 			}
-			mergedFlags := (na.Flags | nb.Flags) & (TypeFlagNumeric | TypeFlagAddable)
+			mergedFlags := (na.Flags | nb.Flags) & (TypeFlagNumeric | TypeFlagAddable | TypeFlagDimless)
 			hasRowA := len(ta.RowFields[ra]) > 0 || len(ta.RowMutable[ra]) > 0
 			hasRowB := len(ta.RowFields[rb]) > 0 || len(ta.RowMutable[rb]) > 0
 			if mergedFlags != 0 && (hasRowA || hasRowB) {
@@ -80,6 +80,20 @@ func (ta *TypeArena) Unify(a, b TypeID) error {
 		}
 
 		if na.Kind != nb.Kind {
+			if na.Kind == TyMeasure && (nb.Kind == TyFloat || nb.Kind == TyInt) {
+				if err := ta.unifyMeasures(na.Right, 0); err != nil {
+					return err
+				}
+				ta.workPairs = append(ta.workPairs, [2]TypeID{TypeID(na.Left), rb})
+				continue
+			}
+			if nb.Kind == TyMeasure && (na.Kind == TyFloat || na.Kind == TyInt) {
+				if err := ta.unifyMeasures(nb.Right, 0); err != nil {
+					return err
+				}
+				ta.workPairs = append(ta.workPairs, [2]TypeID{ra, TypeID(nb.Left)})
+				continue
+			}
 			return fmt.Errorf("type mismatch: cannot unify %s with %s", ta.Format(ra), ta.Format(rb))
 		}
 
@@ -191,7 +205,38 @@ func (ta *TypeArena) ConstrainAddable(id TypeID) error {
 	}
 }
 
+// ConstrainDimless ensures id is a dimensionless numeric type (int, float, or a
+// TyMeasure whose measure unifies with dimensionless 1), rejecting concrete
+// unit-of-measure types on unannotated polymorphic '*'/'/'.
+func (ta *TypeArena) ConstrainDimless(id TypeID) error {
+	r := ta.Find(id)
+	if r == NoType {
+		return fmt.Errorf("type mismatch: operator requires dimensionless int or float")
+	}
+	n := &ta.Nodes[r]
+	switch n.Kind {
+	case TyInt, TyFloat:
+		return nil
+	case TyMeasure:
+		if err := ta.unifyMeasures(n.Right, 0); err != nil {
+			return fmt.Errorf("type mismatch: cannot pass unit-of-measure type %s to polymorphic '*'/'/' without a measure type annotation (e.g. float<'u>): %w", ta.Format(r), err)
+		}
+		return ta.ConstrainDimless(TypeID(n.Left))
+	case TyVar:
+		if len(ta.RowFields[r]) > 0 || len(ta.RowMutable[r]) > 0 {
+			return fmt.Errorf("type mismatch: numeric operator requires int or float, got record %s", ta.Format(r))
+		}
+		n.Flags |= TypeFlagDimless | TypeFlagNumeric
+		return nil
+	default:
+		return fmt.Errorf("type mismatch: numeric operator requires int or float, got %s", ta.Format(r))
+	}
+}
+
 func (ta *TypeArena) checkVarFlagsConcrete(flags uint8, targetID TypeID) error {
+	if flags&TypeFlagDimless != 0 {
+		return ta.ConstrainDimless(targetID)
+	}
 	if flags&TypeFlagNumeric != 0 {
 		return ta.ConstrainNumeric(targetID)
 	}
@@ -322,8 +367,15 @@ func (ta *TypeArena) occursAndAdjustLevel(varID, targetID TypeID, maxLevel uint3
 			}
 		case TyArrow, TyResult:
 			ta.workStack = append(ta.workStack, TypeID(n.Left), TypeID(n.Right))
-		case TyList, TyArray, TySeq, TyOption, TyMeasure:
+		case TyList, TyArray, TySeq, TyOption:
 			ta.workStack = append(ta.workStack, TypeID(n.Left))
+		case TyMeasure:
+			ta.workStack = append(ta.workStack, TypeID(n.Left))
+			if int(n.Right) < len(ta.Measures) && len(ta.Measures[n.Right].Vars) > 0 {
+				for _, vt := range ta.Measures[n.Right].Vars {
+					ta.workStack = append(ta.workStack, vt.Var)
+				}
+			}
 		case TyTuple, TyRecord, TyADT:
 			for i := uint32(0); i < n.Right; i++ {
 				ta.workStack = append(ta.workStack, ta.Extra[n.Left+i])
@@ -413,7 +465,11 @@ func (ta *TypeArena) Format(id TypeID) string {
 		}
 		return out + ">"
 	case TyMeasure:
-		return fmt.Sprintf("%s<%s>", ta.Format(TypeID(n.Left)), ta.FormatMeasure(n.Right))
+		ms := ta.FormatMeasure(n.Right)
+		if ms == "1" {
+			return ta.Format(TypeID(n.Left))
+		}
+		return fmt.Sprintf("%s<%s>", ta.Format(TypeID(n.Left)), ms)
 	default:
 		return fmt.Sprintf("type#%d", id)
 	}

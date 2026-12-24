@@ -56,6 +56,7 @@ const (
 	TypeFlagOptional // Marks a TyArrow whose parameter is an optional ?param ('a option)
 	TypeFlagNumeric  // Marks a TyVar constrained to int, float, or TyMeasure
 	TypeFlagAddable  // Marks a TyVar constrained to int, float, string, or TyMeasure
+	TypeFlagDimless  // Marks a TyVar constrained to dimensionless int or float (rejects non-dimensionless TyMeasure)
 )
 
 // TypeTestKind classifies a KindPatTypeTest node for IR lowering.
@@ -90,13 +91,19 @@ type TypeNode struct {
 // (e.g., kg^1, m^1, s^-2) inside an abelian unit group expression.
 type MeasureTerm struct {
 	Unit token.StringID
-	Exp  int8
+	Exp  int16
 }
 
-// MeasureExpr represents a normalized product of base unit powers.
-// If VarID != NoType, it represents an ununified measure variable.
+// MeasureVarTerm represents a measure variable (e.g., 'u^2) inside a measure expression.
+type MeasureVarTerm struct {
+	Var TypeID
+	Exp int16
+}
+
+// MeasureExpr represents a normalized product of base unit powers and measure variable powers.
 type MeasureExpr struct {
 	Terms []MeasureTerm
+	Vars  []MeasureVarTerm
 	VarID TypeID
 }
 
@@ -256,8 +263,15 @@ func (ta *TypeArena) ClampLevel(ty TypeID, maxLevel uint32) {
 			}
 		case TyArrow, TyResult:
 			ta.workStack = append(ta.workStack, TypeID(n.Left), TypeID(n.Right))
-		case TyList, TyArray, TySeq, TyOption, TyMeasure:
+		case TyList, TyArray, TySeq, TyOption:
 			ta.workStack = append(ta.workStack, TypeID(n.Left))
+		case TyMeasure:
+			ta.workStack = append(ta.workStack, TypeID(n.Left))
+			if int(n.Right) < len(ta.Measures) && len(ta.Measures[n.Right].Vars) > 0 {
+				for _, vt := range ta.Measures[n.Right].Vars {
+					ta.workStack = append(ta.workStack, vt.Var)
+				}
+			}
 		case TyTuple, TyRecord, TyADT:
 			for i := uint32(0); i < n.Right; i++ {
 				ta.workStack = append(ta.workStack, ta.Extra[n.Left+i])

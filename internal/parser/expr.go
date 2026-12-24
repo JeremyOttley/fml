@@ -217,10 +217,10 @@ func (p *Parser) parsePrimary() ast.NodeID {
 			TokenIdx: tokIdx,
 			Data:     uint64(val),
 		})
-		if p.peek().Kind == token.TokenLt && p.looksLikeMeasureSuffix() {
+		if p.peek().Kind == token.TokenLt && p.looksLikeMeasureSuffix(false) {
 			p.advance()
 			unitNode := p.parseMeasureUnitExpr()
-			p.expect(token.TokenGt)
+			p.expectMeasureGt()
 			node = p.Arena.Add(ast.Node{
 				Kind:     ast.KindMeasure,
 				TokenIdx: tokIdx,
@@ -237,10 +237,10 @@ func (p *Parser) parsePrimary() ast.NodeID {
 			TokenIdx: tokIdx,
 			Data:     math.Float64bits(val),
 		})
-		if p.peek().Kind == token.TokenLt && p.looksLikeMeasureSuffix() {
+		if p.peek().Kind == token.TokenLt && p.looksLikeMeasureSuffix(false) {
 			p.advance()
 			unitNode := p.parseMeasureUnitExpr()
-			p.expect(token.TokenGt)
+			p.expectMeasureGt()
 			node = p.Arena.Add(ast.Node{
 				Kind:     ast.KindMeasure,
 				TokenIdx: tokIdx,

@@ -5,6 +5,7 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -121,6 +122,7 @@ type Checker struct {
 	NamedTypes                 map[token.StringID]TypeID
 	TypeAliases                map[token.StringID]TypeAliasInfo
 	ExtensionMethods           map[token.StringID]map[token.StringID]ExtMethodInfo
+	Measures                   map[token.StringID]bool
 	CurrentModule              token.StringID
 	CurrentNamespace           token.StringID
 	ActivePats                 map[token.StringID][]token.StringID
@@ -135,6 +137,7 @@ type Checker struct {
 	ActiveBuilder              token.StringID
 	ProviderSchemas            map[token.StringID]string
 	Warnings                   []string
+	ExhaustiveBudget           int
 	Source                     []byte
 	Tokens                     []token.Token
 	functorEnvTypes            map[token.StringID]TypeID
@@ -153,6 +156,8 @@ type Checker struct {
 	undoFieldToRec             []undoFieldToRecEntry
 	undoConstructors           []undoConstructorEntry
 	undoADTConstructors        []undoADTCtorEntry
+	undoExtMethods             []undoExtMethodEntry
+	undoMeasures               []undoMeasureEntry
 }
 
 // NewChecker initializes a Hindley-Milner type checker for astArena.
@@ -182,6 +187,7 @@ func NewChecker(astArena *ast.Arena, typeArena *TypeArena) *Checker {
 		NamedTypes:          make(map[token.StringID]TypeID),
 		TypeAliases:         make(map[token.StringID]TypeAliasInfo),
 		ExtensionMethods:    make(map[token.StringID]map[token.StringID]ExtMethodInfo),
+		Measures:            make(map[token.StringID]bool),
 		ActivePats:          make(map[token.StringID][]token.StringID),
 		ActivePatInputs:     make(map[token.StringID]TypeScheme),
 		ActivePatPayloads:   make(map[token.StringID]TypeScheme),
@@ -936,6 +942,98 @@ func (c *Checker) typesCompatible(a, b TypeID, depth int) (int, bool) {
 	}
 }
 
+func (c *Checker) setMeasure(k token.StringID) {
+	if k == token.NoString {
+		return
+	}
+	existed := c.Measures[k]
+	if c.typeEnvUndoDepth > 0 {
+		c.undoMeasures = append(c.undoMeasures, undoMeasureEntry{key: k, existed: existed})
+	}
+	c.Measures[k] = true
+}
+
+func (c *Checker) setExtensionMethod(typeKey, memName token.StringID, info ExtMethodInfo) {
+	if c.ExtensionMethods[typeKey] == nil {
+		c.ExtensionMethods[typeKey] = make(map[token.StringID]ExtMethodInfo)
+	}
+	prev, existed := c.ExtensionMethods[typeKey][memName]
+	if c.typeEnvUndoDepth > 0 {
+		c.undoExtMethods = append(c.undoExtMethods, undoExtMethodEntry{
+			typeKey: typeKey,
+			memName: memName,
+			prev:    prev,
+			existed: existed,
+		})
+	}
+	c.ExtensionMethods[typeKey][memName] = info
+}
+
+func (c *Checker) buildMeasureFromAST(nodeID ast.NodeID, subst map[token.StringID]TypeID) (uint32, error) {
+	varLookup := func(varName token.StringID) TypeID {
+		if subst != nil {
+			if tv, ok := subst[varName]; ok {
+				return tv
+			}
+		}
+		if c.activeTypeVars != nil {
+			if tv, ok := c.activeTypeVars[varName]; ok {
+				return tv
+			}
+		}
+		mv := c.Types.FreshMeasureVar()
+		c.Types.Nodes[mv].Name = varName
+		if subst != nil {
+			subst[varName] = mv
+		}
+		if c.activeTypeVars != nil {
+			c.activeTypeVars[varName] = mv
+		}
+		return mv
+	}
+	return c.Types.buildMeasureFromAST(c.AST, nodeID, c.Measures, varLookup)
+}
+
+func (c *Checker) applyMeasureSubst(mID uint32, subst *smallSubst) uint32 {
+	if !c.Types.hasMeasureVars(mID) {
+		return mID
+	}
+	terms, vars, err := c.Types.resolveMeasure(mID)
+	if err != nil {
+		return mID
+	}
+	changed := false
+	newVars := make([]MeasureVarTerm, 0, len(vars))
+	newTerms := make([]MeasureTerm, len(terms))
+	copy(newTerms, terms)
+	for _, vt := range vars {
+		rv := c.Types.Find(vt.Var)
+		if repl, ok := subst.get(rv); ok {
+			changed = true
+			rr := c.Types.Find(repl)
+			if c.Types.Nodes[rr].Kind == TyMeasureUnit {
+				_ = c.Types.expandMeasureInto(c.Types.Nodes[rr].Right, int64(vt.Exp), &newTerms, &newVars, 0)
+			} else {
+				newVars = append(newVars, MeasureVarTerm{Var: rr, Exp: vt.Exp})
+			}
+		} else {
+			newVars = append(newVars, MeasureVarTerm{Var: rv, Exp: vt.Exp})
+		}
+	}
+	if !changed {
+		return mID
+	}
+	normTerms, err := normalizeMeasureTermsInPlace(newTerms)
+	if err != nil {
+		return mID
+	}
+	normVars, err := normalizeMeasureVarTermsInPlace(newVars)
+	if err != nil {
+		return mID
+	}
+	return c.Types.addMeasureExpr(normTerms, normVars)
+}
+
 func (c *Checker) setConstructor(k token.StringID, info ConstructorInfo) {
 	prev, existed := c.Constructors[k]
 	if c.typeEnvUndoDepth > 0 {
@@ -1114,8 +1212,17 @@ func (c *Checker) GeneralizeAtLevel(ty TypeID, level uint32) TypeScheme {
 			}
 		case TyArrow, TyResult:
 			c.Types.workStack = append(c.Types.workStack, TypeID(n.Left), TypeID(n.Right))
-		case TyList, TyArray, TySeq, TyOption, TyMeasure:
+		case TyList, TyArray, TySeq, TyOption:
 			c.Types.workStack = append(c.Types.workStack, TypeID(n.Left))
+		case TyMeasure:
+			c.Types.workStack = append(c.Types.workStack, TypeID(n.Left))
+			if c.Types.hasMeasureVars(n.Right) {
+				if _, mVars, err := c.Types.resolveMeasure(n.Right); err == nil {
+					for _, vt := range mVars {
+						c.Types.workStack = append(c.Types.workStack, vt.Var)
+					}
+				}
+			}
 		case TyTuple, TyRecord, TyADT:
 			for i := uint32(0); i < n.Right; i++ {
 				c.Types.workStack = append(c.Types.workStack, c.Types.Extra[n.Left+i])
@@ -1141,7 +1248,7 @@ func (c *Checker) Instantiate(scheme TypeScheme) TypeID {
 	for _, v := range scheme.Vars {
 		rv := c.Types.Find(v)
 		fv := c.Types.FreshVar()
-		c.Types.Nodes[fv].Flags |= c.Types.Nodes[rv].Flags & (TypeFlagNumeric | TypeFlagAddable)
+		c.Types.Nodes[fv].Flags |= c.Types.Nodes[rv].Flags & (TypeFlagNumeric | TypeFlagAddable | TypeFlagDimless)
 		subst.set(rv, fv)
 	}
 	if len(c.Types.RowFields) > 0 || len(c.Types.RowMutable) > 0 {
@@ -1193,10 +1300,14 @@ func (c *Checker) applySubst(id TypeID, subst *smallSubst) TypeID {
 		return c.Types.Add(TypeNode{Kind: n.Kind, Left: uint32(l)})
 	case TyMeasure:
 		l := c.applySubst(TypeID(n.Left), subst)
-		if l == TypeID(n.Left) {
+		mID := n.Right
+		if c.Types.hasMeasureVars(mID) {
+			mID = c.applyMeasureSubst(mID, subst)
+		}
+		if l == TypeID(n.Left) && mID == n.Right {
 			return id
 		}
-		return c.Types.Add(TypeNode{Kind: TyMeasure, Left: uint32(l), Right: n.Right})
+		return c.Types.MakeMeasureType(l, mID)
 	case TyTuple, TyRecord, TyADT:
 		changed := false
 		var stackElems [8]TypeID
@@ -1304,6 +1415,17 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 		if n.Kind == ast.KindBlock {
 			c.pushScope()
 			defer c.popScope()
+			if c.ActiveBuilder != token.NoString {
+				for _, ch := range children {
+					if c.AST.Get(ast.NodeID(ch)).Kind == ast.KindBindBang {
+						ty, err := c.inferCompStmts(c.ActiveBuilder, children)
+						if err != nil {
+							return NoType, err
+						}
+						return c.recordNodeType(id, ty), nil
+					}
+				}
+			}
 		}
 		lastTy := TypeUnit
 		for _, ch := range children {
@@ -1633,6 +1755,9 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 
 	case ast.KindSeq:
 		bodyID := ast.NodeID(n.Left)
+		prevBuilder := c.ActiveBuilder
+		c.ActiveBuilder = token.NoString
+		defer func() { c.ActiveBuilder = prevBuilder }()
 		if c.containsSeqYield(bodyID) {
 			elemTy := c.Types.FreshVar()
 			prevSeqElem := c.seqElemTy
@@ -1682,13 +1807,17 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 	case ast.KindMeasure:
 		if n.Left == 0 {
 			// `[<Measure>] type kg`
+			c.setMeasure(token.StringID(n.Data))
 			return c.recordNodeType(id, TypeUnit), nil
 		}
 		baseTy, err := c.inferNode(ast.NodeID(n.Left))
 		if err != nil {
 			return NoType, err
 		}
-		mID := c.Types.BuildMeasureFromAST(c.AST, ast.NodeID(n.Right))
+		mID, err := c.buildMeasureFromAST(ast.NodeID(n.Right), nil)
+		if err != nil {
+			return NoType, err
+		}
 		return c.recordNodeType(id, c.Types.MakeMeasureType(baseTy, mID)), nil
 
 	case ast.KindRecordType:
@@ -1982,9 +2111,22 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 		rColl := c.Types.Find(collTy)
 		switch c.Types.Nodes[rColl].Kind {
 		case TyList, TyArray, TySeq:
-			_ = c.Types.Unify(elemTy, TypeID(c.Types.Nodes[rColl].Left))
+			if err := c.Types.Unify(elemTy, TypeID(c.Types.Nodes[rColl].Left)); err != nil {
+				return NoType, err
+			}
+		case TyString:
+			if err := c.Types.Unify(elemTy, TypeString); err != nil {
+				return NoType, err
+			}
+		case TyVar:
+			listTy := c.Types.Add(TypeNode{Kind: TyList, Left: uint32(elemTy)})
+			if err := c.Types.Unify(rColl, listTy); err != nil {
+				return NoType, err
+			}
+		default:
+			return NoType, fmt.Errorf("type mismatch: cannot iterate over non-iterable type %s in for..in loop", c.Types.Format(rColl))
 		}
-		c.define(token.StringID(n.Data), TypeScheme{Body: elemTy}, false)
+		c.define(token.StringID(n.Data), TypeScheme{Body: c.Types.Find(elemTy)}, false)
 		if _, err := c.inferNode(ast.NodeID(n.Right)); err != nil {
 			return NoType, err
 		}
@@ -2064,15 +2206,39 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 		return c.recordNodeType(id, bodyTy), nil
 
 	case ast.KindCompExpr:
+		builderSym := token.StringID(n.Data)
+		if err := c.validateCompBuilderExists(builderSym); err != nil {
+			return NoType, err
+		}
 		prevBuilder := c.ActiveBuilder
-		c.ActiveBuilder = token.StringID(n.Data)
-		defer func() { c.ActiveBuilder = prevBuilder }()
-		bodyTy, err := c.inferNode(ast.NodeID(n.Left))
+		prevSeqElem := c.seqElemTy
+		c.ActiveBuilder = builderSym
+		c.seqElemTy = NoType
+		defer func() {
+			c.ActiveBuilder = prevBuilder
+			c.seqElemTy = prevSeqElem
+		}()
+
+		bodyID := ast.NodeID(n.Left)
+		bodyNode := *c.AST.Get(bodyID)
+		var stmts []uint32
+		if bodyNode.Kind == ast.KindBlock {
+			stmts = c.AST.ExtraSlice(bodyNode.Left, bodyNode.Right)
+		} else {
+			stmts = []uint32{n.Left}
+		}
+
+		c.pushScope()
+		bodyTy, err := c.inferCompStmts(builderSym, stmts)
+		c.popScope()
 		if err != nil {
 			return NoType, err
 		}
-		builderName := c.AST.Strings.String(c.ActiveBuilder)
-		if builderName == "async" || builderName == "task" {
+		c.recordNodeType(bodyID, bodyTy)
+
+		builderName := c.AST.Strings.String(builderSym)
+		switch builderName {
+		case "async", "task":
 			rBody := c.Types.Find(bodyTy)
 			if _, isAsync := c.isAsyncType(rBody); isAsync {
 				return c.recordNodeType(id, rBody), nil
@@ -2085,87 +2251,150 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 				return NoType, err
 			}
 			return c.recordNodeType(id, c.Types.Find(asyncTy)), nil
+		case "option":
+			optTy := c.Types.Add(TypeNode{Kind: TyOption, Left: uint32(c.Types.FreshVar())})
+			if err := c.Types.Unify(bodyTy, optTy); err != nil {
+				return NoType, err
+			}
+			return c.recordNodeType(id, c.Types.Find(optTy)), nil
+		case "result":
+			resTy := c.Types.Add(TypeNode{Kind: TyResult, Left: uint32(c.Types.FreshVar()), Right: uint32(c.Types.FreshVar())})
+			if err := c.Types.Unify(bodyTy, resTy); err != nil {
+				return NoType, err
+			}
+			return c.recordNodeType(id, c.Types.Find(resTy)), nil
 		}
-		return c.recordNodeType(id, bodyTy), nil
+		return c.recordNodeType(id, c.Types.Find(bodyTy)), nil
 
 	case ast.KindBindBang:
+		if c.ActiveBuilder == token.NoString {
+			if c.seqElemTy == NoType {
+				return NoType, fmt.Errorf("let!/do!/use! is only valid inside a computation expression")
+			}
+			rhsTy, err := c.inferNode(ast.NodeID(n.Left))
+			if err != nil {
+				return NoType, err
+			}
+			name := token.StringID(n.Data)
+			if name != token.NoString {
+				c.define(name, TypeScheme{Body: rhsTy}, false)
+			}
+			if n.Right != 0 {
+				return c.inferNode(ast.NodeID(n.Right))
+			}
+			return c.recordNodeType(id, TypeUnit), nil
+		}
+		bindFn, err := c.lookupBuilderMethod(c.ActiveBuilder, "Bind")
+		if err != nil {
+			return NoType, err
+		}
 		rhsTy, err := c.inferNode(ast.NodeID(n.Left))
 		if err != nil {
 			return NoType, err
 		}
-		rRhs := c.Types.Find(rhsTy)
-		elemTy := rhsTy
-		builderName := c.AST.Strings.String(c.ActiveBuilder)
-		if builderName == "async" || builderName == "task" {
-			elemTy = c.Types.FreshVar()
-			if err := c.Types.Unify(rhsTy, c.asyncOf(elemTy)); err != nil {
-				return NoType, err
-			}
-			elemTy = c.Types.Find(elemTy)
-			if token.TokenKind(n.Op) == token.TokenDoBang {
-				if err := c.Types.Unify(elemTy, TypeUnit); err != nil {
-					return NoType, err
-				}
-			}
-		} else {
-			switch c.Types.Nodes[rRhs].Kind {
-			case TyOption, TyResult:
-				elemTy = TypeID(c.Types.Nodes[rRhs].Left)
-			}
+		elemTy := c.Types.FreshVar()
+		if token.TokenKind(n.Op) == token.TokenDoBang {
+			elemTy = TypeUnit
 		}
+		contRetTy := c.Types.FreshVar()
+		resTy := c.Types.FreshVar()
+		contFnTy := c.Types.Add(TypeNode{Kind: TyArrow, Left: uint32(elemTy), Right: uint32(contRetTy)})
+		expectedBind := c.Types.Add(TypeNode{
+			Kind:  TyArrow,
+			Left:  uint32(rhsTy),
+			Right: uint32(c.Types.Add(TypeNode{Kind: TyArrow, Left: uint32(contFnTy), Right: uint32(resTy)})),
+		})
+		if err := c.Types.Unify(bindFn, expectedBind); err != nil {
+			return NoType, fmt.Errorf("computation expression %q Bind type mismatch: %w",
+				c.AST.Strings.String(c.ActiveBuilder), err)
+		}
+		elemTy = c.Types.Find(elemTy)
 		name := token.StringID(n.Data)
 		if name != token.NoString {
 			c.define(name, TypeScheme{Body: elemTy}, false)
 		}
 		if n.Right != 0 {
-			return c.inferNode(ast.NodeID(n.Right))
+			actualContTy, err := c.inferNode(ast.NodeID(n.Right))
+			if err != nil {
+				return NoType, err
+			}
+			if err := c.Types.Unify(actualContTy, contRetTy); err != nil {
+				return NoType, fmt.Errorf("computation expression %q continuation type mismatch: %w",
+					c.AST.Strings.String(c.ActiveBuilder), err)
+			}
+			return c.recordNodeType(id, c.Types.Find(resTy)), nil
 		}
-		return c.recordNodeType(id, TypeUnit), nil
+		return c.recordNodeType(id, c.Types.Find(resTy)), nil
 
 	case ast.KindReturn:
+		op := token.TokenKind(n.Op)
+		if op == token.TokenYield || op == token.TokenYieldBang {
+			valTy, err := c.inferNode(ast.NodeID(n.Left))
+			if err != nil {
+				return NoType, err
+			}
+			if c.seqElemTy != NoType {
+				if op == token.TokenYieldBang {
+					r := c.Types.Find(valTy)
+					switch c.Types.Nodes[r].Kind {
+					case TySeq, TyList, TyArray:
+						if err := c.Types.Unify(TypeID(c.Types.Nodes[r].Left), c.seqElemTy); err != nil {
+							return NoType, err
+						}
+					default:
+						seqTy := c.Types.Add(TypeNode{Kind: TySeq, Left: uint32(c.seqElemTy)})
+						if err := c.Types.Unify(valTy, seqTy); err != nil {
+							return NoType, err
+						}
+					}
+				} else {
+					if err := c.Types.Unify(valTy, c.seqElemTy); err != nil {
+						return NoType, err
+					}
+				}
+				return c.recordNodeType(id, TypeUnit), nil
+			}
+			if c.ActiveBuilder == token.NoString {
+				return NoType, fmt.Errorf("yield/yield! is only valid inside a seq or computation expression")
+			}
+			method := "Yield"
+			if op == token.TokenYieldBang {
+				method = "YieldFrom"
+			}
+			yieldFn, err := c.lookupBuilderMethod(c.ActiveBuilder, method)
+			if err != nil {
+				return NoType, err
+			}
+			resTy := c.Types.FreshVar()
+			expected := c.Types.Add(TypeNode{Kind: TyArrow, Left: uint32(valTy), Right: uint32(resTy)})
+			if err := c.Types.Unify(yieldFn, expected); err != nil {
+				return NoType, fmt.Errorf("computation expression %q %s type mismatch: %w",
+					c.AST.Strings.String(c.ActiveBuilder), method, err)
+			}
+			return c.recordNodeType(id, c.Types.Find(resTy)), nil
+		}
+		if c.ActiveBuilder == token.NoString {
+			return NoType, fmt.Errorf("return/return! is only valid inside a computation expression")
+		}
 		valTy, err := c.inferNode(ast.NodeID(n.Left))
 		if err != nil {
 			return NoType, err
 		}
-		if c.seqElemTy != NoType && (token.TokenKind(n.Op) == token.TokenYield || token.TokenKind(n.Op) == token.TokenYieldBang) {
-			if token.TokenKind(n.Op) == token.TokenYieldBang {
-				r := c.Types.Find(valTy)
-				switch c.Types.Nodes[r].Kind {
-				case TySeq, TyList, TyArray:
-					if err := c.Types.Unify(TypeID(c.Types.Nodes[r].Left), c.seqElemTy); err != nil {
-						return NoType, err
-					}
-				default:
-					seqTy := c.Types.Add(TypeNode{Kind: TySeq, Left: uint32(c.seqElemTy)})
-					if err := c.Types.Unify(valTy, seqTy); err != nil {
-						return NoType, err
-					}
-				}
-			} else {
-				if err := c.Types.Unify(valTy, c.seqElemTy); err != nil {
-					return NoType, err
-				}
-			}
-			return c.recordNodeType(id, TypeUnit), nil
+		method := "Return"
+		if n.Flags&ast.FlagBang != 0 {
+			method = "ReturnFrom"
 		}
-		builderName := c.AST.Strings.String(c.ActiveBuilder)
-		if n.Flags&ast.FlagBang == 0 {
-			switch builderName {
-			case "option":
-				valTy = c.Types.Add(TypeNode{Kind: TyOption, Left: uint32(valTy)})
-			case "result":
-				valTy = c.Types.Add(TypeNode{Kind: TyResult, Left: uint32(valTy), Right: uint32(c.Types.FreshVar())})
-			case "async", "task":
-				valTy = c.asyncOf(valTy)
-			}
-		} else if builderName == "async" || builderName == "task" {
-			asyncTy := c.asyncOf(c.Types.FreshVar())
-			if err := c.Types.Unify(valTy, asyncTy); err != nil {
-				return NoType, err
-			}
-			valTy = c.Types.Find(valTy)
+		retFn, err := c.lookupBuilderMethod(c.ActiveBuilder, method)
+		if err != nil {
+			return NoType, err
 		}
-		return c.recordNodeType(id, valTy), nil
+		resTy := c.Types.FreshVar()
+		expected := c.Types.Add(TypeNode{Kind: TyArrow, Left: uint32(valTy), Right: uint32(resTy)})
+		if err := c.Types.Unify(retFn, expected); err != nil {
+			return NoType, fmt.Errorf("computation expression %q %s type mismatch: %w",
+				c.AST.Strings.String(c.ActiveBuilder), method, err)
+		}
+		return c.recordNodeType(id, c.Types.Find(resTy)), nil
 
 	case ast.KindSig:
 		return c.inferSig(id, n)
@@ -2183,7 +2412,7 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 		modStr := c.AST.Strings.String(modName)
 		if modDef, ok := c.Functors.Modules[modName]; ok {
 			for sym, scheme := range modDef.Exports {
-				c.define(sym, scheme, false)
+				c.define(sym, scheme, modDef.ExportMutable[sym])
 			}
 			for tName, tID := range modDef.Types {
 				c.setNamedType(tName, tID)
@@ -2196,8 +2425,9 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 		if c.qualPrefixes[modName] {
 			prefix := modStr + "."
 			var toBind []struct {
-				sym    token.StringID
-				scheme TypeScheme
+				sym     token.StringID
+				scheme  TypeScheme
+				mutable bool
 			}
 			for symID, b := range c.Scopes[0] {
 				full := c.AST.Strings.String(symID)
@@ -2205,14 +2435,15 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 					member := strings.TrimPrefix(full, prefix)
 					if member != "" && !strings.Contains(member, ".") {
 						toBind = append(toBind, struct {
-							sym    token.StringID
-							scheme TypeScheme
-						}{c.AST.Strings.InternString(member), b.Scheme})
+							sym     token.StringID
+							scheme  TypeScheme
+							mutable bool
+						}{c.AST.Strings.InternString(member), b.Scheme, b.Mutable})
 					}
 				}
 			}
 			for _, item := range toBind {
-				c.define(item.sym, item.scheme, false)
+				c.define(item.sym, item.scheme, item.mutable)
 			}
 			return c.recordNodeType(id, TypeUnit), nil
 		}
@@ -2466,7 +2697,11 @@ func (c *Checker) inferClass(id ast.NodeID, n ast.Node) (TypeID, error) {
 
 	if n.Right != 0 {
 		block := c.AST.Get(ast.NodeID(n.Right))
-		for _, mID := range c.AST.ExtraSlice(block.Left, block.Right) {
+		memberIDs := c.AST.ExtraSlice(block.Left, block.Right)
+		// Pass 1: Process inherit, val, abstract members, and pre-register concrete members
+		// with fresh type variables so forward `this.B()` calls resolve cleanly.
+		memberVars := make([]TypeID, len(memberIDs))
+		for idx, mID := range memberIDs {
 			mn := *c.AST.Get(ast.NodeID(mID))
 			if mn.Kind != ast.KindMember {
 				continue
@@ -2480,16 +2715,20 @@ func (c *Checker) inferClass(id ast.NodeID, n ast.Node) (TypeID, error) {
 					return NoType, err
 				}
 				baseRoot := c.Types.Find(baseTy)
-				if c.Types.Nodes[baseRoot].Kind == TyRecord {
-					if baseRec, ok := c.Records[c.Types.Nodes[baseRoot].Name]; ok {
-						for i, bfName := range baseRec.FieldNames {
-							isMut := i < len(baseRec.FieldMutable) && baseRec.FieldMutable[i]
-							setField(bfName, baseRec.FieldTypes[i], isMut)
-						}
-					} else {
-						for bfName, bfTy := range c.Types.RowFields[baseRoot] {
-							setField(bfName, bfTy, c.Types.IsRowMutable(baseRoot, bfName))
-						}
+				if c.Types.Nodes[baseRoot].Kind != TyRecord {
+					c.popScope()
+					c.Types.Level--
+					return NoType, fmt.Errorf("class %q cannot inherit from non-class type %s",
+						c.AST.Strings.String(className), c.Types.Format(baseRoot))
+				}
+				if baseRec, ok := c.Records[c.Types.Nodes[baseRoot].Name]; ok {
+					for i, bfName := range baseRec.FieldNames {
+						isMut := i < len(baseRec.FieldMutable) && baseRec.FieldMutable[i]
+						setField(bfName, baseRec.FieldTypes[i], isMut)
+					}
+				} else {
+					for bfName, bfTy := range c.Types.RowFields[baseRoot] {
+						setField(bfName, bfTy, c.Types.IsRowMutable(baseRoot, bfName))
 					}
 				}
 			case token.TokenVal:
@@ -2504,8 +2743,8 @@ func (c *Checker) inferClass(id ast.NodeID, n ast.Node) (TypeID, error) {
 				setField(vName, vTy, isMut)
 				c.define(vName, TypeScheme{Body: vTy}, isMut)
 			default:
+				mName := token.StringID(mn.Data)
 				if mn.Flags&ast.FlagAbstract != 0 {
-					mName := token.StringID(mn.Data)
 					mTy, err := c.resolveTypeAST(ast.NodeID(mn.Left))
 					if err != nil {
 						c.popScope()
@@ -2515,23 +2754,49 @@ func (c *Checker) inferClass(id ast.NodeID, n ast.Node) (TypeID, error) {
 					setField(mName, mTy, false)
 					continue
 				}
-				mName := token.StringID(mn.Data)
-				c.pushScope()
-				if mn.Right != 0 {
-					c.define(token.StringID(mn.Right), TypeScheme{Body: classTy}, false)
+				if mn.Flags&ast.FlagStatic == 0 {
+					mv := c.Types.FreshVar()
+					memberVars[idx] = mv
+					setField(mName, mv, false)
 				}
-				mTy, err := c.inferNode(ast.NodeID(mn.Left))
+			}
+		}
+
+		// Pass 2: Infer concrete member bodies and unify with pre-registered member vars.
+		for idx, mID := range memberIDs {
+			mn := *c.AST.Get(ast.NodeID(mID))
+			if mn.Kind != ast.KindMember {
+				continue
+			}
+			op := token.TokenKind(mn.Op)
+			if op == token.TokenInherit || op == token.TokenVal || mn.Flags&ast.FlagAbstract != 0 {
+				continue
+			}
+			mName := token.StringID(mn.Data)
+			c.pushScope()
+			if mn.Right != 0 {
+				c.define(token.StringID(mn.Right), TypeScheme{Body: classTy}, false)
+			}
+			mTy, err := c.inferNode(ast.NodeID(mn.Left))
+			c.popScope()
+			if err != nil {
 				c.popScope()
-				if err != nil {
+				c.Types.Level--
+				return NoType, err
+			}
+			setField(mName, mTy, false)
+			if memberVars[idx] != NoType {
+				if err := c.Types.Unify(memberVars[idx], mTy); err != nil {
 					c.popScope()
 					c.Types.Level--
 					return NoType, err
 				}
+				mTy = c.Types.Find(memberVars[idx])
 				setField(mName, mTy, false)
-				if mn.Flags&ast.FlagStatic != 0 {
-					qualSym := c.AST.Strings.InternString(c.AST.Strings.String(className) + "." + c.AST.Strings.String(mName))
-					c.defineGlobal(qualSym, Binding{Scheme: c.Generalize(mTy)})
-				}
+			}
+			if mn.Flags&ast.FlagStatic != 0 {
+				qualSym := c.AST.Strings.InternString(c.AST.Strings.String(className) + "." + c.AST.Strings.String(mName))
+				c.defineGlobal(qualSym, Binding{Scheme: c.Generalize(mTy)})
 			}
 		}
 	}
@@ -2557,6 +2822,11 @@ func (c *Checker) inferClass(id ast.NodeID, n ast.Node) (TypeID, error) {
 
 func (c *Checker) inferObjExpr(id ast.NodeID, n ast.Node) (TypeID, error) {
 	ifaceName := token.StringID(n.Data)
+	ifaceRec, ok := c.Records[ifaceName]
+	if !ok {
+		return NoType, fmt.Errorf("unknown interface or class %q in object expression",
+			c.AST.Strings.String(ifaceName))
+	}
 	recTy := c.Types.Add(TypeNode{Kind: TyRecord, Name: token.NoString})
 	implTypes := make(map[token.StringID]TypeID)
 
@@ -2582,21 +2852,18 @@ func (c *Checker) inferObjExpr(id ast.NodeID, n ast.Node) (TypeID, error) {
 		}
 	}
 
-	if ifaceRec, ok := c.Records[ifaceName]; ok {
-		for i, reqName := range ifaceRec.FieldNames {
-			gotTy, exists := implTypes[reqName]
-			if !exists {
-				return NoType, fmt.Errorf("object expression for %q does not implement member %q",
-					c.AST.Strings.String(ifaceName), c.AST.Strings.String(reqName))
-			}
-			if err := c.Types.Unify(gotTy, ifaceRec.FieldTypes[i]); err != nil {
-				return NoType, fmt.Errorf("member %q in object expression for %q: %w",
-					c.AST.Strings.String(reqName), c.AST.Strings.String(ifaceName), err)
-			}
+	for i, reqName := range ifaceRec.FieldNames {
+		gotTy, exists := implTypes[reqName]
+		if !exists {
+			return NoType, fmt.Errorf("object expression for %q does not implement member %q",
+				c.AST.Strings.String(ifaceName), c.AST.Strings.String(reqName))
 		}
-		return c.recordNodeType(id, ifaceRec.RecordType), nil
+		if err := c.Types.Unify(gotTy, ifaceRec.FieldTypes[i]); err != nil {
+			return NoType, fmt.Errorf("member %q in object expression for %q: %w",
+				c.AST.Strings.String(reqName), c.AST.Strings.String(ifaceName), err)
+		}
 	}
-	return c.recordNodeType(id, recTy), nil
+	return c.recordNodeType(id, ifaceRec.RecordType), nil
 }
 
 func (c *Checker) inferTypeExt(id ast.NodeID, n ast.Node) (TypeID, error) {
@@ -2632,9 +2899,14 @@ func (c *Checker) inferTypeExt(id ast.NodeID, n ast.Node) (TypeID, error) {
 	if canonKey == token.NoString {
 		canonKey = targetSym
 	}
-	if c.ExtensionMethods[canonKey] == nil {
-		c.ExtensionMethods[canonKey] = make(map[token.StringID]ExtMethodInfo)
+
+	// Stage extension methods so failed inference rolls back cleanly with no partial registration.
+	type stagedExt struct {
+		nodeID  ast.NodeID
+		memName token.StringID
+		info    ExtMethodInfo
 	}
+	var staged []stagedExt
 
 	if n.Left != 0 {
 		block := c.AST.Get(ast.NodeID(n.Left))
@@ -2656,12 +2928,19 @@ func (c *Checker) inferTypeExt(id ast.NodeID, n ast.Node) (TypeID, error) {
 				return NoType, err
 			}
 			fnSym := c.AST.Strings.InternString("__ext_" + c.AST.Strings.String(canonKey) + "_" + c.AST.Strings.String(mName))
-			c.Types.SetExtMethodCall(ast.NodeID(mID), fnSym)
-			c.ExtensionMethods[canonKey][mName] = ExtMethodInfo{
-				FnSym:  fnSym,
-				Scheme: c.Generalize(mTy),
-			}
+			staged = append(staged, stagedExt{
+				nodeID:  ast.NodeID(mID),
+				memName: mName,
+				info: ExtMethodInfo{
+					FnSym:  fnSym,
+					Scheme: c.Generalize(mTy),
+				},
+			})
 		}
+	}
+	for _, s := range staged {
+		c.Types.SetExtMethodCall(s.nodeID, s.info.FnSym)
+		c.setExtensionMethod(canonKey, s.memName, s.info)
 	}
 	return c.recordNodeType(id, TypeUnit), nil
 }
@@ -2916,14 +3195,26 @@ func (c *Checker) inferTypeProvider(id ast.NodeID, n ast.Node) (TypeID, error) {
 	typeName := token.StringID(n.Data)
 	provNode := c.AST.Get(ast.NodeID(n.Left))
 	provName := c.AST.Strings.String(token.StringID(provNode.Data))
+	if n.Right == 0 {
+		return NoType, fmt.Errorf("type provider %s (%s): missing schema argument",
+			c.AST.Strings.String(typeName), provName)
+	}
 	argNode := c.AST.Get(ast.NodeID(n.Right))
+	if argNode.Kind != ast.KindString {
+		return NoType, fmt.Errorf("type provider %s (%s): schema argument must be a string literal",
+			c.AST.Strings.String(typeName), provName)
+	}
 	argStr := c.AST.Strings.String(token.StringID(argNode.Data))
 
 	switch provName {
+	case "JsonProvider":
+		// handled below
 	case "CsvProvider":
 		return c.inferCsvTypeProvider(id, typeName, argStr)
 	case "EnvProvider":
 		return c.inferEnvTypeProvider(id, typeName, argStr)
+	default:
+		return NoType, fmt.Errorf("unknown type provider %q (supported providers: JsonProvider, CsvProvider, EnvProvider)", provName)
 	}
 
 	rawJSON := strings.TrimSpace(argStr)
@@ -2970,10 +3261,7 @@ func (c *Checker) inferCsvTypeProvider(id ast.NodeID, typeName token.StringID, a
 		return NoType, fmt.Errorf("CsvProvider %s: invalid or empty CSV schema", c.AST.Strings.String(typeName))
 	}
 	headers := records[0]
-	var firstRow []string
-	if len(records) > 1 {
-		firstRow = records[1]
-	}
+	dataRows := records[1:]
 
 	fNames := make([]token.StringID, len(headers))
 	fTypes := make([]TypeID, len(headers))
@@ -2981,11 +3269,18 @@ func (c *Checker) inferCsvTypeProvider(id ast.NodeID, typeName token.StringID, a
 		col := strings.TrimSpace(h)
 		fid := c.AST.Strings.InternString(col)
 		fNames[i] = fid
-		sampleCell := ""
-		if i < len(firstRow) {
-			sampleCell = strings.TrimSpace(firstRow[i])
+		colTy := NoType
+		for _, row := range dataRows {
+			cell := ""
+			if i < len(row) {
+				cell = strings.TrimSpace(row[i])
+			}
+			colTy = mergeCsvScalarType(colTy, inferScalarStringType(cell))
 		}
-		fTypes[i] = inferScalarStringType(sampleCell)
+		if colTy == NoType {
+			colTy = TypeString
+		}
+		fTypes[i] = colTy
 		c.setFieldToRec(fid, typeName)
 	}
 	rowTy := c.Types.Add(TypeNode{Kind: TyRecord, Name: typeName})
@@ -3002,6 +3297,19 @@ func (c *Checker) inferCsvTypeProvider(id ast.NodeID, typeName token.StringID, a
 	c.defineGlobal(c.AST.Strings.InternString(typeStr+".Load"), Binding{Scheme: TypeScheme{Body: parseTy}})
 	c.defineGlobal(c.AST.Strings.InternString(typeStr+".Sample"), Binding{Scheme: TypeScheme{Body: listTy}})
 	return c.recordNodeType(id, TypeUnit), nil
+}
+
+func mergeCsvScalarType(a, b TypeID) TypeID {
+	if a == NoType {
+		return b
+	}
+	if b == NoType || a == b {
+		return a
+	}
+	if (a == TypeInt && b == TypeFloat) || (a == TypeFloat && b == TypeInt) {
+		return TypeFloat
+	}
+	return TypeString
 }
 
 func (c *Checker) inferEnvTypeProvider(id ast.NodeID, typeName token.StringID, argStr string) (TypeID, error) {
@@ -3053,8 +3361,8 @@ func inferScalarStringType(s string) TypeID {
 	if _, err := strconv.ParseInt(s, 10, 64); err == nil {
 		return TypeInt
 	}
-	if strings.Contains(s, ".") {
-		if _, err := strconv.ParseFloat(s, 64); err == nil {
+	if strings.ContainsAny(s, ".eE") {
+		if f, err := strconv.ParseFloat(s, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
 			return TypeFloat
 		}
 	}
@@ -3062,18 +3370,48 @@ func inferScalarStringType(s string) TypeID {
 }
 
 func (c *Checker) synthesizeJSONRecord(recName token.StringID, obj map[string]any) TypeID {
-	keys := make([]string, 0, len(obj))
-	for k := range obj {
+	return c.synthesizeJSONRecordFromObjects(recName, []map[string]any{obj})
+}
+
+func (c *Checker) synthesizeJSONRecordFromObjects(recName token.StringID, objs []map[string]any) TypeID {
+	keyCounts := make(map[string]int)
+	for _, obj := range objs {
+		for k := range obj {
+			keyCounts[k]++
+		}
+	}
+	keys := make([]string, 0, len(keyCounts))
+	for k := range keyCounts {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 
+	recPrefix := c.AST.Strings.String(recName)
 	fNames := make([]token.StringID, len(keys))
 	fTypes := make([]TypeID, len(keys))
 	for i, k := range keys {
 		fID := c.AST.Strings.InternString(k)
 		fNames[i] = fID
-		fTypes[i] = c.inferJSONValueType(c.AST.Strings.String(recName)+"_"+k, obj[k])
+		fieldPrefix := recPrefix + "_" + k
+		var merged TypeID
+		for _, obj := range objs {
+			v, exists := obj[k]
+			if !exists {
+				continue
+			}
+			vt := c.inferJSONValueType(fieldPrefix, v)
+			if merged == NoType {
+				merged = vt
+			} else {
+				merged = c.mergeJSONTypes(merged, vt)
+			}
+		}
+		if merged == NoType {
+			merged = c.Types.Add(TypeNode{Kind: TyOption, Left: uint32(c.Types.FreshVar())})
+		} else if keyCounts[k] < len(objs) && c.Types.Nodes[c.Types.Find(merged)].Kind != TyOption {
+			merged = c.Types.Add(TypeNode{Kind: TyOption, Left: uint32(merged)})
+		}
+		fTypes[i] = merged
 		c.setFieldToRec(fID, recName)
 	}
 	recTy := c.Types.Add(TypeNode{Kind: TyRecord, Name: recName})
@@ -3085,13 +3423,51 @@ func (c *Checker) synthesizeJSONRecord(recName token.StringID, obj map[string]an
 	return recTy
 }
 
+func (c *Checker) mergeJSONTypes(a, b TypeID) TypeID {
+	ra := c.Types.Find(a)
+	rb := c.Types.Find(b)
+	if ra == rb {
+		return ra
+	}
+	na := c.Types.Nodes[ra]
+	nb := c.Types.Nodes[rb]
+	if na.Kind == TyOption && nb.Kind == TyOption {
+		inner := c.mergeJSONTypes(TypeID(na.Left), TypeID(nb.Left))
+		return c.Types.Add(TypeNode{Kind: TyOption, Left: uint32(inner)})
+	}
+	if na.Kind == TyOption {
+		inner := c.mergeJSONTypes(TypeID(na.Left), rb)
+		return c.Types.Add(TypeNode{Kind: TyOption, Left: uint32(inner)})
+	}
+	if nb.Kind == TyOption {
+		inner := c.mergeJSONTypes(ra, TypeID(nb.Left))
+		return c.Types.Add(TypeNode{Kind: TyOption, Left: uint32(inner)})
+	}
+	if na.Kind == TyVar {
+		return rb
+	}
+	if nb.Kind == TyVar {
+		return ra
+	}
+	if (na.Kind == TyInt && nb.Kind == TyFloat) || (na.Kind == TyFloat && nb.Kind == TyInt) {
+		return TypeFloat
+	}
+	if na.Kind == TyList && nb.Kind == TyList {
+		inner := c.mergeJSONTypes(TypeID(na.Left), TypeID(nb.Left))
+		return c.Types.Add(TypeNode{Kind: TyList, Left: uint32(inner)})
+	}
+	return c.Types.FreshVar()
+}
+
 func (c *Checker) inferJSONValueType(prefix string, val any) TypeID {
 	switch v := val.(type) {
+	case nil:
+		return c.Types.Add(TypeNode{Kind: TyOption, Left: uint32(c.Types.FreshVar())})
 	case json.Number:
-		if strings.Contains(v.String(), ".") {
-			return TypeFloat
+		if _, err := strconv.ParseInt(v.String(), 10, 64); err == nil {
+			return TypeInt
 		}
-		return TypeInt
+		return TypeFloat
 	case float64:
 		return TypeFloat
 	case string:
@@ -3099,18 +3475,196 @@ func (c *Checker) inferJSONValueType(prefix string, val any) TypeID {
 	case bool:
 		return TypeBool
 	case []any:
-		elemTy := TypeUnit
-		if len(v) > 0 {
-			elemTy = c.inferJSONValueType(prefix+"_elem", v[0])
-		} else {
-			elemTy = c.Types.FreshVar()
+		if len(v) == 0 {
+			return c.Types.Add(TypeNode{Kind: TyList, Left: uint32(c.Types.FreshVar())})
+		}
+		// Check if all non-nil elements are JSON objects so we merge their fields into one record schema.
+		allObjects := true
+		hasNil := false
+		var objs []map[string]any
+		for _, elem := range v {
+			if elem == nil {
+				hasNil = true
+				continue
+			}
+			if m, ok := elem.(map[string]any); ok {
+				objs = append(objs, m)
+			} else {
+				allObjects = false
+				break
+			}
+		}
+		if allObjects && len(objs) > 0 {
+			subName := c.AST.Strings.InternString(prefix + "_elem")
+			elemTy := c.synthesizeJSONRecordFromObjects(subName, objs)
+			if hasNil {
+				elemTy = c.Types.Add(TypeNode{Kind: TyOption, Left: uint32(elemTy)})
+			}
+			return c.Types.Add(TypeNode{Kind: TyList, Left: uint32(elemTy)})
+		}
+		elemTy := c.inferJSONValueType(prefix+"_elem", v[0])
+		for i := 1; i < len(v); i++ {
+			elemTy = c.mergeJSONTypes(elemTy, c.inferJSONValueType(prefix+"_elem", v[i]))
 		}
 		return c.Types.Add(TypeNode{Kind: TyList, Left: uint32(elemTy)})
 	case map[string]any:
 		subName := c.AST.Strings.InternString(prefix)
 		return c.synthesizeJSONRecord(subName, v)
 	default:
-		return c.Types.FreshVar()
+		return c.Types.Add(TypeNode{Kind: TyOption, Left: uint32(c.Types.FreshVar())})
+	}
+}
+
+func (c *Checker) validateCompBuilderExists(builderSym token.StringID) error {
+	if builderSym == token.NoString {
+		return fmt.Errorf("computation expression missing builder")
+	}
+	if c.qualPrefixes[builderSym] {
+		return nil
+	}
+	if _, ok := c.lookup(builderSym); ok {
+		return nil
+	}
+	return fmt.Errorf("unknown computation expression builder %q", c.AST.Strings.String(builderSym))
+}
+
+func (c *Checker) lookupBuilderMethod(builderSym token.StringID, method string) (TypeID, error) {
+	if builderSym == token.NoString {
+		return NoType, fmt.Errorf("computation expression missing builder")
+	}
+	builderName := c.AST.Strings.String(builderSym)
+	methodSym := c.AST.Strings.InternString(method)
+	if qualID, ok := c.lookupQualifiedID(builderSym, methodSym); ok {
+		if b, found := c.lookup(qualID); found {
+			return c.Instantiate(b.Scheme), nil
+		}
+	}
+	if b, ok := c.lookup(builderSym); ok {
+		bTy := c.Instantiate(b.Scheme)
+		recvRoot := c.Types.Find(bTy)
+		switch c.Types.Nodes[recvRoot].Kind {
+		case TyRecord:
+			c.populateNominalRecordRows(recvRoot)
+			if fTy, exists := c.Types.RowFields[recvRoot][methodSym]; exists {
+				return fTy, nil
+			}
+			if ext, found := c.lookupExtMethod(recvRoot, methodSym); found {
+				return c.Instantiate(ext.Scheme), nil
+			}
+			return NoType, fmt.Errorf("computation expression builder %q does not implement required method %q", builderName, method)
+		case TyVar:
+			if c.Types.Nodes[recvRoot].Flags&(TypeFlagNumeric|TypeFlagAddable|TypeFlagDimless) != 0 {
+				return NoType, fmt.Errorf("computation expression builder %q has non-builder type %s", builderName, c.Types.Format(recvRoot))
+			}
+			if fTy, exists := c.Types.RowFields[recvRoot][methodSym]; exists {
+				return fTy, nil
+			}
+			fTy := c.Types.FreshVar()
+			c.Types.SetRowField(recvRoot, methodSym, fTy)
+			return fTy, nil
+		default:
+			if ext, found := c.lookupExtMethod(recvRoot, methodSym); found {
+				return c.Instantiate(ext.Scheme), nil
+			}
+			return NoType, fmt.Errorf("computation expression builder %q of type %s does not implement required method %q",
+				builderName, c.Types.Format(recvRoot), method)
+		}
+	}
+	if c.qualPrefixes[builderSym] {
+		return NoType, fmt.Errorf("computation expression builder %q does not implement required method %q", builderName, method)
+	}
+	return NoType, fmt.Errorf("unknown computation expression builder %q", builderName)
+}
+
+func (c *Checker) inferCompStmts(builderSym token.StringID, stmts []uint32) (TypeID, error) {
+	if len(stmts) == 0 {
+		zeroFn, err := c.lookupBuilderMethod(builderSym, "Zero")
+		if err != nil {
+			return NoType, err
+		}
+		retTy := c.Types.FreshVar()
+		expected := c.Types.Add(TypeNode{Kind: TyArrow, Left: uint32(TypeUnit), Right: uint32(retTy)})
+		if err := c.Types.Unify(zeroFn, expected); err != nil {
+			return NoType, fmt.Errorf("computation expression %q Zero type mismatch: %w",
+				c.AST.Strings.String(builderSym), err)
+		}
+		return c.Types.Find(retTy), nil
+	}
+
+	firstID := ast.NodeID(stmts[0])
+	first := *c.AST.Get(firstID)
+	rest := stmts[1:]
+
+	switch first.Kind {
+	case ast.KindBindBang:
+		nextStmts := rest
+		if first.Right != 0 {
+			nextStmts = make([]uint32, 0, len(rest)+1)
+			nextStmts = append(nextStmts, first.Right)
+			nextStmts = append(nextStmts, rest...)
+		}
+		rhsTy, err := c.inferNode(ast.NodeID(first.Left))
+		if err != nil {
+			return NoType, err
+		}
+		bindFn, err := c.lookupBuilderMethod(builderSym, "Bind")
+		if err != nil {
+			return NoType, err
+		}
+		elemTy := c.Types.FreshVar()
+		if token.TokenKind(first.Op) == token.TokenDoBang {
+			elemTy = TypeUnit
+		}
+		contRetTy := c.Types.FreshVar()
+		resTy := c.Types.FreshVar()
+		contFnTy := c.Types.Add(TypeNode{Kind: TyArrow, Left: uint32(elemTy), Right: uint32(contRetTy)})
+		expectedBind := c.Types.Add(TypeNode{
+			Kind:  TyArrow,
+			Left:  uint32(rhsTy),
+			Right: uint32(c.Types.Add(TypeNode{Kind: TyArrow, Left: uint32(contFnTy), Right: uint32(resTy)})),
+		})
+		if err := c.Types.Unify(bindFn, expectedBind); err != nil {
+			return NoType, fmt.Errorf("computation expression %q Bind type mismatch: %w",
+				c.AST.Strings.String(builderSym), err)
+		}
+		elemTy = c.Types.Find(elemTy)
+		c.pushScope()
+		if name := token.StringID(first.Data); name != token.NoString {
+			c.define(name, TypeScheme{Body: elemTy}, false)
+		}
+		actualContTy, err := c.inferCompStmts(builderSym, nextStmts)
+		c.popScope()
+		if err != nil {
+			return NoType, err
+		}
+		if err := c.Types.Unify(actualContTy, contRetTy); err != nil {
+			return NoType, fmt.Errorf("computation expression %q continuation type mismatch: %w",
+				c.AST.Strings.String(builderSym), err)
+		}
+		return c.recordNodeType(firstID, c.Types.Find(resTy)), nil
+
+	case ast.KindReturn:
+		return c.inferNode(firstID)
+
+	case ast.KindLet, ast.KindLetMutable, ast.KindLetRec, ast.KindUse:
+		letTy, err := c.inferNode(firstID)
+		if err != nil {
+			return NoType, err
+		}
+		if len(rest) == 0 {
+			return letTy, nil
+		}
+		return c.inferCompStmts(builderSym, rest)
+
+	default:
+		firstTy, err := c.inferNode(firstID)
+		if err != nil {
+			return NoType, err
+		}
+		if len(rest) == 0 {
+			return firstTy, nil
+		}
+		return c.inferCompStmts(builderSym, rest)
 	}
 }
 
@@ -3723,14 +4277,17 @@ func (c *Checker) inferInfix(id ast.NodeID, n ast.Node) (TypeID, error) {
 			if err := c.Types.ConstrainNumeric(baseL); err != nil {
 				return NoType, err
 			}
-			resMeasure := c.Types.MultiplyMeasures(mL, mR, op == token.TokenSlash)
+			resMeasure, err := c.Types.MultiplyMeasuresChecked(mL, mR, op == token.TokenSlash)
+			if err != nil {
+				return NoType, err
+			}
 			return c.recordNodeType(id, c.Types.MakeMeasureType(baseL, resMeasure)), nil
 		}
 		if err := c.Types.Unify(lTy, rTy); err != nil {
 			return NoType, err
 		}
 		resolved := c.Types.Find(lTy)
-		if err := c.Types.ConstrainNumeric(resolved); err != nil {
+		if err := c.Types.ConstrainDimless(resolved); err != nil {
 			return NoType, err
 		}
 		return c.recordNodeType(id, resolved), nil
@@ -4555,7 +5112,10 @@ func (c *Checker) resolveTypeASTWithEnv(nodeID ast.NodeID, subst map[token.Strin
 			namedRoot := c.Types.Find(namedTy)
 			namedNode := c.Types.Nodes[namedRoot]
 			if (namedNode.Kind == TyFloat || namedNode.Kind == TyInt) && argNode != nil && argNode.Kind == ast.KindMeasureUnit {
-				mID := c.Types.BuildMeasureFromAST(c.AST, ast.NodeID(n.Right))
+				mID, err := c.buildMeasureFromAST(ast.NodeID(n.Right), subst)
+				if err != nil {
+					return NoType, err
+				}
 				return c.Types.MakeMeasureType(namedTy, mID), nil
 			}
 			if namedNode.Kind == TyRecord {

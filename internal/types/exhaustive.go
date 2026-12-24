@@ -2,6 +2,7 @@ package types
 
 import (
 	"fmt"
+	"math"
 	"sort"
 
 	"fml/internal/ast"
@@ -106,6 +107,10 @@ func (c *Checker) astToMPat(patID ast.NodeID) mPat {
 		case ast.KindInt:
 			return mPat{kind: mpIntLit, val: lit.Data}
 		case ast.KindFloat:
+			f := math.Float64frombits(lit.Data)
+			if f == 0 {
+				return mPat{kind: mpFloatLit, val: 0}
+			}
 			return mPat{kind: mpFloatLit, val: lit.Data}
 		case ast.KindString:
 			return mPat{kind: mpStrLit, tag: token.StringID(lit.Data)}
@@ -215,6 +220,9 @@ func mergeAndMPat(a, b mPat) mPat {
 	if b.kind == mpWild {
 		return a
 	}
+	if a.kind == mpOpaque || b.kind == mpOpaque {
+		return mPat{kind: mpOpaque}
+	}
 	if a.kind == mpTuple && b.kind == mpTuple && len(a.subs) == len(b.subs) {
 		subs := make([]mPat, len(a.subs))
 		allWild := true
@@ -242,6 +250,46 @@ func mergeAndMPat(a, b mPat) mPat {
 			}
 		}
 		return mPat{kind: mpRecord, fields: merged}
+	}
+	if a.kind == b.kind {
+		switch a.kind {
+		case mpNil, mpNone:
+			return a
+		case mpBool, mpIntLit, mpFloatLit:
+			if a.val == b.val {
+				return a
+			}
+			return mPat{kind: mpOpaque}
+		case mpStrLit, mpExnTag:
+			if a.tag == b.tag {
+				return a
+			}
+			return mPat{kind: mpOpaque}
+		case mpCons, mpSome, mpOk, mpError:
+			if len(a.subs) == len(b.subs) {
+				subs := make([]mPat, len(a.subs))
+				for i := range a.subs {
+					subs[i] = mergeAndMPat(a.subs[i], b.subs[i])
+				}
+				return mPat{kind: a.kind, subs: subs}
+			}
+		case mpArray:
+			if a.val == b.val && len(a.subs) == len(b.subs) {
+				subs := make([]mPat, len(a.subs))
+				for i := range a.subs {
+					subs[i] = mergeAndMPat(a.subs[i], b.subs[i])
+				}
+				return mPat{kind: mpArray, val: a.val, subs: subs}
+			}
+		case mpDU, mpActive:
+			if a.tag == b.tag && len(a.subs) == len(b.subs) {
+				subs := make([]mPat, len(a.subs))
+				for i := range a.subs {
+					subs[i] = mergeAndMPat(a.subs[i], b.subs[i])
+				}
+				return mPat{kind: a.kind, tag: a.tag, subs: subs}
+			}
+		}
 	}
 	return mPat{kind: mpOpaque}
 }
@@ -377,6 +425,11 @@ func (c *Checker) CheckExhaustive(matchNodeID ast.NodeID, scrutTy TypeID) error 
 	var activeGroup []token.StringID
 	var seenActive map[token.StringID]bool
 
+	maxBudget := c.ExhaustiveBudget
+	if maxBudget <= 0 {
+		maxBudget = 10000
+	}
+
 	for i, armID := range arms {
 		arm := c.AST.Get(ast.NodeID(armID))
 		isGuarded := arm.Data != 0
@@ -394,8 +447,9 @@ func (c *Checker) CheckExhaustive(matchNodeID ast.NodeID, scrutTy TypeID) error 
 			}
 		}
 
-		budget := 10000
-		if !c.isUseful(matrix, []mPat{pat}, colTypes, &budget) {
+		budget := maxBudget
+		hitBudget := false
+		if !c.isUseful(matrix, []mPat{pat}, colTypes, &budget, &hitBudget) {
 			return fmt.Errorf("redundant pattern match arm at index %d", i)
 		}
 		if !isGuarded && pat.kind != mpOpaque {
@@ -403,8 +457,17 @@ func (c *Checker) CheckExhaustive(matchNodeID ast.NodeID, scrutTy TypeID) error 
 		}
 	}
 
-	budget := 10000
-	if !c.isUseful(matrix, []mPat{{kind: mpWild}}, colTypes, &budget) {
+	budget := maxBudget
+	hitBudget := false
+	if !c.isUseful(matrix, []mPat{{kind: mpWild}}, colTypes, &budget, &hitBudget) {
+		return nil
+	}
+	if hitBudget {
+		msg := "warning: exhaustiveness check exceeded complexity budget; match may be non-exhaustive"
+		if _, tk, ok := c.findNodeToken(matchNodeID); ok && tk.Line > 0 {
+			msg = fmt.Sprintf("warning: exhaustiveness check exceeded complexity budget; match may be non-exhaustive (line %d, col %d)", tk.Line, tk.Col)
+		}
+		c.Warnings = append(c.Warnings, msg)
 		return nil
 	}
 
@@ -466,7 +529,7 @@ func (c *Checker) formatNonExhaustiveError(scrutTy TypeID, matrix [][]mPat, acti
 		c.Types.Format(scrutTy))
 }
 
-func (c *Checker) isUseful(matrix [][]mPat, row []mPat, colTypes []TypeID, budget *int) bool {
+func (c *Checker) isUseful(matrix [][]mPat, row []mPat, colTypes []TypeID, budget *int, hitBudget *bool) bool {
 	if len(matrix) == 0 {
 		return true
 	}
@@ -474,6 +537,9 @@ func (c *Checker) isUseful(matrix [][]mPat, row []mPat, colTypes []TypeID, budge
 		return false
 	}
 	if *budget <= 0 {
+		if hitBudget != nil {
+			*hitBudget = true
+		}
 		return true
 	}
 	*budget--
@@ -487,13 +553,13 @@ func (c *Checker) isUseful(matrix [][]mPat, row []mPat, colTypes []TypeID, budge
 		if len(defMat) == 0 {
 			return true
 		}
-		return c.isUseful(defMat, row[1:], colTypes[1:], budget)
+		return c.isUseful(defMat, row[1:], colTypes[1:], budget, hitBudget)
 
 	case mpTuple:
-		return c.isUsefulTuple(matrix, row, colTypes, len(q0.subs), budget)
+		return c.isUsefulTuple(matrix, row, colTypes, len(q0.subs), budget, hitBudget)
 
 	case mpRecord:
-		return c.isUsefulRecord(matrix, row, colTypes, budget)
+		return c.isUsefulRecord(matrix, row, colTypes, budget, hitBudget)
 
 	case mpWild:
 		// Check whether column 0 decomposes as a tuple or record.
@@ -509,13 +575,13 @@ func (c *Checker) isUseful(matrix [][]mPat, row []mPat, colTypes []TypeID, budge
 			}
 		}
 		if tupleArity > 0 {
-			return c.isUsefulTuple(matrix, row, colTypes, tupleArity, budget)
+			return c.isUsefulTuple(matrix, row, colTypes, tupleArity, budget, hitBudget)
 		}
 		if hasRecord {
-			return c.isUsefulRecord(matrix, row, colTypes, budget)
+			return c.isUsefulRecord(matrix, row, colTypes, budget, hitBudget)
 		}
 		if colTy != NoType && c.Types.Nodes[colTy].Kind == TyTuple && c.Types.Nodes[colTy].Right > 0 {
-			return c.isUsefulTuple(matrix, row, colTypes, int(c.Types.Nodes[colTy].Right), budget)
+			return c.isUsefulTuple(matrix, row, colTypes, int(c.Types.Nodes[colTy].Right), budget, hitBudget)
 		}
 
 		// Determine if column 0 has a complete finite constructor signature.
@@ -546,16 +612,41 @@ func (c *Checker) isUseful(matrix [][]mPat, row []mPat, colTypes []TypeID, budge
 					specTypes := make([]TypeID, len(subTys)+len(colTypes)-1)
 					copy(specTypes, subTys)
 					copy(specTypes[len(subTys):], colTypes[1:])
-					if c.isUseful(specMat, specRow, specTypes, budget) {
+					if c.isUseful(specMat, specRow, specTypes, budget, hitBudget) {
 						return true
 					}
 				}
 				return false
 			}
 		}
-		return c.isUseful(defaultMatrix(matrix), row[1:], colTypes[1:], budget)
+		return c.isUseful(defaultMatrix(matrix), row[1:], colTypes[1:], budget, hitBudget)
 
 	default:
+		// If column 0 already has a complete total active-pattern group in matrix
+		// that does not contain q0, check whether that total group already covers
+		// all values for row[1:] (mixed active-pattern redundancy).
+		if activeSig, ok := c.completeActiveSignatureNotContaining(matrix, q0); ok {
+			coveredByActive := true
+			for _, ck := range activeSig {
+				specMat := specializeMatrix(matrix, ck)
+				specRow := make([]mPat, ck.arity+len(row)-1)
+				for i := 0; i < ck.arity; i++ {
+					specRow[i] = mPat{kind: mpWild}
+				}
+				copy(specRow[ck.arity:], row[1:])
+				subTys := c.ctorSubTypes(ck, colTy)
+				specTypes := make([]TypeID, len(subTys)+len(colTypes)-1)
+				copy(specTypes, subTys)
+				copy(specTypes[len(subTys):], colTypes[1:])
+				if c.isUseful(specMat, specRow, specTypes, budget, hitBudget) {
+					coveredByActive = false
+					break
+				}
+			}
+			if coveredByActive {
+				return false
+			}
+		}
 		ck := q0.ctorKey()
 		specMat := specializeMatrix(matrix, ck)
 		specRow := make([]mPat, ck.arity+len(row)-1)
@@ -571,11 +662,11 @@ func (c *Checker) isUseful(matrix [][]mPat, row []mPat, colTypes []TypeID, budge
 		specTypes := make([]TypeID, len(subTys)+len(colTypes)-1)
 		copy(specTypes, subTys)
 		copy(specTypes[len(subTys):], colTypes[1:])
-		return c.isUseful(specMat, specRow, specTypes, budget)
+		return c.isUseful(specMat, specRow, specTypes, budget, hitBudget)
 	}
 }
 
-func (c *Checker) isUsefulTuple(matrix [][]mPat, row []mPat, colTypes []TypeID, arity int, budget *int) bool {
+func (c *Checker) isUsefulTuple(matrix [][]mPat, row []mPat, colTypes []TypeID, arity int, budget *int, hitBudget *bool) bool {
 	expMat := make([][]mPat, 0, len(matrix))
 	for _, r := range matrix {
 		if r[0].kind == mpWild {
@@ -611,10 +702,10 @@ func (c *Checker) isUsefulTuple(matrix [][]mPat, row []mPat, colTypes []TypeID, 
 		}
 	}
 	copy(expTypes[arity:], colTypes[1:])
-	return c.isUseful(expMat, expRow, expTypes, budget)
+	return c.isUseful(expMat, expRow, expTypes, budget, hitBudget)
 }
 
-func (c *Checker) isUsefulRecord(matrix [][]mPat, row []mPat, colTypes []TypeID, budget *int) bool {
+func (c *Checker) isUsefulRecord(matrix [][]mPat, row []mPat, colTypes []TypeID, budget *int, hitBudget *bool) bool {
 	fieldSet := make(map[token.StringID]struct{})
 	if row[0].kind == mpRecord {
 		for f := range row[0].fields {
@@ -629,7 +720,7 @@ func (c *Checker) isUsefulRecord(matrix [][]mPat, row []mPat, colTypes []TypeID,
 		}
 	}
 	if len(fieldSet) == 0 {
-		return c.isUseful(defaultMatrix(matrix), row[1:], colTypes[1:], budget)
+		return c.isUseful(defaultMatrix(matrix), row[1:], colTypes[1:], budget, hitBudget)
 	}
 	fields := make([]token.StringID, 0, len(fieldSet))
 	for f := range fieldSet {
@@ -686,36 +777,119 @@ func (c *Checker) isUsefulRecord(matrix [][]mPat, row []mPat, colTypes []TypeID,
 		}
 	}
 	copy(expTypes[k:], colTypes[1:])
-	return c.isUseful(expMat, expRow, expTypes, budget)
+	return c.isUseful(expMat, expRow, expTypes, budget, hitBudget)
+}
+
+func (c *Checker) buildActiveGroupSig(matrix [][]mPat, group []token.StringID) ([]mpCtorKey, bool) {
+	if len(group) == 0 {
+		return nil, false
+	}
+	sig := make([]mpCtorKey, 0, len(group))
+	for _, tag := range group {
+		if tag == c.symWild {
+			return nil, false // partial active pattern
+		}
+		arity := 0
+		if _, hasPay := c.ActivePatPayloads[tag]; hasPay {
+			arity = 1
+		} else {
+			for _, row := range matrix {
+				if row[0].kind == mpActive && row[0].tag == tag && len(row[0].subs) > 0 {
+					arity = 1
+					break
+				}
+			}
+		}
+		sig = append(sig, mpCtorKey{kind: mpActive, tag: tag, arity: arity})
+	}
+	return sig, true
+}
+
+func (c *Checker) completeActiveSignatureNotContaining(matrix [][]mPat, q0 mPat) ([]mpCtorKey, bool) {
+	presentTags := make(map[token.StringID]bool)
+	for _, r := range matrix {
+		if r[0].kind == mpActive {
+			presentTags[r[0].tag] = true
+		}
+	}
+	if len(presentTags) == 0 {
+		return nil, false
+	}
+	checked := make(map[token.StringID]bool)
+	for _, r := range matrix {
+		if r[0].kind != mpActive {
+			continue
+		}
+		group, ok := c.ActivePats[r[0].tag]
+		if !ok || len(group) == 0 || checked[group[0]] {
+			continue
+		}
+		checked[group[0]] = true
+		containsQ0 := false
+		allPresent := true
+		for _, tag := range group {
+			if tag == c.symWild {
+				allPresent = false
+				break
+			}
+			if q0.kind == mpActive && q0.tag == tag {
+				containsQ0 = true
+			}
+			if !presentTags[tag] {
+				allPresent = false
+			}
+		}
+		if allPresent && !containsQ0 {
+			if sig, ok := c.buildActiveGroupSig(matrix, group); ok {
+				return sig, true
+			}
+		}
+	}
+	return nil, false
 }
 
 func (c *Checker) completeSignature(matrix [][]mPat, colTy TypeID) ([]mpCtorKey, bool) {
 	// Check active pattern columns first (they match arbitrary underlying types like int).
+	// When multiple active pattern groups appear in the same match, prefer a group whose
+	// tags are all present in matrix.
+	presentTags := make(map[token.StringID]bool)
 	for _, r := range matrix {
 		if r[0].kind == mpActive {
+			presentTags[r[0].tag] = true
+		}
+	}
+	if len(presentTags) > 0 {
+		var fallbackSig []mpCtorKey
+		checked := make(map[token.StringID]bool)
+		for _, r := range matrix {
+			if r[0].kind != mpActive {
+				continue
+			}
 			group, ok := c.ActivePats[r[0].tag]
-			if !ok || len(group) == 0 {
-				return nil, false
+			if !ok || len(group) == 0 || checked[group[0]] {
+				continue
 			}
-			sig := make([]mpCtorKey, 0, len(group))
+			checked[group[0]] = true
+			sig, total := c.buildActiveGroupSig(matrix, group)
+			if !total {
+				continue
+			}
+			allPresent := true
 			for _, tag := range group {
-				if tag == c.symWild {
-					return nil, false // partial active pattern
+				if !presentTags[tag] {
+					allPresent = false
+					break
 				}
-				arity := 0
-				if _, hasPay := c.ActivePatPayloads[tag]; hasPay {
-					arity = 1
-				} else {
-					for _, row := range matrix {
-						if row[0].kind == mpActive && row[0].tag == tag && len(row[0].subs) > 0 {
-							arity = 1
-							break
-						}
-					}
-				}
-				sig = append(sig, mpCtorKey{kind: mpActive, tag: tag, arity: arity})
 			}
-			return sig, true
+			if allPresent {
+				return sig, true
+			}
+			if fallbackSig == nil {
+				fallbackSig = sig
+			}
+		}
+		if fallbackSig != nil {
+			return fallbackSig, true
 		}
 	}
 

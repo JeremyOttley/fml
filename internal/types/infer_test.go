@@ -538,8 +538,8 @@ func TestInferJSONValueTypeAllVariants(t *testing.T) {
 		t.Fatalf("expected TyRecord for object, got %s", chk.Types.Format(objTy))
 	}
 	nullTy := chk.inferJSONValueType("null", nil)
-	if chk.Types.Nodes[chk.Types.Find(nullTy)].Kind != TyVar {
-		t.Fatalf("expected TyVar for nil/default JSON value, got %s", chk.Types.Format(nullTy))
+	if chk.Types.Nodes[chk.Types.Find(nullTy)].Kind != TyOption {
+		t.Fatalf("expected TyOption for nil/default JSON value, got %s", chk.Types.Format(nullTy))
 	}
 }
 

@@ -110,6 +110,10 @@ let n2 = evalNested (Circle 7)
 let n3 = evalNested (Rect (0, 15))
 let n4 = evalNested (Rect (3, 4))
 
+module type COMPARABLE = sig
+    val eq : int -> int -> int
+end
+
 module IntOrd =
     let eq a b = if a == b then 10 else 0
 
@@ -121,6 +125,9 @@ let fRes = IntChecker.check 5 5
 
 type Counter(init: int) =
     member _.Get = init + 1
+
+type IPrintable =
+    abstract member Val : int
 
 let c = Counter 41
 let obj = { new IPrintable with member _.Val = 8 }
