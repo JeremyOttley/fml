@@ -1,18 +1,64 @@
-// Example 1: Zero-Overhead Units of Measure, Active Patterns & Wadler Pretty-Printing
+// Example 1: Aerospace Units of Measure, Active Patterns, Lazy Seq & Wadler Pretty-Printing
 [<Measure>] type kg
 [<Measure>] type m
 [<Measure>] type s
-let (|Even|Odd|) n = if n % 2 == 0 then Even else Odd
-let momentum (mass: float<kg>) (vel: float<m/s>) = mass * vel
-let kineticEnergy (mass: float<kg>) (vel: float<m/s>) = 0.5 * mass * vel * vel
-let p = momentum 12.0<kg> 15.0<m/s>
-let ke = kineticEnergy 12.0<kg> 15.0<m/s>
-let evenHarmonicsSum =
+[<Measure>] type N
+let (|ActivePulse|DampedPulse|) n =
+    if n % 2 == 0 then ActivePulse else DampedPulse
+let rec lnSeries y term k acc =
+    if k > 25.0 then
+        acc
+    else
+        lnSeries y (term * y * y) (k + 2.0) (acc + term / k)
+let lnApprox x =
+    let y = (x - 1.0) / (x + 1.0)
+    2.0 * lnSeries y y 1.0 0.0
+let g0 = 9.80665<m/s^2>
+let exhaustVelocity (isp: float<s>) = isp * g0
+let rocketThrust (mdot: float<kg/s>) (ve: float<m/s>) =
+    mdot * ve * 1.0<N*s^2/kg/m>
+let tsiolkovskyDeltaV (isp: float<s>) (m0: float<kg>) (mf: float<kg>) =
+    let massRatio = m0 / mf
+    exhaustVelocity isp * lnApprox massRatio
+let circularOrbitalVelocity (mu: float<m^3/s^2>) (radius: float<m>) =
+    let vSq = mu / radius / 1.0<m^2/s^2>
+    Math.sqrt vSq * 1.0<m/s>
+let spacecraftMomentum (mass: float<kg>) (vel: float<m/s>) = mass * vel
+let spacecraftKineticEnergy (mass: float<kg>) (vel: float<m/s>) =
+    0.5 * mass * vel * vel
+// Upper-stage LOX/RP-1 burn and 400 km LEO spacecraft parameters
+let isp = 348.0<s>
+let massFlow = 285.0<kg/s>
+let wetMass = 110000.0<kg>
+let dryMass = 32000.0<kg>
+let spacecraftMass = 4200.0<kg>
+let muEarth = 3.986004418e+14<m^3/s^2>
+let leoRadius = 6.771e+06<m>
+let ve = exhaustVelocity isp
+let thrust = rocketThrust massFlow ve
+let deltaV = tsiolkovskyDeltaV isp wetMass dryMass
+let vOrb = circularOrbitalVelocity muEarth leoRadius
+let p = spacecraftMomentum spacecraftMass vOrb
+let ke = spacecraftKineticEnergy spacecraftMass vOrb
+let rcsPulseBudget =
     Seq.init 8 (fn i -> i + 1)
-        |> Seq.filter (fn n -> match n with | Even -> true | Odd -> false)
+        |> Seq.filter (fn n ->
+            match n with
+            | ActivePulse -> true
+            | DampedPulse -> false)
         |> Seq.map (fn n -> n * 25)
         |> Seq.sum
+let lineItem (label, value) =
+    Format.concat Format.line (Format.text $"{label}={value}")
+let metrics =
+    [("Isp(s)", $"{isp:0.0}"); ("Ve(m/s)", $"{ve:0.00}"); ("Thrust(N)", $"{thrust:0.0}"); ("DeltaV(m/s)", $"{deltaV:0.00}"); ("Vorb(m/s)", $"{vOrb:0.00}"); ("Momentum(kg*m/s)", $"{p:0.0}"); ("KE(J)", $"{ke:0.0}"); ("RCSBudget(N*s)", $"{rcsPulseBudget}")]
+let bodyDoc =
+    metrics
+        |> List.fold (fn acc ->
+            fn item -> Format.concat acc (lineItem item)) Format.empty
 let report =
-    Format.group (Format.concat (Format.text "Momentum(kg*m/s)=180") (Format.concat Format.line (Format.text "KineticEnergy(J)=1350")))
-printfn (Format.pretty 80 report)
-evenHarmonicsSum
+    Format.group (Format.concat (Format.text "FlightDynamicsReport:") (Format.nest 2 bodyDoc))
+printfn "--- Wide Layout (width=180) ---"
+printfn (Format.pretty 180 report)
+printfn "--- Narrow Layout (width=36) ---"
+printfn (Format.pretty 36 report)
