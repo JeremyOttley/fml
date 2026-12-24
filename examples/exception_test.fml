@@ -1,58 +1,106 @@
-// FML Phase II (F02) Typed Exceptions & Pattern Matching in try...with Test Suite
-exception EmptyStack
-exception NotFound of string
-exception HttpError of int * string
-exception ValidationFailed of list<string>
-let fetchAccount id =
-    if id == 0 then
-        raise (NotFound "Account 0 does not exist")
-    else
-        if id < 0 then
-            raise (ValidationFailed ["ID must be positive"; "non-zero required"])
-        else
-            if id == 404 then
-                raise (HttpError (404, "Missing remote account"))
-            else
-                if id == 500 then
-                    raise (HttpError (500, "Internal failure"))
-                else
-                    if id == 999 then
-                        raise EmptyStack
-                    else
-                        "Account:" ^ string id
-let safeFetch id =
+// Aerospace Flight-Envelope & Sensor Fault Exception Test Suite (`fml test examples/`)
+exception TelemetryDropout
+exception SensorFault of string
+exception EnvelopeExceedance of int * string
+exception PreflightChecklistFailed of list<string>
+let checkFlightChannel channelId =
+    match channelId with
+    | 0 -> raise (SensorFault "IMU gyro channel 0 offline")
+    | c when c < 0 ->
+        raise (PreflightChecklistFailed ["channel ID must be positive"; "bus parity required"])
+    | 404 -> raise (EnvelopeExceedance (404, "Max-Q dynamic pressure limit"))
+    | 500 -> raise (EnvelopeExceedance (500, "TVC gimbal actuator stall"))
+    | 999 -> raise TelemetryDropout
+    | 888 -> failwith "uncalibrated pitot static port"
+    | c -> $"Channel:{c}:NOMINAL"
+let safeInspect channelId =
     try
-        fetchAccount id
+        checkFlightChannel channelId
     with
-    | NotFound msg -> "NotFound: " ^ msg
-    | HttpError (status, body) when status == 404 -> "404: " ^ body
-    | HttpError (status, _) -> "HTTP " ^ string status
-    | ValidationFailed errs -> "Invalid: " ^ String.join ", " errs
-    | EmptyStack -> "EmptyStack"
+    | SensorFault msg -> "SensorFault: " ^ msg
+    | EnvelopeExceedance (code, detail) when code == 404 ->
+        "Limit404: " ^ detail
+    | EnvelopeExceedance (code, _) -> "Limit " ^ string code
+    | PreflightChecklistFailed errs -> "Preflight: " ^ String.join ", " errs
+    | TelemetryDropout -> "TelemetryDropout"
+    | Failure msg -> "Failwith: " ^ msg
     | _ -> "Unexpected"
 // Nested try...with verifying unhandled exception re-raise
-let nestedCatch id =
+let nestedGuard channelId =
     try
         try
-            fetchAccount id
+            checkFlightChannel channelId
         with
-        | NotFound msg -> "InnerNotFound: " ^ msg
+        | SensorFault msg -> "InnerSensor: " ^ msg
     with
-    | HttpError (status, body) -> "OuterHttp:" ^ string status ^ ":" ^ body
+    | EnvelopeExceedance (code, detail) -> $"OuterLimit:{code}:{detail}"
     | _ -> "OuterFallback"
-// Native Go I/O error interception via Failure
-let readMissingFile () =
+// Type-test patterns (:? T as ex) for exception hierarchy dispatch
+let classifyByTypeTest channelId =
     try
-        File.readText "/nonexistent/fml/path/that/does/not/exist.txt"
+        checkFlightChannel channelId
+    with
+    | :? SensorFault as ex ->
+        match ex with
+        | SensorFault msg -> "TypedSensor:" ^ msg
+        | _ -> "TypedSensor:unknown"
+    | :? EnvelopeExceedance as ex ->
+        match ex with
+        | EnvelopeExceedance (code, _) -> $"TypedLimit:{code}"
+        | _ -> "TypedLimit:unknown"
+    | :? System.Exception -> "SystemException"
+// try...with...finally guaranteeing cleanup on both normal and faulted paths
+let mutable flushCount = 0
+let inspectWithFinally channelId =
+    try
+        try
+            checkFlightChannel channelId
+        with
+        | TelemetryDropout -> "RecoveredDropout"
+        | Failure msg -> "RecoveredFailure:" ^ msg
+    finally
+        flushCount <- flushCount + 1
+let propagateWithFinally () =
+    try
+        try
+            raise (SensorFault "star-tracker blinded")
+        finally
+            flushCount <- flushCount + 10
+    with
+    | SensorFault msg -> msg
+    | _ -> "missed"
+// Scoped resource disposal (`let use`) with File.openReader and unique temp path
+let readFlightRecorder () =
+    let path = $"/tmp/fml_fdr_{Crypto.uuid4 ()}.log"
+    File.writeText path "FDR:APOGEE=408km"
+    try
+        let use text = File.openReader path
+        String.trim text
+    finally
+        File.delete path
+// Native Go I/O error interception via Failure
+let readMissingFlightLog () =
+    try
+        File.readText "/nonexistent/fml/flight_recorder/missing.log"
     with
     | Failure msg -> if String.length msg > 0 then "io-caught" else "empty-msg"
     | _ -> "other"
-Test.assertEq "normal try body succeeds" "Account:42" (safeFetch 42)
-Test.assertEq "single-payload typed exception" "NotFound: Account 0 does not exist" (safeFetch 0)
-Test.assertEq "guarded tuple exception arm (404)" "404: Missing remote account" (safeFetch 404)
-Test.assertEq "fallback tuple exception arm (500)" "HTTP 500" (safeFetch 500)
-Test.assertEq "list-payload typed exception" "Invalid: ID must be positive, non-zero required" (safeFetch (-1))
-Test.assertEq "nullary typed exception" "EmptyStack" (safeFetch 999)
-Test.assertEq "nested try...with catches inner match" "InnerNotFound: Account 0 does not exist" (nestedCatch 0)
-Test.assertEq "nested try...with re-raises unhandled to outer" "OuterHttp:500:Internal failure" (nestedCatch 500)
-Test.assertEq "native Go I/O error caught as Failure" "io-caught" (readMissingFile ())
+Test.assertEq "normal flight channel succeeds" "Channel:42:NOMINAL" (safeInspect 42)
+Test.assertEq "single-payload SensorFault exception" "SensorFault: IMU gyro channel 0 offline" (safeInspect 0)
+Test.assertEq "guarded tuple EnvelopeExceedance (404)" "Limit404: Max-Q dynamic pressure limit" (safeInspect 404)
+Test.assertEq "fallback tuple EnvelopeExceedance (500)" "Limit 500" (safeInspect 500)
+Test.assertEq "list-payload PreflightChecklistFailed" "Preflight: channel ID must be positive, bus parity required" (safeInspect (-1))
+Test.assertEq "nullary TelemetryDropout exception" "TelemetryDropout" (safeInspect 999)
+Test.assertEq "failwith caught by Failure arm" "Failwith: uncalibrated pitot static port" (safeInspect 888)
+Test.assertEq "nested try...with catches inner SensorFault" "InnerSensor: IMU gyro channel 0 offline" (nestedGuard 0)
+Test.assertEq "nested try...with re-raises unhandled to outer" "OuterLimit:500:TVC gimbal actuator stall" (nestedGuard 500)
+Test.assertEq "type-test :? SensorFault arm" "TypedSensor:IMU gyro channel 0 offline" (classifyByTypeTest 0)
+Test.assertEq "type-test :? EnvelopeExceedance arm" "TypedLimit:404" (classifyByTypeTest 404)
+Test.assertEq "type-test :? System.Exception catch-all" "SystemException" (classifyByTypeTest 888)
+Test.assertEq "try...with...finally normal path" "Channel:7:NOMINAL" (inspectWithFinally 7)
+Test.assertEq "try...with...finally caught TelemetryDropout" "RecoveredDropout" (inspectWithFinally 999)
+Test.assertEq "try...with...finally caught failwith" "RecoveredFailure:uncalibrated pitot static port" (inspectWithFinally 888)
+Test.assertEq "try...finally runs cleanup during propagation" "star-tracker blinded" (propagateWithFinally ())
+Test.assertEq "finally executed on all 4 paths (1+1+1+10)" 13 flushCount
+Test.assertEq "scoped use disposal reads flight recorder" "FDR:APOGEE=408km" (readFlightRecorder ())
+Test.assertEq "native Go I/O error caught as Failure" "io-caught" (readMissingFlightLog ())
