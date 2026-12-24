@@ -382,12 +382,50 @@ func TestExamplesSuiteAndRunner(t *testing.T) {
 	t.Parallel()
 	examplesDir := filepath.Join("..", "..", "examples")
 	cases := []struct {
-		file string
-		want int64
+		file         string
+		wantContains []string
 	}{
-		{file: "physics_units.fml", want: 500},
-		{file: "actor_pipeline.fml", want: 430},
-		{file: "type_providers_and_quotations.fml", want: 546},
+		{
+			file: "physics_units.fml",
+			wantContains: []string{
+				"FlightDynamicsReport:",
+				"Thrust(N)=972623.5",
+				"DeltaV(m/s)=4213.83",
+				"Vorb(m/s)=7672.60",
+				"RCSBudget(N*s)=500",
+				"\n  Isp(s)=348.0",
+			},
+		},
+		{
+			file: "actor_pipeline.fml",
+			wantContains: []string{
+				"DownlinkAggregator status=shutdown vehicles=3 frames=540 dropped=7 bands=3",
+			},
+		},
+		{
+			file: "type_providers_and_quotations.fml",
+			wantContains: []string{
+				"Mission=artemis-dsn-ops Station=dsn-goldstone-1:8443(TLS-ENABLED,workers=4)",
+				"Audit=true Vehicles=3[sat-eos-1,sat-leo-2,sat-geo-3] Packets=450 Errors=3 Score=543",
+				"simplified=(qDyn + (cd * area))",
+				"simplified=42 eval=42",
+			},
+		},
+		{
+			file: "trajectory_frechet.fml",
+			wantContains: []string{
+				"TrajectoryFrechetReport (selfChecks=PASS hand=40.00m sym=89.44m):",
+				"track=AP-01-Nominal pts=6 frechet=25.06m corridor=NOMINAL",
+				"track=CW-02-Crosswind pts=6 frechet=92.54m corridor=CAUTION",
+				"track=GF-03-GuidanceFault pts=6 frechet=218.69m corridor=ABORT",
+			},
+		},
+		{
+			file: "bench_suite.fml",
+			wantContains: []string{
+				"BenchSmoke rk4Radius=6771.00km keplerSum=21.61rad frechet=57.01m",
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -397,9 +435,14 @@ func TestExamplesSuiteAndRunner(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ExecuteFile(%s) failed: %v", tc.file, err)
 		}
-		iv, ok := val.(runtime.IntVal)
-		if !ok || iv.V != tc.want {
-			t.Fatalf("%s: expected IntVal(%d), got %v", tc.file, tc.want, val)
+		if _, ok := val.(runtime.UnitVal); !ok {
+			t.Fatalf("%s: expected UnitVal, got %v", tc.file, val)
+		}
+		got := out.String()
+		for _, want := range tc.wantContains {
+			if !strings.Contains(got, want) {
+				t.Fatalf("%s: expected stdout to contain %q, got:\n%s", tc.file, want, got)
+			}
 		}
 	}
 
@@ -407,8 +450,16 @@ func TestExamplesSuiteAndRunner(t *testing.T) {
 	if err := runTestSuite(examplesDir, &suiteOut); err != nil {
 		t.Fatalf("runTestSuite(examples) failed: %v\noutput: %s", err, suiteOut.String())
 	}
-	if !strings.Contains(suiteOut.String(), "PASS") {
-		t.Fatalf("expected PASS in examples test suite output, got %q", suiteOut.String())
+	if !strings.Contains(suiteOut.String(), "ok\t2 test file(s) passed") {
+		t.Fatalf("expected 2 test files passed in examples test suite output, got %q", suiteOut.String())
+	}
+
+	var benchOut bytes.Buffer
+	if err := runBenchSuite(examplesDir, &benchOut); err != nil {
+		t.Fatalf("runBenchSuite(examples) failed: %v\noutput: %s", err, benchOut.String())
+	}
+	if !strings.Contains(benchOut.String(), "ok\t3 benchmark(s) completed") {
+		t.Fatalf("expected 3 benchmarks completed in examples bench output, got %q", benchOut.String())
 	}
 }
 
