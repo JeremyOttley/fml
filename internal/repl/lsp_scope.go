@@ -691,8 +691,10 @@ func (s *LSPServer) findModuleDocAnalysis(fromURI, modName string) (string, *lsp
 	}
 	sort.Strings(uris)
 	lowerMod := strings.ToLower(modName)
+	snakeMod := strings.ToLower(lspToSnakeCase(modName))
 	for _, u := range uris {
-		if strings.ToLower(docURIModuleStem(u)) == lowerMod {
+		stem := strings.ToLower(docURIModuleStem(u))
+		if stem == lowerMod || stem == snakeMod {
 			return u, s.getDocAnalysis(u)
 		}
 		if ent := s.getDocAnalysis(u); ent != nil && ent.scopes != nil {

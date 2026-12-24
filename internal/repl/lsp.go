@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"fml/internal/ast"
@@ -25,6 +26,7 @@ import (
 // The server reads Content-Length frames, parses the buffer into a flat Arena,
 // checks types, and maps cursor positions to the 16-byte Token slice.
 type LSPServer struct {
+	mu             sync.Mutex
 	Docs           map[string]string
 	Versions       map[string]int
 	WorkspaceRoots []string
@@ -286,6 +288,9 @@ func hasRequestID(id json.RawMessage) bool {
 // HandleJSONRPC processes a single JSON-RPC 2.0 request/notification payload
 // and returns true if the server received an `exit` notification.
 func (s *LSPServer) HandleJSONRPC(payload []byte) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	var msg rpcMessage
 	if err := json.Unmarshal(payload, &msg); err != nil {
 		s.sendError(json.RawMessage("null"), -32700, "parse error")
