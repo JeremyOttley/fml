@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"fml/internal/ast"
 	"fml/internal/parser"
@@ -13,6 +14,13 @@ import (
 	"fml/internal/token"
 	"fml/internal/types"
 )
+
+type diskDocCacheEntry struct {
+	modTime  time.Time
+	size     int64
+	uri      string
+	analysis *lspDocAnalysis
+}
 
 type lspDocAnalysis struct {
 	text     string
@@ -89,6 +97,64 @@ func (s *LSPServer) getDocAnalysis(uri string) *lspDocAnalysis {
 	}
 	s.cache[uri] = entry
 	return entry
+}
+
+func moduleMatchesStemOrDecls(modName, stem string, modDecls map[string]bool) bool {
+	if modName == "" {
+		return false
+	}
+	lower := strings.ToLower(modName)
+	if lower == stem || strings.ToLower(lspToSnakeCase(modName)) == stem {
+		return true
+	}
+	return modDecls[lower]
+}
+
+// invalidateCache drops cached analysis for changedURI, clears any disk caches for
+// its local path, and evicts other cached URIs that open or reference modules from it.
+func (s *LSPServer) invalidateCache(changedURI string) {
+	if lp := uriToLocalPath(changedURI); lp != "" {
+		clean := filepath.Clean(lp)
+		delete(s.diskCache, clean)
+		delete(s.diskDocCache, clean)
+	}
+	if s.cache == nil {
+		return
+	}
+	changedStem := strings.ToLower(docURIModuleStem(changedURI))
+	changedMods := make(map[string]bool)
+	if old, ok := s.cache[changedURI]; ok && old != nil && old.scopes != nil {
+		for m := range old.scopes.modDecls {
+			changedMods[strings.ToLower(m)] = true
+		}
+	}
+	delete(s.cache, changedURI)
+
+	for otherURI, otherEntry := range s.cache {
+		if otherEntry == nil || otherEntry.scopes == nil {
+			continue
+		}
+		depends := false
+		for _, openMod := range otherEntry.scopes.opens {
+			if moduleMatchesStemOrDecls(openMod, changedStem, changedMods) {
+				depends = true
+				break
+			}
+		}
+		if !depends {
+			for qual := range otherEntry.scopes.qualRefs {
+				if dot := strings.IndexByte(qual, '.'); dot > 0 {
+					if moduleMatchesStemOrDecls(qual[:dot], changedStem, changedMods) {
+						depends = true
+						break
+					}
+				}
+			}
+		}
+		if depends {
+			delete(s.cache, otherURI)
+		}
+	}
 }
 
 func analyzeDocumentText(uri, text string, version int) *lspDocAnalysis {
@@ -213,7 +279,7 @@ func (sb *scopeBuilder) bind(name string, tokIdx int, isTop bool) *lexicalDecl {
 		id:         sb.nextID,
 		name:       name,
 		tokIdx:     tokIdx,
-		rng:        tokenIdxRange(sb.toks, tokIdx, len(name)),
+		rng:        tokenIdxRange(sb.src, sb.toks, tokIdx, name),
 		isTopLevel: isTop,
 		moduleName: sb.currentMod,
 	}
@@ -651,9 +717,30 @@ func (s *LSPServer) findModuleDocAnalysis(fromURI, modName string) (string, *lsp
 		}
 	}
 	if cand, ok := project.ResolveModuleFile(modName, dir, searchDirs, depDirs); ok {
-		if b, err := os.ReadFile(cand); err == nil {
-			targetURI := localPathToURI(cand)
-			return targetURI, analyzeDocumentText(targetURI, string(b), 0)
+		clean := filepath.Clean(cand)
+		info, err := os.Stat(clean)
+		if err == nil {
+			if s.diskDocCache != nil {
+				if cached, ok := s.diskDocCache[clean]; ok && cached.size == info.Size() && cached.modTime.Equal(info.ModTime()) {
+					s.CacheHits++
+					return cached.uri, cached.analysis
+				}
+			}
+			if b, readErr := os.ReadFile(clean); readErr == nil {
+				s.CacheMisses++
+				targetURI := localPathToURI(clean)
+				ent := analyzeDocumentText(targetURI, string(b), 0)
+				if s.diskDocCache == nil {
+					s.diskDocCache = make(map[string]*diskDocCacheEntry)
+				}
+				s.diskDocCache[clean] = &diskDocCacheEntry{
+					modTime:  info.ModTime(),
+					size:     info.Size(),
+					uri:      targetURI,
+					analysis: ent,
+				}
+				return targetURI, ent
+			}
 		}
 	}
 	return "", nil

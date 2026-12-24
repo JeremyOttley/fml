@@ -10,8 +10,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"fml/internal/ast"
+	"fml/internal/lexer"
 	"fml/internal/parser"
 	"fml/internal/token"
 	"fml/internal/types"
@@ -28,9 +30,29 @@ type LSPServer struct {
 	WorkspaceRoots []string
 	cache          map[string]*lspDocAnalysis
 	diskCache      map[string]*diskSymbolCacheEntry
+	diskDocCache   map[string]*diskDocCacheEntry
+	shuttingDown   bool
+	ExitCode       int
 	CacheHits      int
 	CacheMisses    int
 	Out            io.Writer
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type rpcResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  any             `json:"result"`
+}
+
+type rpcErrorResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Error   *rpcError       `json:"error"`
 }
 
 type rpcMessage struct {
@@ -203,6 +225,9 @@ func RunLSP(in io.Reader, out io.Writer) error {
 			return err
 		}
 		if exit := srv.HandleJSONRPC(payload); exit {
+			if srv.ExitCode != 0 {
+				return fmt.Errorf("LSP server exited without prior shutdown (exit code %d)", srv.ExitCode)
+			}
 			return nil
 		}
 	}
@@ -253,11 +278,33 @@ func readLSPPayload(r *bufio.Reader) ([]byte, error) {
 	return buf, nil
 }
 
+func hasRequestID(id json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(id)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
 // HandleJSONRPC processes a single JSON-RPC 2.0 request/notification payload
 // and returns true if the server received an `exit` notification.
 func (s *LSPServer) HandleJSONRPC(payload []byte) bool {
 	var msg rpcMessage
 	if err := json.Unmarshal(payload, &msg); err != nil {
+		s.sendError(json.RawMessage("null"), -32700, "parse error")
+		return false
+	}
+
+	if msg.Method == "exit" {
+		if s.shuttingDown {
+			s.ExitCode = 0
+		} else {
+			s.ExitCode = 1
+		}
+		return true
+	}
+
+	if s.shuttingDown {
+		if hasRequestID(msg.ID) {
+			s.sendError(msg.ID, -32600, "invalid request: server is shutting down")
+		}
 		return false
 	}
 
@@ -270,27 +317,34 @@ func (s *LSPServer) HandleJSONRPC(payload []byte) bool {
 				URI string `json:"uri"`
 			} `json:"workspaceFolders"`
 		}
-		if json.Unmarshal(msg.Params, &initParams) == nil {
-			addRoot := func(p string) {
-				if p == "" {
+		trimmedParams := bytes.TrimSpace(msg.Params)
+		if len(trimmedParams) > 0 && !bytes.Equal(trimmedParams, []byte("null")) {
+			if err := json.Unmarshal(msg.Params, &initParams); err != nil {
+				if hasRequestID(msg.ID) {
+					s.sendError(msg.ID, -32602, "invalid params for initialize")
+				}
+				return false
+			}
+		}
+		addRoot := func(p string) {
+			if p == "" {
+				return
+			}
+			for _, existing := range s.WorkspaceRoots {
+				if existing == p {
 					return
 				}
-				for _, existing := range s.WorkspaceRoots {
-					if existing == p {
-						return
-					}
-				}
-				s.WorkspaceRoots = append(s.WorkspaceRoots, p)
 			}
-			for _, wf := range initParams.WorkspaceFolders {
-				addRoot(uriToLocalPath(wf.URI))
-			}
-			if initParams.RootURI != "" {
-				addRoot(uriToLocalPath(initParams.RootURI))
-			}
-			if initParams.RootPath != "" {
-				addRoot(initParams.RootPath)
-			}
+			s.WorkspaceRoots = append(s.WorkspaceRoots, p)
+		}
+		for _, wf := range initParams.WorkspaceFolders {
+			addRoot(uriToLocalPath(wf.URI))
+		}
+		if initParams.RootURI != "" {
+			addRoot(uriToLocalPath(initParams.RootURI))
+		}
+		if initParams.RootPath != "" {
+			addRoot(initParams.RootPath)
 		}
 		s.sendResponse(msg.ID, map[string]any{
 			"capabilities": map[string]any{
@@ -367,7 +421,7 @@ func (s *LSPServer) HandleJSONRPC(payload []byte) bool {
 				s.Versions = make(map[string]int)
 			}
 			s.Versions[params.TextDocument.URI] = params.TextDocument.Version
-			delete(s.cache, params.TextDocument.URI)
+			s.invalidateCache(params.TextDocument.URI)
 			s.analyzeAndPublishDiagnostics(params.TextDocument.URI, params.TextDocument.Text)
 		}
 
@@ -388,7 +442,7 @@ func (s *LSPServer) HandleJSONRPC(payload []byte) bool {
 				s.Versions = make(map[string]int)
 			}
 			s.Versions[params.TextDocument.URI] = params.TextDocument.Version
-			delete(s.cache, params.TextDocument.URI)
+			s.invalidateCache(params.TextDocument.URI)
 			s.analyzeAndPublishDiagnostics(params.TextDocument.URI, latest)
 		}
 
@@ -403,7 +457,7 @@ func (s *LSPServer) HandleJSONRPC(payload []byte) bool {
 			if params.Text != nil {
 				s.Docs[params.TextDocument.URI] = *params.Text
 			}
-			delete(s.cache, params.TextDocument.URI)
+			s.invalidateCache(params.TextDocument.URI)
 			if text, ok := s.Docs[params.TextDocument.URI]; ok {
 				s.analyzeAndPublishDiagnostics(params.TextDocument.URI, text)
 			}
@@ -418,7 +472,7 @@ func (s *LSPServer) HandleJSONRPC(payload []byte) bool {
 		if json.Unmarshal(msg.Params, &params) == nil && params.TextDocument.URI != "" {
 			delete(s.Docs, params.TextDocument.URI)
 			delete(s.Versions, params.TextDocument.URI)
-			delete(s.cache, params.TextDocument.URI)
+			s.invalidateCache(params.TextDocument.URI)
 			s.sendNotification("textDocument/publishDiagnostics", map[string]any{
 				"uri":         params.TextDocument.URI,
 				"diagnostics": make([]lspDiagnostic, 0),
@@ -444,6 +498,8 @@ func (s *LSPServer) HandleJSONRPC(payload []byte) bool {
 					},
 				})
 			}
+		} else if hasRequestID(msg.ID) {
+			s.sendError(msg.ID, -32602, "invalid params for textDocument/hover")
 		}
 
 	case "textDocument/definition":
@@ -460,6 +516,8 @@ func (s *LSPServer) HandleJSONRPC(payload []byte) bool {
 			} else {
 				s.sendResponse(msg.ID, loc)
 			}
+		} else if hasRequestID(msg.ID) {
+			s.sendError(msg.ID, -32602, "invalid params for textDocument/definition")
 		}
 
 	case "textDocument/documentSymbol":
@@ -471,6 +529,8 @@ func (s *LSPServer) HandleJSONRPC(payload []byte) bool {
 		if json.Unmarshal(msg.Params, &params) == nil {
 			syms := s.computeDocumentSymbols(params.TextDocument.URI)
 			s.sendResponse(msg.ID, syms)
+		} else if hasRequestID(msg.ID) {
+			s.sendError(msg.ID, -32602, "invalid params for textDocument/documentSymbol")
 		}
 
 	case "textDocument/completion":
@@ -483,6 +543,8 @@ func (s *LSPServer) HandleJSONRPC(payload []byte) bool {
 		if json.Unmarshal(msg.Params, &params) == nil {
 			items := s.computeCompletion(params.TextDocument.URI, params.Position)
 			s.sendResponse(msg.ID, items)
+		} else if hasRequestID(msg.ID) {
+			s.sendError(msg.ID, -32602, "invalid params for textDocument/completion")
 		}
 
 	case "textDocument/references":
@@ -495,6 +557,8 @@ func (s *LSPServer) HandleJSONRPC(payload []byte) bool {
 		if json.Unmarshal(msg.Params, &params) == nil {
 			locs := s.computeReferences(params.TextDocument.URI, params.Position)
 			s.sendResponse(msg.ID, locs)
+		} else if hasRequestID(msg.ID) {
+			s.sendError(msg.ID, -32602, "invalid params for textDocument/references")
 		}
 
 	case "textDocument/rename":
@@ -506,12 +570,20 @@ func (s *LSPServer) HandleJSONRPC(payload []byte) bool {
 			NewName  string      `json:"newName"`
 		}
 		if json.Unmarshal(msg.Params, &params) == nil {
+			if !isValidFMLIdentifier(params.NewName) {
+				if hasRequestID(msg.ID) {
+					s.sendError(msg.ID, -32602, fmt.Sprintf("invalid rename identifier: %q", params.NewName))
+				}
+				break
+			}
 			edit := s.computeRename(params.TextDocument.URI, params.Position, params.NewName)
 			if edit == nil {
 				s.sendResponse(msg.ID, nil)
 			} else {
 				s.sendResponse(msg.ID, edit)
 			}
+		} else if hasRequestID(msg.ID) {
+			s.sendError(msg.ID, -32602, "invalid params for textDocument/rename")
 		}
 
 	case "textDocument/formatting":
@@ -523,6 +595,8 @@ func (s *LSPServer) HandleJSONRPC(payload []byte) bool {
 		if json.Unmarshal(msg.Params, &params) == nil {
 			edits := s.computeFormatting(params.TextDocument.URI)
 			s.sendResponse(msg.ID, edits)
+		} else if hasRequestID(msg.ID) {
+			s.sendError(msg.ID, -32602, "invalid params for textDocument/formatting")
 		}
 
 	case "textDocument/signatureHelp":
@@ -539,6 +613,8 @@ func (s *LSPServer) HandleJSONRPC(payload []byte) bool {
 			} else {
 				s.sendResponse(msg.ID, sigHelp)
 			}
+		} else if hasRequestID(msg.ID) {
+			s.sendError(msg.ID, -32602, "invalid params for textDocument/signatureHelp")
 		}
 
 	case "textDocument/codeAction":
@@ -551,6 +627,8 @@ func (s *LSPServer) HandleJSONRPC(payload []byte) bool {
 		if json.Unmarshal(msg.Params, &params) == nil {
 			actions := s.computeCodeActions(params.TextDocument.URI, params.Range)
 			s.sendResponse(msg.ID, actions)
+		} else if hasRequestID(msg.ID) {
+			s.sendError(msg.ID, -32602, "invalid params for textDocument/codeAction")
 		}
 
 	case "textDocument/inlayHint":
@@ -563,6 +641,8 @@ func (s *LSPServer) HandleJSONRPC(payload []byte) bool {
 		if json.Unmarshal(msg.Params, &params) == nil {
 			hints := s.computeInlayHints(params.TextDocument.URI, params.Range)
 			s.sendResponse(msg.ID, hints)
+		} else if hasRequestID(msg.ID) {
+			s.sendError(msg.ID, -32602, "invalid params for textDocument/inlayHint")
 		}
 
 	case "workspace/symbol":
@@ -572,6 +652,8 @@ func (s *LSPServer) HandleJSONRPC(payload []byte) bool {
 		if json.Unmarshal(msg.Params, &params) == nil {
 			syms := s.computeWorkspaceSymbols(params.Query)
 			s.sendResponse(msg.ID, syms)
+		} else if hasRequestID(msg.ID) {
+			s.sendError(msg.ID, -32602, "invalid params for workspace/symbol")
 		}
 
 	case "textDocument/semanticTokens/full":
@@ -583,6 +665,8 @@ func (s *LSPServer) HandleJSONRPC(payload []byte) bool {
 		if json.Unmarshal(msg.Params, &params) == nil {
 			toks := s.computeSemanticTokens(params.TextDocument.URI)
 			s.sendResponse(msg.ID, toks)
+		} else if hasRequestID(msg.ID) {
+			s.sendError(msg.ID, -32602, "invalid params for textDocument/semanticTokens/full")
 		}
 
 	case "textDocument/semanticTokens/range":
@@ -595,6 +679,8 @@ func (s *LSPServer) HandleJSONRPC(payload []byte) bool {
 		if json.Unmarshal(msg.Params, &params) == nil {
 			toks := s.computeSemanticTokensRange(params.TextDocument.URI, params.Range)
 			s.sendResponse(msg.ID, toks)
+		} else if hasRequestID(msg.ID) {
+			s.sendError(msg.ID, -32602, "invalid params for textDocument/semanticTokens/range")
 		}
 
 	case "textDocument/codeLens":
@@ -606,6 +692,8 @@ func (s *LSPServer) HandleJSONRPC(payload []byte) bool {
 		if json.Unmarshal(msg.Params, &params) == nil {
 			lenses := s.computeCodeLenses(params.TextDocument.URI)
 			s.sendResponse(msg.ID, lenses)
+		} else if hasRequestID(msg.ID) {
+			s.sendError(msg.ID, -32602, "invalid params for textDocument/codeLens")
 		}
 
 	case "textDocument/foldingRange":
@@ -617,6 +705,8 @@ func (s *LSPServer) HandleJSONRPC(payload []byte) bool {
 		if json.Unmarshal(msg.Params, &params) == nil {
 			ranges := s.computeFoldingRanges(params.TextDocument.URI)
 			s.sendResponse(msg.ID, ranges)
+		} else if hasRequestID(msg.ID) {
+			s.sendError(msg.ID, -32602, "invalid params for textDocument/foldingRange")
 		}
 
 	case "textDocument/prepareCallHierarchy":
@@ -629,6 +719,8 @@ func (s *LSPServer) HandleJSONRPC(payload []byte) bool {
 		if json.Unmarshal(msg.Params, &params) == nil {
 			items := s.computePrepareCallHierarchy(params.TextDocument.URI, params.Position)
 			s.sendResponse(msg.ID, items)
+		} else if hasRequestID(msg.ID) {
+			s.sendError(msg.ID, -32602, "invalid params for textDocument/prepareCallHierarchy")
 		}
 
 	case "callHierarchy/incomingCalls":
@@ -638,6 +730,8 @@ func (s *LSPServer) HandleJSONRPC(payload []byte) bool {
 		if json.Unmarshal(msg.Params, &params) == nil {
 			calls := s.computeIncomingCalls(params.Item)
 			s.sendResponse(msg.ID, calls)
+		} else if hasRequestID(msg.ID) {
+			s.sendError(msg.ID, -32602, "invalid params for callHierarchy/incomingCalls")
 		}
 
 	case "callHierarchy/outgoingCalls":
@@ -647,6 +741,8 @@ func (s *LSPServer) HandleJSONRPC(payload []byte) bool {
 		if json.Unmarshal(msg.Params, &params) == nil {
 			calls := s.computeOutgoingCalls(params.Item)
 			s.sendResponse(msg.ID, calls)
+		} else if hasRequestID(msg.ID) {
+			s.sendError(msg.ID, -32602, "invalid params for callHierarchy/outgoingCalls")
 		}
 
 	case "textDocument/documentHighlight":
@@ -659,6 +755,8 @@ func (s *LSPServer) HandleJSONRPC(payload []byte) bool {
 		if json.Unmarshal(msg.Params, &params) == nil {
 			highlights := s.computeDocumentHighlights(params.TextDocument.URI, params.Position)
 			s.sendResponse(msg.ID, highlights)
+		} else if hasRequestID(msg.ID) {
+			s.sendError(msg.ID, -32602, "invalid params for textDocument/documentHighlight")
 		}
 
 	case "textDocument/selectionRange":
@@ -671,6 +769,8 @@ func (s *LSPServer) HandleJSONRPC(payload []byte) bool {
 		if json.Unmarshal(msg.Params, &params) == nil {
 			selRanges := s.computeSelectionRanges(params.TextDocument.URI, params.Positions)
 			s.sendResponse(msg.ID, selRanges)
+		} else if hasRequestID(msg.ID) {
+			s.sendError(msg.ID, -32602, "invalid params for textDocument/selectionRange")
 		}
 
 	case "textDocument/documentLink":
@@ -682,18 +782,197 @@ func (s *LSPServer) HandleJSONRPC(payload []byte) bool {
 		if json.Unmarshal(msg.Params, &params) == nil {
 			links := s.computeDocumentLinks(params.TextDocument.URI)
 			s.sendResponse(msg.ID, links)
+		} else if hasRequestID(msg.ID) {
+			s.sendError(msg.ID, -32602, "invalid params for textDocument/documentLink")
 		}
 
 	case "shutdown":
-		s.sendResponse(msg.ID, nil)
+		s.shuttingDown = true
+		if hasRequestID(msg.ID) {
+			s.sendResponse(msg.ID, nil)
+		}
 
-	case "exit":
-		return true
+	default:
+		if hasRequestID(msg.ID) {
+			s.sendError(msg.ID, -32601, fmt.Sprintf("method not found: %s", msg.Method))
+		}
 	}
 	return false
 }
 
-var diagLineColRe = regexp.MustCompile(`line (\d+), col (\d+)`)
+var diagLineColRe = regexp.MustCompile(`line (\d+)(?:, col |:)(\d+)`)
+
+func utf16RuneLen(r rune) int {
+	if r >= 0x10000 {
+		return 2
+	}
+	return 1
+}
+
+func utf16Len(s string) int {
+	n := 0
+	for _, r := range s {
+		n += utf16RuneLen(r)
+	}
+	return n
+}
+
+func utf16LenBytes(b []byte) int {
+	n := 0
+	for len(b) > 0 {
+		if b[0] < utf8.RuneSelf {
+			n++
+			b = b[1:]
+			continue
+		}
+		r, size := utf8.DecodeRune(b)
+		n += utf16RuneLen(r)
+		b = b[size:]
+	}
+	return n
+}
+
+func utf8ByteOffsetToUTF16(line string, byteOff int) int {
+	if byteOff <= 0 {
+		return 0
+	}
+	if byteOff > len(line) {
+		byteOff = len(line)
+	}
+	return utf16Len(line[:byteOff])
+}
+
+func utf16ColToUTF8ByteOffset(line string, utf16Col int) int {
+	if utf16Col <= 0 {
+		return 0
+	}
+	u16 := 0
+	for i, r := range line {
+		rLen := utf16RuneLen(r)
+		if u16+rLen > utf16Col {
+			return i
+		}
+		u16 += rLen
+	}
+	return len(line)
+}
+
+// lexerColToUTF16 converts a 1-based lexer column (UTF-8 bytes, with tab advancing by 4)
+// on line into a 0-based UTF-16 code unit offset.
+func lexerColToUTF16(line string, lexCol int) int {
+	if lexCol <= 1 {
+		return 0
+	}
+	curLex := 1
+	u16 := 0
+	for _, r := range line {
+		if curLex >= lexCol {
+			return u16
+		}
+		if r == '\t' {
+			curLex += 4
+			u16++
+		} else {
+			curLex += utf8.RuneLen(r)
+			u16 += utf16RuneLen(r)
+		}
+	}
+	return u16
+}
+
+// posToByteOffset converts a 0-based LSP UTF-16 position to a byte offset in src.
+func posToByteOffset(src []byte, pos lspPosition) (int, bool) {
+	if pos.Line < 0 || pos.Character < 0 {
+		return 0, false
+	}
+	lineStart := 0
+	curLine := 0
+	for curLine < pos.Line {
+		nl := bytes.IndexByte(src[lineStart:], '\n')
+		if nl < 0 {
+			return 0, false
+		}
+		lineStart += nl + 1
+		curLine++
+	}
+	lineEnd := len(src)
+	if nl := bytes.IndexByte(src[lineStart:], '\n'); nl >= 0 {
+		lineEnd = lineStart + nl
+	}
+	lineStr := string(src[lineStart:lineEnd])
+	return lineStart + utf16ColToUTF8ByteOffset(lineStr, pos.Character), true
+}
+
+func tokenSpanUTF16(src []byte, tk token.Token, fallbackText string) lspRange {
+	line := max(0, int(tk.Line)-1)
+	if len(src) > 0 && int(tk.Start) <= len(src) && int(tk.End) <= len(src) && tk.Start <= tk.End {
+		startOff := int(tk.Start)
+		endOff := int(tk.End)
+		lineStart := bytes.LastIndexByte(src[:startOff], '\n') + 1
+		startChar := utf16LenBytes(src[lineStart:startOff])
+		tokBytes := src[startOff:endOff]
+		if bytes.IndexByte(tokBytes, '\n') < 0 {
+			spanU16 := utf16LenBytes(tokBytes)
+			if spanU16 == 0 && fallbackText != "" {
+				spanU16 = utf16Len(fallbackText)
+			}
+			return lspRange{
+				Start: lspPosition{Line: line, Character: startChar},
+				End:   lspPosition{Line: line, Character: startChar + spanU16},
+			}
+		}
+		newlines := bytes.Count(tokBytes, []byte{'\n'})
+		lastNL := bytes.LastIndexByte(tokBytes, '\n')
+		endChar := utf16LenBytes(tokBytes[lastNL+1:])
+		return lspRange{
+			Start: lspPosition{Line: line, Character: startChar},
+			End:   lspPosition{Line: line + newlines, Character: endChar},
+		}
+	}
+	col := max(0, int(tk.Col)-1)
+	spanU16 := utf16Len(fallbackText)
+	return lspRange{
+		Start: lspPosition{Line: line, Character: col},
+		End:   lspPosition{Line: line, Character: col + spanU16},
+	}
+}
+
+func isValidFMLIdentifier(name string) bool {
+	if name == "" || name == "_" || strings.TrimSpace(name) != name {
+		return false
+	}
+	src := []byte(name)
+	l := lexer.New(src, nil)
+	toks := l.ScanRaw()
+	var realToks []token.Token
+	for _, tk := range toks {
+		if tk.Kind == token.TokenEOF || tk.Kind == token.TokenIndent || tk.Kind == token.TokenDedent || tk.Kind == token.TokenSemi {
+			continue
+		}
+		realToks = append(realToks, tk)
+	}
+	if len(realToks) != 1 || realToks[0].Kind != token.TokenIdent {
+		return false
+	}
+	return int(realToks[0].Start) == 0 && int(realToks[0].End) == len(src)
+}
+
+func parseDiagPos(msg string, lines []string) (int, int) {
+	lineIdx, colIdx := 0, 0
+	if m := diagLineColRe.FindStringSubmatch(msg); len(m) == 3 {
+		if l, e1 := strconv.Atoi(m[1]); e1 == nil && l > 0 {
+			lineIdx = l - 1
+		}
+		if c, e2 := strconv.Atoi(m[2]); e2 == nil && c > 0 {
+			if lineIdx >= 0 && lineIdx < len(lines) {
+				colIdx = lexerColToUTF16(lines[lineIdx], c)
+			} else {
+				colIdx = c - 1
+			}
+		}
+	}
+	return lineIdx, colIdx
+}
 
 func (s *LSPServer) analyzeAndPublishDiagnostics(uri, text string) {
 	diags := make([]lspDiagnostic, 0)
@@ -709,16 +988,9 @@ func (s *LSPServer) analyzeAndPublishDiagnostics(uri, text string) {
 			warnings = entry.warnings
 		}
 	}
+	lines := strings.Split(text, "\n")
 	if err != nil {
-		lineIdx, colIdx := 0, 0
-		if m := diagLineColRe.FindStringSubmatch(err.Error()); len(m) == 3 {
-			if l, e1 := strconv.Atoi(m[1]); e1 == nil && l > 0 {
-				lineIdx = l - 1
-			}
-			if c, e2 := strconv.Atoi(m[2]); e2 == nil && c > 0 {
-				colIdx = c - 1
-			}
-		}
+		lineIdx, colIdx := parseDiagPos(err.Error(), lines)
 		diags = append(diags, lspDiagnostic{
 			Range: lspRange{
 				Start: lspPosition{Line: lineIdx, Character: colIdx},
@@ -730,15 +1002,7 @@ func (s *LSPServer) analyzeAndPublishDiagnostics(uri, text string) {
 		})
 	}
 	for _, w := range warnings {
-		lineIdx, colIdx := 0, 0
-		if m := diagLineColRe.FindStringSubmatch(w); len(m) == 3 {
-			if l, e1 := strconv.Atoi(m[1]); e1 == nil && l > 0 {
-				lineIdx = l - 1
-			}
-			if c, e2 := strconv.Atoi(m[2]); e2 == nil && c > 0 {
-				colIdx = c - 1
-			}
-		}
+		lineIdx, colIdx := parseDiagPos(w, lines)
 		diags = append(diags, lspDiagnostic{
 			Range: lspRange{
 				Start: lspPosition{Line: lineIdx, Character: colIdx},
@@ -755,30 +1019,35 @@ func (s *LSPServer) analyzeAndPublishDiagnostics(uri, text string) {
 	})
 }
 
-// tokenAtPosition resolves the token index and lexeme at pos, preferring
-// strict interior hits over end-of-token boundaries so punctuation like '('
+// tokenAtPosition resolves the token index and lexeme at pos (UTF-16 coordinates),
+// preferring strict interior hits over end-of-token boundaries so punctuation like '('
 // does not shadow an immediately following identifier.
 func tokenAtPosition(p *parser.Parser, pos lspPosition) (int, string) {
+	src := p.Source()
+	targetByte, ok := posToByteOffset(src, pos)
+	if !ok {
+		return -1, ""
+	}
 	targetLine := uint16(pos.Line + 1)
-	targetCol := uint16(pos.Character + 1)
 	tokIdx := -1
 	var symName string
 	fallbackIdent := false
 	for i, tk := range p.Tokens() {
-		if tk.Line != targetLine {
+		if tk.Kind <= token.TokenSemi || tk.Line != targetLine {
 			continue
 		}
-		spanLen := uint16(tk.End - tk.Start)
-		if spanLen == 0 {
-			spanLen = 1
+		start := int(tk.Start)
+		end := int(tk.End)
+		if end <= start {
+			end = start + 1
 		}
-		if targetCol >= tk.Col && targetCol < tk.Col+spanLen {
-			return i, string(tk.Slice(p.Source()))
+		if targetByte >= start && targetByte < end {
+			return i, string(tk.Slice(src))
 		}
-		if targetCol == tk.Col+spanLen {
+		if targetByte == end {
 			if tokIdx == -1 || (!fallbackIdent && tk.Kind == token.TokenIdent) {
 				tokIdx = i
-				symName = string(tk.Slice(p.Source()))
+				symName = string(tk.Slice(src))
 				fallbackIdent = tk.Kind == token.TokenIdent
 			}
 		}
@@ -788,7 +1057,7 @@ func tokenAtPosition(p *parser.Parser, pos lspPosition) (int, string) {
 
 func (s *LSPServer) computeHover(uri string, pos lspPosition) string {
 	entry := s.getDocAnalysis(uri)
-	if entry == nil || entry.parseErr != nil || entry.inferErr != nil || entry.checker == nil {
+	if entry == nil || entry.parseErr != nil || entry.parser == nil || entry.checker == nil {
 		return ""
 	}
 	p := entry.parser
@@ -821,8 +1090,10 @@ func (s *LSPServer) computeHover(uri string, pos lspPosition) string {
 				return fmt.Sprintf("```fml\nval %s : %s\n```", symName, chk.Types.Format(chk.NodeTypes[id]))
 			}
 		}
-		if b, found := chk.Scopes[0][symID]; found {
-			return fmt.Sprintf("```fml\nval %s : %s\n```", symName, chk.Types.Format(b.Scheme.Body))
+		if len(chk.Scopes) > 0 {
+			if b, found := chk.Scopes[0][symID]; found {
+				return fmt.Sprintf("```fml\nval %s : %s\n```", symName, chk.Types.Format(b.Scheme.Body))
+			}
 		}
 	}
 	return ""
@@ -840,22 +1111,7 @@ func tokenRangeForDecl(p *parser.Parser, startTokIdx int, symName string) lspRan
 			break
 		}
 	}
-	line := int(chosen.Line) - 1
-	if line < 0 {
-		line = 0
-	}
-	col := int(chosen.Col) - 1
-	if col < 0 {
-		col = 0
-	}
-	spanLen := int(chosen.End - chosen.Start)
-	if spanLen <= 0 {
-		spanLen = len(symName)
-	}
-	return lspRange{
-		Start: lspPosition{Line: line, Character: col},
-		End:   lspPosition{Line: line, Character: col + spanLen},
-	}
+	return tokenSpanUTF16(p.Source(), chosen, symName)
 }
 
 func isDeclarationNode(k ast.NodeKind) bool {
@@ -1045,10 +1301,11 @@ func (s *LSPServer) computeReferences(uri string, pos lspPosition) []lspLocation
 		if ownerDecl != nil && ownerEntry != nil && ownerEntry.scopes != nil {
 			var locs []lspLocation
 			ownerToks := ownerEntry.parser.Tokens()
+			ownerSrc := ownerEntry.parser.Source()
 			for _, ti := range ownerEntry.scopes.refsByDecl[ownerDecl.id] {
 				locs = append(locs, lspLocation{
 					URI:   ownerURI,
-					Range: tokenIdxRange(ownerToks, ti, len(ownerDecl.name)),
+					Range: tokenIdxRange(ownerSrc, ownerToks, ti, ownerDecl.name),
 				})
 			}
 			// If symbol is top-level or inside a module, also gather cross-file references
@@ -1068,6 +1325,7 @@ func (s *LSPServer) computeReferences(uri string, pos lspPosition) []lspLocation
 						continue
 					}
 					otherToks := other.parser.Tokens()
+					otherSrc := other.parser.Source()
 					opened := false
 					for _, mod := range other.scopes.opens {
 						if strings.ToLower(mod) == ownerStem || (ownerDecl.moduleName != "" && mod == ownerDecl.moduleName) {
@@ -1079,7 +1337,7 @@ func (s *LSPServer) computeReferences(uri string, pos lspPosition) []lspLocation
 						for _, ti := range other.scopes.unresolvedRefs[ownerDecl.name] {
 							locs = append(locs, lspLocation{
 								URI:   otherURI,
-								Range: tokenIdxRange(otherToks, ti, len(ownerDecl.name)),
+								Range: tokenIdxRange(otherSrc, otherToks, ti, ownerDecl.name),
 							})
 						}
 					}
@@ -1090,7 +1348,7 @@ func (s *LSPServer) computeReferences(uri string, pos lspPosition) []lspLocation
 							for _, ti := range tokIdxs {
 								locs = append(locs, lspLocation{
 									URI:   otherURI,
-									Range: tokenIdxRange(otherToks, ti, len(ownerDecl.name)),
+									Range: tokenIdxRange(otherSrc, otherToks, ti, ownerDecl.name),
 								})
 							}
 						}
@@ -1103,39 +1361,24 @@ func (s *LSPServer) computeReferences(uri string, pos lspPosition) []lspLocation
 
 	// 2. Fallback token scan for builtins or non-lexical tokens
 	var locs []lspLocation
+	src := p.Source()
 	for _, tk := range p.Tokens() {
 		if tk.Kind != token.TokenIdent {
 			continue
 		}
-		if string(tk.Slice(p.Source())) != symName {
+		if string(tk.Slice(src)) != symName {
 			continue
 		}
-		line := int(tk.Line) - 1
-		if line < 0 {
-			line = 0
-		}
-		col := int(tk.Col) - 1
-		if col < 0 {
-			col = 0
-		}
-		spanLen := int(tk.End - tk.Start)
-		if spanLen <= 0 {
-			spanLen = len(symName)
-		}
 		locs = append(locs, lspLocation{
-			URI: uri,
-			Range: lspRange{
-				Start: lspPosition{Line: line, Character: col},
-				End:   lspPosition{Line: line, Character: col + spanLen},
-			},
+			URI:   uri,
+			Range: tokenSpanUTF16(src, tk, symName),
 		})
 	}
 	return locs
 }
 
 func (s *LSPServer) computeRename(uri string, pos lspPosition, newName string) *lspWorkspaceEdit {
-	newName = strings.TrimSpace(newName)
-	if newName == "" {
+	if !isValidFMLIdentifier(newName) {
 		return nil
 	}
 	locs := s.computeReferences(uri, pos)
@@ -1170,7 +1413,7 @@ func (s *LSPServer) computeFormatting(uri string) []lspTextEdit {
 	}
 	endChar := 0
 	if len(lines) > 0 {
-		endChar = len(lines[len(lines)-1])
+		endChar = utf16Len(lines[len(lines)-1])
 	}
 	return []lspTextEdit{
 		{
@@ -1235,19 +1478,80 @@ func (s *LSPServer) computeCodeActions(uri string, rng lspRange) []lspCodeAction
 	if !ok {
 		return nil
 	}
-	p, root, err := parser.ParseSource([]byte(text), nil)
-	if err != nil {
+	entry := s.getDocAnalysis(uri)
+	if entry == nil || entry.parseErr != nil || entry.parser == nil {
 		return nil
 	}
-	chk := types.NewChecker(p.Arena, nil)
-	chk.AttachSource(p.Source(), p.Tokens())
-	_, err = chk.Infer(root)
+	p := entry.parser
+	chk := entry.checker
+	err := entry.inferErr
+	if chk == nil {
+		chk = types.NewChecker(p.Arena, nil)
+		chk.AttachSource(p.Source(), p.Tokens())
+		_, err = chk.Infer(entry.root)
+	}
+
+	toks := p.Tokens()
+	src := p.Source()
+	lines := strings.Split(text, "\n")
+	filterRange := rng.End.Line > 0 || rng.End.Character > 0
 
 	var actions []lspCodeAction
 	if err != nil && strings.Contains(err.Error(), "non-exhaustive") {
 		errMsg := err.Error()
-		var missingPats []string
+		errLine := -1
+		if m := diagLineColRe.FindStringSubmatch(errMsg); len(m) == 3 {
+			if l, e1 := strconv.Atoi(m[1]); e1 == nil && l > 0 {
+				errLine = l - 1
+			}
+		}
 
+		// Locate the offending KindMatch AST node so we insert arms at its end rather
+		// than blindly targeting the last `|` anywhere in the file.
+		mStart, mEnd := -1, -1
+		bestSpan := 1<<30 - 1
+		pickMatch := func(checkErrLine bool) {
+			for id := 1; id < len(p.Arena.Nodes); id++ {
+				if p.Arena.Nodes[id].Kind != ast.KindMatch {
+					continue
+				}
+				lo, hi := nodeLineBounds(p.Arena, toks, ast.NodeID(id), make(map[ast.NodeID]bool))
+				if lo < 0 || hi < lo {
+					continue
+				}
+				if hi >= len(lines) {
+					hi = len(lines) - 1
+				}
+				if checkErrLine {
+					if errLine < lo || errLine > hi {
+						continue
+					}
+				} else if filterRange {
+					if rng.End.Line < lo || rng.Start.Line > hi {
+						continue
+					}
+				}
+				span := hi - lo
+				if mStart < 0 || span < bestSpan {
+					mStart, mEnd, bestSpan = lo, hi, span
+				}
+			}
+		}
+		if errLine >= 0 {
+			pickMatch(true)
+		}
+		if mStart < 0 {
+			pickMatch(false)
+		}
+
+		targetText := text
+		scanStart, scanEnd := 0, len(lines)-1
+		if mStart >= 0 && mEnd >= mStart && mEnd < len(lines) {
+			scanStart, scanEnd = mStart, mEnd
+			targetText = strings.Join(lines[mStart:mEnd+1], "\n")
+		}
+
+		var missingPats []string
 		if m := missingADTRe.FindStringSubmatch(errMsg); len(m) == 2 {
 			names := strings.Fields(m[1])
 			sort.Strings(names)
@@ -1260,19 +1564,19 @@ func (s *LSPServer) computeCodeActions(uri string, rng lspRange) []lspCodeAction
 				}
 			}
 		} else if strings.Contains(errMsg, "non-exhaustive option match") {
-			if !strings.Contains(text, "| None") {
+			if !strings.Contains(targetText, "| None") {
 				missingPats = append(missingPats, "None")
 			} else {
 				missingPats = append(missingPats, "Some _")
 			}
 		} else if strings.Contains(errMsg, "non-exhaustive Result match") {
-			if !strings.Contains(text, "| Error") {
+			if !strings.Contains(targetText, "| Error") {
 				missingPats = append(missingPats, "Error _")
 			} else {
 				missingPats = append(missingPats, "Ok _")
 			}
 		} else if strings.Contains(errMsg, "non-exhaustive boolean match") {
-			if !strings.Contains(text, "| false") {
+			if !strings.Contains(targetText, "| false") {
 				missingPats = append(missingPats, "false")
 			} else {
 				missingPats = append(missingPats, "true")
@@ -1281,14 +1585,22 @@ func (s *LSPServer) computeCodeActions(uri string, rng lspRange) []lspCodeAction
 			missingPats = append(missingPats, "_")
 		}
 
-		lines := strings.Split(text, "\n")
-		insertLine := len(lines) - 1
+		insertLine := scanEnd + 1
+		if mStart < 0 {
+			insertLine = len(lines) - 1
+		}
 		indent := "    "
+		if scanStart >= 0 && scanStart < len(lines) {
+			leadLen := len(lines[scanStart]) - len(strings.TrimLeft(lines[scanStart], " \t"))
+			indent = lines[scanStart][:leadLen]
+		}
 		rhsDefault := "0"
-		for i := len(lines) - 1; i >= 0; i-- {
+		for i := scanEnd; i >= scanStart; i-- {
 			trimmed := strings.TrimSpace(lines[i])
 			if strings.HasPrefix(trimmed, "|") {
-				insertLine = i + 1
+				if mStart < 0 {
+					insertLine = i + 1
+				}
 				leadLen := len(lines[i]) - len(strings.TrimLeft(lines[i], " \t"))
 				indent = lines[i][:leadLen]
 				if arrowIdx := strings.Index(trimmed, "->"); arrowIdx >= 0 {
@@ -1305,32 +1617,29 @@ func (s *LSPServer) computeCodeActions(uri string, rng lspRange) []lspCodeAction
 			}
 		}
 
-		var stub strings.Builder
-		for _, pat := range missingPats {
-			fmt.Fprintf(&stub, "%s| %s -> %s\n", indent, pat, rhsDefault)
-		}
+		if !filterRange || mStart < 0 || (rng.End.Line >= mStart && rng.Start.Line <= mEnd) {
+			var stub strings.Builder
+			for _, pat := range missingPats {
+				fmt.Fprintf(&stub, "%s| %s -> %s\n", indent, pat, rhsDefault)
+			}
 
-		pos := lspPosition{Line: insertLine, Character: 0}
-		actions = append(actions, lspCodeAction{
-			Title: fmt.Sprintf("Add missing match case(s): %s", strings.Join(missingPats, ", ")),
-			Kind:  "quickfix",
-			Edit: &lspWorkspaceEdit{
-				Changes: map[string][]lspTextEdit{
-					uri: {
-						{
-							Range:   lspRange{Start: pos, End: pos},
-							NewText: stub.String(),
+			pos := lspPosition{Line: insertLine, Character: 0}
+			actions = append(actions, lspCodeAction{
+				Title: fmt.Sprintf("Add missing match case(s): %s", strings.Join(missingPats, ", ")),
+				Kind:  "quickfix",
+				Edit: &lspWorkspaceEdit{
+					Changes: map[string][]lspTextEdit{
+						uri: {
+							{
+								Range:   lspRange{Start: pos, End: pos},
+								NewText: stub.String(),
+							},
 						},
 					},
 				},
-			},
-		})
+			})
+		}
 	}
-
-	toks := p.Tokens()
-	src := p.Source()
-	lines := strings.Split(text, "\n")
-	filterRange := rng.End.Line > 0 || rng.End.Character > 0
 
 	paramNodeIDs := make(map[ast.NodeID]bool)
 	for id := 1; id < len(p.Arena.Nodes); id++ {
@@ -1407,14 +1716,8 @@ func (s *LSPServer) computeCodeActions(uri string, rng lspRange) []lspCodeAction
 								if pName != "" && pName != "_" && !strings.HasPrefix(pName, "__") && !strings.Contains(pTyStr, "'t") {
 									if pIdx+1 >= len(toks) || toks[pIdx+1].Kind != token.TokenColon {
 										ptk := toks[pIdx]
-										pLine := max(0, int(ptk.Line)-1)
-										pCol := max(0, int(ptk.Col)-1)
-										pLen := max(len(pName), int(ptk.End-ptk.Start))
 										paramEdits = append(paramEdits, lspTextEdit{
-											Range: lspRange{
-												Start: lspPosition{Line: pLine, Character: pCol},
-												End:   lspPosition{Line: pLine, Character: pCol + pLen},
-											},
+											Range:   tokenSpanUTF16(src, ptk, pName),
 											NewText: fmt.Sprintf("(%s: %s)", pName, pTyStr),
 										})
 									}
@@ -1437,11 +1740,7 @@ func (s *LSPServer) computeCodeActions(uri string, rng lspRange) []lspCodeAction
 				} else if lhsID != ast.NoNode && p.Arena.Get(lhsID).Kind != ast.KindTypeAnnot {
 					tyStr := chk.Types.Format(chk.NodeTypes[id])
 					if nameTokIdx+1 < len(toks) && toks[nameTokIdx+1].Kind != token.TokenColon && !strings.Contains(tyStr, "'t") {
-						spanLen := max(len(symName), int(tk.End-tk.Start))
-						pos := lspPosition{
-							Line:      declLine,
-							Character: max(0, int(tk.Col)-1) + spanLen,
-						}
+						pos := tokenSpanUTF16(src, tk, symName).End
 						actions = append(actions, lspCodeAction{
 							Title: fmt.Sprintf("Add explicit type annotation ': %s' to '%s'", tyStr, symName),
 							Kind:  "refactor.rewrite",
@@ -1494,9 +1793,14 @@ func (s *LSPServer) computeCodeActions(uri string, rng lspRange) []lspCodeAction
 					}
 				}
 				if eqIdx >= 0 {
-					eqCol := int(toks[eqIdx].Col)
-					if eqCol > 0 && eqCol <= len(lineStr) {
-						rhsText := strings.TrimSpace(lineStr[eqCol:])
+					eqEndOff := int(toks[eqIdx].End)
+					lineStartOff := 0
+					if eqEndOff <= len(src) {
+						lineStartOff = bytes.LastIndexByte(src[:eqEndOff], '\n') + 1
+					}
+					eqByteInLine := eqEndOff - lineStartOff
+					if eqByteInLine > 0 && eqByteInLine <= len(lineStr) {
+						rhsText := strings.TrimSpace(lineStr[eqByteInLine:])
 						rhsText = strings.TrimSuffix(rhsText, " in")
 						rhsText = strings.TrimSpace(rhsText)
 						if rhsText != "" && !strings.HasPrefix(rhsText, "fn ") && !strings.HasPrefix(rhsText, "match ") {
@@ -1505,7 +1809,7 @@ func (s *LSPServer) computeCodeActions(uri string, rng lspRange) []lspCodeAction
 								subText = "(" + rhsText + ")"
 							}
 							var inlineEdits []lspTextEdit
-							declEndPos := lspPosition{Line: declLine, Character: len(lineStr)}
+							declEndPos := lspPosition{Line: declLine, Character: utf16Len(lineStr)}
 							if declLine+1 < len(lines) {
 								declEndPos = lspPosition{Line: declLine + 1, Character: 0}
 							}
@@ -1522,7 +1826,7 @@ func (s *LSPServer) computeCodeActions(uri string, rng lspRange) []lspCodeAction
 								}
 								if toks[i].Kind == token.TokenIdent && string(toks[i].Slice(src)) == symName {
 									inlineEdits = append(inlineEdits, lspTextEdit{
-										Range:   tokenIdxRange(toks, i, len(symName)),
+										Range:   tokenIdxRange(src, toks, i, symName),
 										NewText: subText,
 									})
 								}
@@ -1548,8 +1852,10 @@ func (s *LSPServer) computeCodeActions(uri string, rng lspRange) []lspCodeAction
 	// 4. Extract selected expression to local variable (`refactor.extract`)
 	if rng.Start != rng.End && rng.Start.Line == rng.End.Line && rng.Start.Line >= 0 && rng.Start.Line < len(lines) {
 		line := lines[rng.Start.Line]
-		if rng.Start.Character >= 0 && rng.End.Character <= len(line) && rng.Start.Character < rng.End.Character {
-			sel := strings.TrimSpace(line[rng.Start.Character:rng.End.Character])
+		startByte := utf16ColToUTF8ByteOffset(line, rng.Start.Character)
+		endByte := utf16ColToUTF8ByteOffset(line, rng.End.Character)
+		if rng.Start.Character >= 0 && startByte < endByte && endByte <= len(line) {
+			sel := strings.TrimSpace(line[startByte:endByte])
 			if sel != "" && !strings.HasPrefix(sel, "let ") && !strings.HasPrefix(sel, "type ") {
 				indentLen := len(line) - len(strings.TrimLeft(line, " \t"))
 				indent := line[:indentLen]
@@ -1607,8 +1913,8 @@ func (s *LSPServer) computeCodeActions(uri string, rng lspRange) []lspCodeAction
 									uri: {
 										{
 											Range: lspRange{
-												Start: lspPosition{Line: lineIdx, Character: ifIdx},
-												End:   lspPosition{Line: lineIdx, Character: len(lineStr)},
+												Start: lspPosition{Line: lineIdx, Character: utf8ByteOffsetToUTF16(lineStr, ifIdx)},
+												End:   lspPosition{Line: lineIdx, Character: utf16Len(lineStr)},
 											},
 											NewText: fmt.Sprintf("match %s with | true -> %s | false -> %s", condStr, thenStr, elseStr),
 										},
@@ -1640,8 +1946,8 @@ func (s *LSPServer) computeCodeActions(uri string, rng lspRange) []lspCodeAction
 									uri: {
 										{
 											Range: lspRange{
-												Start: lspPosition{Line: lineIdx, Character: matchIdx},
-												End:   lspPosition{Line: lineIdx, Character: len(lineStr)},
+												Start: lspPosition{Line: lineIdx, Character: utf8ByteOffsetToUTF16(lineStr, matchIdx)},
+												End:   lspPosition{Line: lineIdx, Character: utf16Len(lineStr)},
 											},
 											NewText: fmt.Sprintf("if %s then %s else %s", condStr, thenStr, elseStr),
 										},
@@ -1725,15 +2031,7 @@ func (s *LSPServer) computeInlayHints(uri string, rng lspRange) []lspInlayHint {
 			if id < len(chk.NodeTypes) && chk.NodeTypes[id] != types.NoType {
 				tyStr := chk.Types.Format(chk.NodeTypes[id])
 				tk := toks[nameTokIdx]
-				spanLen := int(tk.End - tk.Start)
-				if spanLen <= 0 {
-					spanLen = len(symName)
-				}
-				pos := lspPosition{
-					Line:      max(0, int(tk.Line)-1),
-					Character: max(0, int(tk.Col)-1) + spanLen,
-				}
-				addHint(pos, ": "+tyStr)
+				addHint(tokenSpanUTF16(src, tk, symName).End, ": "+tyStr)
 			}
 
 		case ast.KindLambda:
@@ -1761,15 +2059,7 @@ func (s *LSPServer) computeInlayHints(uri string, rng lspRange) []lspInlayHint {
 						paramTy := chk.Types.Find(types.TypeID(tNode.Left))
 						tyStr := chk.Types.Format(paramTy)
 						tk := toks[pTokIdx]
-						spanLen := int(tk.End - tk.Start)
-						if spanLen <= 0 {
-							spanLen = len(paramName)
-						}
-						pos := lspPosition{
-							Line:      max(0, int(tk.Line)-1),
-							Character: max(0, int(tk.Col)-1) + spanLen,
-						}
-						addHint(pos, ": "+tyStr)
+						addHint(tokenSpanUTF16(src, tk, paramName).End, ": "+tyStr)
 					}
 				}
 			}
@@ -2118,7 +2408,7 @@ func collectCallHierarchyDecls(uri, text string) []callHierarchyDecl {
 			if minL >= 0 && maxL >= minL && maxL < len(lines) {
 				fullRng = lspRange{
 					Start: lspPosition{Line: minL, Character: selRng.Start.Character},
-					End:   lspPosition{Line: maxL, Character: len(lines[maxL])},
+					End:   lspPosition{Line: maxL, Character: utf16Len(lines[maxL])},
 				}
 			}
 			symKind := 13 // Variable
@@ -2203,21 +2493,11 @@ func collectSubtreeIdentCalls(p *parser.Parser, id ast.NodeID, visited map[ast.N
 	}
 }
 
-func tokenIdxRange(toks []token.Token, idx int, fallbackLen int) lspRange {
+func tokenIdxRange(src []byte, toks []token.Token, idx int, fallbackText string) lspRange {
 	if idx < 0 || idx >= len(toks) {
 		return lspRange{}
 	}
-	tk := toks[idx]
-	line := max(0, int(tk.Line)-1)
-	col := max(0, int(tk.Col)-1)
-	spanLen := int(tk.End - tk.Start)
-	if spanLen <= 0 {
-		spanLen = fallbackLen
-	}
-	return lspRange{
-		Start: lspPosition{Line: line, Character: col},
-		End:   lspPosition{Line: line, Character: col + spanLen},
-	}
+	return tokenSpanUTF16(src, toks[idx], fallbackText)
 }
 
 func (s *LSPServer) computeDocumentHighlights(uri string, pos lspPosition) []lspDocumentHighlight {
@@ -2232,23 +2512,8 @@ func (s *LSPServer) computeDocumentHighlights(uri string, pos lspPosition) []lsp
 
 	toks := p.Tokens()
 	src := p.Source()
-	targetLine := uint16(pos.Line + 1)
-	targetCol := uint16(pos.Character + 1)
-
-	var symName string
-	for _, tk := range toks {
-		if tk.Line == targetLine {
-			spanLen := uint16(tk.End - tk.Start)
-			if spanLen == 0 {
-				spanLen = 1
-			}
-			if targetCol >= tk.Col && targetCol <= tk.Col+spanLen && tk.Kind == token.TokenIdent {
-				symName = string(tk.Slice(src))
-				break
-			}
-		}
-	}
-	if symName == "" {
+	tokIdx, symName := tokenAtPosition(p, pos)
+	if tokIdx < 0 || tokIdx >= len(toks) || toks[tokIdx].Kind != token.TokenIdent || symName == "" {
 		return []lspDocumentHighlight{}
 	}
 
@@ -2318,7 +2583,7 @@ func (s *LSPServer) computeDocumentHighlights(uri string, pos lspPosition) []lsp
 			kind = 3 // Write
 		}
 		highlights = append(highlights, lspDocumentHighlight{
-			Range: tokenIdxRange(toks, i, len(symName)),
+			Range: tokenIdxRange(src, toks, i, symName),
 			Kind:  kind,
 		})
 	}
@@ -2441,10 +2706,11 @@ func (s *LSPServer) computeSelectionRanges(uri string, positions []lspPosition) 
 		return []lspSelectionRange{}
 	}
 	toks := p.Tokens()
+	src := p.Source()
 	lines := strings.Split(text, "\n")
 	docRange := lspRange{
 		Start: lspPosition{Line: 0, Character: 0},
-		End:   lspPosition{Line: max(0, len(lines)-1), Character: len(lines[max(0, len(lines)-1)])},
+		End:   lspPosition{Line: max(0, len(lines)-1), Character: utf16Len(lines[max(0, len(lines)-1)])},
 	}
 
 	var nodeRanges []lspRange
@@ -2455,8 +2721,8 @@ func (s *LSPServer) computeSelectionRanges(uri string, positions []lspPosition) 
 		}
 		minT, maxT := nodeTokenSpan(p.Arena, toks, ast.NodeID(id), make(map[ast.NodeID]bool))
 		if minT >= 0 && maxT >= minT {
-			startRng := tokenIdxRange(toks, minT, 1)
-			endRng := tokenIdxRange(toks, maxT, 1)
+			startRng := tokenIdxRange(src, toks, minT, " ")
+			endRng := tokenIdxRange(src, toks, maxT, " ")
 			nodeRanges = append(nodeRanges, lspRange{Start: startRng.Start, End: endRng.End})
 		}
 	}
@@ -2464,22 +2730,8 @@ func (s *LSPServer) computeSelectionRanges(uri string, positions []lspPosition) 
 	out := make([]lspSelectionRange, 0, len(positions))
 	for _, pos := range positions {
 		var cands []lspRange
-		targetLine := uint16(pos.Line + 1)
-		targetCol := uint16(pos.Character + 1)
-		for i, tk := range toks {
-			if tk.Kind <= token.TokenSemi {
-				continue
-			}
-			if tk.Line == targetLine {
-				spanLen := uint16(tk.End - tk.Start)
-				if spanLen == 0 {
-					spanLen = 1
-				}
-				if targetCol >= tk.Col && targetCol <= tk.Col+spanLen {
-					cands = append(cands, tokenIdxRange(toks, i, 1))
-					break
-				}
-			}
+		if tokIdx, _ := tokenAtPosition(p, pos); tokIdx >= 0 {
+			cands = append(cands, tokenIdxRange(src, toks, tokIdx, " "))
 		}
 		for _, nr := range nodeRanges {
 			if rangeContainsPos(nr, pos) {
@@ -2542,10 +2794,11 @@ func (s *LSPServer) computeDocumentLinks(uri string) []lspDocumentLink {
 							break
 						}
 					}
+					startU16 := utf8ByteOffsetToUTF16(line, col)
 					links = append(links, lspDocumentLink{
 						Range: lspRange{
-							Start: lspPosition{Line: lineIdx, Character: col},
-							End:   lspPosition{Line: lineIdx, Character: col + len(modName)},
+							Start: lspPosition{Line: lineIdx, Character: startU16},
+							End:   lspPosition{Line: lineIdx, Character: startU16 + utf16Len(modName)},
 						},
 						Target:  target,
 						Tooltip: "Open module " + modName,
@@ -2573,13 +2826,13 @@ func (s *LSPServer) computeDocumentLinks(uri string) []lspDocumentLink {
 				target = dirPrefix + strings.TrimPrefix(target, "./")
 			}
 			links = append(links, lspDocumentLink{
-				Range:   tokenIdxRange(toks, i, len(raw)),
+				Range:   tokenIdxRange(src, toks, i, raw),
 				Target:  target,
 				Tooltip: "Open " + val,
 			})
 		} else if strings.HasPrefix(val, "http://") || strings.HasPrefix(val, "https://") {
 			links = append(links, lspDocumentLink{
-				Range:   tokenIdxRange(toks, i, len(raw)),
+				Range:   tokenIdxRange(src, toks, i, raw),
 				Target:  val,
 				Tooltip: "Open URL " + val,
 			})
@@ -2589,10 +2842,28 @@ func (s *LSPServer) computeDocumentLinks(uri string) []lspDocumentLink {
 }
 
 func (s *LSPServer) sendResponse(id json.RawMessage, result any) {
-	resp := rpcMessage{
+	if !hasRequestID(id) {
+		return
+	}
+	resp := rpcResponse{
 		JSONRPC: "2.0",
 		ID:      id,
 		Result:  result,
+	}
+	s.writeFrame(resp)
+}
+
+func (s *LSPServer) sendError(id json.RawMessage, code int, message string) {
+	if len(bytes.TrimSpace(id)) == 0 {
+		id = json.RawMessage("null")
+	}
+	resp := rpcErrorResponse{
+		JSONRPC: "2.0",
+		ID:      id,
+		Error: &rpcError{
+			Code:    code,
+			Message: message,
+		},
 	}
 	s.writeFrame(resp)
 }
@@ -2607,7 +2878,7 @@ func (s *LSPServer) sendNotification(method string, params any) {
 	s.writeFrame(notif)
 }
 
-func (s *LSPServer) writeFrame(msg rpcMessage) {
+func (s *LSPServer) writeFrame(msg any) {
 	if s.Out == nil {
 		return
 	}

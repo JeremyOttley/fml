@@ -1,6 +1,7 @@
 package repl
 
 import (
+	"bytes"
 	"fmt"
 	"io/fs"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"fml/internal/ast"
 	"fml/internal/lexer"
@@ -79,11 +81,8 @@ func (s *LSPServer) computeCompletion(uri string, pos lspPosition) []lspCompleti
 	var linePrefix string
 	if pos.Line >= 0 && pos.Line < len(lines) {
 		line := lines[pos.Line]
-		if pos.Character >= 0 && pos.Character <= len(line) {
-			linePrefix = line[:pos.Character]
-		} else {
-			linePrefix = line
-		}
+		byteOff := utf16ColToUTF8ByteOffset(line, pos.Character)
+		linePrefix = line[:byteOff]
 	}
 
 	ent := s.resilientDocAnalysis(uri, text, pos.Line)
@@ -516,14 +515,8 @@ func (s *LSPServer) computeSignatureHelp(uri string, pos lspPosition) *lspSignat
 		return nil
 	}
 	line := lines[pos.Line]
-	col := pos.Character
-	if col > len(line) {
-		col = len(line)
-	}
-	if col < 0 {
-		col = 0
-	}
-	prefix := line[:col]
+	byteOff := utf16ColToUTF8ByteOffset(line, pos.Character)
+	prefix := line[:byteOff]
 
 	fnName, activeParam, inTupleParen := extractActiveCallContext(prefix)
 	if fnName == "" {
@@ -730,6 +723,7 @@ func (s *LSPServer) computeWorkspaceSymbols(query string) []lspWorkspaceSymbol {
 	for _, fp := range diskFiles {
 		info, err := os.Stat(fp)
 		if err != nil {
+			delete(s.diskCache, fp)
 			continue
 		}
 		var syms []lspWorkspaceSymbol
@@ -847,7 +841,7 @@ func (s *LSPServer) extractWorkspaceSymbolsFromText(uri, text string) []lspWorks
 					ContainerName: container,
 					Location: lspLocation{
 						URI:   uri,
-						Range: tokenIdxRange(p.Tokens(), int(n.TokenIdx), len(name)),
+						Range: tokenIdxRange(p.Source(), p.Tokens(), int(n.TokenIdx), name),
 					},
 				})
 			}
@@ -873,7 +867,7 @@ func (s *LSPServer) extractWorkspaceSymbolsFromText(uri, text string) []lspWorks
 					ContainerName: container,
 					Location: lspLocation{
 						URI:   uri,
-						Range: tokenIdxRange(p.Tokens(), int(n.TokenIdx), len(name)),
+						Range: tokenIdxRange(p.Source(), p.Tokens(), int(n.TokenIdx), name),
 					},
 				})
 			}
@@ -900,7 +894,7 @@ func (s *LSPServer) extractWorkspaceSymbolsFromText(uri, text string) []lspWorks
 					ContainerName: container,
 					Location: lspLocation{
 						URI:   uri,
-						Range: tokenIdxRange(p.Tokens(), int(n.TokenIdx), len(name)),
+						Range: tokenIdxRange(p.Source(), p.Tokens(), int(n.TokenIdx), name),
 					},
 				})
 			}
@@ -1142,10 +1136,22 @@ func (s *LSPServer) collectSemanticTokens(uri string) []rawSemanticToken {
 		if tokType < 0 {
 			continue
 		}
+		rng := tokenSpanUTF16(src, tk, "")
+		tokLen := rng.End.Character - rng.Start.Character
+		if rng.End.Line != rng.Start.Line {
+			// LSP semantic tokens are single-line; clamp to end of starting line.
+			startOff := int(tk.Start)
+			if nl := bytes.IndexByte(src[startOff:], '\n'); nl >= 0 {
+				tokLen = utf16LenBytes(src[startOff : startOff+nl])
+			}
+		}
+		if tokLen <= 0 {
+			continue
+		}
 		out = append(out, rawSemanticToken{
-			line:    max(0, int(tk.Line)-1),
-			col:     max(0, int(tk.Col)-1),
-			length:  int(tk.End - tk.Start),
+			line:    rng.Start.Line,
+			col:     rng.Start.Character,
+			length:  tokLen,
 			tokType: tokType,
 			tokMod:  tokMod,
 		})
@@ -1176,15 +1182,28 @@ func scanCommentSemanticTokens(src []byte) []rawSemanticToken {
 		}
 		if inStr {
 			if ch == '\\' && i+1 < len(src) {
-				i += 2
-				col += 2
+				i++
+				col++
+				if src[i] == '\n' {
+					line++
+					col = 0
+					i++
+					continue
+				}
+				r, sz := utf8.DecodeRune(src[i:])
+				i += sz
+				col += utf16RuneLen(r)
 				continue
 			}
 			if ch == '"' {
 				inStr = false
+				i++
+				col++
+				continue
 			}
-			i++
-			col++
+			r, sz := utf8.DecodeRune(src[i:])
+			i += sz
+			col += utf16RuneLen(r)
 			continue
 		}
 		if ch == '"' {
@@ -1195,15 +1214,22 @@ func scanCommentSemanticTokens(src []byte) []rawSemanticToken {
 		}
 		if ch == '/' && i+1 < len(src) && src[i+1] == '/' {
 			startCol := col
-			start := i
+			segLen := 0
 			for i < len(src) && src[i] != '\n' {
-				i++
-				col++
+				if src[i] == '\r' {
+					i++
+					continue
+				}
+				r, sz := utf8.DecodeRune(src[i:])
+				u16 := utf16RuneLen(r)
+				i += sz
+				col += u16
+				segLen += u16
 			}
 			out = append(out, rawSemanticToken{
 				line:    line,
 				col:     startCol,
-				length:  i - start,
+				length:  segLen,
 				tokType: 10, // comment
 			})
 			continue
@@ -1228,6 +1254,10 @@ func scanCommentSemanticTokens(src []byte) []rawSemanticToken {
 					i++
 					continue
 				}
+				if src[i] == '\r' {
+					i++
+					continue
+				}
 				if src[i] == '(' && i+1 < len(src) && src[i+1] == '*' {
 					depth++
 					i += 2
@@ -1242,17 +1272,20 @@ func scanCommentSemanticTokens(src []byte) []rawSemanticToken {
 					segLen += 2
 					continue
 				}
-				i++
-				col++
-				segLen++
+				r, sz := utf8.DecodeRune(src[i:])
+				u16 := utf16RuneLen(r)
+				i += sz
+				col += u16
+				segLen += u16
 			}
 			if segLen > 0 {
 				out = append(out, rawSemanticToken{line: segLine, col: segCol, length: segLen, tokType: 10})
 			}
 			continue
 		}
-		i++
-		col++
+		r, sz := utf8.DecodeRune(src[i:])
+		i += sz
+		col += utf16RuneLen(r)
 	}
 	return out
 }
