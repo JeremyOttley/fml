@@ -387,6 +387,9 @@ let ans  = Quote.eval expr        // 42
 ./fml -v
 ./fml --version
 
+# Scaffold a new project with fml.toml and src/main.fml
+./fml init my_app
+
 # Run a program on the VM with optional guards and `--` argument passthrough to `Sys.args ()`
 ./fml run --max-steps 100000 --timeout 5s program.fml -- --port 8080
 
@@ -421,12 +424,14 @@ cat program.fml | ./fml fmt -
 # Run FML benchmark suites (measures ns/op, steps/op, and allocs/op)
 ./fml bench examples
 
-# Start the JSON-RPC 2.0 Language Server Protocol server
+# Start the JSON-RPC 2.0 Language Server Protocol server (UTF-16 positions, strict shutdown/exit lifecycle)
 ./fml lsp
 
 # Start the interactive multiline REPL (:type, :ir, :quote, :fmt, :bench, :help, :quit)
 ./fml repl
 ```
+
+> **Project manifests (`fml.toml`)**: Dependencies require a local relative `path` (version-only registry dependencies are rejected) bounded to at most one parent directory (`../sibling` within the workspace root; absolute paths and deeper `..` escapes are rejected). Unknown CLI flags are rejected with an error, `fml test` executes all discovered test files before returning a non-zero exit code on failure, and `fml fmt -w` writes atomically while preserving file permissions.
 
 ---
 
@@ -465,7 +470,7 @@ go test -bench=. -benchmem ./internal/token ./internal/lexer ./cmd/fml
 
 ```text
 .
-├── cmd/fml/                 # Standalone CLI entry point (`run`, `build`, `emit-go`, `check`, `fmt`, `doc`, `test`, `bench`, `lsp`, `repl`)
+├── cmd/fml/                 # Standalone CLI entry point (`init`, `run`, `build`, `emit-go`, `check`, `fmt`, `doc`, `test`, `bench`, `lsp`, `repl`)
 ├── embed.go                 # Embedded `go.mod` and runtime packages used by portable `fml build` outside the repository tree
 ├── examples/                # End-to-end FML example programs, schemas, and `*_test.fml` suites
 ├── internal/

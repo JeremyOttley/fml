@@ -20,6 +20,7 @@ import (
 	"fml/internal/ast"
 	"fml/internal/codegen"
 	"fml/internal/ir"
+	"fml/internal/lexer"
 	"fml/internal/parser"
 	"fml/internal/runtime"
 	"fml/internal/stdlib"
@@ -108,10 +109,7 @@ func (s *Session) ensureVM() {
 
 // EvalLine evaluates a single or multiline REPL input or meta-command (`:type`, `:ir`, `:quote`, `:help`).
 func (s *Session) EvalLine(line string) (string, error) {
-	trimmed := strings.TrimSpace(line)
-	if strings.HasSuffix(trimmed, ";;") {
-		trimmed = strings.TrimSpace(strings.TrimSuffix(trimmed, ";;"))
-	}
+	trimmed := stripTrailingDoubleSemi(strings.TrimSpace(line))
 	if trimmed == "" {
 		return "", nil
 	}
@@ -180,7 +178,7 @@ func (s *Session) EvalLine(line string) (string, error) {
 	s.prog.Root = deltaRoot
 	s.vm.Prog = s.prog
 	s.vm.RefreshProgram()
-	val, err := s.vm.Run()
+	val, err := s.vm.RunTreeWalk()
 	if err != nil {
 		return "", err
 	}
@@ -188,16 +186,20 @@ func (s *Session) EvalLine(line string) (string, error) {
 	bindingName := "it"
 	progNode := p.Arena.Get(root)
 	children := p.Arena.ExtraSlice(progNode.Left, progNode.Right)
-	if len(children) > 0 {
-		lastNode := p.Arena.Get(ast.NodeID(children[len(children)-1]))
-		if lastNode.Kind == ast.KindLet || lastNode.Kind == ast.KindLetRec || lastNode.Kind == ast.KindLetMutable {
-			if lastNode.Data != 0 {
-				bindingName = p.Arena.Strings.String(token.StringID(lastNode.Data))
-			}
+	var newChildren []uint32
+	if s.historyStmtCount <= len(children) {
+		newChildren = children[s.historyStmtCount:]
+	}
+	if len(newChildren) > 0 {
+		lastID := ast.NodeID(newChildren[len(newChildren)-1])
+		lastNode := p.Arena.Get(lastID)
+		if (lastNode.Kind == ast.KindLet || lastNode.Kind == ast.KindLetRec || lastNode.Kind == ast.KindLetMutable || lastNode.Kind == ast.KindUse) &&
+			isPersistentASTNode(p.Arena, lastID) && lastNode.Data != 0 {
+			bindingName = p.Arena.Strings.String(token.StringID(lastNode.Data))
 		}
 	}
 
-	if isPersistentDecl(trimmed) {
+	if isPersistentREPLInput(p.Arena, newChildren) {
 		s.History = append(s.History, trimmed)
 		s.historyStmtCount = len(children)
 		s.historyEntries = len(s.History)
@@ -382,13 +384,95 @@ func (s *Session) buildSource(current string) string {
 	return strings.Join(s.History, "\n") + "\n" + current + "\n"
 }
 
-func isPersistentDecl(line string) bool {
-	for _, prefix := range []string{"let ", "type ", "module ", "open ", "exception ", "[<"} {
-		if strings.HasPrefix(line, prefix) {
+// isPersistentASTNode reports whether a top-level AST statement introduces a
+// binding or declaration that should persist across REPL turns (as opposed to
+// an expression such as `let x = 1 in x + 2`).
+func isPersistentASTNode(arena *ast.Arena, id ast.NodeID) bool {
+	if id == ast.NoNode || int(id) >= len(arena.Nodes) {
+		return false
+	}
+	n := arena.Get(id)
+	switch n.Kind {
+	case ast.KindAttr:
+		return isPersistentASTNode(arena, ast.NodeID(n.Left))
+	case ast.KindLet, ast.KindLetMutable, ast.KindLetRec, ast.KindUse:
+		isRec := n.Kind == ast.KindLetRec || (n.Flags&ast.FlagRec != 0)
+		if isRec && n.Right != 0 && arena.Get(ast.NodeID(n.Right)).Kind == ast.KindLetRec {
+			curr := id
+			for curr != ast.NoNode {
+				cn := arena.Get(curr)
+				if cn.Kind != ast.KindLetRec {
+					return false // `let rec ... and ... in body` is an expression
+				}
+				curr = ast.NodeID(cn.Right)
+			}
 			return true
 		}
+		if n.Op == 1 {
+			extra := arena.ExtraSlice(n.Left, 3)
+			return ast.NodeID(extra[2]) == ast.NoNode
+		}
+		return ast.NodeID(n.Right) == ast.NoNode
+	case ast.KindRecordType, ast.KindDUType, ast.KindTypeAlias, ast.KindMeasure,
+		ast.KindExceptionDecl, ast.KindActivePattern, ast.KindModule, ast.KindOpen,
+		ast.KindNamespace, ast.KindFunctor, ast.KindSig, ast.KindClass,
+		ast.KindInterface, ast.KindTypeExt, ast.KindValDecl:
+		return true
+	default:
+		return false
 	}
-	return false
+}
+
+func isPersistentREPLInput(arena *ast.Arena, newChildren []uint32) bool {
+	if len(newChildren) == 0 {
+		return false
+	}
+	for _, rawID := range newChildren {
+		if !isPersistentASTNode(arena, ast.NodeID(rawID)) {
+			return false
+		}
+	}
+	return true
+}
+
+func lexREPLTokens(buf string) ([]byte, []token.Token) {
+	src := []byte(buf)
+	l := lexer.New(src, nil)
+	raw := l.ScanRaw()
+	toks := make([]token.Token, 0, len(raw))
+	for _, tk := range raw {
+		if tk.Kind == token.TokenEOF || tk.Kind == token.TokenIndent || tk.Kind == token.TokenDedent || tk.Kind == token.TokenSemi {
+			continue
+		}
+		toks = append(toks, tk)
+	}
+	return src, toks
+}
+
+func endsWithDoubleSemi(buf string) bool {
+	_, toks := lexREPLTokens(buf)
+	n := len(toks)
+	return n >= 2 && toks[n-1].Kind == token.TokenSemicolon && toks[n-2].Kind == token.TokenSemicolon
+}
+
+func stripTrailingDoubleSemi(buf string) string {
+	_, toks := lexREPLTokens(buf)
+	n := len(toks)
+	if n >= 2 && toks[n-1].Kind == token.TokenSemicolon && toks[n-2].Kind == token.TokenSemicolon {
+		return strings.TrimSpace(buf[:toks[n-2].Start])
+	}
+	return buf
+}
+
+func isUnterminatedIllegalToken(src []byte, tk token.Token) bool {
+	if tk.Kind != token.TokenIllegal || int(tk.End) != len(src) {
+		return false
+	}
+	lit := string(tk.Slice(src))
+	return strings.HasPrefix(lit, "\"") ||
+		strings.HasPrefix(lit, "@\"") ||
+		strings.HasPrefix(lit, "$\"") ||
+		strings.HasPrefix(lit, "(*")
 }
 
 func isIncompleteREPLInput(buf string) bool {
@@ -396,67 +480,47 @@ func isIncompleteREPLInput(buf string) bool {
 	if trimmed == "" || strings.HasPrefix(trimmed, ":") {
 		return false
 	}
-	if strings.HasSuffix(trimmed, ";;") {
+	src, toks := lexREPLTokens(buf)
+	if len(toks) == 0 {
 		return false
 	}
-	// Track delimiter balance outside string literals and comments.
-	parens, brackets, braces := 0, 0, 0
-	inStr := false
-	blockComment := 0
-	for i := 0; i < len(buf); i++ {
-		c := buf[i]
-		if blockComment > 0 {
-			if c == '(' && i+1 < len(buf) && buf[i+1] == '*' {
-				blockComment++
-				i++
-			} else if c == '*' && i+1 < len(buf) && buf[i+1] == ')' {
-				blockComment--
-				i++
-			}
-			continue
+	if len(toks) >= 2 && toks[len(toks)-1].Kind == token.TokenSemicolon && toks[len(toks)-2].Kind == token.TokenSemicolon {
+		return false
+	}
+
+	// Track delimiter balance and unterminated literals/comments using the real lexer.
+	parens, brackets, braces, quotes, interp := 0, 0, 0, 0, 0
+	for _, tk := range toks {
+		if isUnterminatedIllegalToken(src, tk) {
+			return true
 		}
-		if inStr {
-			if c == '\\' && i+1 < len(buf) {
-				i++
-				continue
-			}
-			if c == '"' {
-				inStr = false
-			}
-			continue
-		}
-		if c == '/' && i+1 < len(buf) && buf[i+1] == '/' {
-			for i < len(buf) && buf[i] != '\n' {
-				i++
-			}
-			continue
-		}
-		if c == '(' && i+1 < len(buf) && buf[i+1] == '*' {
-			blockComment++
-			i++
-			continue
-		}
-		switch c {
-		case '"':
-			inStr = true
-		case '(':
+		switch tk.Kind {
+		case token.TokenLParen, token.TokenLActive:
 			parens++
-		case ')':
+		case token.TokenRParen, token.TokenRActive:
 			parens--
-		case '[':
+		case token.TokenLBrack, token.TokenLArray, token.TokenLAttr:
 			brackets++
-		case ']':
+		case token.TokenRBrack, token.TokenRArray, token.TokenRAttr:
 			brackets--
-		case '{':
+		case token.TokenLBrace:
 			braces++
-		case '}':
+		case token.TokenRBrace:
 			braces--
+		case token.TokenLQuote:
+			quotes++
+		case token.TokenRQuote:
+			quotes--
+		case token.TokenInterpStart:
+			interp++
+		case token.TokenInterpEnd:
+			interp--
 		}
 	}
-	if inStr || blockComment > 0 || parens > 0 || brackets > 0 || braces > 0 {
+	if parens > 0 || brackets > 0 || braces > 0 || quotes > 0 || interp > 0 {
 		// If parsing fails BEFORE EOF (a hard syntax error like `let = (`), do not
 		// hold the buffer open for multiline continuation; report the error immediately.
-		if _, _, err := parser.ParseSource([]byte(buf), nil); err != nil {
+		if _, _, err := parser.ParseSource(src, nil); err != nil {
 			msg := err.Error()
 			if !strings.Contains(msg, "EOF") && !strings.Contains(msg, "unterminated") {
 				return false
@@ -464,28 +528,27 @@ func isIncompleteREPLInput(buf string) bool {
 		}
 		return true
 	}
-	// Check if last non-empty line ends with a continuation token/keyword.
-	lines := strings.Split(buf, "\n")
-	lastLine := ""
-	for i := len(lines) - 1; i >= 0; i-- {
-		t := strings.TrimSpace(lines[i])
-		if t != "" {
-			lastLine = t
-			break
-		}
-	}
-	if idx := strings.Index(lastLine, "//"); idx >= 0 {
-		lastLine = strings.TrimSpace(lastLine[:idx])
-	}
-	for _, suf := range []string{"=", "->", "|>", "<|", ">>", "<<", "&&", "||", "::", "+", "-", "*", "/", "^", "|", "\\"} {
-		if strings.HasSuffix(lastLine, suf) {
-			return true
-		}
-	}
-	fields := strings.Fields(lastLine)
-	if len(fields) > 0 {
-		switch fields[len(fields)-1] {
-		case "then", "else", "with", "do", "in", "try", "finally", "of":
+
+	// Check if the last real token is a continuation operator or keyword.
+	last := toks[len(toks)-1]
+	switch last.Kind {
+	case token.TokenAssign, token.TokenMutate, token.TokenArrow,
+		token.TokenPipeRight, token.TokenPipeLeft,
+		token.TokenComposeRight, token.TokenComposeLeft,
+		token.TokenAndAnd, token.TokenOrOr,
+		token.TokenCons, token.TokenAppend,
+		token.TokenPlus, token.TokenMinus, token.TokenStar, token.TokenSlash,
+		token.TokenPercent, token.TokenCaret, token.TokenPipe,
+		token.TokenEq, token.TokenNeq, token.TokenLt, token.TokenLe, token.TokenGt, token.TokenGe,
+		token.TokenThen, token.TokenElse, token.TokenWith, token.TokenDo,
+		token.TokenIn, token.TokenTry, token.TokenFinally, token.TokenOf,
+		token.TokenIf, token.TokenElif, token.TokenMatch, token.TokenWhen,
+		token.TokenWhile, token.TokenFor, token.TokenTo, token.TokenDownto,
+		token.TokenLet, token.TokenRec, token.TokenMutable, token.TokenUse,
+		token.TokenAnd, token.TokenFn, token.TokenFunction, token.TokenStruct, token.TokenSig:
+		return true
+	case token.TokenIllegal:
+		if string(last.Slice(src)) == "\\" {
 			return true
 		}
 	}
@@ -556,7 +619,7 @@ func RunInteractive(in io.Reader, out io.Writer) error {
 			continue
 		}
 		pending = append(pending, rawLine)
-		if strings.HasSuffix(trimmed, ";;") {
+		if endsWithDoubleSemi(strings.Join(pending, "\n")) {
 			flushPending()
 		}
 	}
