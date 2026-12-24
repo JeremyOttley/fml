@@ -30,11 +30,11 @@ Test.assertEq "units of measure speed" 60.0<km/hr> (avgSpeed 180.0<km> 3.0<hr>)
 Test.assertEq "ADT pattern matching" 33 (area (Circle 2) + area (Rect (4, 5)) +
     area Point)
 Test.assertEq "tail-recursive sumRange" 5050 (sumRange 1 100 0)
-Test.assertEq "persistent Map lookup" 8080 (Map.find "port" m)
+Test.assertEq "persistent Map lookup" 8443 (Map.find "port" m)
 Test.assertEq "persistent Set deduplication" 3 (Set.count s)
-Test.assertEq "EnvProvider cluster name" "us-east-prod" env.CLUSTER_NAME
-Test.forall "all CSV nodes healthy and positive requests" rows (fn r ->
-    r.healthy && r.requests >= 100)
+Test.assertEq "EnvProvider mission name" "artemis-dsn-ops" env.MISSION_NAME
+Test.forall "all CSV vehicles nominal and positive packets" rows (fn r ->
+    r.nominal && r.packets >= 100)
 Test.forall "reversing list twice preserves length" [1; 2; 3; 4; 5] (fn __arg0 ->
     __arg0 > 0)
 // Phase I Feature Suite: F01 (Pattern Destructuring), F03 (Type Aliases), F07 (Lambda Shorthand)

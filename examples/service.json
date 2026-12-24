@@ -1,6 +1,6 @@
 {
-  "service": "telemetry-gateway",
-  "port": 8080,
+  "station": "dsn-goldstone-1",
+  "port": 8443,
   "workers": 4,
   "tls": true
 }

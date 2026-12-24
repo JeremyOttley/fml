@@ -10,13 +10,13 @@ module IntAuditor = MakeAuditor(IntEq)
 let cfg = ServiceConfig.Sample
 let rows = NodeMetrics.Sample
 let env = ClusterEnv.Sample
-let totalRequests = rows |> List.map (fn r -> r.requests) |> List.sum
+let totalRequests = rows |> List.map (fn r -> r.packets) |> List.sum
 let validateRequests n =
-    if IntAuditor.verify 450 n then Ok n else Error "request_mismatch"
+    if IntAuditor.verify 450 n then Ok n else Error "packet_mismatch"
 let auditResult =
     result {
         let! verifiedReqs = validateRequests totalRequests
-        return verifiedReqs + cfg.workers + env.BASE_OFFSET
+        return verifiedReqs + cfg.workers + env.TELEMETRY_OFFSET
     }
 let formula = <@ 20 + 22 @>
 let quotedVal = Quote.eval formula
