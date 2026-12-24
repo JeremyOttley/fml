@@ -54,6 +54,8 @@ const (
 	TypeFlagRigid uint8 = 1 << iota
 	TypeFlagErased
 	TypeFlagOptional // Marks a TyArrow whose parameter is an optional ?param ('a option)
+	TypeFlagNumeric  // Marks a TyVar constrained to int, float, or TyMeasure
+	TypeFlagAddable  // Marks a TyVar constrained to int, float, string, or TyMeasure
 )
 
 // TypeTestKind classifies a KindPatTypeTest node for IR lowering.
@@ -114,6 +116,8 @@ type TypeArena struct {
 	ExtMethodCalls    map[ast.NodeID]token.StringID
 	Level             uint32
 	genEpoch          uint32
+	visitMarks        []uint32
+	visitEpoch        uint32
 	workPairs         [][2]TypeID
 	workStack         []TypeID
 }
@@ -206,17 +210,37 @@ func (ta *TypeArena) nextGenEpoch() uint32 {
 	return ta.genEpoch
 }
 
+func (ta *TypeArena) nextVisitEpoch() uint32 {
+	if len(ta.visitMarks) < len(ta.Nodes) {
+		newCap := cap(ta.Nodes)
+		if newCap < len(ta.Nodes) {
+			newCap = len(ta.Nodes)
+		}
+		ta.visitMarks = make([]uint32, newCap)
+		ta.visitEpoch = 1
+		return 1
+	}
+	ta.visitEpoch++
+	if ta.visitEpoch == 0 {
+		clear(ta.visitMarks)
+		ta.visitEpoch = 1
+	}
+	return ta.visitEpoch
+}
+
 // ClampLevel lowers the Rémy level of every unbound TyVar reachable from ty
 // to at most maxLevel.
 func (ta *TypeArena) ClampLevel(ty TypeID, maxLevel uint32) {
+	epoch := ta.nextVisitEpoch()
 	ta.workStack = append(ta.workStack[:0], ty)
 	hasRows := len(ta.RowFields) > 0
 	for len(ta.workStack) > 0 {
 		curr := ta.Find(ta.workStack[len(ta.workStack)-1])
 		ta.workStack = ta.workStack[:len(ta.workStack)-1]
-		if curr == NoType {
+		if curr == NoType || ta.visitMarks[curr] == epoch {
 			continue
 		}
+		ta.visitMarks[curr] = epoch
 		n := &ta.Nodes[curr]
 		switch n.Kind {
 		case TyVar:

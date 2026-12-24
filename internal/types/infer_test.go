@@ -1489,3 +1489,361 @@ run ()
 		t.Fatalf("expected inferred type (string * unit), got %s", got)
 	}
 }
+
+func TestFE01RowPolyUnificationSoundness(t *testing.T) {
+	t.Parallel()
+
+	invalidCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "rhs_row_constraint_not_dropped_on_if",
+			src: `
+let f x y =
+    let a = y.Y
+    if true then x else y
+f 42 42
+`,
+		},
+		{
+			name: "lhs_row_constraint_not_dropped_on_if",
+			src: `
+let f x y =
+    let a = x.Y
+    if true then x else y
+f 42 42
+`,
+		},
+		{
+			name: "rhs_mutability_constraint_not_dropped_on_if",
+			src: `
+type ReadOnly = { Y: int }
+let f x y =
+    y.Y <- 1
+    if true then x else y
+let r = { Y = 0 }
+f r r
+`,
+		},
+		{
+			name: "row_self_cycle_rejected_by_occurs_check",
+			src: `
+let f x =
+    if true then x else x.Next
+`,
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			p, root, err := parser.ParseSource([]byte(tc.src), nil)
+			if err != nil {
+				t.Fatalf("parse error: %v", err)
+			}
+			chk := NewChecker(p.Arena, nil)
+			if ty, err := chk.Infer(root); err == nil {
+				t.Fatalf("expected type error for %s, got type %s", tc.name, chk.Types.Format(ty))
+			}
+		})
+	}
+
+	validSrc := `
+type Rec = { Y: int }
+let f x y =
+    let a = y.Y
+    if true then x else y
+let r = f { Y = 1 } { Y = 2 }
+r.Y
+`
+	p, root, err := parser.ParseSource([]byte(validSrc), nil)
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	chk := NewChecker(p.Arena, nil)
+	ty, err := chk.Infer(root)
+	if err != nil {
+		t.Fatalf("expected valid row-polymorphic call to succeed, got: %v", err)
+	}
+	if got := chk.Types.Format(ty); got != "int" {
+		t.Fatalf("expected int, got %s", got)
+	}
+}
+
+func TestFE02ArithmeticAndOperatorTypeSoundness(t *testing.T) {
+	t.Parallel()
+
+	invalidCases := []struct {
+		name string
+		src  string
+	}{
+		{"bool_plus_bool", `true + false`},
+		{"unit_plus_unit", `() + ()`},
+		{"list_plus_list", `[1] + [2]`},
+		{"string_minus_string", `"a" - "b"`},
+		{"bool_minus_bool", `true - false`},
+		{"string_mul_string", `"a" * "b"`},
+		{"bool_mul_bool", `true * false`},
+		{"string_div_string", `"a" / "b"`},
+		{"bool_div_bool", `true / false`},
+		{"unary_neg_string", `-"x"`},
+		{"unary_neg_bool", `-true`},
+		{"unary_neg_unit", `-()`},
+		{"int_append_int", `1 @ 2`},
+		{"string_append_string", `"a" @ "b"`},
+		{"list_append_int", `[1] @ 2`},
+		{"int_caret_string", `2 ^ "oops"`},
+		{"string_caret_int", `"oops" ^ 2`},
+		{"int_caret_int", `2 ^ 3`},
+		{"bool_caret_bool", `true ^ false`},
+		{"poly_add_bool", "let add x y = x + y\nadd true false"},
+		{"poly_neg_string", "let neg x = -x\nneg \"x\""},
+		{"poly_sub_string", "let sub x y = x - y\nsub \"a\" \"b\""},
+		{"poly_append_int", "let cat xs ys = xs @ ys\ncat 1 2"},
+		{"row_then_add_conflict", "let f x = let a = x.A in x + x"},
+		{"add_then_row_conflict", "let f x = let a = x + x in x.A"},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			p, root, err := parser.ParseSource([]byte(tc.src), nil)
+			if err != nil {
+				t.Fatalf("parse error: %v", err)
+			}
+			chk := NewChecker(p.Arena, nil)
+			if ty, err := chk.Infer(root); err == nil {
+				t.Fatalf("expected type error for %q, got type %s", tc.src, chk.Types.Format(ty))
+			}
+		})
+	}
+
+	validCases := []struct {
+		name   string
+		src    string
+		wantTy string
+	}{
+		{"int_add", `1 + 2`, "int"},
+		{"float_add", `1.5 + 2.5`, "float"},
+		{"string_add", `"a" + "b"`, "string"},
+		{"int_sub", `10 - 3`, "int"},
+		{"float_sub", `5.0 - 2.5`, "float"},
+		{"int_mul", `3 * 4`, "int"},
+		{"float_div", `6.0 / 2.0`, "float"},
+		{"int_neg", `-42`, "int"},
+		{"float_neg", `-3.14`, "float"},
+		{"list_append", `[1; 2] @ [3; 4]`, "int list"},
+		{"string_caret", `"hello" ^ " world"`, "string"},
+		{"measure_add_neg", "[<Measure>] type m\nlet a = 1.0<m> + 2.0<m>\n-a", "float<m>"},
+		{"poly_add_valid", "let add x y = x + y\n(add 1 2, add 1.5 2.5, add \"a\" \"b\")", "(int * float * string)"},
+		{"poly_neg_valid", "let neg x = -x\n(neg 1, neg 2.5)", "(int * float)"},
+	}
+
+	for _, tc := range validCases {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			p, root, err := parser.ParseSource([]byte(tc.src), nil)
+			if err != nil {
+				t.Fatalf("parse error: %v", err)
+			}
+			chk := NewChecker(p.Arena, nil)
+			ty, err := chk.Infer(root)
+			if err != nil {
+				t.Fatalf("expected valid inference for %q, got: %v", tc.src, err)
+			}
+			if got := chk.Types.Format(ty); got != tc.wantTy {
+				t.Fatalf("type mismatch for %q: got %q, want %q", tc.src, got, tc.wantTy)
+			}
+		})
+	}
+}
+
+func TestFE03BranchlessIfUnitSoundness(t *testing.T) {
+	t.Parallel()
+
+	invalidCases := []struct {
+		name string
+		src  string
+	}{
+		{"branchless_if_int_assigned", "let x : int = if false then 42\nx + 1"},
+		{"branchless_if_int_bare", `if true then 42`},
+		{"branchless_if_string", `if false then "hello"`},
+		{"branchless_if_in_fn", "let f c = if c then 1\nf false + 1"},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			p, root, err := parser.ParseSource([]byte(tc.src), nil)
+			if err != nil {
+				t.Fatalf("parse error: %v", err)
+			}
+			chk := NewChecker(p.Arena, nil)
+			if ty, err := chk.Infer(root); err == nil {
+				t.Fatalf("expected type error for %q, got type %s", tc.src, chk.Types.Format(ty))
+			}
+		})
+	}
+
+	validCases := []struct {
+		name   string
+		src    string
+		wantTy string
+	}{
+		{"branchless_if_unit", `if true then ()`, "unit"},
+		{"branchless_if_mutate", "let mutable x = 0\nif true then x <- 1", "unit"},
+		{"branchless_if_printfn", `if false then printfn "hi"`, "unit"},
+		{"branchless_if_raise", `if false then raise (Failure "boom")`, "unit"},
+		{"if_with_else_int", `if true then 1 else 2`, "int"},
+	}
+
+	for _, tc := range validCases {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			p, root, err := parser.ParseSource([]byte(tc.src), nil)
+			if err != nil {
+				t.Fatalf("parse error: %v", err)
+			}
+			chk := NewChecker(p.Arena, nil)
+			ty, err := chk.Infer(root)
+			if err != nil {
+				t.Fatalf("expected valid inference for %q, got: %v", tc.src, err)
+			}
+			if got := chk.Types.Format(ty); got != tc.wantTy {
+				t.Fatalf("type mismatch for %q: got %q, want %q", tc.src, got, tc.wantTy)
+			}
+		})
+	}
+}
+
+func TestFE04TypeProviderPathSandboxing(t *testing.T) {
+	t.Parallel()
+	rootDir := t.TempDir()
+	baseDir := filepath.Join(rootDir, "project")
+	subDir := filepath.Join(baseDir, "schemas")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outsideEnv := filepath.Join(rootDir, "secret.env")
+	outsideCSV := filepath.Join(rootDir, "secret.csv")
+	outsideJSON := filepath.Join(rootDir, "secret.json")
+	if err := os.WriteFile(outsideEnv, []byte("SECRET=42\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outsideCSV, []byte("col\n1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outsideJSON, []byte(`{"secret":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	insideJSON := filepath.Join(subDir, "cfg.json")
+	if err := os.WriteFile(insideJSON, []byte(`{"port":8080}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symlinkEnv := filepath.Join(baseDir, "escape.env")
+	if err := os.Symlink(outsideEnv, symlinkEnv); err != nil {
+		t.Fatal(err)
+	}
+
+	blockedCases := []struct {
+		name string
+		src  string
+	}{
+		{"env_traversal", `type Leak = EnvProvider<"../secret.env">`},
+		{"csv_traversal", `type Leak = CsvProvider<"../secret.csv">`},
+		{"json_traversal", `type Leak = JsonProvider<"schemas/../../secret.json">`},
+		{"env_abs", `type Leak = EnvProvider<"` + outsideEnv + `">`},
+		{"csv_abs", `type Leak = CsvProvider<"` + outsideCSV + `">`},
+		{"json_abs", `type Leak = JsonProvider<"` + outsideJSON + `">`},
+		{"symlink_escape", `type Leak = EnvProvider<"escape.env">`},
+	}
+
+	for _, tc := range blockedCases {
+		t.Run("blocked_"+tc.name, func(t *testing.T) {
+			p, root, err := parser.ParseSource([]byte(tc.src), nil)
+			if err != nil {
+				t.Fatalf("parse error: %v", err)
+			}
+			chk := NewChecker(p.Arena, nil)
+			chk.BaseDir = baseDir
+			if _, err := chk.Infer(root); err == nil {
+				t.Fatalf("expected sandbox error for %s, got nil", tc.name)
+			}
+		})
+	}
+
+	t.Run("valid_nested_relative_path", func(t *testing.T) {
+		src := `type Cfg = JsonProvider<"schemas/cfg.json">` + "\n" + `Cfg.Sample.port`
+		p, root, err := parser.ParseSource([]byte(src), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		chk := NewChecker(p.Arena, nil)
+		chk.BaseDir = baseDir
+		ty, err := chk.Infer(root)
+		if err != nil {
+			t.Fatalf("expected valid relative provider path to succeed, got: %v", err)
+		}
+		if got := chk.Types.Format(ty); got != "int" {
+			t.Fatalf("expected int, got %s", got)
+		}
+	})
+
+	t.Run("injected_readfile_hook", func(t *testing.T) {
+		src := `type Cfg = EnvProvider<"virtual.env">` + "\n" + `Cfg.Sample.PORT`
+		p, root, err := parser.ParseSource([]byte(src), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		called := false
+		chk := NewChecker(p.Arena, nil)
+		chk.BaseDir = baseDir
+		chk.ReadFile = func(path string) ([]byte, error) {
+			called = true
+			return []byte("PORT=9090\n"), nil
+		}
+		ty, err := chk.Infer(root)
+		if err != nil {
+			t.Fatalf("expected injected ReadFile to succeed, got: %v", err)
+		}
+		if !called {
+			t.Fatalf("expected injected ReadFile hook to be called")
+		}
+		if got := chk.Types.Format(ty); got != "int" {
+			t.Fatalf("expected int, got %s", got)
+		}
+
+		// Traversal must still be rejected BEFORE ReadFile is invoked
+		pBad, rootBad, err := parser.ParseSource([]byte(`type Leak = EnvProvider<"../secret.env">`), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		hookCalledOnBad := false
+		chkBad := NewChecker(pBad.Arena, nil)
+		chkBad.BaseDir = baseDir
+		chkBad.ReadFile = func(path string) ([]byte, error) {
+			hookCalledOnBad = true
+			return []byte("LEAK=1\n"), nil
+		}
+		if _, err := chkBad.Infer(rootBad); err == nil {
+			t.Fatalf("expected traversal rejection even with ReadFile hook")
+		}
+		if hookCalledOnBad {
+			t.Fatalf("ReadFile hook must not be called for paths escaping BaseDir")
+		}
+	})
+
+	t.Run("opt_in_allow_external_provider_paths", func(t *testing.T) {
+		src := `type Ext = EnvProvider<"../secret.env">` + "\n" + `Ext.Sample.SECRET`
+		p, root, err := parser.ParseSource([]byte(src), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		chk := NewChecker(p.Arena, nil)
+		chk.BaseDir = baseDir
+		chk.AllowExternalProviderPaths = true
+		ty, err := chk.Infer(root)
+		if err != nil {
+			t.Fatalf("expected opt-in external provider path to succeed, got: %v", err)
+		}
+		if got := chk.Types.Format(ty); got != "int" {
+			t.Fatalf("expected int, got %s", got)
+		}
+	})
+}

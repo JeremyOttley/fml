@@ -587,7 +587,7 @@ let optTailLet = option {
 }
 
 let optEmpty = option {
-    if false then return 1
+    if false then return 1 else return! None
 }
 
 let qUnit = <@ () @>

@@ -106,51 +106,53 @@ func (s *smallSubst) get(k TypeID) (TypeID, bool) {
 // Checker holds the typing environment, AST-to-TypeID table, and module state.
 // NodeTypes is a flat slice indexed directly by ast.NodeID for O(1) type lookup.
 type Checker struct {
-	AST                 *ast.Arena
-	Types               *TypeArena
-	NodeTypes           []TypeID
-	Scopes              []map[token.StringID]Binding
-	localTrail          []localEntry
-	scopeMarks          []int
-	localActive         []int32
-	qualPrefixes        map[token.StringID]bool
-	Constructors        map[token.StringID]ConstructorInfo
-	ADTConstructors     map[TypeID][]token.StringID
-	Records             map[token.StringID]RecordInfo
-	FieldToRec          map[token.StringID][]token.StringID
-	NamedTypes          map[token.StringID]TypeID
-	TypeAliases         map[token.StringID]TypeAliasInfo
-	ExtensionMethods    map[token.StringID]map[token.StringID]ExtMethodInfo
-	CurrentModule       token.StringID
-	CurrentNamespace    token.StringID
-	ActivePats          map[token.StringID][]token.StringID
-	ActivePatInputs     map[token.StringID]TypeScheme
-	ActivePatPayloads   map[token.StringID]TypeScheme
-	ActivePatSchemes    map[token.StringID]TypeScheme
-	ActivePatParamArity map[token.StringID]int
-	Functors            *FunctorResolver
-	BaseDir             string
-	ActiveBuilder       token.StringID
-	ProviderSchemas     map[token.StringID]string
-	Warnings            []string
-	Source              []byte
-	Tokens              []token.Token
-	functorEnvTypes     map[token.StringID]TypeID
-	functorEnvAliases   map[token.StringID]TypeAliasInfo
-	activeTypeVars      map[token.StringID]TypeID
-	seqElemTy           TypeID
-	symSome             token.StringID
-	symNone             token.StringID
-	symOk               token.StringID
-	symError            token.StringID
-	symWild             token.StringID
-	typeEnvUndoDepth    int
-	undoNamedTypes      []undoNamedTypeEntry
-	undoTypeAliases     []undoTypeAliasEntry
-	undoRecords         []undoRecordEntry
-	undoFieldToRec      []undoFieldToRecEntry
-	undoConstructors    []undoConstructorEntry
-	undoADTConstructors []undoADTCtorEntry
+	AST                        *ast.Arena
+	Types                      *TypeArena
+	NodeTypes                  []TypeID
+	Scopes                     []map[token.StringID]Binding
+	localTrail                 []localEntry
+	scopeMarks                 []int
+	localActive                []int32
+	qualPrefixes               map[token.StringID]bool
+	Constructors               map[token.StringID]ConstructorInfo
+	ADTConstructors            map[TypeID][]token.StringID
+	Records                    map[token.StringID]RecordInfo
+	FieldToRec                 map[token.StringID][]token.StringID
+	NamedTypes                 map[token.StringID]TypeID
+	TypeAliases                map[token.StringID]TypeAliasInfo
+	ExtensionMethods           map[token.StringID]map[token.StringID]ExtMethodInfo
+	CurrentModule              token.StringID
+	CurrentNamespace           token.StringID
+	ActivePats                 map[token.StringID][]token.StringID
+	ActivePatInputs            map[token.StringID]TypeScheme
+	ActivePatPayloads          map[token.StringID]TypeScheme
+	ActivePatSchemes           map[token.StringID]TypeScheme
+	ActivePatParamArity        map[token.StringID]int
+	Functors                   *FunctorResolver
+	BaseDir                    string
+	ReadFile                   func(string) ([]byte, error)
+	AllowExternalProviderPaths bool
+	ActiveBuilder              token.StringID
+	ProviderSchemas            map[token.StringID]string
+	Warnings                   []string
+	Source                     []byte
+	Tokens                     []token.Token
+	functorEnvTypes            map[token.StringID]TypeID
+	functorEnvAliases          map[token.StringID]TypeAliasInfo
+	activeTypeVars             map[token.StringID]TypeID
+	seqElemTy                  TypeID
+	symSome                    token.StringID
+	symNone                    token.StringID
+	symOk                      token.StringID
+	symError                   token.StringID
+	symWild                    token.StringID
+	typeEnvUndoDepth           int
+	undoNamedTypes             []undoNamedTypeEntry
+	undoTypeAliases            []undoTypeAliasEntry
+	undoRecords                []undoRecordEntry
+	undoFieldToRec             []undoFieldToRecEntry
+	undoConstructors           []undoConstructorEntry
+	undoADTConstructors        []undoADTCtorEntry
 }
 
 // NewChecker initializes a Hindley-Milner type checker for astArena.
@@ -1064,7 +1066,7 @@ func (c *Checker) GeneralizeAtLevel(ty TypeID, level uint32) TypeScheme {
 		return TypeScheme{Body: root}
 	}
 
-	epoch := c.Types.nextGenEpoch()
+	epoch := c.Types.nextVisitEpoch()
 	c.Types.workStack = append(c.Types.workStack[:0], root)
 	hasRows := len(c.Types.RowFields) > 0
 	var vars []TypeID
@@ -1072,22 +1074,20 @@ func (c *Checker) GeneralizeAtLevel(ty TypeID, level uint32) TypeScheme {
 	for len(c.Types.workStack) > 0 {
 		curr := c.Types.Find(c.Types.workStack[len(c.Types.workStack)-1])
 		c.Types.workStack = c.Types.workStack[:len(c.Types.workStack)-1]
-		if curr == NoType {
+		if curr == NoType || c.Types.visitMarks[curr] == epoch {
 			continue
 		}
+		c.Types.visitMarks[curr] = epoch
 		n := &c.Types.Nodes[curr]
 		switch n.Kind {
 		case TyVar:
-			if n.Right != epoch {
-				n.Right = epoch
-				if n.Left > level {
-					vars = append(vars, curr)
-				}
-				if hasRows {
-					if row := c.Types.RowFields[curr]; len(row) > 0 {
-						for _, fTy := range row {
-							c.Types.workStack = append(c.Types.workStack, fTy)
-						}
+			if n.Left > level {
+				vars = append(vars, curr)
+			}
+			if hasRows {
+				if row := c.Types.RowFields[curr]; len(row) > 0 {
+					for _, fTy := range row {
+						c.Types.workStack = append(c.Types.workStack, fTy)
 					}
 				}
 			}
@@ -1118,7 +1118,10 @@ func (c *Checker) Instantiate(scheme TypeScheme) TypeID {
 	}
 	var subst smallSubst
 	for _, v := range scheme.Vars {
-		subst.set(c.Types.Find(v), c.Types.FreshVar())
+		rv := c.Types.Find(v)
+		fv := c.Types.FreshVar()
+		c.Types.Nodes[fv].Flags |= c.Types.Nodes[rv].Flags & (TypeFlagNumeric | TypeFlagAddable)
+		subst.set(rv, fv)
 	}
 	if len(c.Types.RowFields) > 0 || len(c.Types.RowMutable) > 0 {
 		for _, v := range scheme.Vars {
@@ -1521,13 +1524,20 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 		if err != nil {
 			return NoType, err
 		}
-		if token.TokenKind(n.Op) == token.TokenNot {
+		switch token.TokenKind(n.Op) {
+		case token.TokenNot:
 			if err := c.Types.Unify(opTy, TypeBool); err != nil {
 				return NoType, err
 			}
 			return c.recordNodeType(id, TypeBool), nil
+		case token.TokenMinus:
+			if err := c.Types.ConstrainNumeric(opTy); err != nil {
+				return NoType, err
+			}
+			return c.recordNodeType(id, c.Types.Find(opTy)), nil
+		default:
+			return NoType, fmt.Errorf("unsupported prefix operator %q", token.TokenKind(n.Op).String())
 		}
-		return c.recordNodeType(id, opTy), nil
 
 	case ast.KindTuple:
 		children := c.AST.ExtraSlice(n.Left, n.Right)
@@ -1748,6 +1758,10 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 			return c.recordNodeType(id, c.Instantiate(ext.Scheme)), nil
 		}
 		if c.Types.Nodes[recvRoot].Kind == TyVar {
+			if c.Types.Nodes[recvRoot].Flags&(TypeFlagNumeric|TypeFlagAddable) != 0 {
+				return NoType, fmt.Errorf("type mismatch: cannot access field %q on numeric or '+'-constrained type %s",
+					c.AST.Strings.String(fName), c.Types.Format(recvRoot))
+			}
 			if fTy, ok := c.Types.RowFields[recvRoot][fName]; ok {
 				return c.recordNodeType(id, fTy), nil
 			}
@@ -1896,8 +1910,12 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 			if err := c.Types.Unify(thenTy, elseTy); err != nil {
 				return NoType, err
 			}
+			return c.recordNodeType(id, thenTy), nil
 		}
-		return c.recordNodeType(id, thenTy), nil
+		if err := c.Types.Unify(thenTy, TypeUnit); err != nil {
+			return NoType, err
+		}
+		return c.recordNodeType(id, TypeUnit), nil
 
 	case ast.KindForIn:
 		c.pushScope()
@@ -2712,6 +2730,91 @@ func (c *Checker) checkInterpFormatSpec(spec string, exprTy TypeID) error {
 	return fmt.Errorf("invalid interpolation format specifier %q", spec)
 }
 
+func (c *Checker) resolveProviderPath(rawPath string) (string, error) {
+	if rawPath == "" {
+		return "", fmt.Errorf("empty type provider path")
+	}
+	if strings.ContainsRune(rawPath, 0) {
+		return "", fmt.Errorf("invalid type provider path %q: contains NUL byte", rawPath)
+	}
+	if c.AllowExternalProviderPaths {
+		if c.BaseDir != "" && !filepath.IsAbs(rawPath) {
+			return filepath.Clean(filepath.Join(c.BaseDir, rawPath)), nil
+		}
+		return filepath.Clean(rawPath), nil
+	}
+	if filepath.IsAbs(rawPath) {
+		return "", fmt.Errorf("type provider path %q must be relative to base directory", rawPath)
+	}
+	if c.BaseDir == "" {
+		cleaned := filepath.Clean(rawPath)
+		if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) || filepath.IsAbs(cleaned) {
+			return "", fmt.Errorf("type provider path %q escapes base directory", rawPath)
+		}
+		if c.ReadFile != nil {
+			return cleaned, nil
+		}
+		baseAbs, err := filepath.Abs(".")
+		if err != nil {
+			return "", fmt.Errorf("cannot resolve base directory: %w", err)
+		}
+		baseAbs = filepath.Clean(baseAbs)
+		candidate := filepath.Clean(filepath.Join(baseAbs, cleaned))
+		rel, err := filepath.Rel(baseAbs, candidate)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return "", fmt.Errorf("type provider path %q escapes base directory", rawPath)
+		}
+		if err := checkSymlinkContainment(baseAbs, candidate, rawPath); err != nil {
+			return "", err
+		}
+		return candidate, nil
+	}
+
+	baseAbs, err := filepath.Abs(c.BaseDir)
+	if err != nil {
+		return "", fmt.Errorf("cannot resolve base directory %q: %w", c.BaseDir, err)
+	}
+	baseAbs = filepath.Clean(baseAbs)
+	candidate := filepath.Clean(filepath.Join(baseAbs, rawPath))
+	rel, err := filepath.Rel(baseAbs, candidate)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("type provider path %q escapes base directory", rawPath)
+	}
+	if c.ReadFile == nil {
+		if err := checkSymlinkContainment(baseAbs, candidate, rawPath); err != nil {
+			return "", err
+		}
+	}
+	return candidate, nil
+}
+
+func checkSymlinkContainment(baseAbs, candidate, rawPath string) error {
+	evalBase, err := filepath.EvalSymlinks(baseAbs)
+	if err != nil {
+		return nil
+	}
+	evalTarget, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		return nil
+	}
+	rel, err := filepath.Rel(evalBase, evalTarget)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return fmt.Errorf("type provider path %q escapes base directory via symlink", rawPath)
+	}
+	return nil
+}
+
+func (c *Checker) readProviderFile(rawPath string) ([]byte, error) {
+	resolved, err := c.resolveProviderPath(rawPath)
+	if err != nil {
+		return nil, err
+	}
+	if c.ReadFile != nil {
+		return c.ReadFile(resolved)
+	}
+	return os.ReadFile(resolved)
+}
+
 func (c *Checker) inferTypeProvider(id ast.NodeID, n ast.Node) (TypeID, error) {
 	typeName := token.StringID(n.Data)
 	provNode := c.AST.Get(ast.NodeID(n.Left))
@@ -2728,11 +2831,7 @@ func (c *Checker) inferTypeProvider(id ast.NodeID, n ast.Node) (TypeID, error) {
 
 	rawJSON := strings.TrimSpace(argStr)
 	if !strings.HasPrefix(rawJSON, "{") {
-		path := argStr
-		if c.BaseDir != "" && !filepath.IsAbs(path) {
-			path = filepath.Join(c.BaseDir, path)
-		}
-		b, err := os.ReadFile(path)
+		b, err := c.readProviderFile(argStr)
 		if err != nil {
 			return NoType, fmt.Errorf("type provider %s: cannot read schema %q: %w",
 				c.AST.Strings.String(typeName), argStr, err)
@@ -2763,11 +2862,7 @@ func (c *Checker) inferTypeProvider(id ast.NodeID, n ast.Node) (TypeID, error) {
 func (c *Checker) inferCsvTypeProvider(id ast.NodeID, typeName token.StringID, argStr string) (TypeID, error) {
 	rawCSV := strings.TrimSpace(argStr)
 	if !strings.Contains(rawCSV, ",") && !strings.Contains(rawCSV, "\n") {
-		path := argStr
-		if c.BaseDir != "" && !filepath.IsAbs(path) {
-			path = filepath.Join(c.BaseDir, path)
-		}
-		b, err := os.ReadFile(path)
+		b, err := c.readProviderFile(argStr)
 		if err != nil {
 			return NoType, fmt.Errorf("CsvProvider %s: cannot read %q: %w", c.AST.Strings.String(typeName), argStr, err)
 		}
@@ -2815,11 +2910,7 @@ func (c *Checker) inferCsvTypeProvider(id ast.NodeID, typeName token.StringID, a
 func (c *Checker) inferEnvTypeProvider(id ast.NodeID, typeName token.StringID, argStr string) (TypeID, error) {
 	rawEnv := strings.TrimSpace(argStr)
 	if !strings.Contains(rawEnv, "=") {
-		path := argStr
-		if c.BaseDir != "" && !filepath.IsAbs(path) {
-			path = filepath.Join(c.BaseDir, path)
-		}
-		b, err := os.ReadFile(path)
+		b, err := c.readProviderFile(argStr)
 		if err != nil {
 			return NoType, fmt.Errorf("EnvProvider %s: cannot read %q: %w", c.AST.Strings.String(typeName), argStr, err)
 		}
@@ -3462,19 +3553,36 @@ func (c *Checker) inferInfix(id ast.NodeID, n ast.Node) (TypeID, error) {
 	op := token.TokenKind(n.Op)
 
 	switch op {
-	case token.TokenPlus, token.TokenMinus, token.TokenPercent:
-		// Both operands must unify (including identical Units of Measure!)
+	case token.TokenPlus:
+		// Both operands must unify (including identical Units of Measure!) and be numeric or string
 		if err := c.Types.Unify(lTy, rTy); err != nil {
 			return NoType, err
 		}
 		resolved := c.Types.Find(lTy)
-		if op == token.TokenPercent {
-			if err := c.Types.Unify(resolved, TypeInt); err != nil {
-				return NoType, err
-			}
-			resolved = TypeInt
+		if err := c.Types.ConstrainAddable(resolved); err != nil {
+			return NoType, err
 		}
 		return c.recordNodeType(id, resolved), nil
+
+	case token.TokenMinus:
+		// Both operands must unify (including identical Units of Measure!) and be numeric
+		if err := c.Types.Unify(lTy, rTy); err != nil {
+			return NoType, err
+		}
+		resolved := c.Types.Find(lTy)
+		if err := c.Types.ConstrainNumeric(resolved); err != nil {
+			return NoType, err
+		}
+		return c.recordNodeType(id, resolved), nil
+
+	case token.TokenPercent:
+		if err := c.Types.Unify(lTy, TypeInt); err != nil {
+			return NoType, err
+		}
+		if err := c.Types.Unify(rTy, TypeInt); err != nil {
+			return NoType, err
+		}
+		return c.recordNodeType(id, TypeInt), nil
 
 	case token.TokenStar, token.TokenSlash:
 		// Check for Units of Measure multiplication/division: float<m1> * float<m2> -> float<m1*m2>
@@ -3496,6 +3604,9 @@ func (c *Checker) inferInfix(id ast.NodeID, n ast.Node) (TypeID, error) {
 			if err := c.Types.Unify(baseL, baseR); err != nil {
 				return NoType, err
 			}
+			if err := c.Types.ConstrainNumeric(baseL); err != nil {
+				return NoType, err
+			}
 			resMeasure := c.Types.MultiplyMeasures(mL, mR, op == token.TokenSlash)
 			return c.recordNodeType(id, c.Types.MakeMeasureType(baseL, resMeasure)), nil
 		}
@@ -3503,6 +3614,9 @@ func (c *Checker) inferInfix(id ast.NodeID, n ast.Node) (TypeID, error) {
 			return NoType, err
 		}
 		resolved := c.Types.Find(lTy)
+		if err := c.Types.ConstrainNumeric(resolved); err != nil {
+			return NoType, err
+		}
 		return c.recordNodeType(id, resolved), nil
 
 	case token.TokenAssign, token.TokenEq, token.TokenNeq,
@@ -3529,13 +3643,27 @@ func (c *Checker) inferInfix(id ast.NodeID, n ast.Node) (TypeID, error) {
 		return c.recordNodeType(id, listTy), nil
 
 	case token.TokenAppend:
-		if err := c.Types.Unify(lTy, rTy); err != nil {
+		elemTy := c.Types.FreshVar()
+		listTy := c.Types.Add(TypeNode{Kind: TyList, Left: uint32(elemTy)})
+		if err := c.Types.Unify(lTy, listTy); err != nil {
 			return NoType, err
 		}
-		return c.recordNodeType(id, lTy), nil
+		if err := c.Types.Unify(rTy, listTy); err != nil {
+			return NoType, err
+		}
+		return c.recordNodeType(id, listTy), nil
+
+	case token.TokenCaret:
+		if err := c.Types.Unify(lTy, TypeString); err != nil {
+			return NoType, err
+		}
+		if err := c.Types.Unify(rTy, TypeString); err != nil {
+			return NoType, err
+		}
+		return c.recordNodeType(id, TypeString), nil
 
 	default:
-		return c.recordNodeType(id, lTy), nil
+		return NoType, fmt.Errorf("unsupported infix operator %q", op.String())
 	}
 }
 

@@ -22,24 +22,60 @@ func (ta *TypeArena) Unify(a, b TypeID) error {
 		na := ta.Nodes[ra]
 		nb := ta.Nodes[rb]
 
+		if na.Kind == TyVar && nb.Kind == TyVar {
+			minLevel := na.Left
+			if nb.Left < minLevel {
+				minLevel = nb.Left
+			}
+			if ta.occursAndAdjustLevel(ra, rb, minLevel) {
+				return fmt.Errorf("occurs check failed: infinite type %s in %s", ta.Format(ra), ta.Format(rb))
+			}
+			if ta.occursAndAdjustLevel(rb, ra, minLevel) {
+				return fmt.Errorf("occurs check failed: infinite type %s in %s", ta.Format(rb), ta.Format(ra))
+			}
+			mergedFlags := (na.Flags | nb.Flags) & (TypeFlagNumeric | TypeFlagAddable)
+			hasRowA := len(ta.RowFields[ra]) > 0 || len(ta.RowMutable[ra]) > 0
+			hasRowB := len(ta.RowFields[rb]) > 0 || len(ta.RowMutable[rb]) > 0
+			if mergedFlags != 0 && (hasRowA || hasRowB) {
+				return fmt.Errorf("type mismatch: record type cannot be used with numeric or '+' operator")
+			}
+			root := ta.Union(ra, rb)
+			other := ra
+			if root == ra {
+				other = rb
+			}
+			ta.Nodes[root].Flags |= mergedFlags
+			ta.mergeRowVar(root, other)
+			continue
+		}
 		if na.Kind == TyVar {
 			if ta.occursAndAdjustLevel(ra, rb, na.Left) {
 				return fmt.Errorf("occurs check failed: infinite type %s in %s", ta.Format(ra), ta.Format(rb))
+			}
+			if err := ta.checkVarFlagsConcrete(na.Flags, rb); err != nil {
+				return err
 			}
 			if err := ta.unifyRowVar(ra, rb); err != nil {
 				return err
 			}
 			ta.Union(ra, rb)
+			delete(ta.RowFields, ra)
+			delete(ta.RowMutable, ra)
 			continue
 		}
 		if nb.Kind == TyVar {
 			if ta.occursAndAdjustLevel(rb, ra, nb.Left) {
 				return fmt.Errorf("occurs check failed: infinite type %s in %s", ta.Format(rb), ta.Format(ra))
 			}
+			if err := ta.checkVarFlagsConcrete(nb.Flags, ra); err != nil {
+				return err
+			}
 			if err := ta.unifyRowVar(rb, ra); err != nil {
 				return err
 			}
 			ta.Union(rb, ra)
+			delete(ta.RowFields, rb)
+			delete(ta.RowMutable, rb)
 			continue
 		}
 
@@ -107,6 +143,85 @@ func (ta *TypeArena) Unify(a, b TypeID) error {
 	return nil
 }
 
+// ConstrainNumeric ensures id is numeric (int, float, or TyMeasure with numeric base),
+// or marks an unconstrained TyVar with TypeFlagNumeric.
+func (ta *TypeArena) ConstrainNumeric(id TypeID) error {
+	r := ta.Find(id)
+	if r == NoType {
+		return fmt.Errorf("type mismatch: numeric operator requires int, float, or measure type")
+	}
+	n := &ta.Nodes[r]
+	switch n.Kind {
+	case TyInt, TyFloat:
+		return nil
+	case TyMeasure:
+		return ta.ConstrainNumeric(TypeID(n.Left))
+	case TyVar:
+		if len(ta.RowFields[r]) > 0 || len(ta.RowMutable[r]) > 0 {
+			return fmt.Errorf("type mismatch: numeric operator requires int, float, or measure type, got record %s", ta.Format(r))
+		}
+		n.Flags |= TypeFlagNumeric
+		return nil
+	default:
+		return fmt.Errorf("type mismatch: numeric operator requires int, float, or measure type, got %s", ta.Format(r))
+	}
+}
+
+// ConstrainAddable ensures id supports '+' (int, float, string, or TyMeasure with numeric base),
+// or marks an unconstrained TyVar with TypeFlagAddable.
+func (ta *TypeArena) ConstrainAddable(id TypeID) error {
+	r := ta.Find(id)
+	if r == NoType {
+		return fmt.Errorf("type mismatch: operator '+' requires int, float, string, or measure type")
+	}
+	n := &ta.Nodes[r]
+	switch n.Kind {
+	case TyInt, TyFloat, TyString:
+		return nil
+	case TyMeasure:
+		return ta.ConstrainNumeric(TypeID(n.Left))
+	case TyVar:
+		if len(ta.RowFields[r]) > 0 || len(ta.RowMutable[r]) > 0 {
+			return fmt.Errorf("type mismatch: operator '+' requires int, float, string, or measure type, got record %s", ta.Format(r))
+		}
+		n.Flags |= TypeFlagAddable
+		return nil
+	default:
+		return fmt.Errorf("type mismatch: operator '+' requires int, float, string, or measure type, got %s", ta.Format(r))
+	}
+}
+
+func (ta *TypeArena) checkVarFlagsConcrete(flags uint8, targetID TypeID) error {
+	if flags&TypeFlagNumeric != 0 {
+		return ta.ConstrainNumeric(targetID)
+	}
+	if flags&TypeFlagAddable != 0 {
+		return ta.ConstrainAddable(targetID)
+	}
+	return nil
+}
+
+func (ta *TypeArena) mergeRowVar(root, other TypeID) {
+	if rowOther := ta.RowFields[other]; len(rowOther) > 0 {
+		for fName, fTyOther := range rowOther {
+			if fTyRoot, ok := ta.RowFields[root][fName]; ok {
+				ta.workPairs = append(ta.workPairs, [2]TypeID{fTyRoot, fTyOther})
+			} else {
+				ta.SetRowField(root, fName, fTyOther)
+			}
+		}
+		delete(ta.RowFields, other)
+	}
+	if mutOther := ta.RowMutable[other]; len(mutOther) > 0 {
+		for fName, isMut := range mutOther {
+			if isMut {
+				ta.SetRowMutable(root, fName, true)
+			}
+		}
+		delete(ta.RowMutable, other)
+	}
+}
+
 func (ta *TypeArena) unifyRowVar(varID, targetID TypeID) error {
 	rowA := ta.RowFields[varID]
 	mutA := ta.RowMutable[varID]
@@ -114,29 +229,6 @@ func (ta *TypeArena) unifyRowVar(varID, targetID TypeID) error {
 		return nil
 	}
 	nt := ta.Nodes[targetID]
-	if nt.Kind == TyVar {
-		minLevel := ta.Nodes[varID].Left
-		if nt.Left < minLevel {
-			minLevel = nt.Left
-		}
-		needsClamp := minLevel < ta.Nodes[varID].Left
-		for fName, fTyA := range rowA {
-			if fTyB, ok := ta.RowFields[targetID][fName]; ok {
-				ta.workPairs = append(ta.workPairs, [2]TypeID{fTyA, fTyB})
-			} else {
-				if needsClamp {
-					ta.ClampLevel(fTyA, minLevel)
-				}
-				ta.SetRowField(targetID, fName, fTyA)
-			}
-		}
-		for fName, isMut := range mutA {
-			if isMut {
-				ta.SetRowMutable(targetID, fName, true)
-			}
-		}
-		return nil
-	}
 	if nt.Kind != TyRecord {
 		return fmt.Errorf("type mismatch: expected record with fields, got %s", ta.Format(targetID))
 	}
@@ -199,6 +291,7 @@ func (ta *TypeArena) OccursIn(varID, targetID TypeID) bool {
 // the Rémy generalization level of every visited unbound TyVar to <= maxLevel.
 func (ta *TypeArena) occursAndAdjustLevel(varID, targetID TypeID, maxLevel uint32) bool {
 	varID = ta.Find(varID)
+	epoch := ta.nextVisitEpoch()
 	ta.workStack = ta.workStack[:0]
 	ta.workStack = append(ta.workStack, targetID)
 	hasRows := len(ta.RowFields) > 0
@@ -210,9 +303,10 @@ func (ta *TypeArena) occursAndAdjustLevel(varID, targetID TypeID, maxLevel uint3
 		if curr == varID {
 			return true
 		}
-		if curr == NoType {
+		if curr == NoType || ta.visitMarks[curr] == epoch {
 			continue
 		}
+		ta.visitMarks[curr] = epoch
 		n := &ta.Nodes[curr]
 		switch n.Kind {
 		case TyVar:
