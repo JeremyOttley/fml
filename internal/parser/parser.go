@@ -126,11 +126,19 @@ func (p *Parser) configureProjectPaths(startPath string) {
 		return
 	}
 	manifest, err := project.Discover(startPath)
-	if err != nil || manifest == nil {
+	if err != nil {
+		p.Errors = append(p.Errors, fmt.Sprintf("fml.toml error: %v", err))
+		return
+	}
+	if manifest == nil {
 		return
 	}
 	paths, err := manifest.ResolvePaths()
-	if err != nil || paths == nil {
+	if err != nil {
+		p.Errors = append(p.Errors, fmt.Sprintf("fml.toml error: %v", err))
+		return
+	}
+	if paths == nil {
 		return
 	}
 	p.SearchDirs = paths.SearchDirs

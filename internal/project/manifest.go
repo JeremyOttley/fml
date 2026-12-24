@@ -15,6 +15,13 @@ import (
 // ManifestFilename is the canonical project manifest file name.
 const ManifestFilename = "fml.toml"
 
+// MaxDepParentDepth is the maximum number of parent directory levels ("..")
+// a relative dependency path in fml.toml may traverse above the declaring
+// manifest's root directory. A bound of 1 permits standard sibling workspace
+// layouts (e.g. "../mathlib") while blocking arbitrary parent escapes
+// ("../../...") and absolute filesystem paths.
+const MaxDepParentDepth = 1
+
 // PackageConfig represents the [package] section of fml.toml.
 type PackageConfig struct {
 	Name        string
@@ -69,6 +76,8 @@ func Discover(startPath string) (*Manifest, error) {
 		cand := filepath.Join(dir, ManifestFilename)
 		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
 			return Load(cand)
+		} else if err != nil && !os.IsNotExist(err) {
+			return nil, err
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
@@ -107,30 +116,69 @@ func ParseManifest(src []byte, rootDir string) (*Manifest, error) {
 		Dependencies: make(map[string]Dependency),
 	}
 
-	if pkgTbl, ok := doc["package"].(map[string]any); ok {
-		m.Package.Name = tomlString(pkgTbl["name"])
-		m.Package.Version = tomlString(pkgTbl["version"])
-		m.Package.Entry = tomlString(pkgTbl["entry"])
-		m.Package.Description = tomlString(pkgTbl["description"])
-		m.Package.Authors = tomlStringSlice(pkgTbl["authors"])
-		if dirs := tomlStringSlice(pkgTbl["src_dirs"]); len(dirs) > 0 {
+	if rawPkg, exists := doc["package"]; exists {
+		pkgTbl, ok := rawPkg.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("[package] must be a table")
+		}
+		var fieldErr error
+		if m.Package.Name, fieldErr = expectTOMLString(pkgTbl, "name"); fieldErr != nil {
+			return nil, fieldErr
+		}
+		if m.Package.Version, fieldErr = expectTOMLString(pkgTbl, "version"); fieldErr != nil {
+			return nil, fieldErr
+		}
+		if m.Package.Entry, fieldErr = expectTOMLString(pkgTbl, "entry"); fieldErr != nil {
+			return nil, fieldErr
+		}
+		if m.Package.Description, fieldErr = expectTOMLString(pkgTbl, "description"); fieldErr != nil {
+			return nil, fieldErr
+		}
+		if m.Package.Authors, fieldErr = expectTOMLStringSlice(pkgTbl, "authors"); fieldErr != nil {
+			return nil, fieldErr
+		}
+		dirs, fieldErr := expectTOMLStringSlice(pkgTbl, "src_dirs")
+		if fieldErr != nil {
+			return nil, fieldErr
+		}
+		if len(dirs) > 0 {
 			m.Build.SrcDirs = append(m.Build.SrcDirs, dirs...)
 		}
 	}
 
-	if buildTbl, ok := doc["build"].(map[string]any); ok {
-		if e := tomlString(buildTbl["entry"]); e != "" {
+	if rawBuild, exists := doc["build"]; exists {
+		buildTbl, ok := rawBuild.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("[build] must be a table")
+		}
+		e, fieldErr := expectTOMLString(buildTbl, "entry")
+		if fieldErr != nil {
+			return nil, fieldErr
+		}
+		if e != "" {
 			m.Build.Entry = e
 		}
-		if o := tomlString(buildTbl["output"]); o != "" {
+		o, fieldErr := expectTOMLString(buildTbl, "output")
+		if fieldErr != nil {
+			return nil, fieldErr
+		}
+		if o != "" {
 			m.Build.Output = o
 		}
-		if dirs := tomlStringSlice(buildTbl["src_dirs"]); len(dirs) > 0 {
+		dirs, fieldErr := expectTOMLStringSlice(buildTbl, "src_dirs")
+		if fieldErr != nil {
+			return nil, fieldErr
+		}
+		if len(dirs) > 0 {
 			m.Build.SrcDirs = dirs
 		}
 	}
 
-	if topDirs := tomlStringSlice(doc["src_dirs"]); len(topDirs) > 0 && len(m.Build.SrcDirs) == 0 {
+	topDirs, fieldErr := expectTOMLStringSlice(doc, "src_dirs")
+	if fieldErr != nil {
+		return nil, fieldErr
+	}
+	if len(topDirs) > 0 && len(m.Build.SrcDirs) == 0 {
 		m.Build.SrcDirs = topDirs
 	}
 	if len(m.Build.SrcDirs) == 0 {
@@ -143,22 +191,85 @@ func ParseManifest(src []byte, rootDir string) (*Manifest, error) {
 		m.Package.Version = "0.1.0"
 	}
 
-	if depsTbl, ok := doc["dependencies"].(map[string]any); ok {
-		for depName, rawVal := range depsTbl {
+	// Validate project-internal paths remain within rootDir.
+	if m.Package.Entry != "" {
+		if _, err := validateWithinRoot(rootDir, m.Package.Entry, "package.entry"); err != nil {
+			return nil, err
+		}
+	}
+	if m.Build.Entry != "" {
+		if _, err := validateWithinRoot(rootDir, m.Build.Entry, "build.entry"); err != nil {
+			return nil, err
+		}
+	}
+	if m.Build.Output != "" {
+		if _, err := validateWithinRoot(rootDir, m.Build.Output, "build.output"); err != nil {
+			return nil, err
+		}
+	}
+	for _, sd := range m.Build.SrcDirs {
+		if _, err := validateWithinRoot(rootDir, sd, "src_dirs"); err != nil {
+			return nil, err
+		}
+	}
+
+	if rawDeps, exists := doc["dependencies"]; exists {
+		depsTbl, ok := rawDeps.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("[dependencies] must be a table")
+		}
+		depNames := make([]string, 0, len(depsTbl))
+		for depName := range depsTbl {
+			depNames = append(depNames, depName)
+		}
+		sort.Strings(depNames)
+		wsRoot := workspaceRootFor(rootDir)
+		for _, depName := range depNames {
+			rawVal := depsTbl[depName]
 			dep := Dependency{Name: depName}
 			switch v := rawVal.(type) {
 			case string:
 				dep.Path = v
 			case map[string]any:
-				dep.Path = tomlString(v["path"])
-				dep.Version = tomlString(v["version"])
-				if dirs := tomlStringSlice(v["src_dirs"]); len(dirs) > 0 {
+				var err error
+				if dep.Path, err = expectTOMLString(v, "path"); err != nil {
+					return nil, fmt.Errorf("dependency %q: %w", depName, err)
+				}
+				if dep.Version, err = expectTOMLString(v, "version"); err != nil {
+					return nil, fmt.Errorf("dependency %q: %w", depName, err)
+				}
+				dirs, err := expectTOMLStringSlice(v, "src_dirs")
+				if err != nil {
+					return nil, fmt.Errorf("dependency %q: %w", depName, err)
+				}
+				if len(dirs) > 0 {
 					dep.SrcDirs = dirs
-				} else if s := tomlString(v["src"]); s != "" {
-					dep.SrcDirs = []string{s}
+				} else {
+					s, err := expectTOMLString(v, "src")
+					if err != nil {
+						return nil, fmt.Errorf("dependency %q: %w", depName, err)
+					}
+					if s != "" {
+						dep.SrcDirs = []string{s}
+					}
 				}
 			default:
 				return nil, fmt.Errorf("invalid dependency %q definition", depName)
+			}
+			if strings.TrimSpace(dep.Path) == "" {
+				if dep.Version != "" {
+					return nil, fmt.Errorf("dependency %q specifies version %q without a local path (registry dependencies are not supported; specify path = \"...\")", depName, dep.Version)
+				}
+				return nil, fmt.Errorf("dependency %q must specify a non-empty path", depName)
+			}
+			depRoot, err := validateDepPath(rootDir, wsRoot, dep.Path, depName, false)
+			if err != nil {
+				return nil, err
+			}
+			for _, sd := range dep.SrcDirs {
+				if _, err := validateWithinRoot(depRoot, sd, fmt.Sprintf("dependency %q src_dirs", depName)); err != nil {
+					return nil, err
+				}
 			}
 			m.Dependencies[depName] = dep
 		}
@@ -177,14 +288,15 @@ func (m *Manifest) EntryPath() (string, error) {
 		entry = m.Package.Entry
 	}
 	if entry != "" {
-		if filepath.IsAbs(entry) {
-			return entry, nil
-		}
-		return filepath.Join(m.RootDir, filepath.FromSlash(entry)), nil
+		return validateWithinRoot(m.RootDir, entry, "entry")
 	}
 	// Fallback conventions: <src_dir>/main.fml, then main.fml
 	for _, sd := range m.Build.SrcDirs {
-		cand := filepath.Join(m.RootDir, filepath.FromSlash(sd), "main.fml")
+		sdPath, err := validateWithinRoot(m.RootDir, sd, "src_dirs")
+		if err != nil {
+			return "", err
+		}
+		cand := filepath.Join(sdPath, "main.fml")
 		if _, err := os.Stat(cand); err == nil {
 			return cand, nil
 		}
@@ -202,16 +314,99 @@ func (m *Manifest) OutputPath() string {
 		return "fml-out"
 	}
 	if m.Build.Output != "" {
-		if filepath.IsAbs(m.Build.Output) {
-			return m.Build.Output
+		if p, err := validateWithinRoot(m.RootDir, m.Build.Output, "build.output"); err == nil {
+			return p
 		}
-		return filepath.Join(m.RootDir, filepath.FromSlash(m.Build.Output))
 	}
 	name := m.Package.Name
-	if name == "" {
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
 		name = "fml-out"
 	}
 	return filepath.Join(m.RootDir, name)
+}
+
+func workspaceRootFor(rootDir string) string {
+	if rootDir == "" {
+		return ""
+	}
+	cleanRoot := filepath.Clean(rootDir)
+	parent := filepath.Dir(cleanRoot)
+	if parent == cleanRoot {
+		return cleanRoot
+	}
+	return parent
+}
+
+func validateWithinRoot(rootDir, rawPath, fieldName string) (string, error) {
+	if strings.ContainsRune(rawPath, 0) {
+		return "", fmt.Errorf("%s %q contains NUL byte", fieldName, rawPath)
+	}
+	slashPath := strings.ReplaceAll(rawPath, "\\", "/")
+	if filepath.IsAbs(rawPath) || strings.HasPrefix(slashPath, "/") || filepath.VolumeName(rawPath) != "" {
+		return "", fmt.Errorf("%s %q must be a relative path within the project root", fieldName, rawPath)
+	}
+	cleanRel := filepath.Clean(filepath.FromSlash(slashPath))
+	if cleanRel == ".." || strings.HasPrefix(cleanRel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("%s %q escapes project root", fieldName, rawPath)
+	}
+	if rootDir == "" {
+		return cleanRel, nil
+	}
+	cleanRoot := filepath.Clean(rootDir)
+	joined := filepath.Join(cleanRoot, cleanRel)
+	rel, err := filepath.Rel(cleanRoot, joined)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("%s %q escapes project root", fieldName, rawPath)
+	}
+	return joined, nil
+}
+
+func validateDepPath(baseRoot, workspaceRoot, rawPath, depName string, checkSymlinks bool) (string, error) {
+	if strings.ContainsRune(rawPath, 0) {
+		return "", fmt.Errorf("dependency %q path %q contains NUL byte", depName, rawPath)
+	}
+	slashPath := strings.ReplaceAll(rawPath, "\\", "/")
+	if filepath.IsAbs(rawPath) || strings.HasPrefix(slashPath, "/") || filepath.VolumeName(rawPath) != "" {
+		return "", fmt.Errorf("dependency %q path %q must be relative (absolute paths are not allowed)", depName, rawPath)
+	}
+	cleanRel := filepath.Clean(filepath.FromSlash(slashPath))
+	segs := strings.Split(cleanRel, string(filepath.Separator))
+	upCount := 0
+	for _, seg := range segs {
+		if seg == ".." {
+			upCount++
+		} else {
+			break
+		}
+	}
+	if upCount > MaxDepParentDepth {
+		return "", fmt.Errorf("dependency %q path %q traverses more than %d parent directory above project root", depName, rawPath, MaxDepParentDepth)
+	}
+	if cleanRel == ".." {
+		return "", fmt.Errorf("dependency %q path %q cannot reference the parent workspace directory directly", depName, rawPath)
+	}
+	if baseRoot == "" {
+		return cleanRel, nil
+	}
+	resolved := filepath.Clean(filepath.Join(baseRoot, cleanRel))
+	if workspaceRoot != "" {
+		wsClean := filepath.Clean(workspaceRoot)
+		relWS, err := filepath.Rel(wsClean, resolved)
+		if err != nil || relWS == "." || relWS == ".." || strings.HasPrefix(relWS, ".."+string(filepath.Separator)) {
+			return "", fmt.Errorf("dependency %q path %q escapes workspace root %q", depName, rawPath, wsClean)
+		}
+		if checkSymlinks {
+			if realResolved, err := filepath.EvalSymlinks(resolved); err == nil {
+				if realWS, wsErr := filepath.EvalSymlinks(wsClean); wsErr == nil {
+					relReal, relErr := filepath.Rel(realWS, realResolved)
+					if relErr != nil || relReal == "." || relReal == ".." || strings.HasPrefix(relReal, ".."+string(filepath.Separator)) {
+						return "", fmt.Errorf("dependency %q path %q resolves via symlink outside workspace root", depName, rawPath)
+					}
+				}
+			}
+		}
+	}
+	return resolved, nil
 }
 
 // ResolutionPaths holds ordered search directories and named package roots
@@ -251,6 +446,24 @@ func (m *Manifest) ResolvePaths() (*ResolutionPaths, error) {
 		}
 	}
 
+	wsRoot := workspaceRootFor(m.RootDir)
+	appendDepDirs := func(name string, dirs []string) {
+		existing := res.DepDirs[name]
+		for _, d := range dirs {
+			dup := false
+			for _, ex := range existing {
+				if ex == d {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				existing = append(existing, d)
+			}
+		}
+		res.DepDirs[name] = existing
+	}
+
 	var walk func(cur *Manifest) error
 	walk = func(cur *Manifest) error {
 		key := filepath.Clean(cur.RootDir)
@@ -262,9 +475,9 @@ func (m *Manifest) ResolvePaths() (*ResolutionPaths, error) {
 			res.Manifests = append(res.Manifests, cur.ManifestPath)
 		}
 		for _, sd := range cur.Build.SrcDirs {
-			d := sd
-			if !filepath.IsAbs(d) {
-				d = filepath.Join(cur.RootDir, filepath.FromSlash(sd))
+			d, err := validateWithinRoot(cur.RootDir, sd, "src_dirs")
+			if err != nil {
+				return err
 			}
 			addSearch(d)
 		}
@@ -278,14 +491,16 @@ func (m *Manifest) ResolvePaths() (*ResolutionPaths, error) {
 
 		for _, name := range depNames {
 			dep := cur.Dependencies[name]
-			if dep.Path == "" {
-				continue
+			if strings.TrimSpace(dep.Path) == "" {
+				if dep.Version != "" {
+					return fmt.Errorf("dependency %q specifies version %q without a local path (registry dependencies are not supported; specify path = \"...\")", name, dep.Version)
+				}
+				return fmt.Errorf("dependency %q must specify a non-empty path", name)
 			}
-			depRoot := dep.Path
-			if !filepath.IsAbs(depRoot) {
-				depRoot = filepath.Join(cur.RootDir, filepath.FromSlash(dep.Path))
+			depRoot, err := validateDepPath(cur.RootDir, wsRoot, dep.Path, name, true)
+			if err != nil {
+				return err
 			}
-			depRoot = filepath.Clean(depRoot)
 
 			var depDirs []string
 			addDepDir := func(d string) {
@@ -307,14 +522,14 @@ func (m *Manifest) ResolvePaths() (*ResolutionPaths, error) {
 					return fmt.Errorf("loading dependency %q manifest: %w", name, err)
 				}
 				for _, sd := range depManifest.Build.SrcDirs {
-					d := sd
-					if !filepath.IsAbs(d) {
-						d = filepath.Join(depRoot, filepath.FromSlash(sd))
+					d, err := validateWithinRoot(depRoot, sd, fmt.Sprintf("dependency %q src_dirs", name))
+					if err != nil {
+						return err
 					}
 					addDepDir(d)
 				}
 				addDepDir(depRoot)
-				res.DepDirs[name] = append(res.DepDirs[name], depDirs...)
+				appendDepDirs(name, depDirs)
 				if err := walk(depManifest); err != nil {
 					return err
 				}
@@ -323,9 +538,9 @@ func (m *Manifest) ResolvePaths() (*ResolutionPaths, error) {
 
 			if len(dep.SrcDirs) > 0 {
 				for _, sd := range dep.SrcDirs {
-					d := sd
-					if !filepath.IsAbs(d) {
-						d = filepath.Join(depRoot, filepath.FromSlash(sd))
+					d, err := validateWithinRoot(depRoot, sd, fmt.Sprintf("dependency %q src_dirs", name))
+					if err != nil {
+						return err
 					}
 					addDepDir(d)
 				}
@@ -336,7 +551,7 @@ func (m *Manifest) ResolvePaths() (*ResolutionPaths, error) {
 				}
 			}
 			addDepDir(depRoot)
-			res.DepDirs[name] = append(res.DepDirs[name], depDirs...)
+			appendDepDirs(name, depDirs)
 		}
 		return nil
 	}
@@ -360,6 +575,7 @@ func ResolveModuleFile(modName, baseDir string, searchDirs []string, depDirs map
 		}
 	}
 	// 2. Try named dependency package prefix: `open DepPkg.SubMod` or `open DepPkg`.
+	// Iterate dependency keys in deterministic sorted order (exact match first).
 	if len(depDirs) > 0 {
 		firstSeg := modName
 		rest := ""
@@ -367,24 +583,43 @@ func ResolveModuleFile(modName, baseDir string, searchDirs []string, depDirs map
 			firstSeg = modName[:idx]
 			rest = modName[idx+1:]
 		}
-		for depName, dirs := range depDirs {
-			if depName == firstSeg || strings.EqualFold(depName, firstSeg) || toSnakeCase(depName) == toSnakeCase(firstSeg) {
-				for _, dir := range dirs {
-					if rest != "" {
-						if path, ok := findModuleInDir(rest, dir); ok {
-							return path, true
-						}
-					} else {
-						if path, ok := findModuleInDir(depName, dir); ok {
-							return path, true
-						}
-						for _, entryName := range []string{"lib", "mod", "index"} {
-							cand := filepath.Join(dir, entryName+".fml")
-							if info, err := os.Stat(cand); err == nil && !info.IsDir() {
-								return cand, true
-							}
+		searchDep := func(depName string, dirs []string) (string, bool) {
+			for _, dir := range dirs {
+				if rest != "" {
+					if path, ok := findModuleInDir(rest, dir); ok {
+						return path, true
+					}
+				} else {
+					if path, ok := findModuleInDir(depName, dir); ok {
+						return path, true
+					}
+					for _, entryName := range []string{"lib", "mod", "index"} {
+						cand := filepath.Join(dir, entryName+".fml")
+						if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+							return cand, true
 						}
 					}
+				}
+			}
+			return "", false
+		}
+		if dirs, ok := depDirs[firstSeg]; ok {
+			if path, found := searchDep(firstSeg, dirs); found {
+				return path, true
+			}
+		}
+		depNames := make([]string, 0, len(depDirs))
+		for depName := range depDirs {
+			if depName != firstSeg {
+				depNames = append(depNames, depName)
+			}
+		}
+		sort.Strings(depNames)
+		firstSnake := toSnakeCase(firstSeg)
+		for _, depName := range depNames {
+			if strings.EqualFold(depName, firstSeg) || toSnakeCase(depName) == firstSnake {
+				if path, found := searchDep(depName, depDirs[depName]); found {
+					return path, true
 				}
 			}
 		}
@@ -476,7 +711,7 @@ func InitProject(dir, name string) (string, error) {
 		return "", err
 	}
 	manifestContent := fmt.Sprintf(`[package]
-name = %q
+name = %s
 version = "0.1.0"
 entry = "src/main.fml"
 
@@ -484,13 +719,14 @@ entry = "src/main.fml"
 src_dirs = ["src"]
 
 [dependencies]
-`, name)
+`, quoteTOMLString(name))
 	if err := os.WriteFile(manifestPath, []byte(manifestContent), 0o644); err != nil {
 		return "", err
 	}
 	mainPath := filepath.Join(srcDir, "main.fml")
 	if _, err := os.Stat(mainPath); os.IsNotExist(err) {
-		mainSrc := fmt.Sprintf("printfn \"Hello from %s!\"\n", name)
+		greeting := "Hello from " + strings.ReplaceAll(name, "%", "%%") + "!"
+		mainSrc := fmt.Sprintf("printfn %s\n", quoteFMLString(greeting))
 		if err := os.WriteFile(mainPath, []byte(mainSrc), 0o644); err != nil {
 			return "", err
 		}
@@ -498,32 +734,104 @@ src_dirs = ["src"]
 	return manifestPath, nil
 }
 
-// --- Zero-dependency TOML parser ---
-
-func tomlString(v any) string {
-	if s, ok := v.(string); ok {
-		return s
-	}
-	return ""
-}
-
-func tomlStringSlice(v any) []string {
-	arr, ok := v.([]any)
-	if !ok {
-		return nil
-	}
-	out := make([]string, 0, len(arr))
-	for _, elem := range arr {
-		if s, ok := elem.(string); ok {
-			out = append(out, s)
+// quoteTOMLString encodes s as a TOML v1.0 basic string, escaping quotes,
+// backslashes, and control characters using valid TOML escape sequences.
+func quoteTOMLString(s string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\b':
+			b.WriteString(`\b`)
+		case '\t':
+			b.WriteString(`\t`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\f':
+			b.WriteString(`\f`)
+		case '\r':
+			b.WriteString(`\r`)
+		default:
+			if r < 0x20 || r == 0x7f {
+				fmt.Fprintf(&b, `\u%04X`, r)
+			} else {
+				b.WriteRune(r)
+			}
 		}
 	}
-	return out
+	b.WriteByte('"')
+	return b.String()
+}
+
+func quoteFMLString(s string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '\\':
+			b.WriteString(`\\`)
+		case '"':
+			b.WriteString(`\"`)
+		case '\n':
+			b.WriteString(`\n`)
+		case '\r':
+			b.WriteString(`\r`)
+		case '\t':
+			b.WriteString(`\t`)
+		default:
+			if r < 0x20 || r == 0x7f {
+				b.WriteRune(' ')
+			} else {
+				b.WriteRune(r)
+			}
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
+
+// --- Zero-dependency TOML parser ---
+
+func expectTOMLString(tbl map[string]any, key string) (string, error) {
+	v, exists := tbl[key]
+	if !exists {
+		return "", nil
+	}
+	s, ok := v.(string)
+	if !ok {
+		return "", fmt.Errorf("expected string for key %q", key)
+	}
+	return s, nil
+}
+
+func expectTOMLStringSlice(tbl map[string]any, key string) ([]string, error) {
+	v, exists := tbl[key]
+	if !exists {
+		return nil, nil
+	}
+	arr, ok := v.([]any)
+	if !ok {
+		return nil, fmt.Errorf("expected array of strings for key %q", key)
+	}
+	out := make([]string, 0, len(arr))
+	for i, elem := range arr {
+		s, ok := elem.(string)
+		if !ok {
+			return nil, fmt.Errorf("expected string at %s[%d]", key, i)
+		}
+		out = append(out, s)
+	}
+	return out, nil
 }
 
 func parseTOML(src string) (map[string]any, error) {
 	root := make(map[string]any)
 	current := root
+	definedTables := make(map[string]bool)
 	lines := strings.Split(strings.ReplaceAll(src, "\r\n", "\n"), "\n")
 
 	for i := 0; i < len(lines); i++ {
@@ -546,6 +854,11 @@ func parseTOML(src string) (map[string]any, error) {
 			if err != nil {
 				return nil, fmt.Errorf("line %d: %w", lineNum, err)
 			}
+			tableID := strings.Join(parts, "\x00")
+			if definedTables[tableID] {
+				return nil, fmt.Errorf("line %d: duplicate table [%s]", lineNum, header)
+			}
+			definedTables[tableID] = true
 			tbl, err := ensureTOMLTable(root, parts)
 			if err != nil {
 				return nil, fmt.Errorf("line %d: %w", lineNum, err)
@@ -589,7 +902,11 @@ func parseTOML(src string) (map[string]any, error) {
 				return nil, fmt.Errorf("line %d: %w", lineNum, err)
 			}
 		}
-		target[parts[len(parts)-1]] = val
+		leaf := parts[len(parts)-1]
+		if _, exists := target[leaf]; exists {
+			return nil, fmt.Errorf("line %d: duplicate key %q", lineNum, keyStr)
+		}
+		target[leaf] = val
 	}
 
 	return root, nil
@@ -758,6 +1075,9 @@ func splitTOMLKey(key string) ([]string, error) {
 			cur.WriteByte(ch)
 		}
 	}
+	if inBasic || inLit || escaped {
+		return nil, fmt.Errorf("unterminated quoted key %q", key)
+	}
 	p := strings.TrimSpace(cur.String())
 	if p == "" {
 		return nil, fmt.Errorf("empty key %q", key)
@@ -804,7 +1124,11 @@ func parseTOMLValue(raw string) (any, error) {
 		if len(s) < 2 || !strings.HasSuffix(s, "'") {
 			return nil, fmt.Errorf("unterminated literal string %q", s)
 		}
-		return s[1 : len(s)-1], nil
+		inner := s[1 : len(s)-1]
+		if strings.ContainsRune(inner, '\'') {
+			return nil, fmt.Errorf("invalid literal string %q", s)
+		}
+		return inner, nil
 	}
 	if strings.HasPrefix(s, "[") {
 		if !strings.HasSuffix(s, "]") {
@@ -863,7 +1187,11 @@ func parseTOMLValue(raw string) (any, error) {
 					return nil, err
 				}
 			}
-			target[kParts[len(kParts)-1]] = v
+			leaf := kParts[len(kParts)-1]
+			if _, exists := target[leaf]; exists {
+				return nil, fmt.Errorf("duplicate key %q in inline table", strings.TrimSpace(ent[:eq]))
+			}
+			target[leaf] = v
 		}
 		return tbl, nil
 	}
