@@ -1,0 +1,121 @@
+// EX-05: SML-Sealed Generic Flight-Recorder Event Store & Projection Functor
+// Demonstrates: `module type ... = sig ... end`, opaque abstract `type t` information hiding,
+// SML `functor (D: EVENT_DOMAIN) -> struct ... end`, 2 distinct aerospace domain instantiations
+// (Propulsion Burn & Attitude/Guidance Events), and Persistent AVL `Map` & `Set` projections.
+// Sealed sequence-number generator with opaque abstract `type t`
+module type FLIGHT_CLOCK = sig
+    type t
+    val init : int -> t
+    val tick : t -> t
+    val current : t -> int
+end
+module FlightClock : FLIGHT_CLOCK =
+    type t = { epoch: int; ticks: int }
+    let init startEpoch = { epoch = startEpoch; ticks = 0 }
+    let tick c = { epoch = c.epoch; ticks = c.ticks + 1 }
+    let current c = c.epoch + c.ticks
+// Generic aerospace event domain contract consumed by the functor
+module type EVENT_DOMAIN = sig
+    type event
+    val domainName : unit -> string
+    val entityOf : event -> string
+    val deltaOf : event -> int
+    val tagOf : event -> string
+end
+// SML parametric functor building an immutable event store & AVL Map/Set projection per domain
+module MakeFlightRecorder (D: EVENT_DOMAIN) = struct
+    type Ledger = { domain: string; count: int; totalsByEntity: Map<string, int>; seenTags: Set<string>; history: list<string> }
+    let empty () =
+        { domain = D.domainName (); count = 0; totalsByEntity = Map.empty; seenTags = Set.empty; history = [] }
+    let append (clock: FlightClock.t) (ev: D.event) (ledger: Ledger) =
+        let entity = D.entityOf ev
+        let delta = D.deltaOf ev
+        let tag = D.tagOf ev
+        let prev =
+            Map.tryFind entity ledger.totalsByEntity |> Option.defaultValue 0
+        let nextTotals = Map.add entity (prev + delta) ledger.totalsByEntity
+        let nextTags = Set.add tag ledger.seenTags
+        let entry = $"#{FlightClock.current clock}:{entity}:{tag}({delta})"
+        { domain = ledger.domain; count = ledger.count +
+            1; totalsByEntity = nextTotals; seenTags = nextTags; history = entry ::
+            ledger.history }
+    let entityTotal (entity: string) (ledger: Ledger) =
+        Map.tryFind entity ledger.totalsByEntity |> Option.defaultValue 0
+    let distinctTagCount (ledger: Ledger) = Set.count ledger.seenTags
+    let summary (ledger: Ledger) =
+        let tags = String.join "," (Set.toList ledger.seenTags)
+        let entities = Map.count ledger.totalsByEntity
+        $"{ledger.domain}[events={ledger.count} entities={entities} tags={tags}]"
+end
+// Aerospace Domain 1: Propulsion Burn Events (thrust impulse in kN*s)
+type BurnEvent = Ignition of string * int | ThrottleStep of string * int | MecoCutOff of string
+module PropulsionDomain = struct
+    type event = BurnEvent
+    let domainName () = "PropulsionFDR"
+    let entityOf ev =
+        match ev with
+        | Ignition (eng, _) -> eng
+        | ThrottleStep (eng, _) -> eng
+        | MecoCutOff eng -> eng
+    let deltaOf ev =
+        match ev with
+        | Ignition (_, knS) -> knS
+        | ThrottleStep (_, knS) -> knS
+        | MecoCutOff _ -> 0
+    let tagOf ev =
+        match ev with
+        | Ignition _ -> "ignition"
+        | ThrottleStep _ -> "throttle"
+        | MecoCutOff _ -> "meco"
+end
+// Aerospace Domain 2: Attitude & Guidance Control Events (slew delta in mdeg)
+type GuidanceEvent = SlewCommand of string * int | StarTrackerLock of string * int | TrimBurn of string * int
+module GuidanceDomain = struct
+    type event = GuidanceEvent
+    let domainName () = "GuidanceFDR"
+    let entityOf ev =
+        match ev with
+        | SlewCommand (axis, _) -> axis
+        | StarTrackerLock (axis, _) -> axis
+        | TrimBurn (axis, _) -> axis
+    let deltaOf ev =
+        match ev with
+        | SlewCommand (_, mdeg) -> mdeg
+        | StarTrackerLock (_, mdeg) -> mdeg
+        | TrimBurn (_, mdeg) -> mdeg
+    let tagOf ev =
+        match ev with
+        | SlewCommand _ -> "slew"
+        | StarTrackerLock _ -> "star-lock"
+        | TrimBurn _ -> "trim"
+end
+// Instantiate functor twice for distinct aerospace domains
+module PropulsionStore = MakeFlightRecorder(PropulsionDomain)
+module GuidanceStore = MakeFlightRecorder(GuidanceDomain)
+let c0 = FlightClock.init 1000
+let c1 = FlightClock.tick c0
+let c2 = FlightClock.tick c1
+let c3 = FlightClock.tick c2
+let c4 = FlightClock.tick c3
+let pBase = PropulsionStore.empty ()
+let p1 = PropulsionStore.append c1 (Ignition ("ME-1", 1200)) pBase
+let p2 = PropulsionStore.append c2 (ThrottleStep ("ME-1", 450)) p1
+let p3 = PropulsionStore.append c3 (Ignition ("VAC-1", 820)) p2
+let pFinal = PropulsionStore.append c4 (MecoCutOff "ME-1") p3
+let gBase = GuidanceStore.empty ()
+let g1 = GuidanceStore.append c1 (SlewCommand ("PITCH", 150)) gBase
+let g2 = GuidanceStore.append c2 (StarTrackerLock ("ROLL", 25)) g1
+let g3 = GuidanceStore.append c3 (TrimBurn ("PITCH", 40)) g2
+let gFinal = GuidanceStore.append c4 (SlewCommand ("YAW", 95)) g3
+// Verify persistent snapshot isolation (p1 unchanged after pFinal) and opaque clock progression
+Test.assertEq "opaque FlightClock ticks" 1004 (FlightClock.current c4)
+Test.assertEq "propulsion p1 snapshot preserved" 1200 (PropulsionStore.entityTotal "ME-1" p1)
+Test.assertEq "propulsion ME-1 total impulse" 1650 (PropulsionStore.entityTotal "ME-1" pFinal)
+Test.assertEq "propulsion VAC-1 total impulse" 820 (PropulsionStore.entityTotal "VAC-1" pFinal)
+Test.assertEq "propulsion distinct tags" 3 (PropulsionStore.distinctTagCount pFinal)
+Test.assertEq "guidance PITCH total mdeg" 190 (GuidanceStore.entityTotal "PITCH" gFinal)
+Test.assertEq "guidance ROLL total mdeg" 25 (GuidanceStore.entityTotal "ROLL" gFinal)
+Test.assertEq "guidance YAW total mdeg" 95 (GuidanceStore.entityTotal "YAW" gFinal)
+Test.assertEq "guidance distinct tags" 3 (GuidanceStore.distinctTagCount gFinal)
+printfn $"{PropulsionStore.summary pFinal} ME-1={PropulsionStore.entityTotal "ME-1" pFinal}kNs VAC-1={PropulsionStore.entityTotal "VAC-1" pFinal}kNs"
+printfn $"{GuidanceStore.summary gFinal} PITCH={GuidanceStore.entityTotal "PITCH" gFinal} ROLL={GuidanceStore.entityTotal "ROLL" gFinal} YAW={GuidanceStore.entityTotal "YAW" gFinal}"

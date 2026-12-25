@@ -1,0 +1,107 @@
+// EX-04: Backpressured CSP Downlink Worker Pool + Stateful Mailbox Flight-Metrics Actor
+// Demonstrates: `Chan.create`/`send`/`close`/`receiveOption`, `Chan.select` with
+// `Chan.onReceive` & `Chan.onTimeout`, `Async.Start` worker goroutines, stateful `let rec`
+// `Mailbox` actor loop with `ReplyChannel.Reply`, persistent `Map`, and `Time.measureMs`.
+type DownlinkFrame = { vehicle: string; seqNo: int; payloadBytes: int; snrDb: int }
+type MetricsMsg = RecordFrame of string * int * int | GetSummary | StopActor
+type MetricsSummary = { totalFrames: int; totalBytes: int; peakSnrDb: int; orionFrames: int; gatewayFrames: int; artemisFrames: int; status: string }
+let frameBatch =
+    [{ vehicle = "ORION-1"; seqNo = 1; payloadBytes = 512; snrDb = 24 }; { vehicle = "GATEWAY-2"; seqNo = 2; payloadBytes = 768; snrDb = 19 }; { vehicle = "ARTEMIS-3"; seqNo = 3; payloadBytes = 640; snrDb = 27 }; { vehicle = "ORION-1"; seqNo = 4; payloadBytes = 512; snrDb = 26 }; { vehicle = "GATEWAY-2"; seqNo = 5; payloadBytes = 1024; snrDb = 22 }; { vehicle = "ARTEMIS-3"; seqNo = 6; payloadBytes = 384; snrDb = 31 }; { vehicle = "ORION-1"; seqNo = 7; payloadBytes = 512; snrDb = 25 }; { vehicle = "GATEWAY-2"; seqNo = 8; payloadBytes = 768; snrDb = 20 }; { vehicle = "ARTEMIS-3"; seqNo = 9; payloadBytes = 896; snrDb = 29 }; { vehicle = "ORION-1"; seqNo = 10; payloadBytes = 512; snrDb = 28 }; { vehicle = "GATEWAY-2"; seqNo = 11; payloadBytes = 512; snrDb = 21 }; { vehicle = "ARTEMIS-3"; seqNo = 12; payloadBytes = 640; snrDb = 30 }]
+let runDownlinkPipeline () =
+    // Stateful recursive Mailbox actor aggregating flight-metrics across concurrent workers
+    let use metricsActor =
+        Mailbox.Start (fn inbox ->
+            let rec loop (perVeh: Map<string, int>) (frames: int) (bytes: int) (peakSnr: int) =
+                let (msg, reply) = Mailbox.Receive inbox
+                match msg with
+                | RecordFrame (veh, sz, snr) ->
+                    let prev = Map.tryFind veh perVeh |> Option.defaultValue 0
+                    let nextPerVeh = Map.add veh (prev + 1) perVeh
+                    let nextPeak = if snr > peakSnr then snr else peakSnr
+                    let nextFrames = frames + 1
+                    let nextBytes = bytes + sz
+                    let ack =
+                        { totalFrames = nextFrames; totalBytes = nextBytes; peakSnrDb = nextPeak; orionFrames = Map.tryFind "ORION-1" nextPerVeh
+                            |> Option.defaultValue 0; gatewayFrames = Map.tryFind "GATEWAY-2" nextPerVeh
+                            |> Option.defaultValue 0; artemisFrames = Map.tryFind "ARTEMIS-3" nextPerVeh
+                            |> Option.defaultValue 0; status = "ingested" }
+                    ReplyChannel.Reply reply ack
+                    loop nextPerVeh nextFrames nextBytes nextPeak
+                | GetSummary ->
+                    let summary =
+                        { totalFrames = frames; totalBytes = bytes; peakSnrDb = peakSnr; orionFrames = Map.tryFind "ORION-1" perVeh
+                            |> Option.defaultValue 0; gatewayFrames = Map.tryFind "GATEWAY-2" perVeh
+                            |> Option.defaultValue 0; artemisFrames = Map.tryFind "ARTEMIS-3" perVeh
+                            |> Option.defaultValue 0; status = "ready" }
+                    ReplyChannel.Reply reply summary
+                    loop perVeh frames bytes peakSnr
+                | StopActor ->
+                    let finalSummary =
+                        { totalFrames = frames; totalBytes = bytes; peakSnrDb = peakSnr; orionFrames = Map.tryFind "ORION-1" perVeh
+                            |> Option.defaultValue 0; gatewayFrames = Map.tryFind "GATEWAY-2" perVeh
+                            |> Option.defaultValue 0; artemisFrames = Map.tryFind "ARTEMIS-3" perVeh
+                            |> Option.defaultValue 0; status = "stopped" }
+                    ReplyChannel.Reply reply finalSummary
+            loop Map.empty 0 0 0)
+    // Backpressured channel (capacity 2 for 12 frames) + worker completion channel + idle alert channel
+    let jobsCh = (Chan.create 2: Chan<DownlinkFrame>)
+    let doneCh = (Chan.create 3: Chan<int>)
+    let abortCh = (Chan.create 1: Chan<string>)
+    let spawnWorker (workerId: int) =
+        Async.Start (async {
+            let rec drain handled =
+                match Chan.receiveOption jobsCh with
+                | Some frame ->
+                    let ack =
+                        (Mailbox.PostAndAsyncReply metricsActor (RecordFrame (frame.vehicle, frame.payloadBytes, frame.snrDb)): MetricsSummary)
+                    ignore ack
+                    drain (handled + 1)
+                | None -> Chan.send doneCh handled
+            drain 0
+        })
+    spawnWorker 1
+    spawnWorker 2
+    spawnWorker 3
+    // Producer feeds frames under backpressure, then closes channel so workers exit cleanly
+    Async.Start (async {
+        for frame in frameBatch do
+            Chan.send jobsCh frame
+        Chan.close jobsCh
+    })
+    // Collect completion counts from all 3 workers via Chan.select (onReceive + onTimeout)
+    let rec awaitWorkers remaining acc =
+        if remaining <= 0 then
+            acc
+        else
+            let processed =
+                Chan.select [Chan.onReceive doneCh (fn n ->
+                    n); Chan.onTimeout 5000 (fn () -> -1)]
+            if processed < 0 then
+                failwith "worker pool timed out"
+            else
+                awaitWorkers (remaining - 1) (acc + processed)
+    let workerTotal = awaitWorkers 3 0
+    // Verify Chan.onTimeout fires cleanly when no abort signal arrives on abortCh
+    let abortCheck =
+        Chan.select [Chan.onReceive abortCh (fn msg ->
+            msg); Chan.onTimeout 15 (fn () -> "no-abort")]
+    let snap =
+        (Mailbox.PostAndAsyncReply metricsActor GetSummary: MetricsSummary)
+    let finalSnap =
+        (Mailbox.PostAndAsyncReply metricsActor StopActor: MetricsSummary)
+    (workerTotal, abortCheck, snap, finalSnap)
+let ((workerTotal, abortCheck, snap, finalSnap), elapsedMs) =
+    Time.measureMs runDownlinkPipeline
+let expectedBytes = frameBatch |> List.map _.payloadBytes |> List.sum
+Test.assert "elapsedMs is non-negative" (elapsedMs >= 0)
+Test.assertEq "workers processed all 12 frames" 12 workerTotal
+Test.assertEq "timeout branch reports no-abort" "no-abort" abortCheck
+Test.assertEq "snapshot frame count" 12 snap.totalFrames
+Test.assertEq "final frame count" 12 finalSnap.totalFrames
+Test.assertEq "final payload bytes" expectedBytes finalSnap.totalBytes
+Test.assertEq "peak SNR dB" 31 finalSnap.peakSnrDb
+Test.assertEq "ORION-1 frames" 4 finalSnap.orionFrames
+Test.assertEq "GATEWAY-2 frames" 4 finalSnap.gatewayFrames
+Test.assertEq "ARTEMIS-3 frames" 4 finalSnap.artemisFrames
+Test.assertEq "actor stopped cleanly" "stopped" finalSnap.status
+printfn $"CspTelemetryPool status={finalSnap.status} workers=3 frames={finalSnap.totalFrames} bytes={finalSnap.totalBytes} peakSnr={finalSnap.peakSnrDb}dB perVeh=({finalSnap.orionFrames},{finalSnap.gatewayFrames},{finalSnap.artemisFrames}) abortCheck={abortCheck}"

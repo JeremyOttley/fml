@@ -1,0 +1,71 @@
+// EX-06: Lazy Pull-Based Flight-Data Log & Telemetry Stream Analyzer
+// Demonstrates: `seq { yield; yield!; for }` lazy stream generators, Regex partial active
+// patterns, `option { let! }` parsing pipeline, `Time.parseIso` & `Time.formatIso`,
+// `StringBuilder` report assembly, and `File` temp-file I/O with `try ... finally` cleanup.
+type ParsedEvent = { unixMs: int; isoUtc: string; level: string; vehicle: string; metric: string; value: int }
+// Regex partial active pattern parsing structured aerospace telemetry log lines
+let (|FlightLogLine|_|) line =
+    match Regex.groups "^\\[([^\\]]+)\\] (INFO|WARN|ALERT) ([A-Z0-9-]+) ([a-z_]+)=([0-9]+)$" line with
+    | Some [ts; level; vehicle; metric; rawVal] ->
+        Some (ts, level, vehicle, metric, rawVal)
+    | _ -> None
+let parseLogLine (line: string) =
+    match line with
+    | FlightLogLine (ts, level, vehicle, metric, rawVal) ->
+        option {
+            let! unixMs = Time.parseIso ts |> Result.toOption
+            let! numericVal = (Json.tryDecode rawVal: Result<int, string>)
+                |> Result.toOption
+            let normalizedIso = Time.formatIso unixMs
+            return { unixMs = unixMs; isoUtc = normalizedIso; level = level; vehicle = vehicle; metric = metric; value = numericVal }
+        }
+    | _ -> None
+let sampleFlightLog =
+    String.join "\n" ["# Flight Data Recorder Pass 47 (DSN-Canberra)"; "[2026-07-20T14:00:00Z] INFO ORION-4 cabin_kpa=101"; "[2026-07-20T14:00:15Z] WARN ORION-4 rcs_temp=342"; "CORRUPT_FRAME_CRC_MISMATCH 0xDEAD"; "[2026-07-20T14:00:30Z] ALERT GATEWAY-1 bus_volt=21"; "[2026-07-20T14:00:45Z] INFO ARTEMIS-2 solar_amp=48"; "[2026-07-20T14:01:00Z] ALERT ORION-4 rcs_temp=389"; "[2026-07-20T14:01:30Z] WARN ARTEMIS-2 star_drift=14"]
+let tempPath = $"/tmp/fml_flight_log_{Crypto.uuid4 ()}.log"
+File.writeText tempPath sampleFlightLog
+// Read temp file with guaranteed cleanup in `try ... finally`
+let rawLines =
+    try
+        File.readLines tempPath
+    finally
+        File.delete tempPath
+Test.assert "temp flight log deleted in finally block" (not File.exists tempPath)
+// Build lazy pull-based stream combining synthetic pass header, file lines, and closing marker
+let telemetryLineStream =
+    seq {
+        yield "[2026-07-20T13:59:50Z] INFO DSN-CANBERRA link_lock=1"
+        yield! rawLines
+        yield "[2026-07-20T14:02:00Z] INFO DSN-CANBERRA pass_complete=1"
+    }
+let parsedEventStream =
+    seq {
+        for line in telemetryLineStream do
+            match parseLogLine line with
+            | Some ev -> yield ev
+            | None -> ()
+    }
+// Materialize parsed stream and inspect alerts/warnings
+let events = Seq.toList parsedEventStream
+let alerts = events |> List.filter (fn ev -> ev.level == "ALERT")
+let warnings = events |> List.filter (fn ev -> ev.level == "WARN")
+let alertValueSum = alerts |> List.map _.value |> List.sum
+let firstEv = List.head events
+let lastEv = List.head (List.rev events)
+let firstTs = firstEv.unixMs
+let lastTs = lastEv.unixMs
+let windowSec = (lastTs - firstTs) / 1000
+Test.assertEq "parsed valid events (2 synthetic + 6 valid, 2 malformed skipped)" 8 (List.length events)
+Test.assertEq "alert count" 2 (List.length alerts)
+Test.assertEq "warning count" 2 (List.length warnings)
+Test.assertEq "alert metric sum (21 + 389)" 410 alertValueSum
+Test.assertEq "pass window duration in seconds (13:59:50 -> 14:02:00)" 130 windowSec
+Test.assertEq "Time.formatIso roundtrip" "2026-07-20T13:59:50Z" firstEv.isoUtc
+// Assemble concise flight-log digest using StringBuilder
+let sb = StringBuilder.create ()
+StringBuilder.appendLine sb $"FlightLogDigest events={List.length events} alerts={List.length alerts} warns={List.length warnings} window={windowSec}s"
+for ev in alerts do
+    StringBuilder.append sb $"  ALERT {ev.isoUtc} {ev.vehicle} {ev.metric}={ev.value}\n"
+let digest = String.trim (StringBuilder.toString sb)
+Test.assert "StringBuilder output non-empty" (StringBuilder.length sb > 0)
+printfn digest
