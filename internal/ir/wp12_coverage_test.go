@@ -114,15 +114,15 @@ func TestWP12VerifyAndHelpers(t *testing.T) {
 		valid := &Program{
 			Strings: token.NewStringTable(256, 32),
 			Instrs: []IRInstr{
-				{Kind: IRConst, SubOp: ConstInt, Data: 1},                                // 0
-				{Kind: IRVar, Data: 1},                                                   // 1
-				{Kind: IRFn, Arg0: 0, Arg1: 0, Aux: 1, Data: 1},                          // 2 (extra[0])
-				{Kind: IRPrim, SubOp: PrimSprintf, Arg0: 1, Arg1: 2},                     // 3 (extra[1:3])
-				{Kind: IRAlloc, SubOp: AllocRecord, Flags: 1, Arg0: 3, Arg1: 2, Aux: 0},  // 4 (extra[3:5])
-				{Kind: IRLoad, SubOp: LoadADTPayload, Arg0: 0, Arg1: 1},                  // 5
-				{Kind: IRStore, SubOp: StoreVar, Arg1: 0, Data: 1},                       // 6
-				{Kind: IRStore, SubOp: StoreArrayElem, Arg0: 0, Arg1: 0, Aux: 0},         // 7
-				{Kind: IRStore, SubOp: StoreRecordField, Arg0: 0, Arg1: 0, Data: 1},      // 8
+				{Kind: IRConst, SubOp: ConstInt, Data: 1},                               // 0
+				{Kind: IRVar, Data: 1},                                                  // 1
+				{Kind: IRFn, Arg0: 0, Arg1: 0, Aux: 1, Data: 1},                         // 2 (extra[0])
+				{Kind: IRPrim, SubOp: PrimSprintf, Arg0: 1, Arg1: 2},                    // 3 (extra[1:3])
+				{Kind: IRAlloc, SubOp: AllocRecord, Flags: 1, Arg0: 3, Arg1: 2, Aux: 0}, // 4 (extra[3:5])
+				{Kind: IRLoad, SubOp: LoadADTPayload, Arg0: 0, Arg1: 1},                 // 5
+				{Kind: IRStore, SubOp: StoreVar, Arg1: 0, Data: 1},                      // 6
+				{Kind: IRStore, SubOp: StoreArrayElem, Arg0: 0, Arg1: 0, Aux: 0},        // 7
+				{Kind: IRStore, SubOp: StoreRecordField, Arg0: 0, Arg1: 0, Data: 1},     // 8
 			},
 			Extra: []uint32{1, 0, 0, 1, 0},
 			Root:  8,
@@ -143,14 +143,14 @@ func TestWP12VerifyAndHelpers(t *testing.T) {
 		t.Parallel()
 		prog := &Program{
 			Instrs: []IRInstr{
-				{Kind: IRConst, SubOp: ConstInt, Data: 1},                           // 0
-				{Kind: IRLet, Flags: IRFlagRec, Arg0: 0, Arg1: 2},                   // 1 -> chains to 2
-				{Kind: IRLet, Flags: IRFlagRec, Arg0: 0, Arg1: uint32(NoInstr)},     // 2 -> exports
-				{Kind: IRLet, Flags: IRFlagRec, Arg0: 0, Arg1: 0},                   // 3 -> body is Const (not rec let)
-				{Kind: IRPrim, SubOp: PrimSeqBlock, Arg0: 0, Arg1: 1},               // 4 -> ends in 1 (exports)
-				{Kind: IRPrim, SubOp: PrimSeqBlock, Arg0: 1, Arg1: 1},               // 5 -> nested seqblock 4 (exports)
-				{Kind: IRPrim, SubOp: PrimSeqBlock, Arg0: 99, Arg1: 1},              // 6 -> oob extra
-				{Kind: IRPrim, SubOp: PrimSeqBlock, Arg0: 2, Arg1: 1},               // 7 -> oob instr
+				{Kind: IRConst, SubOp: ConstInt, Data: 1},                       // 0
+				{Kind: IRLet, Flags: IRFlagRec, Arg0: 0, Arg1: 2},               // 1 -> chains to 2
+				{Kind: IRLet, Flags: IRFlagRec, Arg0: 0, Arg1: uint32(NoInstr)}, // 2 -> exports
+				{Kind: IRLet, Flags: IRFlagRec, Arg0: 0, Arg1: 0},               // 3 -> body is Const (not rec let)
+				{Kind: IRPrim, SubOp: PrimSeqBlock, Arg0: 0, Arg1: 1},           // 4 -> ends in 1 (exports)
+				{Kind: IRPrim, SubOp: PrimSeqBlock, Arg0: 1, Arg1: 1},           // 5 -> nested seqblock 4 (exports)
+				{Kind: IRPrim, SubOp: PrimSeqBlock, Arg0: 99, Arg1: 1},          // 6 -> oob extra
+				{Kind: IRPrim, SubOp: PrimSeqBlock, Arg0: 2, Arg1: 1},           // 7 -> oob instr
 			},
 			Extra: []uint32{1, 4, 99},
 		}

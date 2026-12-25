@@ -117,13 +117,14 @@ jobs:
           rm -rf "$init_dir"
 
           if [ -d examples/multi_file_project ]; then
-            /tmp/fml fmt --check examples/multi_file_project
+            /tmp/fml fmt --check examples/multi_file_project/src/*.fml examples/multi_file_project/src/*/*.fml
             (
               cd examples/multi_file_project
               /tmp/fml check
-              /tmp/fml run
+              /tmp/fml test src
+              /tmp/fml run -- --reserve 10
               /tmp/fml build -o /tmp/fml-multifile-bin
-              /tmp/fml-multifile-bin
+              /tmp/fml-multifile-bin --reserve 10
             )
             rm -f /tmp/fml-multifile-bin
           fi
