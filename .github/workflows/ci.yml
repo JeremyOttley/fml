@@ -47,22 +47,55 @@ jobs:
       - name: Run benchmark compile and smoke check
         run: go test -run=^$ -bench=. -benchtime=1x ./...
 
-      - name: Enforce cross-package coverage gate (>= 90.0%)
+      - name: Enforce coverage gates (aggregate >= 90.0%, per-package >= 85.0%)
         run: |
+          set -o pipefail
           go test -coverpkg=./... -coverprofile=/tmp/cov_all.out ./...
           total=$(go tool cover -func=/tmp/cov_all.out | awk '/^total:/ {gsub(/%/, "", $3); print $3}')
           echo "Cross-package coverage: ${total}%"
-          awk -v cov="$total" 'BEGIN { if (cov + 0 < 90.0) { printf "error: coverage %.1f%% is below 90.0%% gate\n", cov; exit 1 } }'
+          awk -v cov="$total" 'BEGIN { if (cov + 0 < 90.0) { printf "error: aggregate coverage %.1f%% is below 90.0%% gate\n", cov; exit 1 } }'
+
+          echo "Per-package isolated coverage floor (>= 85.0%):"
+          go test -cover ./... | tee /tmp/cov_pkg.out
+          awk '
+            /^ok[ \t]/ && /coverage:/ {
+              pkg = $2
+              for (i = 1; i <= NF; i++) {
+                if ($i == "coverage:") {
+                  cov = $(i + 1)
+                  gsub(/%/, "", cov)
+                  checked++
+                  if (cov + 0 < 85.0) {
+                    printf "error: package %s isolated coverage %.1f%% is below 85.0%% floor\n", pkg, cov > "/dev/stderr"
+                    failed = 1
+                  }
+                }
+              }
+            }
+            END {
+              if (checked == 0) {
+                print "error: no package coverage results found" > "/dev/stderr"
+                exit 1
+              }
+              exit failed
+            }
+          ' /tmp/cov_pkg.out
+          rm -f /tmp/cov_all.out /tmp/cov_pkg.out
 
       - name: Run fuzz smoke tests
         run: |
           go test -run=^$ -fuzz=FuzzLexerAndParser -fuzztime=3s ./internal/parser
           go test -run=^$ -fuzz=FuzzFormatterIdempotency -fuzztime=3s ./internal/repl
           go test -run=^$ -fuzz=FuzzLSPReadPayload -fuzztime=3s ./internal/repl
+          go test -run=^$ -fuzz=FuzzTypeInfer -fuzztime=3s ./internal/types
+          go test -run=^$ -fuzz=FuzzBytecodeVsTreeParity -fuzztime=3s ./internal/runtime
+          go test -run=^$ -fuzz=FuzzManifestTOML -fuzztime=3s ./internal/project
+          go test -run=^$ -fuzz=FuzzJSONAndCSVDecode -fuzztime=3s ./internal/stdlib
 
       - name: Build CLI and verify examples (VM + AOT + standalone)
         run: |
           go build -trimpath -o /tmp/fml ./cmd/fml
+          /tmp/fml doc >/dev/null
           /tmp/fml fmt --check examples/*.fml
           /tmp/fml test examples/
           /tmp/fml bench examples/
@@ -72,6 +105,29 @@ jobs:
             /tmp/fml build -o /tmp/fml-example-bin "$f"
             /tmp/fml-example-bin
           done
+
+          init_dir=$(mktemp -d /tmp/fml_init_check.XXXXXX)
+          (
+            cd "$init_dir"
+            /tmp/fml init demo_app
+            /tmp/fml fmt --check src/main.fml
+            /tmp/fml check
+            /tmp/fml run
+          )
+          rm -rf "$init_dir"
+
+          if [ -d examples/multi_file_project ]; then
+            /tmp/fml fmt --check examples/multi_file_project
+            (
+              cd examples/multi_file_project
+              /tmp/fml check
+              /tmp/fml run
+              /tmp/fml build -o /tmp/fml-multifile-bin
+              /tmp/fml-multifile-bin
+            )
+            rm -f /tmp/fml-multifile-bin
+          fi
+
           cat <<'EOF' > /tmp/fml_standalone_check.fml
           let x = [1; 2; 3; 4] |> List.map (fn n -> n * 10) |> List.sum
           print $"standalone={x}"
