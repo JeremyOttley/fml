@@ -1,0 +1,121 @@
+// EX-01: Self-Testing Concurrent HTTP JSON Mission Telemetry Key-Value Microservice
+// Demonstrates: `let use` scoped `Http.serve`, Regex partial active patterns, thread-safe
+// mutable `Dict`, `Crypto.hmacSha256` + `Crypto.constantTimeEq` authentication, `Http.request`
+// & `Http.getResult`, `Json.encode`/`tryDecode`, `result { let! }`, and `Async.Parallel`.
+type TelemetryPacket = { vehicle: string; altitudeKm: int; batteryPct: int; signature: string }
+type AckReply = { status: string; key: string; count: int }
+type HealthReply = { service: string; keys: int; status: string }
+let missionHmacKey = "dsn-flight-telemetry-hmac-2026"
+let signPacket (vehicle: string) (altKm: int) (batPct: int) =
+    let canonical = $"veh={vehicle}|alt={altKm}|bat={batPct}"
+    Crypto.hmacSha256 missionHmacKey canonical
+let makeSignedPacket (vehicle: string) (altKm: int) (batPct: int) =
+    { vehicle = vehicle; altitudeKm = altKm; batteryPct = batPct; signature = signPacket vehicle altKm batPct }
+// Regex partial active patterns for HTTP route dispatch
+let (|TelemetryRoute|_|) path =
+    match Regex.groups "^/telemetry/([a-zA-Z0-9_-]+)$" path with
+    | Some [key] -> Some key
+    | _ -> None
+let (|HealthRoute|_|) path =
+    if Regex.isMatch "^/health$" path then Some () else None
+let store = (Dict.create 16: Dict<string, string>)
+let handlePut (key: string) (body: string) =
+    let parsed =
+        result {
+            let! pkt = (Json.tryDecode body: Result<TelemetryPacket, string>)
+            let expectedSig =
+                signPacket pkt.vehicle pkt.altitudeKm pkt.batteryPct
+            let! authOk = if Crypto.constantTimeEq expectedSig pkt.signature then
+                Ok ()
+            else
+                Error "invalid_hmac_signature"
+            Dict.add store key (Json.encode pkt)
+            return { status = "stored"; key = key; count = Dict.count store }
+        }
+    match parsed with
+    | Ok ack -> { Status = 200; Body = Json.encode ack }
+    | Error "invalid_hmac_signature" ->
+        { Status = 403; Body = "{\"error\":\"invalid_hmac_signature\"}" }
+    | Error msg -> { Status = 400; Body = $"{{\"error\":\"{msg}\"}}" }
+let handleRequest req =
+    match req.Path with
+    | HealthRoute () ->
+        if req.Method == "GET" then
+            let h =
+                { service = "mission-telemetry-kv"; keys = Dict.count store; status = "nominal" }
+            { Status = 200; Body = Json.encode h }
+        else
+            { Status = 405; Body = "{\"error\":\"method_not_allowed\"}" }
+    | TelemetryRoute key ->
+        match req.Method with
+        | "PUT" -> handlePut key req.Body
+        | "GET" ->
+            match Dict.tryFind store key with
+            | Some rawJson -> { Status = 200; Body = rawJson }
+            | None -> { Status = 404; Body = "{\"error\":\"not_found\"}" }
+        | "DELETE" ->
+            if Dict.remove store key then
+                let ack =
+                    { status = "deleted"; key = key; count = Dict.count store }
+                { Status = 200; Body = Json.encode ack }
+            else
+                { Status = 404; Body = "{\"error\":\"not_found\"}" }
+        | _ -> { Status = 405; Body = "{\"error\":\"method_not_allowed\"}" }
+    | _ -> { Status = 404; Body = "{\"error\":\"unknown_route\"}" }
+// Start ephemeral localhost HTTP microservice with scoped `let use` disposal
+let use srv = Http.serve "127.0.0.1:0" handleRequest
+// Concurrent signed telemetry ingestion from 3 spacecraft
+let ingestSpacecraft (key: string) (vehicle: string) (altKm: int) (batPct: int) =
+    async {
+        let payload = Json.encode (makeSignedPacket vehicle altKm batPct)
+        let resp =
+            Http.request "PUT" $"{srv.url}/telemetry/{key}" "application/json" payload
+        return (key, resp)
+    }
+let ingestResults =
+    Async.RunSynchronously (Async.Parallel [ingestSpacecraft "leo-1" "ORION-LEO" 408 94; ingestSpacecraft "geo-2" "ARTEMIS-RELAY" 35786 88; ingestSpacecraft "lunar-3" "GATEWAY-HALO" 384400 91])
+let okIngests =
+    ingestResults |> List.filter (fn (_, res) -> Result.isOk res) |> List.length
+Test.assertEq "all 3 concurrent spacecraft PUTs succeeded" 3 okIngests
+// Verify forged HMAC signature is rejected with HTTP 403 (Result Error)
+let forgedPacket =
+    { vehicle = "ROGUE-SAT"; altitudeKm = 999; batteryPct = 10; signature = "0000000000000000000000000000000000000000000000000000000000000000" }
+let forgedResp =
+    Http.request "PUT" $"{srv.url}/telemetry/rogue-1" "application/json" (Json.encode forgedPacket)
+Test.assert "forged HMAC telemetry rejected" (Result.isError forgedResp)
+// Verify GET + JSON decode + HMAC re-verification inside `result { let! }`
+let verifiedFetch =
+    result {
+        let! rawBody = Http.getResult $"{srv.url}/telemetry/leo-1"
+        let! pkt = (Json.tryDecode rawBody: Result<TelemetryPacket, string>)
+        let expected = signPacket pkt.vehicle pkt.altitudeKm pkt.batteryPct
+        let! sigOk = if Crypto.constantTimeEq expected pkt.signature then
+            Ok ()
+        else
+            Error "signature_tampered"
+        let! healthRaw = Http.getResult $"{srv.url}/health"
+        let! health = (Json.tryDecode healthRaw: Result<HealthReply, string>)
+        return (pkt.vehicle, pkt.altitudeKm, pkt.batteryPct, health.keys, health.status)
+    }
+let (vehName, altKm, batPct, keysBeforeDel, healthStatus) =
+    match verifiedFetch with
+    | Ok tup -> tup
+    | Error err -> failwith $"telemetry verification failed: {err}"
+Test.assertEq "fetched spacecraft name" "ORION-LEO" vehName
+Test.assertEq "fetched altitude" 408 altKm
+Test.assertEq "fetched battery" 94 batPct
+Test.assertEq "keys before delete" 3 keysBeforeDel
+Test.assertEq "health status" "nominal" healthStatus
+// Verify DELETE removes key and subsequent GET fails with 404
+let delResp =
+    Http.request "DELETE" $"{srv.url}/telemetry/geo-2" "application/json" ""
+Test.assert "DELETE existing telemetry key succeeded" (Result.isOk delResp)
+let missingResp = Http.getResult $"{srv.url}/telemetry/geo-2"
+Test.assert "GET deleted key returns 404 Error" (Result.isError missingResp)
+let finalHealth =
+    match Http.getResult $"{srv.url}/health" with
+    | Ok body -> (Json.decode body: HealthReply)
+    | Error e -> failwith $"health check failed: {e}"
+Test.assertEq "keys after delete" 2 finalHealth.keys
+srv.stop ()
+printfn $"TelemetryKV service={finalHealth.service} status={finalHealth.status} ingested={okIngests} forgedRejected=true verified={vehName}({altKm}km,{batPct}%) remainingKeys={finalHealth.keys}"

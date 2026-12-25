@@ -1,0 +1,110 @@
+// EX-02: Unit-Safe Multi-Stage Propellant, Mass & Delta-V Risk Ledger
+// Demonstrates: `[<Measure>]` (kg, m, s, N), Persistent AVL `Map` & `Set` snapshots,
+// `{ r with ... }` immutable record update, `result { let! }` validation pipeline,
+// and Wadler `Format.nest`/`Format.group`/`Format.pretty` comparing width 36 vs 80.
+[<Measure>] type kg
+[<Measure>] type m
+[<Measure>] type s
+[<Measure>] type N
+type StageSpec = { id: string; dryMass: float<kg>; propMass: float<kg>; isp: float<s>; thrust: float<N>; propellant: string }
+let g0 = 9.80665<m/s^2>
+let nPerKgMs2 = 1.0<N*s^2/kg/m>
+let rec lnSeries y term k acc =
+    if k > 29.0 then
+        acc
+    else
+        lnSeries y (term * y * y) (k + 2.0) (acc + term / k)
+let lnApprox x =
+    let y = (x - 1.0) / (x + 1.0)
+    2.0 * lnSeries y y 1.0 0.0
+let stageWetMass (st: StageSpec) = st.dryMass + st.propMass
+let stageDeltaV (st: StageSpec) (payloadMass: float<kg>) =
+    let m0 = stageWetMass st + payloadMass
+    let mf = st.dryMass + payloadMass
+    st.isp * g0 * lnApprox (m0 / mf)
+let stageLiftoffTwr (st: StageSpec) (stackMass: float<kg>) =
+    let weightN = stackMass * g0 * nPerKgMs2
+    st.thrust / weightN
+// Baseline 2-stage orbital launch vehicle ledger (Persistent AVL Map + Set)
+let payloadMass = 14500.0<kg>
+let stage1Base =
+    { id = "S1-Booster"; dryMass = 26000.0<kg>; propMass = 395000.0<kg>; isp = 311.0<s>; thrust = 7.607e+06<N>; propellant = "LOX/RP-1" }
+let stage2Base =
+    { id = "S2-Upper"; dryMass = 4200.0<kg>; propMass = 98000.0<kg>; isp = 348.0<s>; thrust = 981000.0<N>; propellant = "LOX/RP-1" }
+let ledgerV1 = Map.empty |> Map.add "S1" stage1Base |> Map.add "S2" stage2Base
+let risksV1 = Set.ofList ["max-q-structural"; "lox-boiloff"; "staging-sep"]
+// Mission revision V2: immutable `{ r with ... }` record updates (subcooled LOX top-off & vacuum nozzle upgrade)
+let stage1Subcooled =
+    { stage1Base with propMass = stage1Base.propMass +
+        16000.0<kg>; thrust = 7.85e+06<N> }
+let stage2Upgraded =
+    { stage2Base with isp = 356.0<s>; propMass = stage2Base.propMass +
+        6000.0<kg> }
+let ledgerV2 =
+    ledgerV1 |> Map.add "S1" stage1Subcooled |> Map.add "S2" stage2Upgraded
+let risksV2 =
+    risksV1 |> Set.remove "lox-boiloff" |> Set.add "subcooled-densification"
+// Prove persistent AVL immutability: V1 snapshot retains original mass & risk set
+let s1V1 = Map.find "S1" ledgerV1
+let s1V2 = Map.find "S1" ledgerV2
+Test.assertEq "V1 S1 propMass unchanged" 395000.0<kg> s1V1.propMass
+Test.assertEq "V2 S1 propMass updated" 411000.0<kg> s1V2.propMass
+Test.assert "V1 still tracks lox-boiloff" (Set.contains "lox-boiloff" risksV1)
+Test.assert "V2 mitigated lox-boiloff" (not Set.contains "lox-boiloff" risksV2)
+// Result workflow auditing flight readiness (mass positivity, TWR >= 1.2, LEO delta-v >= 9300 m/s)
+let auditLedger (ledger: Map<string, StageSpec>) (risks: Set<string>) =
+    result {
+        let! s1 = Map.tryFind "S1" ledger |> Option.toResult "missing_stage_1"
+        let! s2 = Map.tryFind "S2" ledger |> Option.toResult "missing_stage_2"
+        let! propOk = if s1.propMass > 0.0<kg> && s2.propMass > 0.0<kg> then
+            Ok ()
+        else
+            Error "empty_propellant_tank"
+        let upperStack = stageWetMass s2 + payloadMass
+        let totalStack = stageWetMass s1 + upperStack
+        let twr = stageLiftoffTwr s1 totalStack
+        let! twrOk = if twr >= 1.2 then
+            Ok ()
+        else
+            Error $"insufficient_twr:{twr:0.00}"
+        let dv1 = stageDeltaV s1 upperStack
+        let dv2 = stageDeltaV s2 payloadMass
+        let totalDv = dv1 + dv2
+        let! dvOk = if totalDv >= 9300.0<m/s> then
+            Ok ()
+        else
+            Error $"insufficient_deltav:{totalDv:0.0}"
+        return (totalStack, twr, dv1, dv2, totalDv, Set.count risks)
+    }
+let (stackV1, twrV1, dv1V1, dv2V1, totalDvV1, riskCountV1) =
+    match auditLedger ledgerV1 risksV1 with
+    | Ok r -> r
+    | Error e -> failwith $"V1 audit failed: {e}"
+let (stackV2, twrV2, dv1V2, dv2V2, totalDvV2, riskCountV2) =
+    match auditLedger ledgerV2 risksV2 with
+    | Ok r -> r
+    | Error e -> failwith $"V2 audit failed: {e}"
+let dvGain = totalDvV2 - totalDvV1
+Test.assert "V2 upgrade increases mission delta-v" (dvGain > 200.0<m/s>)
+Test.assertEq "risk count preserved at 3" riskCountV1 riskCountV2
+// Wadler Format document comparing narrow width=36 vs wide width=80
+let kvDoc (k: string) (v: string) =
+    Format.concat Format.line (Format.text $"{k}={v}")
+let buildLedgerDoc (label: string) (stack: float<kg>) (twr: float) (dv1: float<m/s>) (dv2: float<m/s>) (tot: float<m/s>) =
+    let fields =
+        [("Mass", $"{stack:0.0}kg"); ("TWR", $"{twr:0.00}"); ("S1", $"{dv1:0.0}"); ("S2", $"{dv2:0.0}"); ("dV", $"{tot:0.0}m/s")]
+    let body =
+        fields
+            |> List.fold (fn acc ->
+                fn (k, v) -> Format.concat acc (kvDoc k v)) Format.empty
+    Format.group (Format.concat (Format.text $"Ledger[{label}]:") (Format.nest 2 body))
+let v2Doc = buildLedgerDoc "V2" stackV2 twrV2 dv1V2 dv2V2 totalDvV2
+let wideOut = Format.pretty 80 v2Doc
+let narrowOut = Format.pretty 36 v2Doc
+Test.assert "narrow layout wraps across lines" (String.contains "\n" narrowOut)
+Test.assert "wide layout stays single line" (not String.contains "\n" wideOut)
+printfn $"DeltaVComparison V1={totalDvV1:0.0}m/s V2={totalDvV2:0.0}m/s Gain=+{dvGain:0.0}m/s ActiveRisks={String.join "," (Set.toList risksV2)}"
+printfn "--- Wide Layout (width=80) ---"
+printfn wideOut
+printfn "--- Narrow Layout (width=36) ---"
+printfn narrowOut

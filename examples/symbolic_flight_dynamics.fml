@@ -1,0 +1,102 @@
+// EX-03: AST Quotation Optimizer & Symbolic Differentiator for Aerodynamic/Orbital Laws
+// Demonstrates: `<@ ... @>` AST quotations, recursive pattern matching on `QInfix`/`QInt`/`QVar`,
+// symbolic algebraic simplification & differentiation, `Quote.eval` & `Quote.toString`,
+// Wadler `Format` AST diff rendering, and `Test.assertEq` equivalence verification.
+// Algebraic simplifier over FML quotation Expr AST
+let rec simplifyExpr expr =
+    match expr with
+    | QInfix (op, l, r) ->
+        let sl = simplifyExpr l
+        let sr = simplifyExpr r
+        match (op, sl, sr) with
+        | ("+", QInt 0, rhs) -> rhs
+        | ("+", lhs, QInt 0) -> lhs
+        | ("-", lhs, QInt 0) -> lhs
+        | ("*", QInt 0, _) -> QInt 0
+        | ("*", _, QInt 0) -> QInt 0
+        | ("*", QInt 1, rhs) -> rhs
+        | ("*", lhs, QInt 1) -> lhs
+        | ("+", QInt a, QInt b) -> QInt (a + b)
+        | ("-", QInt a, QInt b) -> QInt (a - b)
+        | ("*", QInt a, QInt b) -> QInt (a * b)
+        | ("-", QVar a, QVar b) when a == b -> QInt 0
+        | _ -> QInfix (op, sl, sr)
+    | QApp (f, a) -> QApp (simplifyExpr f, simplifyExpr a)
+    | QLambda (p, b) -> QLambda (p, simplifyExpr b)
+    | QLet (n, rhs, b) -> QLet (n, simplifyExpr rhs, simplifyExpr b)
+    | leaf -> leaf
+// Symbolic differentiator d(expr)/d(varName) using sum, difference, and product rules
+let rec diffExpr (varName: string) expr =
+    match expr with
+    | QInt _ -> QInt 0
+    | QVar name -> if name == varName then QInt 1 else QInt 0
+    | QInfix ("+", l, r) -> QInfix ("+", diffExpr varName l, diffExpr varName r)
+    | QInfix ("-", l, r) -> QInfix ("-", diffExpr varName l, diffExpr varName r)
+    | QInfix ("*", l, r) ->
+        let dl = diffExpr varName l
+        let dr = diffExpr varName r
+        QInfix ("+", QInfix ("*", dl, r), QInfix ("*", l, dr))
+    | _ -> QInt 0
+let rec nodeCount expr =
+    match expr with
+    | QInfix (_, l, r) -> 1 + nodeCount l + nodeCount r
+    | QApp (f, a) -> 1 + nodeCount f + nodeCount a
+    | QLambda (_, b) -> 1 + nodeCount b
+    | QLet (_, rhs, b) -> 1 + nodeCount rhs + nodeCount b
+    | _ -> 1
+// Wrap an open symbolic AST in nested QLet bindings so Quote.eval evaluates it in the sandbox
+let bindVars (bindings: list<string * int>) (expr: Expr) =
+    bindings |> List.rev
+        |> List.fold (fn acc ->
+            fn (name, value) -> QLet (name, QInt value, acc)) expr
+let evalWith (bindings: list<string * int>) (expr: Expr) =
+    (Quote.eval (bindVars bindings expr): int)
+// Flight-dynamics operating point variables
+let v = 250 // Airspeed (m/s)
+let cd = 3 // Scaled drag factor
+let t = 12 // Burn elapsed time (s)
+let v0 = 40 // Initial vertical velocity (m/s)
+let halfA = 15 // 0.5 * vertical acceleration (m/s^2)
+let bias = 999 // Dead instrumentation term multiplied by 0
+let dragEnv = [("v", v); ("cd", cd); ("bias", bias)]
+let ascentEnv = [("t", t); ("v0", v0); ("halfA", halfA); ("bias", bias)]
+// Law 1: Aerodynamic drag force index D(v) = cd * v^2 with redundant algebraic noise
+let dragRaw = <@ 1 * (cd * (v * v)) + 0 * bias + (4 - 4) * v @>
+let dragOpt = simplifyExpr dragRaw
+let dragDerivRaw = diffExpr "v" dragOpt
+let dragDerivOpt = simplifyExpr dragDerivRaw
+// Verify numerical equivalence before and after optimization, plus analytic derivative dD/dv = 2 * cd * v
+let dragRawVal = evalWith dragEnv dragRaw
+let dragOptVal = evalWith dragEnv dragOpt
+let dragDerivVal = evalWith dragEnv dragDerivOpt
+Test.assertEq "drag raw == optimized eval" dragRawVal dragOptVal
+Test.assertEq "drag value cd*v^2" (cd * v * v) dragOptVal
+Test.assertEq "symbolic dD/dv == 2*cd*v" (2 * cd * v) dragDerivVal
+Test.assert "drag optimization reduces AST nodes" (nodeCount dragOpt <
+    nodeCount dragRaw)
+// Law 2: Constant-acceleration ascent altitude h(t) = v0*t + halfA*t^2
+let altRaw = <@ v0 * t + 0 + 1 * (halfA * (t * t)) + 0 * bias @>
+let altOpt = simplifyExpr altRaw
+let velExpr = simplifyExpr (diffExpr "t" altOpt)
+let accelExpr = simplifyExpr (diffExpr "t" velExpr)
+let altRawVal = evalWith ascentEnv altRaw
+let altOptVal = evalWith ascentEnv altOpt
+let velVal = evalWith ascentEnv velExpr
+let accelVal = evalWith ascentEnv accelExpr
+Test.assertEq "altitude raw == optimized eval" altRawVal altOptVal
+Test.assertEq "velocity dh/dt == v0 + 2*halfA*t" (v0 + 2 * halfA * t) velVal
+Test.assertEq "acceleration d2h/dt2 == 2*halfA" (2 * halfA) accelVal
+// Wadler Format AST diff report
+let formatDiffBlock (title: string) (rawAst: Expr) (optAst: Expr) (derivAst: Expr) (valNum: int) (derivNum: int) =
+    let lines =
+        [Format.text $"- raw[{nodeCount rawAst}]: {Quote.toString rawAst}"; Format.text $"+ opt[{nodeCount optAst}]: {Quote.toString optAst} => {valNum}"; Format.text $"~ deriv[{nodeCount derivAst}]: {Quote.toString derivAst} => {derivNum}"]
+    let body =
+        lines
+            |> List.fold (fn acc ->
+                fn d ->
+                    Format.concat acc (Format.concat Format.line d)) Format.empty
+    Format.group (Format.concat (Format.text title) (Format.nest 2 body))
+let diffReport =
+    Format.concat (formatDiffBlock "Law1[AerodynamicDrag D(v)]:" dragRaw dragOpt dragDerivOpt dragOptVal dragDerivVal) (Format.concat Format.line (formatDiffBlock "Law2[AscentKinematics h(t)]:" altRaw altOpt velExpr altOptVal velVal))
+printfn (Format.pretty 48 diffReport)
+printfn $"SecondDerivative d2h/dt2={Quote.toString accelExpr} eval={accelVal} (expected={2 * halfA})"
