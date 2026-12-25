@@ -194,6 +194,13 @@ func alphaRenameLocals(prog *Program) {
 			}
 		}
 	}
+	freeSyms := collectFreeVarSyms(prog)
+	for sym := range freeSyms {
+		if bindCounts[sym] > 0 {
+			bindCounts[sym]++
+			hasDup = true
+		}
+	}
 	if !hasDup {
 		return
 	}
@@ -207,8 +214,19 @@ func alphaRenameLocals(prog *Program) {
 			return
 		}
 		ins := prog.Instrs[id]
-		if ins.Kind == IRLet && InstrID(ins.Arg1) == NoInstr {
-			topLevelLet[id] = true
+		if ins.Kind == IRLet && (InstrID(ins.Arg1) == NoInstr || LetExportsBinding(prog, ins)) {
+			cur := id
+			for cur != NoInstr && int(cur) < len(prog.Instrs) {
+				cIns := prog.Instrs[cur]
+				if cIns.Kind != IRLet {
+					break
+				}
+				topLevelLet[cur] = true
+				if InstrID(cIns.Arg1) == NoInstr {
+					break
+				}
+				cur = InstrID(cIns.Arg1)
+			}
 			return
 		}
 		if ins.Kind == IRPrim && ins.SubOp == PrimSeqBlock {
@@ -304,15 +322,44 @@ func (ar *alphaRenamer) walk(id InstrID) {
 			mark = len(ar.trail)
 		}
 		if ins.Flags&IRFlagRec != 0 {
-			if isTop {
-				ar.pushIdentity(sym)
-			} else {
-				newSym := ar.pushRename(sym)
-				ar.prog.Instrs[id].Data = uint64(newSym)
+			// Pre-register all consecutive Arg1-linked mutual `let rec ... and ...` bindings
+			// before walking any RHS so forward references resolve to the renamed siblings.
+			var chain []InstrID
+			cur := id
+			for cur != NoInstr && int(cur) < len(ar.prog.Instrs) {
+				cIns := ar.prog.Instrs[cur]
+				if cIns.Kind != IRLet || cIns.Flags&IRFlagRec == 0 {
+					break
+				}
+				ar.visited[cur] = true
+				chain = append(chain, cur)
+				cSym := token.StringID(cIns.Data)
+				if ar.topLevelLet[cur] {
+					ar.pushIdentity(cSym)
+				} else {
+					newSym := ar.pushRename(cSym)
+					ar.prog.Instrs[cur].Data = uint64(newSym)
+				}
+				nextID := InstrID(cIns.Arg1)
+				if nextID == NoInstr || int(nextID) >= len(ar.prog.Instrs) ||
+					ar.prog.Instrs[nextID].Kind != IRLet || ar.prog.Instrs[nextID].Flags&IRFlagRec == 0 {
+					break
+				}
+				cur = nextID
 			}
-			arg0Mark := len(ar.trail)
-			ar.walk(InstrID(ins.Arg0))
-			ar.unwind(arg0Mark)
+			for _, cid := range chain {
+				arg0Mark := len(ar.trail)
+				ar.walk(InstrID(ar.prog.Instrs[cid].Arg0))
+				ar.unwind(arg0Mark)
+			}
+			lastBody := InstrID(ar.prog.Instrs[chain[len(chain)-1]].Arg1)
+			if lastBody != NoInstr {
+				ar.walk(lastBody)
+				if scoped {
+					ar.unwind(mark)
+				}
+			}
+			return
 		} else {
 			arg0Mark := len(ar.trail)
 			ar.walk(InstrID(ins.Arg0))
@@ -457,7 +504,18 @@ func (ar *alphaRenamer) walk(id InstrID) {
 		}
 
 	case IRLoad:
+		var recvOrigSym token.StringID
+		if ins.SubOp == LoadRecordField && ins.Aux != 0 && int(ins.Arg0) < len(ar.prog.Instrs) {
+			if recv := ar.prog.Instrs[ins.Arg0]; recv.Kind == IRVar {
+				recvOrigSym = token.StringID(recv.Data)
+			}
+		}
 		ar.walk(InstrID(ins.Arg0))
+		if recvOrigSym != token.NoString {
+			if mapped, ok := ar.renameMap[recvOrigSym]; ok && mapped != token.NoString && mapped != recvOrigSym {
+				ar.prog.Instrs[id].Aux = 0
+			}
+		}
 		if ins.SubOp == LoadADTPayload && ins.Arg1 != 0 && InstrID(ins.Arg1) != NoInstr {
 			ar.walk(InstrID(ins.Arg1))
 		}
@@ -533,7 +591,232 @@ func collectSymbolSafety(prog *Program) (mutableSyms map[token.StringID]bool, no
 			nonFlatSyms[sym] = true
 		}
 	}
+	for sym := range collectFreeVarSyms(prog) {
+		if letBindCounts[sym] > 0 {
+			nonFlatSyms[sym] = true
+		}
+	}
 	return mutableSyms, nonFlatSyms
+}
+
+// collectFreeVarSyms returns symbols referenced by IRVar (or StoreVar) outside
+// any enclosing lexical binding in prog (e.g., stdlib modules/builtins).
+func collectFreeVarSyms(prog *Program) map[token.StringID]bool {
+	free := make(map[token.StringID]bool)
+	if prog == nil || len(prog.Instrs) == 0 || prog.Root == NoInstr {
+		return free
+	}
+	bound := make(map[token.StringID]int, 32)
+	visited := make([]bool, len(prog.Instrs))
+	var trail []token.StringID
+	push := func(sym token.StringID) {
+		if sym != token.NoString {
+			bound[sym]++
+			trail = append(trail, sym)
+		}
+	}
+	unwind := func(mark int) {
+		for i := len(trail) - 1; i >= mark; i-- {
+			sym := trail[i]
+			if bound[sym] <= 1 {
+				delete(bound, sym)
+			} else {
+				bound[sym]--
+			}
+		}
+		trail = trail[:mark]
+	}
+	var walk func(id InstrID)
+	walk = func(id InstrID) {
+		if id == NoInstr || int(id) >= len(prog.Instrs) || visited[id] {
+			return
+		}
+		visited[id] = true
+		ins := prog.Instrs[id]
+		switch ins.Kind {
+		case IRConst:
+			return
+		case IRVar:
+			sym := token.StringID(ins.Data)
+			if sym != token.NoString && bound[sym] == 0 {
+				free[sym] = true
+			}
+		case IRLet:
+			sym := token.StringID(ins.Data)
+			hasBody := InstrID(ins.Arg1) != NoInstr
+			scoped := hasBody && !LetExportsBinding(prog, ins)
+			mark := len(trail)
+			if ins.Flags&IRFlagRec != 0 {
+				var chain []InstrID
+				cur := id
+				for cur != NoInstr && int(cur) < len(prog.Instrs) {
+					cIns := prog.Instrs[cur]
+					if cIns.Kind != IRLet || cIns.Flags&IRFlagRec == 0 {
+						break
+					}
+					visited[cur] = true
+					chain = append(chain, cur)
+					push(token.StringID(cIns.Data))
+					nextID := InstrID(cIns.Arg1)
+					if nextID == NoInstr || int(nextID) >= len(prog.Instrs) ||
+						prog.Instrs[nextID].Kind != IRLet || prog.Instrs[nextID].Flags&IRFlagRec == 0 {
+						break
+					}
+					cur = nextID
+				}
+				for _, cid := range chain {
+					arg0Mark := len(trail)
+					walk(InstrID(prog.Instrs[cid].Arg0))
+					unwind(arg0Mark)
+				}
+				lastBody := InstrID(prog.Instrs[chain[len(chain)-1]].Arg1)
+				if lastBody != NoInstr {
+					walk(lastBody)
+					if scoped {
+						unwind(mark)
+					}
+				}
+				return
+			} else {
+				arg0Mark := len(trail)
+				walk(InstrID(ins.Arg0))
+				unwind(arg0Mark)
+				push(sym)
+			}
+			if hasBody {
+				walk(InstrID(ins.Arg1))
+				if scoped {
+					unwind(mark)
+				}
+			}
+		case IRFn:
+			mark := len(trail)
+			push(token.StringID(ins.Data))
+			walk(InstrID(ins.Arg0))
+			unwind(mark)
+		case IRApp:
+			walk(InstrID(ins.Arg0))
+			walk(InstrID(ins.Arg1))
+		case IRSwitch:
+			walk(InstrID(ins.Arg0))
+			auxMark := len(trail)
+			walk(InstrID(ins.Aux))
+			unwind(auxMark)
+			count := uint32(ins.Data)
+			for i := uint32(0); i < count; i++ {
+				idx := ins.Arg1 + i*2 + 1
+				if int(idx) < len(prog.Extra) {
+					caseMark := len(trail)
+					walk(InstrID(prog.Extra[idx]))
+					unwind(caseMark)
+				}
+			}
+		case IRPrim:
+			if ins.SubOp == PrimSeqBlock {
+				blockMark := len(trail)
+				nCh := ins.Arg1
+				preBound := make(map[InstrID]bool)
+				for i := uint32(0); i < nCh; i++ {
+					idx := ins.Arg0 + i
+					if int(idx) >= len(prog.Extra) {
+						continue
+					}
+					chID := InstrID(prog.Extra[idx])
+					if int(chID) < len(prog.Instrs) {
+						ch := prog.Instrs[chID]
+						if ch.Kind == IRLet && ch.Flags&IRFlagRec != 0 && InstrID(ch.Arg1) == NoInstr {
+							push(token.StringID(ch.Data))
+							preBound[chID] = true
+						}
+					}
+				}
+				for i := uint32(0); i < nCh; i++ {
+					idx := ins.Arg0 + i
+					if int(idx) >= len(prog.Extra) {
+						continue
+					}
+					chID := InstrID(prog.Extra[idx])
+					if preBound[chID] {
+						if !visited[chID] {
+							visited[chID] = true
+							arg0Mark := len(trail)
+							walk(InstrID(prog.Instrs[chID].Arg0))
+							unwind(arg0Mark)
+						}
+						continue
+					}
+					walk(chID)
+				}
+				if !SeqBlockExportsLets(prog, ins) {
+					unwind(blockMark)
+				}
+				return
+			}
+			if ins.SubOp == PrimSprintf {
+				for i := uint32(0); i < ins.Arg1; i += 2 {
+					idx := ins.Arg0 + i
+					if int(idx) < len(prog.Extra) {
+						walk(InstrID(prog.Extra[idx]))
+					}
+				}
+				return
+			}
+			if ins.SubOp == PrimForIn || ins.SubOp == PrimForTo || ins.SubOp == PrimTryWith {
+				walk(InstrID(ins.Arg0))
+				mark := len(trail)
+				push(token.StringID(ins.Data))
+				walk(InstrID(ins.Arg1))
+				unwind(mark)
+				return
+			}
+			walk(InstrID(ins.Arg0))
+			walk(InstrID(ins.Arg1))
+		case IRAlloc:
+			if ins.SubOp == AllocADT {
+				walk(InstrID(ins.Arg0))
+				return
+			}
+			if ins.SubOp == AllocRecord {
+				if ins.Flags != 0 {
+					walk(InstrID(ins.Aux))
+				}
+				for i := uint32(0); i+1 < ins.Arg1; i += 2 {
+					idx := ins.Arg0 + i + 1
+					if int(idx) < len(prog.Extra) {
+						walk(InstrID(prog.Extra[idx]))
+					}
+				}
+				return
+			}
+			for i := uint32(0); i < ins.Arg1; i++ {
+				idx := ins.Arg0 + i
+				if int(idx) < len(prog.Extra) {
+					walk(InstrID(prog.Extra[idx]))
+				}
+			}
+		case IRLoad:
+			walk(InstrID(ins.Arg0))
+			if ins.SubOp == LoadADTPayload && ins.Arg1 != 0 && InstrID(ins.Arg1) != NoInstr {
+				walk(InstrID(ins.Arg1))
+			}
+		case IRStore:
+			if ins.SubOp == StoreVar {
+				sym := token.StringID(ins.Data)
+				if sym != token.NoString && bound[sym] == 0 {
+					free[sym] = true
+				}
+				walk(InstrID(ins.Arg1))
+				return
+			}
+			walk(InstrID(ins.Arg0))
+			walk(InstrID(ins.Arg1))
+			if ins.SubOp == StoreArrayElem {
+				walk(InstrID(ins.Aux))
+			}
+		}
+	}
+	walk(prog.Root)
+	return free
 }
 
 func collectMutatedFields(prog *Program) map[token.StringID]bool {

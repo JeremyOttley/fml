@@ -881,7 +881,7 @@ func (l *Lowerer) lowerSeqStmts(stmts []uint32) InstrID {
 		} else {
 			restInstr = l.lowerSeqStmts(rest)
 		}
-		restInstr = l.wrapUseDispose(firstNode, restInstr)
+		restInstr = l.wrapUseDispose(firstNode, firstInstr, restInstr)
 		start, count := l.Prog.AddExtra([]InstrID{firstInstr, restInstr})
 		return l.Prog.Emit(IRInstr{
 			Kind:  IRPrim,
@@ -1312,7 +1312,7 @@ func (l *Lowerer) lowerCompStmts(builderSym token.StringID, stmts []uint32, tail
 		}
 		isUse := l.isStatementUse(first)
 		restInstr := l.lowerCompStmts(builderSym, rest, tailPos && !isUse)
-		restInstr = l.wrapUseDispose(first, restInstr)
+		restInstr = l.wrapUseDispose(first, letInstr, restInstr)
 		start, count := l.Prog.AddExtra([]InstrID{letInstr, restInstr})
 		return l.Prog.Emit(IRInstr{
 			Kind:  IRPrim,
@@ -2197,14 +2197,29 @@ func (l *Lowerer) isStatementUse(n ast.Node) bool {
 }
 
 // wrapUseDispose wraps restInstr with LIFO PrimTryFinally(IRFlagDispose) guards
-// for any statement-form `use` binding (single identifier or destructuring pattern).
-func (l *Lowerer) wrapUseDispose(useNode ast.Node, restInstr InstrID) InstrID {
+// for any statement-form `use` binding (single identifier, wildcard `use _`, or
+// destructuring pattern).
+func (l *Lowerer) wrapUseDispose(useNode ast.Node, letInstr InstrID, restInstr InstrID) InstrID {
 	if !l.isStatementUse(useNode) {
 		return restInstr
 	}
 	if useNode.Op == 1 {
 		extra := l.AST.ExtraSlice(useNode.Left, 3)
 		syms := l.collectPatternVarSyms(ast.NodeID(extra[0]))
+		if len(syms) == 0 {
+			if int(letInstr) < len(l.Prog.Instrs) {
+				li := l.Prog.Instrs[letInstr]
+				if li.Kind == IRPrim && li.SubOp == PrimSeqBlock && li.Arg1 > 0 && int(li.Arg0) < len(l.Prog.Extra) {
+					firstID := InstrID(l.Prog.Extra[li.Arg0])
+					if int(firstID) < len(l.Prog.Instrs) {
+						first := l.Prog.Instrs[firstID]
+						if first.Kind == IRLet && first.Data != 0 {
+							syms = []token.StringID{token.StringID(first.Data)}
+						}
+					}
+				}
+			}
+		}
 		for i := len(syms) - 1; i >= 0; i-- {
 			disposeVar := l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(syms[i])})
 			restInstr = l.Prog.Emit(IRInstr{
@@ -2253,12 +2268,17 @@ func (l *Lowerer) lowerLet(n ast.Node, tailPos bool) InstrID {
 		l.inSeqGen = prevSeq
 		l.activeCompBuilder = prevBuilder
 		tmpSym := l.freshTemp("tup")
+		var tmpFlags uint8
+		if flags&IRFlagDispose != 0 && len(l.collectPatternVarSyms(patID)) == 0 {
+			tmpFlags = IRFlagDispose
+		}
 		var seq []InstrID
 		seq = append(seq, l.Prog.Emit(IRInstr{
-			Kind: IRLet,
-			Arg0: uint32(valInstr),
-			Arg1: uint32(NoInstr),
-			Data: uint64(tmpSym),
+			Kind:  IRLet,
+			Flags: tmpFlags,
+			Arg0:  uint32(valInstr),
+			Arg1:  uint32(NoInstr),
+			Data:  uint64(tmpSym),
 		}))
 		tmpVar := l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(tmpSym)})
 		dispatchVar := tmpVar
@@ -2420,7 +2440,7 @@ func (l *Lowerer) lowerBlockSlice(children []uint32, tailPos bool) InstrID {
 			letInstr := l.lowerLet(chNode, false)
 			seq = append(seq, letInstr)
 			restInstr := l.lowerBlockSlice(children[i+1:], false)
-			seq = append(seq, l.wrapUseDispose(chNode, restInstr))
+			seq = append(seq, l.wrapUseDispose(chNode, letInstr, restInstr))
 			break
 		}
 
