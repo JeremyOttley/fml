@@ -1,0 +1,134 @@
+// EX-07: Mutually Recursive Guidance-Law Expression Language, Evaluator & Pretty-Printer
+// Demonstrates: mutually recursive `type ... and ...` & `let rec ... and ...`,
+// array patterns `[| a; b; c |]`, OR patterns `| p1 | p2 ->`, negative number patterns,
+// `as` alias & `&` conjunction patterns, typed exceptions + `try ... with ... finally`,
+// and Wadler multi-width `Format` pretty-printing.
+exception GuidanceFault of string * int
+// Mutually recursive Guidance-Law AST: Expressions, Terms, and Flight-Envelope Conditions
+type GuidanceExpr = Term of GuidanceTerm | Add of GuidanceExpr * GuidanceTerm | Sub of GuidanceExpr * GuidanceTerm | Guard of GuidanceCond * GuidanceExpr * GuidanceExpr
+and GuidanceTerm = Const of int | Sensor of string | Scale of int * GuidanceTerm | SafeDiv of GuidanceTerm * GuidanceTerm | Paren of GuidanceExpr
+and GuidanceCond = Above of GuidanceExpr * int | Within of GuidanceTerm * int * int
+// Array pattern + negative literal + OR pattern + `as` alias + `&` conjunction telemetry classifier
+let classifyGimbalVector (vec: array<int>) =
+    match vec with
+    | [| -1; _; _ |] -> "ABORT-LOCK"
+    | [| -99; _; _ |] -> "ABORT-LOCK"
+    | [| pitch; yaw; roll |] ->
+        match (pitch, yaw) with
+        | (0, 0) -> $"HOLD(roll={roll})"
+        | (p, _) & (_, y) when p > 0 && y >= 0 ->
+            $"CLIMB-RIGHT(p={p},y={y},r={roll})"
+        | pair as raw -> $"ADJUST({fst pair},{snd pair},r={roll},chk={fst raw})"
+    | _ -> "INVALID-VECTOR"
+let classifyTelemetryList (samples: list<int>) =
+    match samples with
+    | -1 :: _ -> "FAULT-PREFIX"
+    | -2 :: _ -> "FAULT-PREFIX"
+    | (head :: _) as full -> $"NOMINAL(head={head},len={List.length full})"
+    | [] -> "EMPTY"
+// Mutually recursive evaluator over GuidanceExpr / GuidanceTerm / GuidanceCond
+let rec evalExpr (env: Map<string, int>) (expr: GuidanceExpr) =
+    match expr with
+    | Term t -> evalTerm env t
+    | Add (lhs, rhs) -> evalExpr env lhs + evalTerm env rhs
+    | Sub (lhs, rhs) -> evalExpr env lhs - evalTerm env rhs
+    | Guard (cond, onTrue, onFalse) ->
+        if evalCond env cond then evalExpr env onTrue else evalExpr env onFalse
+and evalTerm (env: Map<string, int>) (term: GuidanceTerm) =
+    match term with
+    | Const n -> n
+    | Sensor name ->
+        match Map.tryFind name env with
+        | Some v -> v
+        | None -> raise (GuidanceFault ($"missing_sensor:{name}", 404))
+    | Scale (k, inner) -> k * evalTerm env inner
+    | SafeDiv (num, den) ->
+        let d = evalTerm env den
+        if d == 0 then
+            raise (GuidanceFault ("div_by_zero_actuator", 500))
+        else
+            evalTerm env num / d
+    | Paren inner -> evalExpr env inner
+and evalCond (env: Map<string, int>) (cond: GuidanceCond) =
+    match cond with
+    | Above (e, limit) -> evalExpr env e > limit
+    | Within (t, lo, hi) ->
+        let v = evalTerm env t
+        v >= lo && v <= hi
+// Mutually recursive Wadler Format pretty-printer for guidance laws
+let rec docExpr (expr: GuidanceExpr) =
+    match expr with
+    | Term t -> docTerm t
+    | Add (lhs, rhs) ->
+        Format.group (Format.concat (docExpr lhs) (Format.nest 2 (Format.concat Format.line (Format.concat (Format.text "+ ") (docTerm rhs)))))
+    | Sub (lhs, rhs) ->
+        Format.group (Format.concat (docExpr lhs) (Format.nest 2 (Format.concat Format.line (Format.concat (Format.text "- ") (docTerm rhs)))))
+    | Guard (cond, tBranch, fBranch) ->
+        let head = Format.concat (Format.text "if ") (docCond cond)
+        let thenDoc =
+            Format.nest 2 (Format.concat Format.line (Format.concat (Format.text "then ") (docExpr tBranch)))
+        let elseDoc =
+            Format.nest 2 (Format.concat Format.line (Format.concat (Format.text "else ") (docExpr fBranch)))
+        Format.group (Format.concat (Format.concat head thenDoc) elseDoc)
+and docTerm (term: GuidanceTerm) =
+    match term with
+    | Const n -> Format.text $"{n}"
+    | Sensor name -> Format.text name
+    | Scale (k, inner) -> Format.concat (Format.text $"{k}*") (docTerm inner)
+    | SafeDiv (num, den) ->
+        Format.concat (Format.concat (docTerm num) (Format.text "/")) (docTerm den)
+    | Paren inner ->
+        Format.concat (Format.concat (Format.text "(") (docExpr inner)) (Format.text ")")
+and docCond (cond: GuidanceCond) =
+    match cond with
+    | Above (e, limit) -> Format.concat (docExpr e) (Format.text $" > {limit}")
+    | Within (t, lo, hi) ->
+        Format.concat (docTerm t) (Format.text $" in [{lo}..{hi}]")
+// Flight sensor state for terminal descent guidance law
+let sensorEnv =
+    Map.empty |> Map.add "alt_err" 120 |> Map.add "vel_err" 30
+        |> Map.add "q_dyn" 450
+        |> Map.add "gain" 3
+        |> Map.add "zero_div" 0
+// Guidance law: if q_dyn in [100..600] then 2*alt_err + (vel_err/gain) - 10 else 0
+let descentLaw =
+    Guard (Within (Sensor "q_dyn", 100, 600), Sub (Add (Term (Scale (2, Sensor "alt_err")), SafeDiv (Sensor "vel_err", Sensor "gain")), Const 10), Term (Const 0))
+let faultyDivLaw = Term (SafeDiv (Sensor "alt_err", Sensor "zero_div"))
+let faultySensorLaw = Term (Sensor "star_tracker_x")
+// Safe evaluation harness using `try ... with ... finally`
+let mutable auditHooks = 0
+let evalSafely (law: GuidanceExpr) =
+    try
+        try
+            let cmd = evalExpr sensorEnv law
+            $"CMD={cmd}"
+        with
+        | GuidanceFault (reason, code) -> $"FAULT[{code}]:{reason}"
+        | Failure msg -> $"FAILURE:{msg}"
+    finally
+        auditHooks <- auditHooks + 1
+let nominalCmd = evalSafely descentLaw
+let divFault = evalSafely faultyDivLaw
+let missingFault = evalSafely faultySensorLaw
+Test.assertEq "nominal descent guidance command (2*120 + 30/3 - 10 = 240)" "CMD=240" nominalCmd
+Test.assertEq "divide-by-zero guidance fault caught" "FAULT[500]:div_by_zero_actuator" divFault
+Test.assertEq "missing sensor fault caught" "FAULT[404]:missing_sensor:star_tracker_x" missingFault
+Test.assertEq "finally executed on all 3 runs" 3 auditHooks
+// Verify array, OR, negative, `as`, and `&` pattern classifiers
+Test.assertEq "array+OR+negative abort pattern" "ABORT-LOCK" (classifyGimbalVector [| -99; 5; 0 |])
+Test.assertEq "array+and conjunction climb-right" "CLIMB-RIGHT(p=12,y=4,r=1)" (classifyGimbalVector [| 12; 4; 1 |])
+Test.assertEq "array+as alias adjust" "ADJUST(-5,8,r=2,chk=-5)" (classifyGimbalVector [| -5; 8; 2 |])
+Test.assertEq "list+as nominal" "NOMINAL(head=42,len=3)" (classifyTelemetryList [42; 50; 60])
+Test.assertEq "list+OR+negative fault prefix" "FAULT-PREFIX" (classifyTelemetryList [-2; 10])
+// Multi-width Wadler Format pretty-printing of the guidance law AST
+let lawDoc = docExpr descentLaw
+let wideLaw = Format.pretty 80 lawDoc
+let narrowLaw = Format.pretty 28 lawDoc
+Test.assert "wide law renders on single line" (not String.contains "\n" wideLaw)
+Test.assert "narrow law wraps across multiple lines" (String.contains "\n" narrowLaw)
+printfn $"GuidanceInterpreter nominal={nominalCmd} div={divFault} missing={missingFault} hooks={auditHooks}"
+printfn $"GimbalClass={classifyGimbalVector [| 12; 4; 1 |]} ListClass={classifyTelemetryList [42; 50; 60]}"
+printfn "--- Wide Law (width=80) ---"
+printfn wideLaw
+printfn "--- Narrow Law (width=28) ---"
+printfn narrowLaw

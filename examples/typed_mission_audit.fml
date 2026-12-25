@@ -1,0 +1,107 @@
+// EX-08: Compile-Time Typed Flight-Ops & Mission SLO Auditor
+// Demonstrates: Full compile-time field coverage of `JsonProvider<"service.json">`,
+// `CsvProvider<"metrics.csv">`, and `EnvProvider<".env">`, `task { let! ...; use! ... }`
+// async workflow with scoped disposal, `Crypto.sha256` + `Crypto.base64Encode`/`base64Decode`,
+// `result { let! ... }` SLO gate checks, and formatted string interpolation.
+type StationConfig = JsonProvider<"service.json">
+type FleetMetrics = CsvProvider<"metrics.csv">
+type MissionEnv = EnvProvider<".env">
+let stationCfg = StationConfig.Sample
+let fleetRows = FleetMetrics.Sample
+let missionEnv = MissionEnv.Sample
+// Verify compile-time typed access to ALL fields of service.json, metrics.csv, and .env
+let stationName = stationCfg.station
+let stationPort = stationCfg.port
+let stationWorkers = stationCfg.workers
+let stationTls = stationCfg.tls
+let missionName = missionEnv.MISSION_NAME
+let telemetryOffset = missionEnv.TELEMETRY_OFFSET
+let auditEnabled = missionEnv.ENABLE_AUDIT
+let vehicleNames = fleetRows |> List.map _.vehicle
+let totalPackets = fleetRows |> List.map _.packets |> List.sum
+let totalErrors = fleetRows |> List.map _.errors |> List.sum
+let nominalCount = fleetRows |> List.filter _.nominal |> List.length
+let fleetCount = List.length fleetRows
+let toFloat (n: int) = (Json.decode $"{n}.0": float)
+let errorRatePct = toFloat totalErrors * 100.0 / toFloat totalPackets
+// Mission SLO audit workflow via `result { let! ... }`
+let evaluateMissionSlo () =
+    result {
+        let! tlsOk = if stationTls then
+            Ok "TLS1.3-ACTIVE"
+        else
+            Error "tls_disabled"
+        let! portOk = if stationPort == 8443 then
+            Ok stationPort
+        else
+            Error "unexpected_dsn_port"
+        let! workerOk = if stationWorkers >= 4 then
+            Ok stationWorkers
+        else
+            Error "insufficient_workers"
+        let! fleetOk = if nominalCount == fleetCount then
+            Ok nominalCount
+        else
+            Error "non_nominal_spacecraft_detected"
+        let! errOk = if errorRatePct < 1.0 then
+            Ok errorRatePct
+        else
+            Error $"slo_error_rate_exceeded:{errorRatePct:0.00}%"
+        let! auditOk = if auditEnabled then
+            Ok telemetryOffset
+        else
+            Error "audit_mode_disabled"
+        let adjustedPackets = totalPackets + auditOk
+        return (tlsOk, portOk, workerOk, fleetOk, errOk, adjustedPackets)
+    }
+// Write a temporary flight-ops checklist manifest and consume it via `task { use! ...; let! ... }`
+let checklistPath = $"/tmp/fml_mission_audit_{Crypto.uuid4 ()}.txt"
+File.writeText checklistPath $"checklist={missionName}|station={stationName}|fleet={String.join "," vehicleNames}"
+let runAttestationTask () =
+    try
+        let workflow =
+            task {
+                use! checklistText = task {
+                    return File.openReader checklistPath
+                }
+                let! sloTuple = task {
+                    match evaluateMissionSlo () with
+                    | Ok res -> return res
+                    | Error e -> return failwith $"mission SLO failed: {e}"
+                }
+                let (tlsState, portNum, workers, nomVeh, errPct, adjPkts) =
+                    sloTuple
+                let canonical =
+                    $"{String.trim checklistText}|port={portNum:00000}|workers={workers}|tls={tlsState}|pkts={adjPkts}|errs={totalErrors}|errRate={errPct:0.00}%"
+                let shaHex = Crypto.sha256 canonical
+                let b64Payload = Crypto.base64Encode canonical
+                return (canonical, shaHex, b64Payload, tlsState, adjPkts, errPct, nomVeh)
+            }
+        Async.RunSynchronously workflow
+    finally
+        File.delete checklistPath
+let (canonicalPayload, digestHex, b64Attestation, tlsState, adjustedPackets, errPct, nomVeh) =
+    runAttestationTask ()
+// Self-checks verifying all provider fields, file cleanup, SHA-256 format, and Base64 roundtrip
+Test.assert "temp checklist cleaned up in finally" (not File.exists checklistPath)
+Test.assertEq "service.json station" "dsn-goldstone-1" stationName
+Test.assertEq "service.json port" 8443 stationPort
+Test.assertEq "service.json workers" 4 stationWorkers
+Test.assert "service.json tls" stationTls
+Test.assertEq "metrics.csv row count" 3 fleetCount
+Test.assertEq "metrics.csv total packets" 450 totalPackets
+Test.assertEq "metrics.csv total errors" 3 totalErrors
+Test.assertEq "metrics.csv all nominal" 3 nomVeh
+Test.assertEq ".env MISSION_NAME" "artemis-dsn-ops" missionName
+Test.assertEq ".env TELEMETRY_OFFSET" 50 telemetryOffset
+Test.assert ".env ENABLE_AUDIT" auditEnabled
+Test.assertEq "adjusted packets (450 + 50)" 500 adjustedPackets
+Test.assertEq "SHA-256 hex digest length" 64 (String.length digestHex)
+let decodedPayload =
+    match Crypto.base64Decode b64Attestation with
+    | Ok txt -> txt
+    | Error err -> failwith $"base64 decode failed: {err}"
+Test.assertEq "Base64 attestation roundtrip matches canonical payload" canonicalPayload decodedPayload
+printfn $"MissionAudit mission={missionName} station={stationName}:{stationPort:00000} workers={stationWorkers} tls={tlsState}"
+printfn $"FleetSLO vehicles={nomVeh}/{fleetCount}[{String.join "," vehicleNames}] packets={totalPackets}(adj={adjustedPackets}) errors={totalErrors} errRate={errPct:0.00}%"
+printfn $"Attestation sha256={String.substring 0 16 digestHex}... b64Len={String.length b64Attestation} verified=true"

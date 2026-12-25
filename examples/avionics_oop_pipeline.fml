@@ -1,0 +1,89 @@
+// EX-10: Hybrid FP + OOP Avionics Sensor-Filter Middleware Pipeline & Type Extensions
+// Demonstrates: `Interface` with `abstract member`, `Class` with `inherit` & `val mutable`,
+// object expressions `{ new ISensorFilter with ... }`, `type System.Int32 with ...` type
+// extensions, `?cap` optional parameters, and `_` anonymous lambda shorthand pipelines.
+type ISensorFilter =
+    abstract member Apply : int -> int
+type FilterConfig = { stageName: string; biasOffset: int; loLimit: int; hiLimit: int }
+type BaseSensorStage(biasOffset: int) =
+    member _.BiasOffset = biasOffset
+type ClampTelemetryFilter(cfg: FilterConfig) =
+    inherit BaseSensorStage cfg.biasOffset
+    val mutable clippedCount : int
+    val mutable processedCount : int
+    member this.Process (sample: int) =
+        this.processedCount <- this.processedCount + 1
+        let shifted = sample + this.BiasOffset
+        if shifted < cfg.loLimit then
+            this.clippedCount <- this.clippedCount + 1
+            cfg.loLimit
+        else
+            if shifted > cfg.hiLimit then
+                this.clippedCount <- this.clippedCount + 1
+                cfg.hiLimit
+            else
+                shifted
+    member this.Stats () =
+        $"{cfg.stageName}(processed={this.processedCount},clipped={this.clippedCount})"
+// Type extension on System.Int32 adding aerospace sensor envelope helpers
+type System.Int32 with
+    member this.IsWithinFlightEnvelope = this >= 0 && this <= 500
+    member this.IsNominalParity = this % 2 == 0
+// Optional parameter `?cap` defaulting to 400 when omitted with `()` or `None`
+let applySafetyCap (?cap: int) (reading: int) =
+    let limit =
+        match cap with
+        | Some c -> c
+        | None -> 400
+    if reading > limit then limit else reading
+// Instantiate OOP class filter + inline object-expression interface filters
+let imuClamp =
+    ClampTelemetryFilter { stageName = "IMU-Pitch-Clamp"; biasOffset = -5; loLimit = 0; hiLimit = 450 }
+let deadbandFilter =
+    { new ISensorFilter with
+        member _.Apply v = if Math.abs v < 10 then 0 else v
+    }
+let gainFilter = { new ISensorFilter with member _.Apply v = v * 2 }
+// Compose hybrid OOP + FP sensor middleware pipeline using `_` lambda shorthand
+type SensorSample = { sensorId: string; rawMv: int }
+let rawBus =
+    [{ sensorId = "GYRO-X"; rawMv = 4 }; { sensorId = "GYRO-Y"; rawMv = 85 }; { sensorId = "ACCEL-Z"; rawMv = 210 }; { sensorId = "PITOT-1"; rawMv = 520 }; { sensorId = "TEMP-2"; rawMv = -40 }; { sensorId = "STAR-1"; rawMv = 160 }]
+let filteredReadings =
+    rawBus |> List.map _.rawMv |> List.map (fn v -> imuClamp.Process v)
+        |> List.map (fn v -> deadbandFilter.Apply v)
+        |> List.filter (_ > 0)
+        |> List.map (fn v -> gainFilter.Apply v)
+        |> List.map (applySafetyCap ())
+// Verify optional parameter forms (`()`, auto-wrapped `int`, `Some`, `None`)
+let capDefault = applySafetyCap () 480
+let capAuto = applySafetyCap 320 480
+let capSome = applySafetyCap (Some 275) 480
+let capNone = applySafetyCap None 480
+Test.assertEq "optional ?cap omitted via ()" 400 capDefault
+Test.assertEq "optional ?cap auto-wrapped int" 320 capAuto
+Test.assertEq "optional ?cap explicit Some" 275 capSome
+Test.assertEq "optional ?cap explicit None" 400 capNone
+// Verify type extensions on System.Int32
+let envelopeCount =
+    filteredReadings |> List.filter (fn (v: int) -> v.IsWithinFlightEnvelope)
+        |> List.length
+let evenParityCount =
+    filteredReadings |> List.filter (fn (v: int) -> v.IsNominalParity)
+        |> List.length
+let totalSignal = List.sum filteredReadings
+// Trace expected values:
+// rawMv:      [4;   85;  210; 520; -40; 160]
+// imuClamp:   [-1->0(clip); 80; 205; 515->450(clip); -45->0(clip); 155]
+// deadband:   [0;   80;  205; 450; 0;   155]
+// filter >0:  [80;  205; 450; 155]
+// gain *2:    [160; 410; 900; 310]
+// cap (400):  [160; 400; 400; 310] -> sum = 1270, all 4 in [0..500], all 4 even
+Test.assertEq "filtered readings match expected pipeline output" [160; 400; 400; 310] filteredReadings
+Test.assertEq "total filtered signal" 1270 totalSignal
+Test.assertEq "all 4 readings within envelope" 4 envelopeCount
+Test.assertEq "all 4 readings even parity" 4 evenParityCount
+Test.assertEq "class filter processed & clipped stats" "IMU-Pitch-Clamp(processed=6,clipped=3)" (imuClamp.Stats ())
+Test.assert "type extension 250.IsWithinFlightEnvelope" ((250).IsWithinFlightEnvelope)
+Test.assert "type extension 600 outside envelope" (not (600).IsWithinFlightEnvelope)
+printfn $"AvionicsPipeline stage={imuClamp.Stats ()} active={List.length filteredReadings} sum={totalSignal} inEnvelope={envelopeCount} evenParity={evenParityCount}"
+printfn $"OptionalCapChecks default={capDefault} auto={capAuto} some={capSome} none={capNone}"
