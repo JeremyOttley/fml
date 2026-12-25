@@ -1,0 +1,30 @@
+// Domain.Propulsion: Cross-module Units of Measure and Tsiolkovsky propulsion physics
+[<Measure>] type kg
+[<Measure>] type m
+[<Measure>] type s
+[<Measure>] type N
+type StageTank = { name: string; dryMass: float<kg>; propMass: float<kg>; isp: float<s>; thrust: float<N> }
+let g0 = 9.80665<m/s^2>
+let nFactor = 1.0<N*s^2/kg/m>
+let rec lnSeries y term k acc =
+    if k > 29.0 then
+        acc
+    else
+        lnSeries y (term * y * y) (k + 2.0) (acc + term / k)
+let lnApprox x =
+    let y = (x - 1.0) / (x + 1.0)
+    2.0 * lnSeries y y 1.0 0.0
+let exhaustVel (isp: float<s>) = isp * g0
+let stageWetMass (st: StageTank) = st.dryMass + st.propMass
+let stageDeltaV (st: StageTank) (payloadAbove: float<kg>) =
+    let m0 = stageWetMass st + payloadAbove
+    let mf = st.dryMass + payloadAbove
+    exhaustVel st.isp * lnApprox (m0 / mf)
+let liftoffTwr (booster: StageTank) (totalStackMass: float<kg>) =
+    booster.thrust / (totalStackMass * g0 * nFactor)
+let defaultLauncher () =
+    let s1 =
+        { name = "Core-S1"; dryMass = 25500.0<kg>; propMass = 410000.0<kg>; isp = 314.0<s>; thrust = 7.8e+06<N> }
+    let s2 =
+        { name = "Upper-S2"; dryMass = 4000.0<kg>; propMass = 104000.0<kg>; isp = 352.0<s>; thrust = 985000.0<N> }
+    (s1, s2)

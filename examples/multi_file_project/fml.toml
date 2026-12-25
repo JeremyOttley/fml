@@ -1,0 +1,10 @@
+[package]
+name = "mission_planner"
+version = "0.1.0"
+entry = "src/main.fml"
+description = "Aerospace multi-file orbital mission planner CLI"
+authors = ["Flight Dynamics Team"]
+
+[build]
+entry = "src/main.fml"
+src_dirs = ["src"]

@@ -1,0 +1,33 @@
+// Engine.MissionPlan: Multi-stage orbital mission planner using cross-module measures & `?reservePct`
+open Domain.Propulsion
+type MissionPlanResult = { reservePct: int; totalStackMass: float<kg>; liftoffTwr: float; grossDeltaV: float<m/s>; usableDeltaV: float<m/s>; readiness: string }
+let intToFloat (n: int) = (Json.decode $"{n}.0": float)
+let planMission (?reservePct: int) (payloadMass: float<kg>) (s1: StageTank) (s2: StageTank) =
+    let reserve =
+        match reservePct with
+        | Some r -> if r < 0 then 0 else if r > 50 then 50 else r
+        | None -> 5
+    let upperStack = stageWetMass s2 + payloadMass
+    let totalStack = stageWetMass s1 + upperStack
+    let twr = liftoffTwr s1 totalStack
+    let dv1 = stageDeltaV s1 upperStack
+    let dv2 = stageDeltaV s2 payloadMass
+    let grossDv = dv1 + dv2
+    let usableFactor = (100.0 - intToFloat reserve) / 100.0
+    let usableDv = grossDv * usableFactor
+    let status =
+        if twr >= 1.2 && usableDv >= 9300.0<m/s> then
+            "GO-LEO"
+        else
+            "HOLD-MARGIN"
+    { reservePct = reserve; totalStackMass = totalStack; liftoffTwr = twr; grossDeltaV = grossDv; usableDeltaV = usableDv; readiness = status }
+let parseReserveArg (args: list<string>) =
+    let rec walk xs =
+        match xs with
+        | "--reserve" :: raw :: _ ->
+            match (Json.tryDecode raw: Result<int, string>) with
+            | Ok pct -> Some pct
+            | Error _ -> None
+        | _ :: rest -> walk rest
+        | [] -> None
+    walk args

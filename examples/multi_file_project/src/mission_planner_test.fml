@@ -1,0 +1,33 @@
+// Unit & property tests for Multi-File Aerospace Mission Planner (`fml test src`)
+open Domain.Propulsion
+open Engine.MissionPlan
+let (s1, s2) = defaultLauncher ()
+let payload = 12000.0<kg>
+// Cross-module [<Measure>] physics checks
+let ve1 = exhaustVel s1.isp
+Test.assert "stage 1 exhaust velocity > 3000 m/s" (ve1 > 3000.0<m/s>)
+Test.assertEq "stage 1 wet mass" 435500.0<kg> (stageWetMass s1)
+// Optional ?reservePct parameter forms: (), auto-wrapped int, Some, None
+let planDefault = planMission () payload s1 s2
+let planReserve10 = planMission 10 payload s1 s2
+let planReserveSome = planMission (Some 12) payload s1 s2
+let planReserveNone = planMission None payload s1 s2
+Test.assertEq "default reserve is 5%" 5 planDefault.reservePct
+Test.assertEq "None reserve equals default 5%" 5 planReserveNone.reservePct
+Test.assertEq "auto-wrapped reserve is 10%" 10 planReserve10.reservePct
+Test.assertEq "explicit Some reserve is 12%" 12 planReserveSome.reservePct
+Test.assertEq "10% reserve achieves GO-LEO" "GO-LEO" planReserve10.readiness
+Test.assert "higher reserve strictly reduces usable delta-v" (planReserve10.usableDeltaV <
+    planDefault.usableDeltaV)
+// Heavy reserve (40%) triggers HOLD-MARGIN
+let planHeavyReserve = planMission 40 payload s1 s2
+Test.assertEq "40% reserve triggers HOLD-MARGIN" "HOLD-MARGIN" planHeavyReserve.readiness
+// CLI argument parser checks
+Test.assertEq "parse --reserve 10" (Some 10) (parseReserveArg ["--reserve"; "10"])
+Test.assertEq "parse with leading flags" (Some 15) (parseReserveArg ["--verbose"; "--reserve"; "15"])
+Test.assertEq "parse missing flag" None (parseReserveArg ["--other"; "10"])
+// Property check: usable delta-v is monotonically non-increasing with reserve %
+Test.forall "reserve percentage monotonically reduces usable delta-v" [0; 5; 10; 20; 30] (fn r ->
+    let pLow = planMission r payload s1 s2
+    let pHigh = planMission (r + 5) payload s1 s2
+    pHigh.usableDeltaV < pLow.usableDeltaV)

@@ -1,0 +1,15 @@
+// EX-09: Multi-File Aerospace Mission-Planner CLI (`fml.toml` + dotted `open` + `Sys.args ()`)
+open Domain.Propulsion
+open Engine.MissionPlan
+let cliArgs = Sys.args ()
+let reserveOpt = parseReserveArg cliArgs
+let (s1, s2) = defaultLauncher ()
+let payloadMass = 12000.0<kg>
+let plan =
+    match reserveOpt with
+    | Some pct -> planMission pct payloadMass s1 s2
+    | None -> planMission () payloadMass s1 s2
+Test.assert "liftoff TWR exceeds 1.2" (plan.liftoffTwr >= 1.2)
+Test.assert "gross delta-v exceeds usable delta-v" (plan.grossDeltaV >=
+    plan.usableDeltaV)
+printfn $"MissionPlanner status={plan.readiness} reserve={plan.reservePct}% stack={plan.totalStackMass:0.0}kg twr={plan.liftoffTwr:0.00} grossDv={plan.grossDeltaV:0.0}m/s usableDv={plan.usableDeltaV:0.0}m/s"
