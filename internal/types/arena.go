@@ -125,6 +125,9 @@ type TypeArena struct {
 	genEpoch          uint32
 	visitMarks        []uint32
 	visitEpoch        uint32
+	substMarks        []uint32
+	substCache        []TypeID
+	substEpoch        uint32
 	workPairs         [][2]TypeID
 	workStack         []TypeID
 }
@@ -233,6 +236,25 @@ func (ta *TypeArena) nextVisitEpoch() uint32 {
 		ta.visitEpoch = 1
 	}
 	return ta.visitEpoch
+}
+
+func (ta *TypeArena) beginSubstMemo() (uint32, int) {
+	if len(ta.substMarks) < len(ta.Nodes) {
+		newCap := cap(ta.Nodes)
+		if newCap < len(ta.Nodes) {
+			newCap = len(ta.Nodes)
+		}
+		ta.substMarks = make([]uint32, newCap)
+		ta.substCache = make([]TypeID, newCap)
+		ta.substEpoch = 1
+		return 1, len(ta.substMarks)
+	}
+	ta.substEpoch++
+	if ta.substEpoch == 0 {
+		clear(ta.substMarks)
+		ta.substEpoch = 1
+	}
+	return ta.substEpoch, len(ta.substMarks)
 }
 
 // ClampLevel lowers the Rémy level of every unbound TyVar reachable from ty

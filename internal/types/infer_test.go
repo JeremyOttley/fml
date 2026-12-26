@@ -2,6 +2,7 @@ package types
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1844,6 +1845,266 @@ func TestFE04TypeProviderPathSandboxing(t *testing.T) {
 		}
 		if got := chk.Types.Format(ty); got != "int" {
 			t.Fatalf("expected int, got %s", got)
+		}
+	})
+}
+
+func TestApplySubstDAGMemoization(t *testing.T) {
+	t.Parallel()
+
+	t.Run("shared_tuple_dag_depth_24_preserves_sharing", func(t *testing.T) {
+		t.Parallel()
+		arena := ast.NewArena(64, 64, nil)
+		chk := NewChecker(arena, nil)
+		tv := chk.Types.FreshVar()
+		cur := tv
+		const depth = 24
+		for i := 0; i < depth; i++ {
+			start, count := chk.Types.AddExtra([]TypeID{cur, cur})
+			cur = chk.Types.Add(TypeNode{Kind: TyTuple, Left: start, Right: count})
+		}
+		scheme := TypeScheme{Vars: []TypeID{tv}, Body: cur}
+
+		beforeNodes := len(chk.Types.Nodes)
+		inst := chk.Instantiate(scheme)
+		delta := len(chk.Types.Nodes) - beforeNodes
+		// Expect 1 fresh var + depth tuple nodes = depth + 1 (not 2^depth).
+		if delta > depth+4 {
+			t.Fatalf("expected O(d) arena growth <= %d, got %d nodes", depth+4, delta)
+		}
+
+		// Walk down the instantiated DAG and verify sharing is preserved and leaf is fresh.
+		node := chk.Types.Find(inst)
+		for i := 0; i < depth; i++ {
+			tn := chk.Types.Nodes[node]
+			if tn.Kind != TyTuple || tn.Right != 2 {
+				t.Fatalf("level %d: expected 2-tuple, got kind %v arity %d", i, tn.Kind, tn.Right)
+			}
+			l := chk.Types.Extra[tn.Left]
+			r := chk.Types.Extra[tn.Left+1]
+			if l != r {
+				t.Fatalf("level %d: DAG sharing lost (left=%d != right=%d)", i, l, r)
+			}
+			node = chk.Types.Find(l)
+		}
+		if chk.Types.Nodes[node].Kind != TyVar || node == tv {
+			t.Fatalf("expected fresh TyVar != %d at leaf, got %d (kind %v)", tv, node, chk.Types.Nodes[node].Kind)
+		}
+	})
+
+	t.Run("monomorphic_shared_dag_cached_unchanged", func(t *testing.T) {
+		t.Parallel()
+		arena := ast.NewArena(64, 64, nil)
+		chk := NewChecker(arena, nil)
+		mono := TypeInt
+		const depth = 24
+		for i := 0; i < depth; i++ {
+			start, count := chk.Types.AddExtra([]TypeID{mono, mono})
+			mono = chk.Types.Add(TypeNode{Kind: TyTuple, Left: start, Right: count})
+		}
+		tv := chk.Types.FreshVar()
+		start, count := chk.Types.AddExtra([]TypeID{mono, tv})
+		root := chk.Types.Add(TypeNode{Kind: TyTuple, Left: start, Right: count})
+		scheme := TypeScheme{Vars: []TypeID{tv}, Body: root}
+
+		beforeNodes := len(chk.Types.Nodes)
+		inst := chk.Instantiate(scheme)
+		delta := len(chk.Types.Nodes) - beforeNodes
+		// Expect 1 fresh var + 1 root tuple = 2 nodes.
+		if delta != 2 {
+			t.Fatalf("expected exactly 2 new nodes (fresh var + root), got %d", delta)
+		}
+		tn := chk.Types.Nodes[inst]
+		if chk.Types.Extra[tn.Left] != mono {
+			t.Fatalf("expected monomorphic DAG child to be reused unchanged")
+		}
+		if chk.Types.Extra[tn.Left+1] == tv {
+			t.Fatalf("expected polymorphic child to be replaced with fresh var")
+		}
+	})
+
+	t.Run("shared_record_arrow_list_dag_preserves_rows_and_mutability", func(t *testing.T) {
+		t.Parallel()
+		arena := ast.NewArena(64, 64, nil)
+		chk := NewChecker(arena, nil)
+		tv := chk.Types.FreshVar()
+		fVal := arena.Strings.InternString("val")
+		fPair := arena.Strings.InternString("pair")
+
+		rec := chk.Types.Add(TypeNode{Kind: TyRecord})
+		chk.Types.SetRowField(rec, fVal, tv)
+		chk.Types.SetRowMutable(rec, fVal, true)
+
+		cur := rec
+		const depth = 16
+		for i := 0; i < depth; i++ {
+			arr := chk.Types.Add(TypeNode{Kind: TyArrow, Left: uint32(cur), Right: uint32(cur)})
+			lst := chk.Types.Add(TypeNode{Kind: TyList, Left: uint32(arr)})
+			nextRec := chk.Types.Add(TypeNode{Kind: TyRecord})
+			chk.Types.SetRowField(nextRec, fPair, lst)
+			cur = nextRec
+		}
+		scheme := TypeScheme{Vars: []TypeID{tv}, Body: cur}
+
+		before := len(chk.Types.Nodes)
+		inst1 := chk.Instantiate(scheme)
+		delta1 := len(chk.Types.Nodes) - before
+		if delta1 > depth*4+8 {
+			t.Fatalf("expected linear node growth, got %d", delta1)
+		}
+
+		// Descend to base record and verify mutability + fresh var.
+		node := inst1
+		for i := 0; i < depth; i++ {
+			lst := chk.Types.RowFields[node][fPair]
+			arr := TypeID(chk.Types.Nodes[lst].Left)
+			l := TypeID(chk.Types.Nodes[arr].Left)
+			r := TypeID(chk.Types.Nodes[arr].Right)
+			if l != r {
+				t.Fatalf("level %d: arrow sharing lost (%d != %d)", i, l, r)
+			}
+			node = l
+		}
+		if !chk.Types.IsRowMutable(node, fVal) {
+			t.Fatalf("expected mutable row field flag preserved across memoized substitution")
+		}
+		leaf1 := chk.Types.RowFields[node][fVal]
+		if leaf1 == tv {
+			t.Fatalf("expected fresh var in record field")
+		}
+
+		// Second instantiation must produce a distinct fresh var.
+		inst2 := chk.Instantiate(scheme)
+		node2 := inst2
+		for i := 0; i < depth; i++ {
+			lst := chk.Types.RowFields[node2][fPair]
+			arr := TypeID(chk.Types.Nodes[lst].Left)
+			node2 = TypeID(chk.Types.Nodes[arr].Left)
+		}
+		leaf2 := chk.Types.RowFields[node2][fVal]
+		if leaf2 == tv || leaf2 == leaf1 {
+			t.Fatalf("expected distinct fresh var on second instantiation (leaf1=%d, leaf2=%d, tv=%d)", leaf1, leaf2, tv)
+		}
+	})
+
+	t.Run("trivial_scheme_skips_memo_allocation", func(t *testing.T) {
+		t.Parallel()
+		p, root, err := parser.ParseSource([]byte("let id x = x\nlet a = id 1\nlet b = id \"hi\"\na"), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		chk := NewChecker(p.Arena, nil)
+		ty, err := chk.Infer(root)
+		if err != nil {
+			t.Fatalf("infer error: %v", err)
+		}
+		if got := chk.Types.Format(ty); got != "int" {
+			t.Fatalf("expected int, got %s", got)
+		}
+		if len(chk.Types.substMarks) != 0 {
+			t.Fatalf("expected zero substMarks allocation for trivial schemes, got len=%d", len(chk.Types.substMarks))
+		}
+	})
+
+	t.Run("end_to_end_chained_poly_dag_depth_18", func(t *testing.T) {
+		t.Parallel()
+		var sb strings.Builder
+		sb.WriteString("let f0 x = (x, x)\n")
+		const depth = 18
+		for i := 1; i <= depth; i++ {
+			fmt.Fprintf(&sb, "let f%d x = let a = f%d x in (a, a)\n", i, i-1)
+		}
+		fmt.Fprintf(&sb, "f%d 42\n", depth)
+
+		p, root, err := parser.ParseSource([]byte(sb.String()), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		chk := NewChecker(p.Arena, nil)
+		ty, err := chk.Infer(root)
+		if err != nil {
+			t.Fatalf("infer error on chained poly DAG: %v", err)
+		}
+		if len(chk.Types.Nodes) > 4000 {
+			t.Fatalf("expected O(d^2) or O(d) total arena nodes (<4000), got %d", len(chk.Types.Nodes))
+		}
+		// Walk left spine depth+1 times down to int.
+		cur := chk.Types.Find(ty)
+		for i := 0; i <= depth; i++ {
+			tn := chk.Types.Nodes[cur]
+			if tn.Kind != TyTuple || tn.Right != 2 {
+				t.Fatalf("spine %d: expected 2-tuple, got kind %v", i, tn.Kind)
+			}
+			cur = chk.Types.Find(chk.Types.Extra[tn.Left])
+		}
+		if cur != TypeInt {
+			t.Fatalf("expected TypeInt at leaf of chained poly DAG, got %s", chk.Types.Format(cur))
+		}
+	})
+}
+
+func BenchmarkApplySubstM2F02(b *testing.B) {
+	b.Run("DAG_Depth20", func(b *testing.B) {
+		arena := ast.NewArena(64, 64, nil)
+		chk := NewChecker(arena, nil)
+		tv := chk.Types.FreshVar()
+		cur := tv
+		for i := 0; i < 20; i++ {
+			start, count := chk.Types.AddExtra([]TypeID{cur, cur})
+			cur = chk.Types.Add(TypeNode{Kind: TyTuple, Left: start, Right: count})
+		}
+		scheme := TypeScheme{Vars: []TypeID{tv}, Body: cur}
+		baseNodes := len(chk.Types.Nodes)
+		baseExtra := len(chk.Types.Extra)
+
+		// Warm up substMarks/substCache once to measure steady-state DAG substitution.
+		_ = chk.Instantiate(scheme)
+		chk.Types.Nodes = chk.Types.Nodes[:baseNodes]
+		chk.Types.Extra = chk.Types.Extra[:baseExtra]
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_ = chk.Instantiate(scheme)
+			chk.Types.Nodes = chk.Types.Nodes[:baseNodes]
+			chk.Types.Extra = chk.Types.Extra[:baseExtra]
+		}
+	})
+
+	b.Run("SmallScheme_Id", func(b *testing.B) {
+		arena := ast.NewArena(64, 64, nil)
+		chk := NewChecker(arena, nil)
+		tv := chk.Types.FreshVar()
+		arr := chk.Types.Add(TypeNode{Kind: TyArrow, Left: uint32(tv), Right: uint32(tv)})
+		scheme := TypeScheme{Vars: []TypeID{tv}, Body: arr}
+		baseNodes := len(chk.Types.Nodes)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_ = chk.Instantiate(scheme)
+			chk.Types.Nodes = chk.Types.Nodes[:baseNodes]
+		}
+	})
+
+	b.Run("ChainedPolyProgram_Depth16", func(b *testing.B) {
+		var sb strings.Builder
+		sb.WriteString("let f0 x = (x, x)\n")
+		for i := 1; i <= 16; i++ {
+			fmt.Fprintf(&sb, "let f%d x = let a = f%d x in (a, a)\n", i, i-1)
+		}
+		sb.WriteString("f16 1\n")
+		p, root, err := parser.ParseSource([]byte(sb.String()), nil)
+		if err != nil {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			chk := NewChecker(p.Arena, nil)
+			if _, err := chk.Infer(root); err != nil {
+				b.Fatal(err)
+			}
 		}
 	})
 }

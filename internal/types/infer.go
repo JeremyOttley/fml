@@ -1251,13 +1251,14 @@ func (c *Checker) Instantiate(scheme TypeScheme) TypeID {
 		c.Types.Nodes[fv].Flags |= c.Types.Nodes[rv].Flags & (TypeFlagNumeric | TypeFlagAddable | TypeFlagDimless)
 		subst.set(rv, fv)
 	}
+	var memo substMemo
 	if len(c.Types.RowFields) > 0 || len(c.Types.RowMutable) > 0 {
 		for _, v := range scheme.Vars {
 			rv := c.Types.Find(v)
 			if rowMap, ok := c.Types.RowFields[rv]; ok && len(rowMap) > 0 {
 				freshVar, _ := subst.get(rv)
 				for fName, fTy := range rowMap {
-					c.Types.SetRowField(freshVar, fName, c.applySubst(fTy, &subst))
+					c.Types.SetRowField(freshVar, fName, c.applySubstWithMemo(fTy, &subst, &memo))
 				}
 			}
 			if mutMap, ok := c.Types.RowMutable[rv]; ok && len(mutMap) > 0 {
@@ -1270,10 +1271,26 @@ func (c *Checker) Instantiate(scheme TypeScheme) TypeID {
 			}
 		}
 	}
-	return c.applySubst(scheme.Body, &subst)
+	return c.applySubstWithMemo(scheme.Body, &subst, &memo)
 }
 
+type substMemo struct {
+	visited int
+	epoch   uint32
+	limit   int
+}
+
+const substMemoThreshold = 8
+
 func (c *Checker) applySubst(id TypeID, subst *smallSubst) TypeID {
+	if subst.count == 0 && len(subst.overflow) == 0 {
+		return c.Types.Find(id)
+	}
+	var memo substMemo
+	return c.applySubstWithMemo(id, subst, &memo)
+}
+
+func (c *Checker) applySubstWithMemo(id TypeID, subst *smallSubst, memo *substMemo) TypeID {
 	id = c.Types.Find(id)
 	if id == NoType {
 		return NoType
@@ -1285,29 +1302,49 @@ func (c *Checker) applySubst(id TypeID, subst *smallSubst) TypeID {
 			return repl
 		}
 		return id
+	case TyUnit, TyBool, TyInt, TyFloat, TyString, TyExn, TyMeasureUnit, TyInvalid:
+		return id
+	}
+
+	if memo.epoch != 0 {
+		if int(id) < memo.limit && c.Types.substMarks[id] == memo.epoch {
+			return c.Types.substCache[id]
+		}
+	} else {
+		memo.visited++
+		if memo.visited >= substMemoThreshold {
+			memo.epoch, memo.limit = c.Types.beginSubstMemo()
+		}
+	}
+
+	var res TypeID
+	switch n.Kind {
 	case TyArrow, TyResult:
-		l := c.applySubst(TypeID(n.Left), subst)
-		r := c.applySubst(TypeID(n.Right), subst)
+		l := c.applySubstWithMemo(TypeID(n.Left), subst, memo)
+		r := c.applySubstWithMemo(TypeID(n.Right), subst, memo)
 		if l == TypeID(n.Left) && r == TypeID(n.Right) {
-			return id
+			res = id
+		} else {
+			res = c.Types.Add(TypeNode{Kind: n.Kind, Flags: n.Flags, Left: uint32(l), Right: uint32(r)})
 		}
-		return c.Types.Add(TypeNode{Kind: n.Kind, Flags: n.Flags, Left: uint32(l), Right: uint32(r)})
 	case TyList, TyArray, TySeq, TyOption:
-		l := c.applySubst(TypeID(n.Left), subst)
+		l := c.applySubstWithMemo(TypeID(n.Left), subst, memo)
 		if l == TypeID(n.Left) {
-			return id
+			res = id
+		} else {
+			res = c.Types.Add(TypeNode{Kind: n.Kind, Left: uint32(l)})
 		}
-		return c.Types.Add(TypeNode{Kind: n.Kind, Left: uint32(l)})
 	case TyMeasure:
-		l := c.applySubst(TypeID(n.Left), subst)
+		l := c.applySubstWithMemo(TypeID(n.Left), subst, memo)
 		mID := n.Right
 		if c.Types.hasMeasureVars(mID) {
 			mID = c.applyMeasureSubst(mID, subst)
 		}
 		if l == TypeID(n.Left) && mID == n.Right {
-			return id
+			res = id
+		} else {
+			res = c.Types.MakeMeasureType(l, mID)
 		}
-		return c.Types.MakeMeasureType(l, mID)
 	case TyTuple, TyRecord, TyADT:
 		changed := false
 		var stackElems [8]TypeID
@@ -1319,7 +1356,7 @@ func (c *Checker) applySubst(id TypeID, subst *smallSubst) TypeID {
 		}
 		for i := uint32(0); i < n.Right; i++ {
 			orig := c.Types.Extra[n.Left+i]
-			elems[i] = c.applySubst(orig, subst)
+			elems[i] = c.applySubstWithMemo(orig, subst, memo)
 			if elems[i] != orig {
 				changed = true
 			}
@@ -1328,7 +1365,7 @@ func (c *Checker) applySubst(id TypeID, subst *smallSubst) TypeID {
 		if n.Kind == TyRecord {
 			if rowMap := c.Types.RowFields[id]; len(rowMap) > 0 {
 				for fName, fTy := range rowMap {
-					nf := c.applySubst(fTy, subst)
+					nf := c.applySubstWithMemo(fTy, subst, memo)
 					if nf != fTy {
 						changed = true
 					}
@@ -1340,26 +1377,33 @@ func (c *Checker) applySubst(id TypeID, subst *smallSubst) TypeID {
 			}
 		}
 		if !changed {
-			return id
-		}
-		start, count := c.Types.AddExtra(elems)
-		newID := c.Types.Add(TypeNode{Kind: n.Kind, Flags: n.Flags, Name: n.Name, Left: start, Right: count})
-		if n.Kind == TyRecord {
-			for fName, fTy := range newRow {
-				c.Types.SetRowField(newID, fName, fTy)
-			}
-			if mutMap := c.Types.RowMutable[id]; len(mutMap) > 0 {
-				for fName, isMut := range mutMap {
-					if isMut {
-						c.Types.SetRowMutable(newID, fName, true)
+			res = id
+		} else {
+			start, count := c.Types.AddExtra(elems)
+			newID := c.Types.Add(TypeNode{Kind: n.Kind, Flags: n.Flags, Name: n.Name, Left: start, Right: count})
+			if n.Kind == TyRecord {
+				for fName, fTy := range newRow {
+					c.Types.SetRowField(newID, fName, fTy)
+				}
+				if mutMap := c.Types.RowMutable[id]; len(mutMap) > 0 {
+					for fName, isMut := range mutMap {
+						if isMut {
+							c.Types.SetRowMutable(newID, fName, true)
+						}
 					}
 				}
 			}
+			res = newID
 		}
-		return newID
 	default:
 		return id
 	}
+
+	if memo.epoch != 0 && int(id) < memo.limit {
+		c.Types.substMarks[id] = memo.epoch
+		c.Types.substCache[id] = res
+	}
+	return res
 }
 
 // isSyntacticValue enforces the ML Value Restriction: only non-expansive
