@@ -1,6 +1,7 @@
 package types
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -653,6 +654,440 @@ let f (xs: int list) =
     match xs with
     | [] -> 0
     | h :: _ -> h
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			p, root, err := parser.ParseSource([]byte(tc.src), nil)
+			if err != nil {
+				b.Fatal(err)
+			}
+			chk := NewChecker(p.Arena, nil)
+			if _, err := chk.Infer(root); err != nil {
+				b.Fatal(err)
+			}
+			matchID := findFirstMatchNode(p.Arena)
+			if matchID == ast.NoNode {
+				b.Fatalf("match node not found")
+			}
+			scrutID := ast.NodeID(p.Arena.Get(matchID).Left)
+			scrutTy := chk.NodeTypes[scrutID]
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := chk.CheckExhaustive(matchID, scrutTy); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func buildFlatADTSource(nCtors int, reversed bool, omitLast bool) string {
+	var sb strings.Builder
+	sb.WriteString("type Op = ")
+	for i := 0; i < nCtors; i++ {
+		if i > 0 {
+			sb.WriteString(" | ")
+		}
+		if i%3 == 0 {
+			fmt.Fprintf(&sb, "C%d of int", i)
+		} else {
+			fmt.Fprintf(&sb, "C%d", i)
+		}
+	}
+	sb.WriteString("\nlet dispatch x =\n    match x with\n")
+	count := nCtors
+	if omitLast {
+		count--
+	}
+	for i := 0; i < count; i++ {
+		idx := i
+		if reversed {
+			idx = count - 1 - i
+		}
+		if idx%3 == 0 {
+			fmt.Fprintf(&sb, "    | C%d v -> v\n", idx)
+		} else {
+			fmt.Fprintf(&sb, "    | C%d -> %d\n", idx, idx)
+		}
+	}
+	return sb.String()
+}
+
+func buildFlatIntSource(nArms int, withWild bool) string {
+	var sb strings.Builder
+	sb.WriteString("let dispatch (n: int) =\n    match n with\n")
+	for i := 0; i < nArms; i++ {
+		fmt.Fprintf(&sb, "    | %d -> %d\n", i, i+1)
+	}
+	if withWild {
+		sb.WriteString("    | _ -> 0\n")
+	}
+	return sb.String()
+}
+
+func buildFlatStringSource(nArms int, withWild bool) string {
+	var sb strings.Builder
+	sb.WriteString("let dispatch (s: string) =\n    match s with\n")
+	for i := 0; i < nArms; i++ {
+		fmt.Fprintf(&sb, "    | \"k%d\" -> %d\n", i, i)
+	}
+	if withWild {
+		sb.WriteString("    | _ -> -1\n")
+	}
+	return sb.String()
+}
+
+func TestExhaustiveFlatADTAndAtomicFastPaths(t *testing.T) {
+	t.Parallel()
+
+	validCases := []struct {
+		name string
+		src  string
+	}{
+		{
+			name: "adt_64_in_order",
+			src:  buildFlatADTSource(64, false, false),
+		},
+		{
+			name: "adt_64_reversed",
+			src:  buildFlatADTSource(64, true, false),
+		},
+		{
+			name: "adt_270_over_256_bitset",
+			src:  buildFlatADTSource(270, false, false),
+		},
+		{
+			name: "adt_tuple_wild_payload_and_as",
+			src: `
+type Shape = Circle of float | Rect of float * float | Point
+let area s =
+    match s with
+    | Circle r as c -> r
+    | Rect (w, h) -> w
+    | Point -> 0.0
+`,
+		},
+		{
+			name: "adt_guarded_before_unguarded_and_guarded_wild",
+			src: `
+type Color = Red of int | Green | Blue
+let score c =
+    match c with
+    | _ when false -> -1
+    | Red x when x > 0 -> x
+    | Red x -> 0 - x
+    | Green -> 1
+    | Blue -> 2
+`,
+		},
+		{
+			name: "adt_with_unrelated_active_pat_in_scope",
+			src: `
+let (|Even|Odd|) n = if n % 2 == 0 then Even else Odd
+type Light = On | Off
+let toggle l =
+    match l with
+    | On -> 1
+    | Off -> 0
+`,
+		},
+		{
+			name: "adt_bailout_nested_payload_exhaustive",
+			src: `
+type Flag = Wrap of bool | Empty
+let eval f =
+    match f with
+    | Wrap true -> 1
+    | Wrap false -> 2
+    | Empty -> 0
+`,
+		},
+		{
+			name: "int_4_arms_with_wild",
+			src:  buildFlatIntSource(4, true),
+		},
+		{
+			name: "int_128_arms_with_wild",
+			src:  buildFlatIntSource(128, true),
+		},
+		{
+			name: "int_guarded_literal_and_guarded_wild",
+			src: `
+let classify n =
+    match n with
+    | 1 when n > 0 -> 10
+    | _ when n < 0 -> -1
+    | 1 -> 1
+    | 2 -> 2
+    | _ -> 0
+`,
+		},
+		{
+			name: "string_64_arms_with_wild",
+			src:  buildFlatStringSource(64, true),
+		},
+		{
+			name: "int_bailout_active_pattern_total",
+			src: `
+let (|Even|Odd|) n = if n % 2 == 0 then Even else Odd
+let parity n =
+    match n with
+    | Even -> 0
+    | Odd -> 1
+`,
+		},
+		{
+			name: "nested_active_pattern_inside_tuple",
+			src: `
+let (|Even|Odd|) n = if n % 2 == 0 then Even else Odd
+let check p =
+    match p with
+    | (Even, true) -> 1
+    | (Odd, true) -> 2
+    | (_, false) -> 0
+`,
+		},
+	}
+
+	for _, tc := range validCases {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			p, root, err := parser.ParseSource([]byte(tc.src), nil)
+			if err != nil {
+				t.Fatalf("parse error: %v", err)
+			}
+			chk := NewChecker(p.Arena, nil)
+			if _, err := chk.Infer(root); err != nil {
+				t.Fatalf("expected valid match, got: %v", err)
+			}
+		})
+	}
+
+	invalidCases := []struct {
+		name    string
+		src     string
+		wantSub string
+	}{
+		{
+			name:    "adt_64_missing_last",
+			src:     buildFlatADTSource(64, false, true),
+			wantSub: "non-exhaustive ADT match on Op: missing constructor(s) [C63]",
+		},
+		{
+			name:    "adt_270_missing_last",
+			src:     buildFlatADTSource(270, false, true),
+			wantSub: "non-exhaustive ADT match on Op: missing constructor(s) [C269]",
+		},
+		{
+			name: "adt_guarded_only_missing",
+			src: `
+type Color = Red | Green | Blue
+let f c =
+    match c with
+    | Red -> 1
+    | Green when true -> 2
+    | Blue -> 3
+`,
+			wantSub: "non-exhaustive ADT match on Color: missing constructor(s) [Green]",
+		},
+		{
+			name: "adt_redundant_duplicate",
+			src: `
+type Color = Red | Green | Blue
+let f c =
+    match c with
+    | Red -> 1
+    | Green -> 2
+    | Red -> 3
+    | Blue -> 4
+`,
+			wantSub: "redundant pattern match arm at index 2",
+		},
+		{
+			name: "adt_redundant_guarded_after_unguarded",
+			src: `
+type Color = Red of int | Green
+let f c =
+    match c with
+    | Red x -> x
+    | Red x when x > 0 -> x + 1
+    | Green -> 0
+`,
+			wantSub: "redundant pattern match arm at index 1",
+		},
+		{
+			name: "adt_redundant_after_wild",
+			src: `
+type Color = Red | Green
+let f c =
+    match c with
+    | _ -> 0
+    | Red -> 1
+`,
+			wantSub: "redundant pattern match arm at index 1",
+		},
+		{
+			name: "adt_redundant_wild_after_all_ctors",
+			src: `
+type Color = Red | Green
+let f c =
+    match c with
+    | Red -> 1
+    | Green -> 2
+    | _ -> 0
+`,
+			wantSub: "redundant pattern match arm at index 2",
+		},
+		{
+			name: "adt_redundant_guarded_wild_after_all_ctors",
+			src: `
+type Color = Red | Green
+let f c =
+    match c with
+    | Red -> 1
+    | Green -> 2
+    | _ when true -> 0
+`,
+			wantSub: "redundant pattern match arm at index 2",
+		},
+		{
+			name: "adt_bailout_nested_payload_missing",
+			src: `
+type Flag = Wrap of bool | Empty
+let eval f =
+    match f with
+    | Wrap true -> 1
+    | Empty -> 0
+`,
+			wantSub: "non-exhaustive ADT match on Flag: missing constructor(s) [Wrap]",
+		},
+		{
+			name:    "int_64_missing_wild",
+			src:     buildFlatIntSource(64, false),
+			wantSub: "non-exhaustive match on int",
+		},
+		{
+			name: "int_interleaved_wild_redundant",
+			src: `
+let f n =
+    match n with
+    | 1 -> 1
+    | _ -> 0
+    | 2 -> 2
+`,
+			wantSub: "redundant pattern match arm at index 2",
+		},
+		{
+			name: "int_large_duplicate_in_map_mode",
+			src: `
+let f n =
+    match n with
+    | 0 -> 0 | 1 -> 1 | 2 -> 2 | 3 -> 3 | 4 -> 4
+    | 5 -> 5 | 6 -> 6 | 7 -> 7 | 8 -> 8 | 9 -> 9
+    | 3 -> 30
+    | _ -> -1
+`,
+			wantSub: "redundant pattern match arm at index 10",
+		},
+		{
+			name: "int_guarded_after_unguarded_redundant",
+			src: `
+let f n =
+    match n with
+    | 1 -> 1
+    | 1 when n > 0 -> 2
+    | _ -> 0
+`,
+			wantSub: "redundant pattern match arm at index 1",
+		},
+		{
+			name: "float_neg_zero_duplicate",
+			src: `
+let f x =
+    match x with
+    | 0.0 -> 1
+    | -0.0 -> 2
+    | _ -> 0
+`,
+			wantSub: "redundant pattern match arm at index 1",
+		},
+		{
+			name:    "string_32_missing_wild",
+			src:     buildFlatStringSource(32, false),
+			wantSub: "non-exhaustive match on string",
+		},
+		{
+			name: "string_duplicate_redundant",
+			src: `
+let f s =
+    match s with
+    | "a" -> 1
+    | "b" -> 2
+    | "a" -> 3
+    | _ -> 0
+`,
+			wantSub: "redundant pattern match arm at index 2",
+		},
+		{
+			name: "mixed_active_pattern_redundancy_preserved",
+			src: `
+let (|Even|Odd|) n = if n % 2 == 0 then Even else Odd
+let f n =
+    match n with
+    | Even -> 0
+    | Odd -> 1
+    | 2 -> 2
+`,
+			wantSub: "redundant pattern match arm at index 2",
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			p, root, err := parser.ParseSource([]byte(tc.src), nil)
+			if err != nil {
+				t.Fatalf("parse error: %v", err)
+			}
+			chk := NewChecker(p.Arena, nil)
+			if _, err := chk.Infer(root); err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantSub)
+			} else if !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("expected error containing %q, got: %v", tc.wantSub, err)
+			}
+		})
+	}
+}
+
+func BenchmarkCheckExhaustiveM2F01(b *testing.B) {
+	cases := []struct {
+		name string
+		src  string
+	}{
+		{name: "FlatADT_64_InOrder", src: buildFlatADTSource(64, false, false)},
+		{name: "FlatADT_64_Reversed", src: buildFlatADTSource(64, true, false)},
+		{name: "FlatADT_16_Reversed", src: buildFlatADTSource(16, true, false)},
+		{name: "FlatInt_128", src: buildFlatIntSource(128, true)},
+		{name: "FlatInt_4", src: buildFlatIntSource(4, true)},
+		{name: "FlatString_64", src: buildFlatStringSource(64, true)},
+		{
+			name: "NestedTuple_NoActive",
+			src: `
+let f a b c =
+    match (a, b, c) with
+    | (true, true, true) -> 1
+    | (true, true, false) -> 2
+    | (true, false, true) -> 3
+    | (true, false, false) -> 4
+    | (false, true, true) -> 5
+    | (false, true, false) -> 6
+    | (false, false, true) -> 7
+    | (false, false, false) -> 8
 `,
 		},
 	}

@@ -83,6 +83,10 @@ func (p mPat) ctorKey() mpCtorKey {
 }
 
 func (c *Checker) astToMPat(patID ast.NodeID) mPat {
+	return c.astToMPatTrack(patID, nil)
+}
+
+func (c *Checker) astToMPatTrack(patID ast.NodeID, hasActive *bool) mPat {
 	if patID == ast.NoNode {
 		return mPat{kind: mpWild}
 	}
@@ -91,10 +95,10 @@ func (c *Checker) astToMPat(patID ast.NodeID) mPat {
 	case ast.KindPatWildcard, ast.KindPatVar:
 		return mPat{kind: mpWild}
 	case ast.KindPatAs:
-		return c.astToMPat(ast.NodeID(n.Left))
+		return c.astToMPatTrack(ast.NodeID(n.Left), hasActive)
 	case ast.KindPatAnd:
-		lp := c.astToMPat(ast.NodeID(n.Left))
-		rp := c.astToMPat(ast.NodeID(n.Right))
+		lp := c.astToMPatTrack(ast.NodeID(n.Left), hasActive)
+		rp := c.astToMPatTrack(ast.NodeID(n.Right), hasActive)
 		return mergeAndMPat(lp, rp)
 	case ast.KindPatConst:
 		if n.Left == 0 {
@@ -122,7 +126,7 @@ func (c *Checker) astToMPat(patID ast.NodeID) mPat {
 		subs := make([]mPat, len(children))
 		allWild := true
 		for i, ch := range children {
-			subs[i] = c.astToMPat(ast.NodeID(ch))
+			subs[i] = c.astToMPatTrack(ast.NodeID(ch), hasActive)
 			if subs[i].kind != mpWild {
 				allWild = false
 			}
@@ -137,7 +141,7 @@ func (c *Checker) astToMPat(patID ast.NodeID) mPat {
 		allWild := true
 		for _, fID := range fields {
 			fn := c.AST.Get(ast.NodeID(fID))
-			fp := c.astToMPat(ast.NodeID(fn.Left))
+			fp := c.astToMPatTrack(ast.NodeID(fn.Left), hasActive)
 			fm[token.StringID(fn.Data)] = fp
 			if fp.kind != mpWild {
 				allWild = false
@@ -153,7 +157,7 @@ func (c *Checker) astToMPat(patID ast.NodeID) mPat {
 		for i := len(elems) - 1; i >= 0; i-- {
 			res = mPat{
 				kind: mpCons,
-				subs: []mPat{c.astToMPat(ast.NodeID(elems[i])), res},
+				subs: []mPat{c.astToMPatTrack(ast.NodeID(elems[i]), hasActive), res},
 			}
 		}
 		return res
@@ -161,44 +165,49 @@ func (c *Checker) astToMPat(patID ast.NodeID) mPat {
 		elems := c.AST.ExtraSlice(n.Left, n.Right)
 		subs := make([]mPat, len(elems))
 		for i, ch := range elems {
-			subs[i] = c.astToMPat(ast.NodeID(ch))
+			subs[i] = c.astToMPatTrack(ast.NodeID(ch), hasActive)
 		}
 		return mPat{kind: mpArray, val: uint64(len(elems)), subs: subs}
 	case ast.KindPatCons:
 		return mPat{
 			kind: mpCons,
 			subs: []mPat{
-				c.astToMPat(ast.NodeID(n.Left)),
-				c.astToMPat(ast.NodeID(n.Right)),
+				c.astToMPatTrack(ast.NodeID(n.Left), hasActive),
+				c.astToMPatTrack(ast.NodeID(n.Right), hasActive),
 			},
 		}
 	case ast.KindPatDU:
 		tagID := token.StringID(n.Data)
 		switch tagID {
 		case c.symSome:
-			return mPat{kind: mpSome, subs: []mPat{c.astToMPat(ast.NodeID(n.Left))}}
+			return mPat{kind: mpSome, subs: []mPat{c.astToMPatTrack(ast.NodeID(n.Left), hasActive)}}
 		case c.symNone:
 			return mPat{kind: mpNone}
 		case c.symOk:
-			return mPat{kind: mpOk, subs: []mPat{c.astToMPat(ast.NodeID(n.Left))}}
+			return mPat{kind: mpOk, subs: []mPat{c.astToMPatTrack(ast.NodeID(n.Left), hasActive)}}
 		case c.symError:
-			return mPat{kind: mpError, subs: []mPat{c.astToMPat(ast.NodeID(n.Left))}}
+			return mPat{kind: mpError, subs: []mPat{c.astToMPatTrack(ast.NodeID(n.Left), hasActive)}}
 		}
-		if _, isActive := c.ActivePats[tagID]; isActive {
-			if n.Right != 0 || c.ActivePatParamArity[tagID] > 0 {
-				return mPat{kind: mpOpaque}
+		if len(c.ActivePats) > 0 {
+			if _, isActive := c.ActivePats[tagID]; isActive {
+				if n.Right != 0 || c.ActivePatParamArity[tagID] > 0 {
+					return mPat{kind: mpOpaque}
+				}
+				if hasActive != nil {
+					*hasActive = true
+				}
+				_, hasPay := c.ActivePatPayloads[tagID]
+				if hasPay || n.Left != 0 {
+					return mPat{kind: mpActive, tag: tagID, subs: []mPat{c.astToMPatTrack(ast.NodeID(n.Left), hasActive)}}
+				}
+				return mPat{kind: mpActive, tag: tagID}
 			}
-			_, hasPay := c.ActivePatPayloads[tagID]
-			if hasPay || n.Left != 0 {
-				return mPat{kind: mpActive, tag: tagID, subs: []mPat{c.astToMPat(ast.NodeID(n.Left))}}
-			}
-			return mPat{kind: mpActive, tag: tagID}
 		}
 		if ctor, ok := c.Constructors[tagID]; ok && ctor.Payload != NoType {
-			return mPat{kind: mpDU, tag: tagID, subs: []mPat{c.astToMPat(ast.NodeID(n.Left))}}
+			return mPat{kind: mpDU, tag: tagID, subs: []mPat{c.astToMPatTrack(ast.NodeID(n.Left), hasActive)}}
 		}
 		if n.Left != 0 {
-			return mPat{kind: mpDU, tag: tagID, subs: []mPat{c.astToMPat(ast.NodeID(n.Left))}}
+			return mPat{kind: mpDU, tag: tagID, subs: []mPat{c.astToMPatTrack(ast.NodeID(n.Left), hasActive)}}
 		}
 		return mPat{kind: mpDU, tag: tagID}
 	case ast.KindPatTypeTest:
@@ -295,7 +304,8 @@ func mergeAndMPat(a, b mPat) mPat {
 }
 
 // isFlatWild reports whether patID is a flat catch-all pattern (wildcard,
-// variable, or nested `as` wrapping one) without allocating.
+// variable, unit constant, all-wild tuple, or nested `as` wrapping one)
+// without allocating.
 func (c *Checker) isFlatWild(patID ast.NodeID) bool {
 	for patID != ast.NoNode {
 		n := c.AST.Get(patID)
@@ -304,6 +314,16 @@ func (c *Checker) isFlatWild(patID ast.NodeID) bool {
 			return true
 		case ast.KindPatAs:
 			patID = ast.NodeID(n.Left)
+		case ast.KindPatConst:
+			return n.Left == 0
+		case ast.KindPatTuple:
+			children := c.AST.ExtraSlice(n.Left, n.Right)
+			for _, ch := range children {
+				if !c.isFlatWild(ast.NodeID(ch)) {
+					return false
+				}
+			}
+			return true
 		default:
 			return false
 		}
@@ -400,6 +420,269 @@ func (c *Checker) checkExhaustiveFlat(scrutTy TypeID, scrutKind TypeKind, arms [
 	return c.formatNonExhaustiveError(scrutTy, nil, nil, nil), true
 }
 
+// checkExhaustiveFlatADT runs an O(N) zero-allocation (for <=256 constructors)
+// bitset fast path for flat TyADT matches whose constructor payloads are all
+// flat catch-all patterns and contain no active patterns. It returns (err, true)
+// when handled, or (nil, false) to fall back to the full Maranget matrix.
+func (c *Checker) checkExhaustiveFlatADT(scrutTy TypeID, arms []uint32) (error, bool) {
+	ctors := c.getADTConstructors(scrutTy)
+	k := len(ctors)
+	if k == 0 {
+		return nil, false
+	}
+
+	var bits [4]uint64
+	var coveredSlice []bool
+	if k > 256 {
+		coveredSlice = make([]bool, k)
+	}
+	coveredCount := 0
+	allCovered := false
+	cursor := 0
+	var ctorIdx map[token.StringID]int
+	hasActiveDefs := len(c.ActivePats) > 0
+
+	for i, armID := range arms {
+		arm := c.AST.Get(ast.NodeID(armID))
+		isGuarded := arm.Data != 0
+		patID := ast.NodeID(arm.Left)
+
+		isWild := false
+		var tagID token.StringID
+		for {
+			if patID == ast.NoNode {
+				isWild = true
+				break
+			}
+			n := c.AST.Get(patID)
+			switch n.Kind {
+			case ast.KindPatWildcard, ast.KindPatVar:
+				isWild = true
+			case ast.KindPatAs:
+				patID = ast.NodeID(n.Left)
+				continue
+			case ast.KindPatDU:
+				if n.Right != 0 {
+					return nil, false
+				}
+				tagID = token.StringID(n.Data)
+				if tagID == c.symSome || tagID == c.symNone || tagID == c.symOk || tagID == c.symError {
+					return nil, false
+				}
+				if hasActiveDefs {
+					if _, isActive := c.ActivePats[tagID]; isActive {
+						return nil, false
+					}
+				}
+				if n.Left != 0 && !c.isFlatWild(ast.NodeID(n.Left)) {
+					return nil, false
+				}
+			default:
+				return nil, false
+			}
+			break
+		}
+
+		if isWild {
+			if allCovered || coveredCount == k {
+				return fmt.Errorf("redundant pattern match arm at index %d", i), true
+			}
+			if !isGuarded {
+				allCovered = true
+			}
+			continue
+		}
+
+		// Resolve tagID -> constructor index in ctors.
+		idx := -1
+		if cursor < k && ctors[cursor] == tagID {
+			idx = cursor
+		} else if ctorIdx != nil {
+			if v, ok := ctorIdx[tagID]; ok {
+				idx = v
+			}
+		} else if k <= 32 {
+			for j, cid := range ctors {
+				if cid == tagID {
+					idx = j
+					break
+				}
+			}
+		} else {
+			ctorIdx = make(map[token.StringID]int, k)
+			for j, cid := range ctors {
+				ctorIdx[cid] = j
+			}
+			if v, ok := ctorIdx[tagID]; ok {
+				idx = v
+			}
+		}
+		if idx < 0 {
+			return nil, false
+		}
+
+		if allCovered {
+			return fmt.Errorf("redundant pattern match arm at index %d", i), true
+		}
+		if k <= 256 {
+			word := uint64(1) << (uint(idx) & 63)
+			if bits[idx>>6]&word != 0 {
+				return fmt.Errorf("redundant pattern match arm at index %d", i), true
+			}
+			if !isGuarded {
+				bits[idx>>6] |= word
+				coveredCount++
+				if idx == cursor {
+					cursor++
+				}
+			}
+		} else {
+			if coveredSlice[idx] {
+				return fmt.Errorf("redundant pattern match arm at index %d", i), true
+			}
+			if !isGuarded {
+				coveredSlice[idx] = true
+				coveredCount++
+				if idx == cursor {
+					cursor++
+				}
+			}
+		}
+	}
+
+	if allCovered || coveredCount == k {
+		return nil, true
+	}
+	var missing []string
+	for idx, ctorID := range ctors {
+		var seen bool
+		if k <= 256 {
+			seen = (bits[idx>>6] & (uint64(1) << (uint(idx) & 63))) != 0
+		} else {
+			seen = coveredSlice[idx]
+		}
+		if !seen {
+			missing = append(missing, c.AST.Strings.String(ctorID))
+		}
+	}
+	return fmt.Errorf("non-exhaustive ADT match on %s: missing constructor(s) %v",
+		c.AST.Strings.String(c.Types.Nodes[scrutTy].Name), missing), true
+}
+
+type atomicLitKey struct {
+	val uint64
+	tag token.StringID
+}
+
+// checkExhaustiveFlatAtomic runs an O(N) fast path for single-column matches
+// over open/infinite scalar types (TyInt, TyFloat, TyString, TyExn) consisting
+// strictly of unnested literals / exception type tests and wildcards.
+func (c *Checker) checkExhaustiveFlatAtomic(scrutTy TypeID, scrutKind TypeKind, arms []uint32) (error, bool) {
+	hasWild := false
+	var smallSeen [8]atomicLitKey
+	nSmall := 0
+	var seenMap map[atomicLitKey]struct{}
+
+	for i, armID := range arms {
+		arm := c.AST.Get(ast.NodeID(armID))
+		isGuarded := arm.Data != 0
+		patID := ast.NodeID(arm.Left)
+
+		isWild := false
+		var key atomicLitKey
+		for {
+			if patID == ast.NoNode {
+				isWild = true
+				break
+			}
+			n := c.AST.Get(patID)
+			switch n.Kind {
+			case ast.KindPatWildcard, ast.KindPatVar:
+				isWild = true
+			case ast.KindPatAs:
+				patID = ast.NodeID(n.Left)
+				continue
+			case ast.KindPatConst:
+				if n.Left == 0 {
+					return nil, false
+				}
+				lit := c.AST.Get(ast.NodeID(n.Left))
+				switch {
+				case scrutKind == TyInt && lit.Kind == ast.KindInt:
+					key = atomicLitKey{val: lit.Data}
+				case scrutKind == TyFloat && lit.Kind == ast.KindFloat:
+					v := lit.Data
+					if math.Float64frombits(v) == 0 {
+						v = 0
+					}
+					key = atomicLitKey{val: v}
+				case scrutKind == TyString && lit.Kind == ast.KindString:
+					key = atomicLitKey{tag: token.StringID(lit.Data)}
+				default:
+					return nil, false
+				}
+			case ast.KindPatTypeTest:
+				if scrutKind != TyExn {
+					return nil, false
+				}
+				if kind, ok := c.Types.GetTypeTestKind(patID); ok && (kind == TypeTestAnyExn || kind == TypeTestStatic) {
+					isWild = true
+				} else {
+					key = atomicLitKey{tag: token.StringID(n.Data)}
+				}
+			default:
+				return nil, false
+			}
+			break
+		}
+
+		if isWild {
+			if hasWild {
+				return fmt.Errorf("redundant pattern match arm at index %d", i), true
+			}
+			if !isGuarded {
+				hasWild = true
+			}
+			continue
+		}
+
+		if hasWild {
+			return fmt.Errorf("redundant pattern match arm at index %d", i), true
+		}
+		if seenMap != nil {
+			if _, dup := seenMap[key]; dup {
+				return fmt.Errorf("redundant pattern match arm at index %d", i), true
+			}
+			if !isGuarded {
+				seenMap[key] = struct{}{}
+			}
+		} else {
+			for j := 0; j < nSmall; j++ {
+				if smallSeen[j] == key {
+					return fmt.Errorf("redundant pattern match arm at index %d", i), true
+				}
+			}
+			if !isGuarded {
+				if nSmall < len(smallSeen) {
+					smallSeen[nSmall] = key
+					nSmall++
+				} else {
+					seenMap = make(map[atomicLitKey]struct{}, len(arms))
+					for j := 0; j < nSmall; j++ {
+						seenMap[smallSeen[j]] = struct{}{}
+					}
+					seenMap[key] = struct{}{}
+				}
+			}
+		}
+	}
+
+	if hasWild {
+		return nil, true
+	}
+	return c.formatNonExhaustiveError(scrutTy, nil, nil, nil), true
+}
+
 // CheckExhaustive checks pattern match exhaustiveness and redundancy for a
 // KindMatch AST node against the inferred scrutinee type using a zero-alloc
 // bitmask fast path for simple flat matches and Maranget's pattern-matrix
@@ -418,22 +701,38 @@ func (c *Checker) CheckExhaustive(matchNodeID ast.NodeID, scrutTy TypeID) error 
 		if err, handled := c.checkExhaustiveFlat(scrutTy, scrutKind, arms); handled {
 			return err
 		}
+	case TyADT:
+		if err, handled := c.checkExhaustiveFlatADT(scrutTy, arms); handled {
+			return err
+		}
+	case TyInt, TyFloat, TyString, TyExn:
+		if err, handled := c.checkExhaustiveFlatAtomic(scrutTy, scrutKind, arms); handled {
+			return err
+		}
 	}
 
 	matrix := make([][]mPat, 0, len(arms))
-	colTypes := []TypeID{scrutTy}
+	var colTypesBuf [1]TypeID
+	colTypesBuf[0] = scrutTy
+	colTypes := colTypesBuf[:]
 	var activeGroup []token.StringID
 	var seenActive map[token.StringID]bool
+	hasActive := false
+	var trackActive *bool
+	if len(c.ActivePats) > 0 {
+		trackActive = &hasActive
+	}
 
 	maxBudget := c.ExhaustiveBudget
 	if maxBudget <= 0 {
 		maxBudget = 10000
 	}
 
+	var qRow [1]mPat
 	for i, armID := range arms {
 		arm := c.AST.Get(ast.NodeID(armID))
 		isGuarded := arm.Data != 0
-		pat := c.astToMPat(ast.NodeID(arm.Left))
+		pat := c.astToMPatTrack(ast.NodeID(arm.Left), trackActive)
 
 		if pat.kind == mpActive {
 			if group, ok := c.ActivePats[pat.tag]; ok {
@@ -449,7 +748,8 @@ func (c *Checker) CheckExhaustive(matchNodeID ast.NodeID, scrutTy TypeID) error 
 
 		budget := maxBudget
 		hitBudget := false
-		if !c.isUseful(matrix, []mPat{pat}, colTypes, &budget, &hitBudget) {
+		qRow[0] = pat
+		if !c.isUseful(matrix, qRow[:], colTypes, hasActive, &budget, &hitBudget) {
 			return fmt.Errorf("redundant pattern match arm at index %d", i)
 		}
 		if !isGuarded && pat.kind != mpOpaque {
@@ -459,7 +759,8 @@ func (c *Checker) CheckExhaustive(matchNodeID ast.NodeID, scrutTy TypeID) error 
 
 	budget := maxBudget
 	hitBudget := false
-	if !c.isUseful(matrix, []mPat{{kind: mpWild}}, colTypes, &budget, &hitBudget) {
+	qRow[0] = mPat{kind: mpWild}
+	if !c.isUseful(matrix, qRow[:], colTypes, hasActive, &budget, &hitBudget) {
 		return nil
 	}
 	if hitBudget {
@@ -529,7 +830,7 @@ func (c *Checker) formatNonExhaustiveError(scrutTy TypeID, matrix [][]mPat, acti
 		c.Types.Format(scrutTy))
 }
 
-func (c *Checker) isUseful(matrix [][]mPat, row []mPat, colTypes []TypeID, budget *int, hitBudget *bool) bool {
+func (c *Checker) isUseful(matrix [][]mPat, row []mPat, colTypes []TypeID, hasActive bool, budget *int, hitBudget *bool) bool {
 	if len(matrix) == 0 {
 		return true
 	}
@@ -553,13 +854,13 @@ func (c *Checker) isUseful(matrix [][]mPat, row []mPat, colTypes []TypeID, budge
 		if len(defMat) == 0 {
 			return true
 		}
-		return c.isUseful(defMat, row[1:], colTypes[1:], budget, hitBudget)
+		return c.isUseful(defMat, row[1:], colTypes[1:], hasActive, budget, hitBudget)
 
 	case mpTuple:
-		return c.isUsefulTuple(matrix, row, colTypes, len(q0.subs), budget, hitBudget)
+		return c.isUsefulTuple(matrix, row, colTypes, len(q0.subs), hasActive, budget, hitBudget)
 
 	case mpRecord:
-		return c.isUsefulRecord(matrix, row, colTypes, budget, hitBudget)
+		return c.isUsefulRecord(matrix, row, colTypes, hasActive, budget, hitBudget)
 
 	case mpWild:
 		// Check whether column 0 decomposes as a tuple or record.
@@ -575,81 +876,142 @@ func (c *Checker) isUseful(matrix [][]mPat, row []mPat, colTypes []TypeID, budge
 			}
 		}
 		if tupleArity > 0 {
-			return c.isUsefulTuple(matrix, row, colTypes, tupleArity, budget, hitBudget)
+			return c.isUsefulTuple(matrix, row, colTypes, tupleArity, hasActive, budget, hitBudget)
 		}
 		if hasRecord {
-			return c.isUsefulRecord(matrix, row, colTypes, budget, hitBudget)
+			return c.isUsefulRecord(matrix, row, colTypes, hasActive, budget, hitBudget)
 		}
 		if colTy != NoType && c.Types.Nodes[colTy].Kind == TyTuple && c.Types.Nodes[colTy].Right > 0 {
-			return c.isUsefulTuple(matrix, row, colTypes, int(c.Types.Nodes[colTy].Right), budget, hitBudget)
+			return c.isUsefulTuple(matrix, row, colTypes, int(c.Types.Nodes[colTy].Right), hasActive, budget, hitBudget)
 		}
 
 		// Determine if column 0 has a complete finite constructor signature.
-		sig, complete := c.completeSignature(matrix, colTy)
+		sig, complete := c.completeSignature(matrix, colTy, hasActive)
 		if complete && len(sig) > 0 {
-			present := make(map[mpCtorKey]bool, len(sig))
-			for _, r := range matrix {
-				if r[0].kind != mpWild && r[0].kind != mpOpaque {
-					present[r[0].ctorKey()] = true
-				}
-			}
 			allPresent := true
-			for _, ck := range sig {
-				if !present[ck] {
-					allPresent = false
-					break
+			if len(sig) <= 8 {
+				var seenMask uint8
+				fullMask := uint8((1 << uint(len(sig))) - 1)
+				for _, r := range matrix {
+					if r[0].kind != mpWild && r[0].kind != mpOpaque {
+						ck := r[0].ctorKey()
+						for j, s := range sig {
+							if s == ck {
+								seenMask |= 1 << uint(j)
+								break
+							}
+						}
+						if seenMask == fullMask {
+							break
+						}
+					}
+				}
+				allPresent = seenMask == fullMask
+			} else {
+				present := make(map[mpCtorKey]bool, len(sig))
+				for _, r := range matrix {
+					if r[0].kind != mpWild && r[0].kind != mpOpaque {
+						present[r[0].ctorKey()] = true
+					}
+				}
+				for _, ck := range sig {
+					if !present[ck] {
+						allPresent = false
+						break
+					}
 				}
 			}
 			if allPresent {
 				for _, ck := range sig {
 					specMat := specializeMatrix(matrix, ck)
-					specRow := make([]mPat, ck.arity+len(row)-1)
+					newLen := ck.arity + len(row) - 1
+					var rowBuf [8]mPat
+					var specRow []mPat
+					if newLen <= len(rowBuf) {
+						specRow = rowBuf[:newLen]
+					} else {
+						specRow = make([]mPat, newLen)
+					}
 					for i := 0; i < ck.arity; i++ {
 						specRow[i] = mPat{kind: mpWild}
 					}
 					copy(specRow[ck.arity:], row[1:])
-					subTys := c.ctorSubTypes(ck, colTy)
-					specTypes := make([]TypeID, len(subTys)+len(colTypes)-1)
-					copy(specTypes, subTys)
-					copy(specTypes[len(subTys):], colTypes[1:])
-					if c.isUseful(specMat, specRow, specTypes, budget, hitBudget) {
+
+					newTypeLen := ck.arity + len(colTypes) - 1
+					var typeBuf [8]TypeID
+					var specTypes []TypeID
+					if newTypeLen <= len(typeBuf) {
+						specTypes = typeBuf[:newTypeLen]
+					} else {
+						specTypes = make([]TypeID, newTypeLen)
+					}
+					if ck.arity > 0 {
+						c.fillCtorSubTypes(ck, colTy, specTypes[:ck.arity])
+					}
+					copy(specTypes[ck.arity:], colTypes[1:])
+					if c.isUseful(specMat, specRow, specTypes, hasActive, budget, hitBudget) {
 						return true
 					}
 				}
 				return false
 			}
 		}
-		return c.isUseful(defaultMatrix(matrix), row[1:], colTypes[1:], budget, hitBudget)
+		return c.isUseful(defaultMatrix(matrix), row[1:], colTypes[1:], hasActive, budget, hitBudget)
 
 	default:
 		// If column 0 already has a complete total active-pattern group in matrix
 		// that does not contain q0, check whether that total group already covers
 		// all values for row[1:] (mixed active-pattern redundancy).
-		if activeSig, ok := c.completeActiveSignatureNotContaining(matrix, q0); ok {
-			coveredByActive := true
-			for _, ck := range activeSig {
-				specMat := specializeMatrix(matrix, ck)
-				specRow := make([]mPat, ck.arity+len(row)-1)
-				for i := 0; i < ck.arity; i++ {
-					specRow[i] = mPat{kind: mpWild}
+		if hasActive {
+			if activeSig, ok := c.completeActiveSignatureNotContaining(matrix, q0); ok {
+				coveredByActive := true
+				for _, ck := range activeSig {
+					specMat := specializeMatrix(matrix, ck)
+					newLen := ck.arity + len(row) - 1
+					var rowBuf [8]mPat
+					var specRow []mPat
+					if newLen <= len(rowBuf) {
+						specRow = rowBuf[:newLen]
+					} else {
+						specRow = make([]mPat, newLen)
+					}
+					for i := 0; i < ck.arity; i++ {
+						specRow[i] = mPat{kind: mpWild}
+					}
+					copy(specRow[ck.arity:], row[1:])
+
+					newTypeLen := ck.arity + len(colTypes) - 1
+					var typeBuf [8]TypeID
+					var specTypes []TypeID
+					if newTypeLen <= len(typeBuf) {
+						specTypes = typeBuf[:newTypeLen]
+					} else {
+						specTypes = make([]TypeID, newTypeLen)
+					}
+					if ck.arity > 0 {
+						c.fillCtorSubTypes(ck, colTy, specTypes[:ck.arity])
+					}
+					copy(specTypes[ck.arity:], colTypes[1:])
+					if c.isUseful(specMat, specRow, specTypes, hasActive, budget, hitBudget) {
+						coveredByActive = false
+						break
+					}
 				}
-				copy(specRow[ck.arity:], row[1:])
-				subTys := c.ctorSubTypes(ck, colTy)
-				specTypes := make([]TypeID, len(subTys)+len(colTypes)-1)
-				copy(specTypes, subTys)
-				copy(specTypes[len(subTys):], colTypes[1:])
-				if c.isUseful(specMat, specRow, specTypes, budget, hitBudget) {
-					coveredByActive = false
-					break
+				if coveredByActive {
+					return false
 				}
-			}
-			if coveredByActive {
-				return false
 			}
 		}
 		ck := q0.ctorKey()
 		specMat := specializeMatrix(matrix, ck)
-		specRow := make([]mPat, ck.arity+len(row)-1)
+		newLen := ck.arity + len(row) - 1
+		var rowBuf [8]mPat
+		var specRow []mPat
+		if newLen <= len(rowBuf) {
+			specRow = rowBuf[:newLen]
+		} else {
+			specRow = make([]mPat, newLen)
+		}
 		for i := 0; i < ck.arity; i++ {
 			if i < len(q0.subs) {
 				specRow[i] = q0.subs[i]
@@ -658,15 +1020,24 @@ func (c *Checker) isUseful(matrix [][]mPat, row []mPat, colTypes []TypeID, budge
 			}
 		}
 		copy(specRow[ck.arity:], row[1:])
-		subTys := c.ctorSubTypes(ck, colTy)
-		specTypes := make([]TypeID, len(subTys)+len(colTypes)-1)
-		copy(specTypes, subTys)
-		copy(specTypes[len(subTys):], colTypes[1:])
-		return c.isUseful(specMat, specRow, specTypes, budget, hitBudget)
+
+		newTypeLen := ck.arity + len(colTypes) - 1
+		var typeBuf [8]TypeID
+		var specTypes []TypeID
+		if newTypeLen <= len(typeBuf) {
+			specTypes = typeBuf[:newTypeLen]
+		} else {
+			specTypes = make([]TypeID, newTypeLen)
+		}
+		if ck.arity > 0 {
+			c.fillCtorSubTypes(ck, colTy, specTypes[:ck.arity])
+		}
+		copy(specTypes[ck.arity:], colTypes[1:])
+		return c.isUseful(specMat, specRow, specTypes, hasActive, budget, hitBudget)
 	}
 }
 
-func (c *Checker) isUsefulTuple(matrix [][]mPat, row []mPat, colTypes []TypeID, arity int, budget *int, hitBudget *bool) bool {
+func (c *Checker) isUsefulTuple(matrix [][]mPat, row []mPat, colTypes []TypeID, arity int, hasActive bool, budget *int, hitBudget *bool) bool {
 	expMat := make([][]mPat, 0, len(matrix))
 	for _, r := range matrix {
 		if r[0].kind == mpWild {
@@ -677,13 +1048,24 @@ func (c *Checker) isUsefulTuple(matrix [][]mPat, row []mPat, colTypes []TypeID, 
 			copy(nr[arity:], r[1:])
 			expMat = append(expMat, nr)
 		} else if r[0].kind == mpTuple && len(r[0].subs) == arity {
-			nr := make([]mPat, arity+len(r)-1)
-			copy(nr, r[0].subs)
-			copy(nr[arity:], r[1:])
-			expMat = append(expMat, nr)
+			if len(r) == 1 {
+				expMat = append(expMat, r[0].subs)
+			} else {
+				nr := make([]mPat, arity+len(r)-1)
+				copy(nr, r[0].subs)
+				copy(nr[arity:], r[1:])
+				expMat = append(expMat, nr)
+			}
 		}
 	}
-	expRow := make([]mPat, arity+len(row)-1)
+	newRowLen := arity + len(row) - 1
+	var rowBuf [8]mPat
+	var expRow []mPat
+	if newRowLen <= len(rowBuf) {
+		expRow = rowBuf[:newRowLen]
+	} else {
+		expRow = make([]mPat, newRowLen)
+	}
 	if row[0].kind == mpTuple && len(row[0].subs) == arity {
 		copy(expRow, row[0].subs)
 	} else {
@@ -694,7 +1076,14 @@ func (c *Checker) isUsefulTuple(matrix [][]mPat, row []mPat, colTypes []TypeID, 
 	copy(expRow[arity:], row[1:])
 
 	colTy := c.Types.Find(colTypes[0])
-	expTypes := make([]TypeID, arity+len(colTypes)-1)
+	newTypeLen := arity + len(colTypes) - 1
+	var typeBuf [8]TypeID
+	var expTypes []TypeID
+	if newTypeLen <= len(typeBuf) {
+		expTypes = typeBuf[:newTypeLen]
+	} else {
+		expTypes = make([]TypeID, newTypeLen)
+	}
 	if colTy != NoType && c.Types.Nodes[colTy].Kind == TyTuple && int(c.Types.Nodes[colTy].Right) == arity {
 		n := c.Types.Nodes[colTy]
 		for i := 0; i < arity; i++ {
@@ -702,10 +1091,10 @@ func (c *Checker) isUsefulTuple(matrix [][]mPat, row []mPat, colTypes []TypeID, 
 		}
 	}
 	copy(expTypes[arity:], colTypes[1:])
-	return c.isUseful(expMat, expRow, expTypes, budget, hitBudget)
+	return c.isUseful(expMat, expRow, expTypes, hasActive, budget, hitBudget)
 }
 
-func (c *Checker) isUsefulRecord(matrix [][]mPat, row []mPat, colTypes []TypeID, budget *int, hitBudget *bool) bool {
+func (c *Checker) isUsefulRecord(matrix [][]mPat, row []mPat, colTypes []TypeID, hasActive bool, budget *int, hitBudget *bool) bool {
 	fieldSet := make(map[token.StringID]struct{})
 	if row[0].kind == mpRecord {
 		for f := range row[0].fields {
@@ -720,7 +1109,7 @@ func (c *Checker) isUsefulRecord(matrix [][]mPat, row []mPat, colTypes []TypeID,
 		}
 	}
 	if len(fieldSet) == 0 {
-		return c.isUseful(defaultMatrix(matrix), row[1:], colTypes[1:], budget, hitBudget)
+		return c.isUseful(defaultMatrix(matrix), row[1:], colTypes[1:], hasActive, budget, hitBudget)
 	}
 	fields := make([]token.StringID, 0, len(fieldSet))
 	for f := range fieldSet {
@@ -751,7 +1140,14 @@ func (c *Checker) isUsefulRecord(matrix [][]mPat, row []mPat, colTypes []TypeID,
 			expMat = append(expMat, nr)
 		}
 	}
-	expRow := make([]mPat, k+len(row)-1)
+	newRowLen := k + len(row) - 1
+	var rowBuf [8]mPat
+	var expRow []mPat
+	if newRowLen <= len(rowBuf) {
+		expRow = rowBuf[:newRowLen]
+	} else {
+		expRow = make([]mPat, newRowLen)
+	}
 	for i, f := range fields {
 		if row[0].kind == mpRecord {
 			if fp, ok := row[0].fields[f]; ok {
@@ -769,7 +1165,14 @@ func (c *Checker) isUsefulRecord(matrix [][]mPat, row []mPat, colTypes []TypeID,
 	if colTy != NoType && c.Types.Nodes[colTy].Kind == TyRecord {
 		c.populateNominalRecordRows(colTy)
 	}
-	expTypes := make([]TypeID, k+len(colTypes)-1)
+	newTypeLen := k + len(colTypes) - 1
+	var typeBuf [8]TypeID
+	var expTypes []TypeID
+	if newTypeLen <= len(typeBuf) {
+		expTypes = typeBuf[:newTypeLen]
+	} else {
+		expTypes = make([]TypeID, newTypeLen)
+	}
 	if colTy != NoType {
 		rowFields := c.Types.RowFields[colTy]
 		for i, f := range fields {
@@ -777,7 +1180,7 @@ func (c *Checker) isUsefulRecord(matrix [][]mPat, row []mPat, colTypes []TypeID,
 		}
 	}
 	copy(expTypes[k:], colTypes[1:])
-	return c.isUseful(expMat, expRow, expTypes, budget, hitBudget)
+	return c.isUseful(expMat, expRow, expTypes, hasActive, budget, hitBudget)
 }
 
 func (c *Checker) buildActiveGroupSig(matrix [][]mPat, group []token.StringID) ([]mpCtorKey, bool) {
@@ -805,17 +1208,39 @@ func (c *Checker) buildActiveGroupSig(matrix [][]mPat, group []token.StringID) (
 	return sig, true
 }
 
+var (
+	sigBool = []mpCtorKey{
+		{kind: mpBool, val: 1, arity: 0},
+		{kind: mpBool, val: 0, arity: 0},
+	}
+	sigOption = []mpCtorKey{
+		{kind: mpSome, arity: 1},
+		{kind: mpNone, arity: 0},
+	}
+	sigResult = []mpCtorKey{
+		{kind: mpOk, arity: 1},
+		{kind: mpError, arity: 1},
+	}
+	sigList = []mpCtorKey{
+		{kind: mpNil, arity: 0},
+		{kind: mpCons, arity: 2},
+	}
+)
+
 func (c *Checker) completeActiveSignatureNotContaining(matrix [][]mPat, q0 mPat) ([]mpCtorKey, bool) {
-	presentTags := make(map[token.StringID]bool)
+	var presentTags map[token.StringID]bool
 	for _, r := range matrix {
 		if r[0].kind == mpActive {
+			if presentTags == nil {
+				presentTags = make(map[token.StringID]bool, 4)
+			}
 			presentTags[r[0].tag] = true
 		}
 	}
 	if len(presentTags) == 0 {
 		return nil, false
 	}
-	checked := make(map[token.StringID]bool)
+	checked := make(map[token.StringID]bool, 4)
 	for _, r := range matrix {
 		if r[0].kind != mpActive {
 			continue
@@ -848,48 +1273,53 @@ func (c *Checker) completeActiveSignatureNotContaining(matrix [][]mPat, q0 mPat)
 	return nil, false
 }
 
-func (c *Checker) completeSignature(matrix [][]mPat, colTy TypeID) ([]mpCtorKey, bool) {
+func (c *Checker) completeSignature(matrix [][]mPat, colTy TypeID, hasActive bool) ([]mpCtorKey, bool) {
 	// Check active pattern columns first (they match arbitrary underlying types like int).
 	// When multiple active pattern groups appear in the same match, prefer a group whose
 	// tags are all present in matrix.
-	presentTags := make(map[token.StringID]bool)
-	for _, r := range matrix {
-		if r[0].kind == mpActive {
-			presentTags[r[0].tag] = true
-		}
-	}
-	if len(presentTags) > 0 {
-		var fallbackSig []mpCtorKey
-		checked := make(map[token.StringID]bool)
+	if hasActive {
+		var presentTags map[token.StringID]bool
 		for _, r := range matrix {
-			if r[0].kind != mpActive {
-				continue
+			if r[0].kind == mpActive {
+				if presentTags == nil {
+					presentTags = make(map[token.StringID]bool, 4)
+				}
+				presentTags[r[0].tag] = true
 			}
-			group, ok := c.ActivePats[r[0].tag]
-			if !ok || len(group) == 0 || checked[group[0]] {
-				continue
-			}
-			checked[group[0]] = true
-			sig, total := c.buildActiveGroupSig(matrix, group)
-			if !total {
-				continue
-			}
-			allPresent := true
-			for _, tag := range group {
-				if !presentTags[tag] {
-					allPresent = false
-					break
+		}
+		if len(presentTags) > 0 {
+			var fallbackSig []mpCtorKey
+			checked := make(map[token.StringID]bool, 4)
+			for _, r := range matrix {
+				if r[0].kind != mpActive {
+					continue
+				}
+				group, ok := c.ActivePats[r[0].tag]
+				if !ok || len(group) == 0 || checked[group[0]] {
+					continue
+				}
+				checked[group[0]] = true
+				sig, total := c.buildActiveGroupSig(matrix, group)
+				if !total {
+					continue
+				}
+				allPresent := true
+				for _, tag := range group {
+					if !presentTags[tag] {
+						allPresent = false
+						break
+					}
+				}
+				if allPresent {
+					return sig, true
+				}
+				if fallbackSig == nil {
+					fallbackSig = sig
 				}
 			}
-			if allPresent {
-				return sig, true
+			if fallbackSig != nil {
+				return fallbackSig, true
 			}
-			if fallbackSig == nil {
-				fallbackSig = sig
-			}
-		}
-		if fallbackSig != nil {
-			return fallbackSig, true
 		}
 	}
 
@@ -899,25 +1329,13 @@ func (c *Checker) completeSignature(matrix [][]mPat, colTy TypeID) ([]mpCtorKey,
 	n := c.Types.Nodes[colTy]
 	switch n.Kind {
 	case TyBool:
-		return []mpCtorKey{
-			{kind: mpBool, val: 1, arity: 0},
-			{kind: mpBool, val: 0, arity: 0},
-		}, true
+		return sigBool, true
 	case TyOption:
-		return []mpCtorKey{
-			{kind: mpSome, arity: 1},
-			{kind: mpNone, arity: 0},
-		}, true
+		return sigOption, true
 	case TyResult:
-		return []mpCtorKey{
-			{kind: mpOk, arity: 1},
-			{kind: mpError, arity: 1},
-		}, true
+		return sigResult, true
 	case TyList:
-		return []mpCtorKey{
-			{kind: mpNil, arity: 0},
-			{kind: mpCons, arity: 2},
-		}, true
+		return sigList, true
 	case TyADT:
 		ctors := c.getADTConstructors(colTy)
 		if len(ctors) == 0 {
@@ -937,38 +1355,34 @@ func (c *Checker) completeSignature(matrix [][]mPat, colTy TypeID) ([]mpCtorKey,
 	}
 }
 
-func (c *Checker) ctorSubTypes(ck mpCtorKey, colTy TypeID) []TypeID {
-	if ck.arity == 0 {
-		return nil
-	}
-	sub := make([]TypeID, ck.arity)
-	if colTy == NoType {
-		return sub
+func (c *Checker) fillCtorSubTypes(ck mpCtorKey, colTy TypeID, dst []TypeID) {
+	if len(dst) == 0 || colTy == NoType {
+		return
 	}
 	n := c.Types.Nodes[colTy]
 	switch ck.kind {
 	case mpSome:
 		if n.Kind == TyOption {
-			sub[0] = TypeID(n.Left)
+			dst[0] = TypeID(n.Left)
 		}
 	case mpOk:
 		if n.Kind == TyResult {
-			sub[0] = TypeID(n.Left)
+			dst[0] = TypeID(n.Left)
 		}
 	case mpError:
 		if n.Kind == TyResult {
-			sub[0] = TypeID(n.Right)
+			dst[0] = TypeID(n.Right)
 		}
 	case mpCons:
 		if n.Kind == TyList {
-			sub[0] = TypeID(n.Left)
-			sub[1] = colTy
+			dst[0] = TypeID(n.Left)
+			dst[1] = colTy
 		}
 	case mpArray:
 		if n.Kind == TyArray {
 			elemTy := TypeID(n.Left)
-			for i := range sub {
-				sub[i] = elemTy
+			for i := range dst {
+				dst[i] = elemTy
 			}
 		}
 	case mpDU:
@@ -978,47 +1392,56 @@ func (c *Checker) ctorSubTypes(ck mpCtorKey, colTy TypeID) []TypeID {
 				for i, tv := range info.TypeParams {
 					subst.set(c.Types.Find(tv), c.Types.Extra[n.Left+uint32(i)])
 				}
-				sub[0] = c.applySubst(info.Payload, &subst)
+				dst[0] = c.applySubst(info.Payload, &subst)
 			} else {
-				sub[0] = info.Payload
+				dst[0] = info.Payload
 			}
 		}
 	case mpActive:
 		if payScheme, ok := c.ActivePatPayloads[ck.tag]; ok {
-			sub[0] = c.Instantiate(payScheme)
+			dst[0] = c.Instantiate(payScheme)
 		}
 	}
-	return sub
 }
 
 func specializeMatrix(matrix [][]mPat, ck mpCtorKey) [][]mPat {
-	out := make([][]mPat, 0, len(matrix))
+	var out [][]mPat
 	for _, r := range matrix {
 		if r[0].kind == mpWild {
-			nr := make([]mPat, ck.arity+len(r)-1)
-			for i := 0; i < ck.arity; i++ {
-				nr[i] = mPat{kind: mpWild}
-			}
-			copy(nr[ck.arity:], r[1:])
-			out = append(out, nr)
-		} else if r[0].ctorKey() == ck {
-			nr := make([]mPat, ck.arity+len(r)-1)
-			for i := 0; i < ck.arity; i++ {
-				if i < len(r[0].subs) {
-					nr[i] = r[0].subs[i]
-				} else {
+			if ck.arity == 0 {
+				out = append(out, r[1:])
+			} else {
+				nr := make([]mPat, ck.arity+len(r)-1)
+				for i := 0; i < ck.arity; i++ {
 					nr[i] = mPat{kind: mpWild}
 				}
+				copy(nr[ck.arity:], r[1:])
+				out = append(out, nr)
 			}
-			copy(nr[ck.arity:], r[1:])
-			out = append(out, nr)
+		} else if r[0].ctorKey() == ck {
+			if ck.arity == 0 {
+				out = append(out, r[1:])
+			} else if len(r) == 1 && len(r[0].subs) == ck.arity {
+				out = append(out, r[0].subs)
+			} else {
+				nr := make([]mPat, ck.arity+len(r)-1)
+				for i := 0; i < ck.arity; i++ {
+					if i < len(r[0].subs) {
+						nr[i] = r[0].subs[i]
+					} else {
+						nr[i] = mPat{kind: mpWild}
+					}
+				}
+				copy(nr[ck.arity:], r[1:])
+				out = append(out, nr)
+			}
 		}
 	}
 	return out
 }
 
 func defaultMatrix(matrix [][]mPat) [][]mPat {
-	out := make([][]mPat, 0, len(matrix))
+	var out [][]mPat
 	for _, r := range matrix {
 		if r[0].kind == mpWild {
 			out = append(out, r[1:])
