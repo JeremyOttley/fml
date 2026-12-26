@@ -57,6 +57,7 @@ const (
 	TypeFlagNumeric  // Marks a TyVar constrained to int, float, or TyMeasure
 	TypeFlagAddable  // Marks a TyVar constrained to int, float, string, or TyMeasure
 	TypeFlagDimless  // Marks a TyVar constrained to dimensionless int or float (rejects non-dimensionless TyMeasure)
+	TypeFlagHasRow   // Marks a TyVar or TyRecord with entries in RowFields or RowMutable
 )
 
 // TypeTestKind classifies a KindPatTypeTest node for IR lowering.
@@ -169,6 +170,7 @@ func (ta *TypeArena) SetRowField(id TypeID, field token.StringID, fieldTy TypeID
 		ta.RowFields[id] = m
 	}
 	m[field] = fieldTy
+	ta.Nodes[id].Flags |= TypeFlagHasRow
 }
 
 // SetRowMutable marks whether a structural or nominal record field on TypeID id is mutable.
@@ -182,6 +184,7 @@ func (ta *TypeArena) SetRowMutable(id TypeID, field token.StringID, mutable bool
 		ta.RowMutable[id] = m
 	}
 	m[field] = true
+	ta.Nodes[id].Flags |= TypeFlagHasRow
 }
 
 // IsRowMutable reports whether field on TypeID id is declared or required to be mutable.
@@ -260,9 +263,18 @@ func (ta *TypeArena) beginSubstMemo() (uint32, int) {
 // ClampLevel lowers the Rémy level of every unbound TyVar reachable from ty
 // to at most maxLevel.
 func (ta *TypeArena) ClampLevel(ty TypeID, maxLevel uint32) {
+	root := ta.Find(ty)
+	if root == NoType || ta.isLeafNoVars(ta.Nodes[root]) {
+		return
+	}
+	if rn := &ta.Nodes[root]; rn.Kind == TyVar && (rn.Flags&TypeFlagHasRow) == 0 {
+		if rn.Left > maxLevel {
+			rn.Left = maxLevel
+		}
+		return
+	}
 	epoch := ta.nextVisitEpoch()
-	ta.workStack = append(ta.workStack[:0], ty)
-	hasRows := len(ta.RowFields) > 0
+	ta.workStack = append(ta.workStack[:0], root)
 	for len(ta.workStack) > 0 {
 		curr := ta.Find(ta.workStack[len(ta.workStack)-1])
 		ta.workStack = ta.workStack[:len(ta.workStack)-1]
@@ -276,7 +288,7 @@ func (ta *TypeArena) ClampLevel(ty TypeID, maxLevel uint32) {
 			if n.Left > maxLevel {
 				n.Left = maxLevel
 			}
-			if hasRows {
+			if (n.Flags & TypeFlagHasRow) != 0 {
 				if row := ta.RowFields[curr]; len(row) > 0 {
 					for _, fTy := range row {
 						ta.workStack = append(ta.workStack, fTy)
@@ -298,7 +310,7 @@ func (ta *TypeArena) ClampLevel(ty TypeID, maxLevel uint32) {
 			for i := uint32(0); i < n.Right; i++ {
 				ta.workStack = append(ta.workStack, ta.Extra[n.Left+i])
 			}
-			if n.Kind == TyRecord && hasRows {
+			if n.Kind == TyRecord && (n.Flags&TypeFlagHasRow) != 0 {
 				if row := ta.RowFields[curr]; len(row) > 0 {
 					for _, fTy := range row {
 						ta.workStack = append(ta.workStack, fTy)

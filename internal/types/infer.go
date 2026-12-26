@@ -832,7 +832,7 @@ func (c *Checker) populateNominalRecordRows(recRoot TypeID) {
 	if n.Kind != TyRecord || n.Name == token.NoString {
 		return
 	}
-	if len(c.Types.RowFields[recRoot]) > 0 {
+	if c.Types.Nodes[recRoot].Flags&TypeFlagHasRow != 0 && len(c.Types.RowFields[recRoot]) > 0 {
 		return
 	}
 	recInfo, ok := c.Records[n.Name]
@@ -1187,7 +1187,6 @@ func (c *Checker) GeneralizeAtLevel(ty TypeID, level uint32) TypeScheme {
 
 	epoch := c.Types.nextVisitEpoch()
 	c.Types.workStack = append(c.Types.workStack[:0], root)
-	hasRows := len(c.Types.RowFields) > 0
 	var vars []TypeID
 
 	for len(c.Types.workStack) > 0 {
@@ -1203,7 +1202,7 @@ func (c *Checker) GeneralizeAtLevel(ty TypeID, level uint32) TypeScheme {
 			if n.Left > level {
 				vars = append(vars, curr)
 			}
-			if hasRows {
+			if (n.Flags & TypeFlagHasRow) != 0 {
 				if row := c.Types.RowFields[curr]; len(row) > 0 {
 					for _, fTy := range row {
 						c.Types.workStack = append(c.Types.workStack, fTy)
@@ -1227,7 +1226,7 @@ func (c *Checker) GeneralizeAtLevel(ty TypeID, level uint32) TypeScheme {
 			for i := uint32(0); i < n.Right; i++ {
 				c.Types.workStack = append(c.Types.workStack, c.Types.Extra[n.Left+i])
 			}
-			if n.Kind == TyRecord && hasRows {
+			if n.Kind == TyRecord && (n.Flags&TypeFlagHasRow) != 0 {
 				if row := c.Types.RowFields[curr]; len(row) > 0 {
 					for _, fTy := range row {
 						c.Types.workStack = append(c.Types.workStack, fTy)
@@ -1245,16 +1244,24 @@ func (c *Checker) Instantiate(scheme TypeScheme) TypeID {
 		return scheme.Body
 	}
 	var subst smallSubst
+	hasRowVar := false
 	for _, v := range scheme.Vars {
 		rv := c.Types.Find(v)
+		rvFlags := c.Types.Nodes[rv].Flags
 		fv := c.Types.FreshVar()
-		c.Types.Nodes[fv].Flags |= c.Types.Nodes[rv].Flags & (TypeFlagNumeric | TypeFlagAddable | TypeFlagDimless)
+		c.Types.Nodes[fv].Flags |= rvFlags & (TypeFlagNumeric | TypeFlagAddable | TypeFlagDimless)
+		if rvFlags&TypeFlagHasRow != 0 {
+			hasRowVar = true
+		}
 		subst.set(rv, fv)
 	}
 	var memo substMemo
-	if len(c.Types.RowFields) > 0 || len(c.Types.RowMutable) > 0 {
+	if hasRowVar {
 		for _, v := range scheme.Vars {
 			rv := c.Types.Find(v)
+			if c.Types.Nodes[rv].Flags&TypeFlagHasRow == 0 {
+				continue
+			}
 			if rowMap, ok := c.Types.RowFields[rv]; ok && len(rowMap) > 0 {
 				freshVar, _ := subst.get(rv)
 				for fName, fTy := range rowMap {
@@ -1362,7 +1369,7 @@ func (c *Checker) applySubstWithMemo(id TypeID, subst *smallSubst, memo *substMe
 			}
 		}
 		var newRow map[token.StringID]TypeID
-		if n.Kind == TyRecord {
+		if n.Kind == TyRecord && (n.Flags&TypeFlagHasRow) != 0 {
 			if rowMap := c.Types.RowFields[id]; len(rowMap) > 0 {
 				for fName, fTy := range rowMap {
 					nf := c.applySubstWithMemo(fTy, subst, memo)
@@ -1380,8 +1387,8 @@ func (c *Checker) applySubstWithMemo(id TypeID, subst *smallSubst, memo *substMe
 			res = id
 		} else {
 			start, count := c.Types.AddExtra(elems)
-			newID := c.Types.Add(TypeNode{Kind: n.Kind, Flags: n.Flags, Name: n.Name, Left: start, Right: count})
-			if n.Kind == TyRecord {
+			newID := c.Types.Add(TypeNode{Kind: n.Kind, Flags: n.Flags &^ TypeFlagHasRow, Name: n.Name, Left: start, Right: count})
+			if n.Kind == TyRecord && (n.Flags&TypeFlagHasRow) != 0 {
 				for fName, fTy := range newRow {
 					c.Types.SetRowField(newID, fName, fTy)
 				}

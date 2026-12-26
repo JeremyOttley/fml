@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"fml/internal/ast"
 	"fml/internal/token"
 )
 
@@ -214,6 +215,242 @@ func TestUnifyRowPolyTyVarConstraintsAndCycles(t *testing.T) {
 		}
 		if !ta.OccursIn(v, rec) {
 			t.Fatalf("expected v to occur in cyclic record")
+		}
+	})
+}
+
+func TestTypeFlagHasRowAndUnifyFastPaths(t *testing.T) {
+	t.Parallel()
+	st := token.NewStringTable(64, 64)
+	fX := st.InternString("x")
+	fY := st.InternString("y")
+
+	t.Run("flag_lifecycle_on_set_merge_and_unify", func(t *testing.T) {
+		ta := NewTypeArena(128, st)
+		v1 := ta.FreshVar()
+		v2 := ta.FreshVar()
+		if ta.Nodes[v1].Flags&TypeFlagHasRow != 0 {
+			t.Fatalf("fresh var must not have TypeFlagHasRow")
+		}
+		ta.SetRowMutable(v1, fX, false)
+		if ta.Nodes[v1].Flags&TypeFlagHasRow != 0 {
+			t.Fatalf("SetRowMutable(false) must not set TypeFlagHasRow")
+		}
+		ta.SetRowField(v1, fX, TypeInt)
+		if ta.Nodes[v1].Flags&TypeFlagHasRow == 0 {
+			t.Fatalf("SetRowField must set TypeFlagHasRow")
+		}
+		ta.SetRowMutable(v2, fY, true)
+		if ta.Nodes[v2].Flags&TypeFlagHasRow == 0 {
+			t.Fatalf("SetRowMutable(true) must set TypeFlagHasRow")
+		}
+
+		// Merge v1 and v2: root must keep TypeFlagHasRow, absorbed node must clear it.
+		if err := ta.Unify(v1, v2); err != nil {
+			t.Fatalf("unify row vars failed: %v", err)
+		}
+		root := ta.Find(v1)
+		other := v1
+		if root == v1 {
+			other = v2
+		}
+		if ta.Nodes[root].Flags&TypeFlagHasRow == 0 {
+			t.Fatalf("merged root must retain TypeFlagHasRow")
+		}
+		if ta.Nodes[other].Flags&TypeFlagHasRow != 0 {
+			t.Fatalf("absorbed var must clear TypeFlagHasRow")
+		}
+
+		// Unify merged row var with concrete matching record: row var clears TypeFlagHasRow.
+		rec := ta.Add(TypeNode{Kind: TyRecord})
+		ta.SetRowField(rec, fX, TypeInt)
+		ta.SetRowField(rec, fY, TypeString)
+		ta.SetRowMutable(rec, fY, true)
+		if err := ta.Unify(root, rec); err != nil {
+			t.Fatalf("unify row var with matching record failed: %v", err)
+		}
+		if ta.Nodes[root].Flags&TypeFlagHasRow != 0 {
+			t.Fatalf("resolved row var must clear TypeFlagHasRow")
+		}
+		if len(ta.RowFields[root]) != 0 || len(ta.RowMutable[root]) != 0 {
+			t.Fatalf("resolved row var maps must be cleared")
+		}
+	})
+
+	t.Run("plain_var_and_leaf_unify_skip_occurs_epoch_and_preserve_levels", func(t *testing.T) {
+		ta := NewTypeArena(128, st)
+		// Populate RowFields with an unrelated record (mirroring httpServerTy in NewChecker).
+		dummyRec := ta.Add(TypeNode{Kind: TyRecord})
+		ta.SetRowField(dummyRec, fX, TypeString)
+
+		ta.Level = 5
+		vHigh := ta.FreshVar()
+		ta.Level = 2
+		vLow := ta.FreshVar()
+		epochBefore := ta.visitEpoch
+
+		// Plain TyVar-to-TyVar must skip occursAndAdjustLevel and preserve minLevel.
+		if err := ta.Unify(vHigh, vLow); err != nil {
+			t.Fatalf("plain var unify failed: %v", err)
+		}
+		if ta.visitEpoch != epochBefore {
+			t.Fatalf("expected plain var-var Unify to skip visitEpoch (before=%d, after=%d)", epochBefore, ta.visitEpoch)
+		}
+		if gotLvl := ta.Nodes[ta.Find(vHigh)].Left; gotLvl != 2 {
+			t.Fatalf("expected minLevel=2 preserved, got %d", gotLvl)
+		}
+
+		// Plain TyVar-to-leaf primitives (both directions) must skip visitEpoch.
+		vInt := ta.FreshVar()
+		vStr := ta.FreshVar()
+		if err := ta.Unify(vInt, TypeInt); err != nil {
+			t.Fatalf("var->int unify failed: %v", err)
+		}
+		if err := ta.Unify(TypeString, vStr); err != nil {
+			t.Fatalf("string->var unify failed: %v", err)
+		}
+		// Concrete measure with no measure vars (float<m>) must also skip visitEpoch.
+		mSym := st.InternString("m")
+		mID := ta.AddMeasure([]MeasureTerm{{Unit: mSym, Exp: 1}})
+		floatM := ta.MakeMeasureType(TypeFloat, mID)
+		vMeas := ta.FreshVar()
+		if err := ta.Unify(vMeas, floatM); err != nil {
+			t.Fatalf("var->float<m> unify failed: %v", err)
+		}
+		if ta.visitEpoch != epochBefore {
+			t.Fatalf("expected leaf primitive/concrete-measure Unify to skip visitEpoch (before=%d, after=%d)", epochBefore, ta.visitEpoch)
+		}
+
+		// ClampLevel on leaf primitive and plain TyVar must also skip visitEpoch.
+		ta.Level = 7
+		vPlain := ta.FreshVar()
+		ta.ClampLevel(TypeInt, 1)
+		ta.ClampLevel(vPlain, 3)
+		if ta.visitEpoch != epochBefore {
+			t.Fatalf("expected ClampLevel fast path to skip visitEpoch")
+		}
+		if ta.Nodes[vPlain].Left != 3 {
+			t.Fatalf("expected plain TyVar level clamped to 3, got %d", ta.Nodes[vPlain].Left)
+		}
+
+		// Measure WITH a measure variable must still run occursAndAdjustLevel and clamp the measure var level.
+		ta.Level = 8
+		mv := ta.FreshMeasureVar()
+		mvMeas := ta.addMeasureExpr(nil, []MeasureVarTerm{{Var: mv, Exp: 1}})
+		floatMV := ta.MakeMeasureType(TypeFloat, mvMeas)
+		ta.Level = 2
+		vOuter := ta.FreshVar()
+		if err := ta.Unify(vOuter, floatMV); err != nil {
+			t.Fatalf("var->float<'u> unify failed: %v", err)
+		}
+		if ta.Nodes[mv].Left != 2 {
+			t.Fatalf("expected measure var level clamped to 2, got %d", ta.Nodes[mv].Left)
+		}
+		if ta.visitEpoch == epochBefore {
+			t.Fatalf("expected var->float<'u> to run occursAndAdjustLevel")
+		}
+	})
+
+	t.Run("row_var_level_clamping_and_generalize_instantiate_with_httpServerTy", func(t *testing.T) {
+		arena := ast.NewArena(64, 64, st)
+		chk := NewChecker(arena, nil)
+		// Sanity: NewChecker pre-populates RowFields (httpServerTy).
+		if len(chk.Types.RowFields) == 0 {
+			t.Fatalf("expected NewChecker to pre-populate RowFields")
+		}
+
+		// Row-constrained var at level 2 whose field var is at level 4:
+		// ClampLevel(rowVar, 1) must still descend into RowFields and clamp fieldVar to 1.
+		chk.Types.Level = 2
+		rv := chk.Types.FreshVar()
+		chk.Types.Level = 4
+		fv := chk.Types.FreshVar()
+		chk.Types.SetRowField(rv, fX, fv)
+		chk.Types.ClampLevel(rv, 1)
+		if chk.Types.Nodes[fv].Left != 1 {
+			t.Fatalf("expected field var inside row var clamped to 1, got %d", chk.Types.Nodes[fv].Left)
+		}
+
+		// Generalize + Instantiate of a row-polymorphic function still copies RowFields/RowMutable.
+		chk.Types.Level = 2
+		polyRow := chk.Types.FreshVar()
+		polyField := chk.Types.FreshVar()
+		chk.Types.SetRowField(polyRow, fX, polyField)
+		chk.Types.SetRowMutable(polyRow, fX, true)
+		fnTy := chk.Types.Add(TypeNode{Kind: TyArrow, Left: uint32(polyRow), Right: uint32(polyField)})
+		scheme := chk.GeneralizeAtLevel(fnTy, 1)
+		if len(scheme.Vars) != 2 {
+			t.Fatalf("expected 2 generalized vars (row + field), got %d", len(scheme.Vars))
+		}
+		inst := chk.Instantiate(scheme)
+		instArg := chk.Types.Find(TypeID(chk.Types.Nodes[inst].Left))
+		instRet := chk.Types.Find(TypeID(chk.Types.Nodes[inst].Right))
+		if chk.Types.Nodes[instArg].Flags&TypeFlagHasRow == 0 {
+			t.Fatalf("instantiated row var must have TypeFlagHasRow")
+		}
+		if chk.Types.RowFields[instArg][fX] != instRet {
+			t.Fatalf("instantiated row field type must match return var")
+		}
+		if !chk.Types.IsRowMutable(instArg, fX) {
+			t.Fatalf("instantiated row var must preserve mutability")
+		}
+	})
+}
+
+func BenchmarkUnifyM2F03M2F04(b *testing.B) {
+	b.Run("VarToPrimitive_WithHttpRows", func(b *testing.B) {
+		arena := ast.NewArena(64, 64, nil)
+		chk := NewChecker(arena, nil)
+		ta := chk.Types
+		baseNodes := len(ta.Nodes)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			v := ta.FreshVar()
+			if err := ta.Unify(v, TypeInt); err != nil {
+				b.Fatal(err)
+			}
+			ta.Nodes = ta.Nodes[:baseNodes]
+		}
+	})
+
+	b.Run("VarToVarPlain_WithHttpRows", func(b *testing.B) {
+		arena := ast.NewArena(64, 64, nil)
+		chk := NewChecker(arena, nil)
+		ta := chk.Types
+		baseNodes := len(ta.Nodes)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			ta.Level = 3
+			v1 := ta.FreshVar()
+			ta.Level = 1
+			v2 := ta.FreshVar()
+			if err := ta.Unify(v1, v2); err != nil {
+				b.Fatal(err)
+			}
+			ta.Nodes = ta.Nodes[:baseNodes]
+		}
+	})
+
+	b.Run("InstantiateNonRowScheme_WithHttpRows", func(b *testing.B) {
+		arena := ast.NewArena(64, 64, nil)
+		chk := NewChecker(arena, nil)
+		tv1 := chk.Types.FreshVar()
+		tv2 := chk.Types.FreshVar()
+		arr1 := chk.Types.Add(TypeNode{Kind: TyArrow, Left: uint32(tv1), Right: uint32(tv2)})
+		arr2 := chk.Types.Add(TypeNode{Kind: TyArrow, Left: uint32(tv2), Right: uint32(tv1)})
+		body := chk.Types.Add(TypeNode{Kind: TyArrow, Left: uint32(arr1), Right: uint32(arr2)})
+		scheme := TypeScheme{Vars: []TypeID{tv1, tv2}, Body: body}
+		baseNodes := len(chk.Types.Nodes)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_ = chk.Instantiate(scheme)
+			chk.Types.Nodes = chk.Types.Nodes[:baseNodes]
 		}
 	})
 }
