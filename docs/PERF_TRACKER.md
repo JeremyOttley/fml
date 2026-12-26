@@ -8,12 +8,12 @@ Canonical progress tracker and cross-session handoff document for the 53 grounde
 
 - **Base Commit**: `277f7a5` (`chore(ci,fmt): gofmt wp12 IR test and run multi_file_project test & CLI args in CI`)
 - **Current Wave**: Wave 1 (`M2`, `M3`, `M5-LSP`, `M5-Stdlib`)
-- **Completed Count**: `0/53` (Done: 0 | In Progress: 5 | Pending: 48)
-  - By Priority: `P0`: 0/9, `P1`: 0/25, `P2`: 0/15, `P3`: 0/4
-  - By Milestone: `M1`: 0/5, `M2`: 0/9, `M3`: 0/10, `M4`: 0/11, `M5`: 0/18 (`M5-LSP`: 0/7, `M5-Stdlib`: 0/10, `M5-CLI`: 0/1)
+- **Completed Count**: `1/53` (Done: 1 | In Progress: 5 | Pending: 47)
+  - By Priority: `P0`: 1/9, `P1`: 0/25, `P2`: 0/15, `P3`: 0/4
+  - By Milestone: `M1`: 0/5, `M2`: 1/9, `M3`: 0/10, `M4`: 0/11, `M5`: 0/18 (`M5-LSP`: 0/7, `M5-Stdlib`: 0/10, `M5-CLI`: 0/1)
 - **Next Up**:
-  - Wave 1 Batch 1 (currently `in_progress`): `M2-F01` (`types-eng`), `M3-F01` (`codegen-eng`), `M5-F01` + `M5-F02` (`lsp-eng`), `M5-F04` (`stdlib-eng`).
-  - Wave 1 remaining batches: `M2-F02..F09`, `M3-F02..F10`, `M5-F03`, `M5-F05..F17`.
+  - Wave 1 active: `M2-F02` (`types-eng`), `M3-F01` (`codegen-eng`), `M5-F01` + `M5-F02` (verified, cherry-picking) & `M5-F03` (`lsp-eng`), `M5-F04` (`stdlib-eng`).
+  - Wave 1 remaining batches: `M2-F03..F09`, `M3-F02..F10`, `M5-F05..F17`.
   - Wave 2 (queued after Wave 1): `M1` (`frontend-eng`: `M1-F01..F05`) + `M5-F18` (`cmd/fml/main.go`), `M4` (`runtime-eng`: `M4-F01..F11`).
 - **Active Risks / Notes**:
   - Zero external dependencies (`go.mod` must remain stdlib-only).
@@ -33,7 +33,7 @@ Canonical progress tracker and cross-session handoff document for the 53 grounde
 
 | Wave | Stream / Owner | Scope (Packages / Files) | Findings | Count | Status |
 |---|---|---|---|---|---|
-| Wave 1 | M2 (`types-eng`) | `internal/types/` | `M2-F01`..`M2-F09` | 9 | `in_progress` (0/9) |
+| Wave 1 | M2 (`types-eng`) | `internal/types/` | `M2-F01`..`M2-F09` | 9 | `in_progress` (1/9) |
 | Wave 1 | M3 (`codegen-eng`) | `internal/ir/`, `internal/codegen/` | `M3-F01`..`M3-F10` | 10 | `in_progress` (0/10) |
 | Wave 1 | M5-LSP (`lsp-eng`) | `internal/repl/`, `internal/project/` | `M5-F01`..`M5-F03`, `M5-F05`, `M5-F15`..`M5-F17` | 7 | `in_progress` (0/7) |
 | Wave 1 | M5-Stdlib (`stdlib-eng`) | `internal/stdlib/` | `M5-F04`, `M5-F06`..`M5-F14` | 10 | `in_progress` (0/10) |
@@ -51,8 +51,8 @@ Canonical progress tracker and cross-session handoff document for the 53 grounde
 | `M1-F03` | M1 | `P1` | `internal/ast/ast.go`, `internal/parser/parser.go`, `internal/parser/control_module.go` | `pending` | — | — |
 | `M1-F04` | M1 | `P2` | `internal/parser/parser.go` | `pending` | — | — |
 | `M1-F05` | M1 | `P3` | `internal/parser/parser.go` | `pending` | — | — |
-| `M2-F01` | M2 | `P0` | `internal/types/exhaustive.go` | `in_progress` | — | — |
-| `M2-F02` | M2 | `P0` | `internal/types/infer.go` | `pending` | — | — |
+| `M2-F01` | M2 | `P0` | `internal/types/exhaustive.go` | `done` | `3f7518e` | `TestExhaustiveFlatADTAndAtomicFastPaths`, `BenchmarkCheckExhaustiveM2F01` |
+| `M2-F02` | M2 | `P0` | `internal/types/infer.go` | `in_progress` | — | — |
 | `M2-F03` | M2 | `P1` | `internal/types/infer.go`, `internal/types/unify.go`, `internal/types/arena.go` | `pending` | — | — |
 | `M2-F04` | M2 | `P1` | `internal/types/unify.go` | `pending` | — | — |
 | `M2-F05` | M2 | `P1` | `internal/types/infer.go` | `pending` | — | — |
