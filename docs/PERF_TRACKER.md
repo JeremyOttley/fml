@@ -1,0 +1,101 @@
+# FML Incremental Performance Optimization Tracker
+
+Canonical progress tracker and cross-session handoff document for the 53 grounded performance optimization findings across `/home/jottley/.projects/go/fml`.
+
+---
+
+## Cross-Session Handoff
+
+- **Base Commit**: `277f7a5` (`chore(ci,fmt): gofmt wp12 IR test and run multi_file_project test & CLI args in CI`)
+- **Current Wave**: Wave 1 (`M2`, `M3`, `M5-LSP`, `M5-Stdlib`)
+- **Completed Count**: `0/53` (Done: 0 | In Progress: 5 | Pending: 48)
+  - By Priority: `P0`: 0/9, `P1`: 0/25, `P2`: 0/15, `P3`: 0/4
+  - By Milestone: `M1`: 0/5, `M2`: 0/9, `M3`: 0/10, `M4`: 0/11, `M5`: 0/18 (`M5-LSP`: 0/7, `M5-Stdlib`: 0/10, `M5-CLI`: 0/1)
+- **Next Up**:
+  - Wave 1 Batch 1 (currently `in_progress`): `M2-F01` (`types-eng`), `M3-F01` (`codegen-eng`), `M5-F01` + `M5-F02` (`lsp-eng`), `M5-F04` (`stdlib-eng`).
+  - Wave 1 remaining batches: `M2-F02..F09`, `M3-F02..F10`, `M5-F03`, `M5-F05..F17`.
+  - Wave 2 (queued after Wave 1): `M1` (`frontend-eng`: `M1-F01..F05`) + `M5-F18` (`cmd/fml/main.go`), `M4` (`runtime-eng`: `M4-F01..F11`).
+- **Active Risks / Notes**:
+  - Zero external dependencies (`go.mod` must remain stdlib-only).
+  - Check `CHALLENGER_REPORT.md` caveats before implementing each batch (notably: `StringTable` concurrency guard under `CloneForWorker` for `M1-F02`; LSP cache invalidation on `didChange`/`didClose`/disk updates for `M5-F01..F03`/`F05`; concurrency safety for `Http.serve`, `Async`, `Channel`, `Mailbox`, and `Array` in `M5-Stdlib`).
+  - Never push to a remote; land verified commits on `main` via `git cherry-pick` and verify with `go test ./...`.
+- **Exact Resume Instructions (Fresh Session)**:
+  1. Run `git status` and `git log -n 10 --oneline` in `/home/jottley/.projects/go/fml` to confirm the latest landed commit on `main`.
+  2. Read this `Cross-Session Handoff` section and scan the checklist below for `pending` or `in_progress` rows.
+  3. Reference the audit reports (read only the relevant milestone section + `CHALLENGER_REPORT.md` caveats):
+     - Consolidated report: `/home/jottley/.gemini/antigravity-cli/brain/742a00bf-c7aa-4d98-97a8-597418909fce/scratch/.agents/teamwork/PERFORMANCE_REPORT.md`
+     - Milestone & Challenger reports: `/home/jottley/.gemini/antigravity-cli/brain/742a00bf-c7aa-4d98-97a8-597418909fce/scratch/.agents/teamwork/reports/`
+  4. Execute remaining items in small atomic batches (1–3 findings per commit) following the Wave plan below. Each batch must include dedicated unit/regression tests and benchmarks, pass `go test ./...` (and `-race` where concurrency applies), and update this tracker with the landed commit SHA and test/benchmark names.
+
+---
+
+## Overview & Wave Plan
+
+| Wave | Stream / Owner | Scope (Packages / Files) | Findings | Count | Status |
+|---|---|---|---|---|---|
+| Wave 1 | M2 (`types-eng`) | `internal/types/` | `M2-F01`..`M2-F09` | 9 | `in_progress` (0/9) |
+| Wave 1 | M3 (`codegen-eng`) | `internal/ir/`, `internal/codegen/` | `M3-F01`..`M3-F10` | 10 | `in_progress` (0/10) |
+| Wave 1 | M5-LSP (`lsp-eng`) | `internal/repl/`, `internal/project/` | `M5-F01`..`M5-F03`, `M5-F05`, `M5-F15`..`M5-F17` | 7 | `in_progress` (0/7) |
+| Wave 1 | M5-Stdlib (`stdlib-eng`) | `internal/stdlib/` | `M5-F04`, `M5-F06`..`M5-F14` | 10 | `in_progress` (0/10) |
+| Wave 2 | M1 + M5-CLI (`frontend-eng`) | `internal/token/`, `internal/lexer/`, `internal/ast/`, `internal/parser/`, `cmd/fml/` | `M1-F01`..`M1-F05`, `M5-F18` | 6 | `pending` (0/6) |
+| Wave 2 | M4 (`runtime-eng`) | `internal/runtime/` | `M4-F01`..`M4-F11` | 11 | `pending` (0/11) |
+
+---
+
+## Master Finding Checklist (53 Findings)
+
+| ID | Milestone | Priority | Package/Files | Status | Commit SHA | New Tests/Benchmarks |
+|---|---|---|---|---|---|---|
+| `M1-F01` | M1 | `P1` | `internal/parser/control_module.go`, `internal/parser/parser.go` | `pending` | — | — |
+| `M1-F02` | M1 | `P1` | `internal/token/intern.go` | `pending` | — | — |
+| `M1-F03` | M1 | `P1` | `internal/ast/ast.go`, `internal/parser/parser.go`, `internal/parser/control_module.go` | `pending` | — | — |
+| `M1-F04` | M1 | `P2` | `internal/parser/parser.go` | `pending` | — | — |
+| `M1-F05` | M1 | `P3` | `internal/parser/parser.go` | `pending` | — | — |
+| `M2-F01` | M2 | `P0` | `internal/types/exhaustive.go` | `in_progress` | — | — |
+| `M2-F02` | M2 | `P0` | `internal/types/infer.go` | `pending` | — | — |
+| `M2-F03` | M2 | `P1` | `internal/types/infer.go`, `internal/types/unify.go`, `internal/types/arena.go` | `pending` | — | — |
+| `M2-F04` | M2 | `P1` | `internal/types/unify.go` | `pending` | — | — |
+| `M2-F05` | M2 | `P1` | `internal/types/infer.go` | `pending` | — | — |
+| `M2-F06` | M2 | `P1` | `internal/types/infer.go` | `pending` | — | — |
+| `M2-F07` | M2 | `P2` | `internal/types/infer.go` | `pending` | — | — |
+| `M2-F08` | M2 | `P2` | `internal/types/diagnostic.go`, `internal/types/infer.go` | `pending` | — | — |
+| `M2-F09` | M2 | `P3` | `internal/types/infer.go`, `internal/types/module.go` | `pending` | — | — |
+| `M3-F01` | M3 | `P0` | `internal/ir/optimize.go` | `in_progress` | — | — |
+| `M3-F02` | M3 | `P0` | `internal/codegen/codegen.go` | `pending` | — | — |
+| `M3-F03` | M3 | `P0` | `internal/codegen/codegen.go` | `pending` | — | — |
+| `M3-F04` | M3 | `P1` | `internal/codegen/codegen.go` | `pending` | — | — |
+| `M3-F05` | M3 | `P1` | `internal/ir/optimize.go`, `internal/codegen/codegen.go` | `pending` | — | — |
+| `M3-F06` | M3 | `P1` | `internal/codegen/codegen.go` | `pending` | — | — |
+| `M3-F07` | M3 | `P1` | `internal/codegen/codegen.go` | `pending` | — | — |
+| `M3-F08` | M3 | `P1` | `internal/ir/optimize.go`, `internal/ir/ir.go` | `pending` | — | — |
+| `M3-F09` | M3 | `P2` | `internal/ir/lower.go`, `internal/ir/match_compile.go` | `pending` | — | — |
+| `M3-F10` | M3 | `P2` | `internal/codegen/codegen.go` | `pending` | — | — |
+| `M4-F01` | M4 | `P1` | `internal/runtime/bytecode.go`, `internal/runtime/bytecode_compile.go` | `pending` | — | — |
+| `M4-F02` | M4 | `P1` | `internal/runtime/value.go` | `pending` | — | — |
+| `M4-F03` | M4 | `P1` | `internal/runtime/bytecode.go`, `internal/runtime/vm.go` | `pending` | — | — |
+| `M4-F04` | M4 | `P1` | `internal/runtime/value.go`, `internal/runtime/bytecode.go`, `internal/runtime/vm.go` | `pending` | — | — |
+| `M4-F05` | M4 | `P1` | `internal/runtime/bytecode_compile.go`, `internal/runtime/bytecode.go` | `pending` | — | — |
+| `M4-F06` | M4 | `P1` | `internal/runtime/bytecode.go`, `internal/runtime/vm.go` | `pending` | — | — |
+| `M4-F07` | M4 | `P2` | `internal/runtime/value.go` | `pending` | — | — |
+| `M4-F08` | M4 | `P2` | `internal/runtime/value.go` | `pending` | — | — |
+| `M4-F09` | M4 | `P2` | `internal/runtime/bytecode.go`, `internal/runtime/bytecode_compile.go`, `internal/runtime/vm.go`, `internal/runtime/value.go` | `pending` | — | — |
+| `M4-F10` | M4 | `P2` | `internal/runtime/vm.go`, `internal/runtime/value.go` | `pending` | — | — |
+| `M4-F11` | M4 | `P3` | `internal/runtime/vm.go`, `internal/runtime/bytecode_compile.go` | `pending` | — | — |
+| `M5-F01` | M5-LSP | `P0` | `internal/repl/lsp.go` | `in_progress` | — | — |
+| `M5-F02` | M5-LSP | `P0` | `internal/repl/lsp.go` | `in_progress` | — | — |
+| `M5-F03` | M5-LSP | `P0` | `internal/repl/lsp_scope.go`, `internal/repl/lsp_ide.go`, `internal/project/manifest.go` | `pending` | — | — |
+| `M5-F04` | M5-Stdlib | `P0` | `internal/stdlib/collections.go` | `in_progress` | — | — |
+| `M5-F05` | M5-LSP | `P1` | `internal/repl/lsp_ide.go` | `pending` | — | — |
+| `M5-F06` | M5-Stdlib | `P1` | `internal/stdlib/comp_quote.go` | `pending` | — | — |
+| `M5-F07` | M5-Stdlib | `P1` | `internal/stdlib/io_net_json.go`, `internal/stdlib/async.go` | `pending` | — | — |
+| `M5-F08` | M5-Stdlib | `P1` | `internal/stdlib/io_net_json.go` | `pending` | — | — |
+| `M5-F09` | M5-Stdlib | `P1` | `internal/stdlib/combinators.go`, `internal/stdlib/seq.go` | `pending` | — | — |
+| `M5-F10` | M5-Stdlib | `P1` | `internal/stdlib/combinators.go` | `pending` | — | — |
+| `M5-F11` | M5-Stdlib | `P1` | `internal/stdlib/channel.go`, `internal/stdlib/mailbox.go` | `pending` | — | — |
+| `M5-F12` | M5-Stdlib | `P2` | `internal/stdlib/io_net_json.go` | `pending` | — | — |
+| `M5-F13` | M5-Stdlib | `P2` | `internal/stdlib/combinators.go` | `pending` | — | — |
+| `M5-F14` | M5-Stdlib | `P2` | `internal/stdlib/combinators.go`, `internal/stdlib/io_net_json.go` | `pending` | — | — |
+| `M5-F15` | M5-LSP | `P2` | `internal/repl/lsp_ide.go`, `internal/repl/lsp.go` | `pending` | — | — |
+| `M5-F16` | M5-LSP | `P2` | `internal/repl/repl.go` | `pending` | — | — |
+| `M5-F17` | M5-LSP | `P2` | `internal/repl/repl.go` | `pending` | — | — |
+| `M5-F18` | M5-CLI | `P3` | `cmd/fml/main.go` | `pending` | — | — |
