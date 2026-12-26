@@ -1201,10 +1201,7 @@ func (s *LSPServer) computeDocumentSymbols(uri string) []lspDocumentSymbol {
 	if entry == nil || entry.parseErr != nil || entry.parser == nil {
 		return nil
 	}
-	p, root := entry.parser, entry.root
-	chk := types.NewChecker(p.Arena, nil)
-	chk.AttachSource(p.Source(), p.Tokens())
-	_, _ = chk.Infer(root)
+	p, root, chk := entry.parser, entry.root, entry.checker
 
 	var stmts []uint32
 	rootNode := p.Arena.Get(root)
@@ -1255,7 +1252,7 @@ func (s *LSPServer) computeDocumentSymbols(uri string) []lspDocumentSymbol {
 
 		name := p.Arena.Strings.String(token.StringID(n.Data))
 		var detail string
-		if int(id) < len(chk.NodeTypes) && chk.NodeTypes[id] != types.NoType {
+		if chk != nil && int(id) < len(chk.NodeTypes) && chk.NodeTypes[id] != types.NoType {
 			detail = chk.Types.Format(chk.NodeTypes[id])
 		}
 		rng := tokenRangeForDecl(p, int(n.TokenIdx), name)
@@ -1515,12 +1512,13 @@ func (s *LSPServer) computeCodeActions(uri string, rng lspRange) []lspCodeAction
 		// than blindly targeting the last `|` anywhere in the file.
 		mStart, mEnd := -1, -1
 		bestSpan := 1<<30 - 1
+		bounds := entry.getLineBounds()
 		pickMatch := func(checkErrLine bool) {
 			for id := 1; id < len(p.Arena.Nodes); id++ {
 				if p.Arena.Nodes[id].Kind != ast.KindMatch {
 					continue
 				}
-				lo, hi := nodeLineBounds(p.Arena, toks, ast.NodeID(id), make(map[ast.NodeID]bool))
+				lo, hi := int(bounds[id].min), int(bounds[id].max)
 				if lo < 0 || hi < lo {
 					continue
 				}
@@ -1970,17 +1968,14 @@ func (s *LSPServer) computeCodeActions(uri string, rng lspRange) []lspCodeAction
 }
 
 func (s *LSPServer) computeInlayHints(uri string, rng lspRange) []lspInlayHint {
-	text, ok := s.Docs[uri]
-	if !ok {
+	entry := s.getDocAnalysis(uri)
+	if entry == nil || entry.parseErr != nil || entry.parser == nil || entry.root == ast.NoNode {
 		return nil
 	}
-	p, root, err := parser.ParseSource([]byte(text), nil)
-	if err != nil {
+	p, chk := entry.parser, entry.checker
+	if chk == nil {
 		return nil
 	}
-	chk := types.NewChecker(p.Arena, nil)
-	chk.AttachSource(p.Source(), p.Tokens())
-	_, _ = chk.Infer(root)
 
 	toks := p.Tokens()
 	src := p.Source()
@@ -2083,17 +2078,11 @@ func (s *LSPServer) computeInlayHints(uri string, rng lspRange) []lspInlayHint {
 // computeWorkspaceSymbols and computeSemanticTokens are implemented in lsp_ide.go.
 
 func (s *LSPServer) computeCodeLenses(uri string) []lspCodeLens {
-	text, ok := s.Docs[uri]
-	if !ok {
+	entry := s.getDocAnalysis(uri)
+	if entry == nil || entry.parseErr != nil || entry.parser == nil || entry.root == ast.NoNode {
 		return []lspCodeLens{}
 	}
-	p, root, err := parser.ParseSource([]byte(text), nil)
-	if err != nil {
-		return []lspCodeLens{}
-	}
-	chk := types.NewChecker(p.Arena, nil)
-	chk.AttachSource(p.Source(), p.Tokens())
-	_, _ = chk.Infer(root)
+	p, root, chk := entry.parser, entry.root, entry.checker
 
 	progNode := p.Arena.Get(root)
 	var stmts []uint32
@@ -2115,7 +2104,7 @@ func (s *LSPServer) computeCodeLenses(uri string) []lspCodeLens {
 			}
 			name := p.Arena.Strings.String(sym)
 			rng := tokenRangeForDecl(p, int(n.TokenIdx), name)
-			if int(id) < len(chk.NodeTypes) && chk.NodeTypes[id] != types.NoType {
+			if chk != nil && int(id) < len(chk.NodeTypes) && chk.NodeTypes[id] != types.NoType {
 				tyStr := chk.Types.Format(chk.NodeTypes[id])
 				out = append(out, lspCodeLens{
 					Range: rng,
@@ -2150,15 +2139,12 @@ func (s *LSPServer) computeCodeLenses(uri string) []lspCodeLens {
 }
 
 func (s *LSPServer) computeFoldingRanges(uri string) []lspFoldingRange {
-	text, ok := s.Docs[uri]
-	if !ok {
+	entry := s.getDocAnalysis(uri)
+	if entry == nil || entry.parseErr != nil || entry.parser == nil || entry.root == ast.NoNode {
 		return []lspFoldingRange{}
 	}
-	p, root, err := parser.ParseSource([]byte(text), nil)
-	if err != nil || root == ast.NoNode {
-		return []lspFoldingRange{}
-	}
-	toks := p.Tokens()
+	p := entry.parser
+	bounds := entry.getLineBounds()
 
 	type linePair struct {
 		start int
@@ -2175,7 +2161,7 @@ func (s *LSPServer) computeFoldingRanges(uri string) []lspFoldingRange {
 			ast.KindModule, ast.KindFunctor, ast.KindSig, ast.KindRecordType,
 			ast.KindDUType, ast.KindClass, ast.KindInterface, ast.KindObjExpr,
 			ast.KindTypeExt, ast.KindWhile, ast.KindForIn, ast.KindForTo:
-			minLine, maxLine := nodeLineBounds(p.Arena, toks, ast.NodeID(id), make(map[ast.NodeID]bool))
+			minLine, maxLine := int(bounds[id].min), int(bounds[id].max)
 			if maxLine > minLine && minLine >= 0 {
 				pair := linePair{start: minLine, end: maxLine}
 				if !seen[pair] {
@@ -2201,71 +2187,131 @@ func (s *LSPServer) computeFoldingRanges(uri string) []lspFoldingRange {
 	return out
 }
 
-func nodeLineBounds(arena *ast.Arena, toks []token.Token, id ast.NodeID, visited map[ast.NodeID]bool) (int, int) {
-	if id == ast.NoNode || int(id) >= len(arena.Nodes) || visited[id] {
+func mergeIntBounds(minV, maxV, cMin, cMax int32) (int32, int32) {
+	if cMin >= 0 {
+		if minV < 0 || cMin < minV {
+			minV = cMin
+		}
+		if cMax > maxV {
+			maxV = cMax
+		}
+	}
+	return minV, maxV
+}
+
+type lineBoundsComputer struct {
+	arena  *ast.Arena
+	toks   []token.Token
+	bounds []nodeIntBounds
+	state  []uint8 // 0=unvisited, 1=visiting, 2=done
+}
+
+func (c *lineBoundsComputer) visit(id ast.NodeID) (int32, int32) {
+	if id == ast.NoNode || int(id) >= len(c.arena.Nodes) {
 		return -1, -1
 	}
-	visited[id] = true
-	n := arena.Nodes[id]
-	minL, maxL := -1, -1
-	if n.Kind != ast.KindProgram && n.Kind != ast.KindBlock &&
-		(n.TokenIdx > 0 || id == 1) && int(n.TokenIdx) < len(toks) && toks[n.TokenIdx].Line > 0 {
-		l := int(toks[n.TokenIdx].Line) - 1
-		minL, maxL = l, l
+	switch c.state[id] {
+	case 2:
+		b := c.bounds[id]
+		return b.min, b.max
+	case 1:
+		return -1, -1
 	}
-	merge := func(child ast.NodeID) {
-		cMin, cMax := nodeLineBounds(arena, toks, child, visited)
-		if cMin >= 0 {
-			if minL < 0 || cMin < minL {
-				minL = cMin
-			}
-			if cMax > maxL {
-				maxL = cMax
-			}
-		}
+	c.state[id] = 1
+	n := c.arena.Nodes[id]
+	minL, maxL := int32(-1), int32(-1)
+	if n.Kind != ast.KindProgram && n.Kind != ast.KindBlock &&
+		(n.TokenIdx > 0 || id == 1) && int(n.TokenIdx) < len(c.toks) && c.toks[n.TokenIdx].Line > 0 {
+		l := int32(c.toks[n.TokenIdx].Line) - 1
+		minL, maxL = l, l
 	}
 
 	switch n.Kind {
-	case ast.KindIdent:
-		// Leaf node (Left/Right may carry non-NodeID payloads on functor params).
+	case ast.KindIdent, ast.KindOpen:
+		// Leaf node (Ident Left/Right may carry non-NodeID payloads on functor params;
+		// Open Left points to an imported external module).
 	case ast.KindProgram, ast.KindBlock, ast.KindTuple, ast.KindList, ast.KindArray,
 		ast.KindRecordLit, ast.KindRecordType, ast.KindDUType, ast.KindPatTuple,
 		ast.KindPatList, ast.KindPatRecord, ast.KindTypeTuple,
 		ast.KindSig, ast.KindInterpolatedString, ast.KindActivePattern:
-		for _, ch := range arena.ExtraSlice(n.Left, n.Right) {
-			merge(ast.NodeID(ch))
+		for _, ch := range c.arena.ExtraSlice(n.Left, n.Right) {
+			cMin, cMax := c.visit(ast.NodeID(ch))
+			minL, maxL = mergeIntBounds(minL, maxL, cMin, cMax)
 		}
 	case ast.KindMember:
 		// Right stores selfID (token.StringID), not a child NodeID.
-		merge(ast.NodeID(n.Left))
+		cMin, cMax := c.visit(ast.NodeID(n.Left))
+		minL, maxL = mergeIntBounds(minL, maxL, cMin, cMax)
 	case ast.KindFunctor:
 		// Left is paramNode (KindIdent) whose Left is sigID (StringID) and Right is optional outSigNode.
 		if ast.NodeID(n.Left) != ast.NoNode {
-			merge(ast.NodeID(arena.Get(ast.NodeID(n.Left)).Right))
+			cMin, cMax := c.visit(ast.NodeID(c.arena.Get(ast.NodeID(n.Left)).Right))
+			minL, maxL = mergeIntBounds(minL, maxL, cMin, cMax)
 		}
-		merge(ast.NodeID(n.Right))
+		cMin, cMax := c.visit(ast.NodeID(n.Right))
+		minL, maxL = mergeIntBounds(minL, maxL, cMin, cMax)
 	case ast.KindLet, ast.KindLetMutable, ast.KindLetRec, ast.KindUse:
 		if n.Op == 1 {
-			for _, ch := range arena.ExtraSlice(n.Left, 3) {
-				merge(ast.NodeID(ch))
+			for _, ch := range c.arena.ExtraSlice(n.Left, 3) {
+				cMin, cMax := c.visit(ast.NodeID(ch))
+				minL, maxL = mergeIntBounds(minL, maxL, cMin, cMax)
 			}
 		} else {
-			merge(ast.NodeID(n.Left))
-			merge(ast.NodeID(n.Right))
+			cMin, cMax := c.visit(ast.NodeID(n.Left))
+			minL, maxL = mergeIntBounds(minL, maxL, cMin, cMax)
+			cMin, cMax = c.visit(ast.NodeID(n.Right))
+			minL, maxL = mergeIntBounds(minL, maxL, cMin, cMax)
 		}
 	case ast.KindIf:
-		merge(ast.NodeID(n.Left))
-		merge(ast.NodeID(n.Right))
-		merge(ast.NodeID(n.Data))
+		cMin, cMax := c.visit(ast.NodeID(n.Left))
+		minL, maxL = mergeIntBounds(minL, maxL, cMin, cMax)
+		cMin, cMax = c.visit(ast.NodeID(n.Right))
+		minL, maxL = mergeIntBounds(minL, maxL, cMin, cMax)
+		cMin, cMax = c.visit(ast.NodeID(n.Data))
+		minL, maxL = mergeIntBounds(minL, maxL, cMin, cMax)
 	case ast.KindMatchArm:
-		merge(ast.NodeID(n.Left))
-		merge(ast.NodeID(n.Data))
-		merge(ast.NodeID(n.Right))
+		cMin, cMax := c.visit(ast.NodeID(n.Left))
+		minL, maxL = mergeIntBounds(minL, maxL, cMin, cMax)
+		cMin, cMax = c.visit(ast.NodeID(n.Data))
+		minL, maxL = mergeIntBounds(minL, maxL, cMin, cMax)
+		cMin, cMax = c.visit(ast.NodeID(n.Right))
+		minL, maxL = mergeIntBounds(minL, maxL, cMin, cMax)
 	default:
-		merge(ast.NodeID(n.Left))
-		merge(ast.NodeID(n.Right))
+		cMin, cMax := c.visit(ast.NodeID(n.Left))
+		minL, maxL = mergeIntBounds(minL, maxL, cMin, cMax)
+		cMin, cMax = c.visit(ast.NodeID(n.Right))
+		minL, maxL = mergeIntBounds(minL, maxL, cMin, cMax)
 	}
+
+	c.bounds[id] = nodeIntBounds{min: minL, max: maxL}
+	c.state[id] = 2
 	return minL, maxL
+}
+
+func computeAllNodeLineBounds(arena *ast.Arena, toks []token.Token) []nodeIntBounds {
+	n := len(arena.Nodes)
+	comp := lineBoundsComputer{
+		arena:  arena,
+		toks:   toks,
+		bounds: make([]nodeIntBounds, n),
+		state:  make([]uint8, n),
+	}
+	for id := 1; id < n; id++ {
+		if comp.state[id] == 0 {
+			comp.visit(ast.NodeID(id))
+		}
+	}
+	return comp.bounds
+}
+
+func (e *lspDocAnalysis) getLineBounds() []nodeIntBounds {
+	if e == nil || e.parser == nil {
+		return nil
+	}
+	if e.lineBounds == nil {
+		e.lineBounds = computeAllNodeLineBounds(e.parser.Arena, e.parser.Tokens())
+	}
+	return e.lineBounds
 }
 
 type callHierarchyDecl struct {
@@ -2274,22 +2320,37 @@ type callHierarchyDecl struct {
 	callOrder []string
 }
 
-func (s *LSPServer) computePrepareCallHierarchy(uri string, pos lspPosition) []lspCallHierarchyItem {
-	text, ok := s.Docs[uri]
-	if !ok {
-		return []lspCallHierarchyItem{}
+func (e *lspDocAnalysis) getCallHierarchyDecls(uri string) []callHierarchyDecl {
+	if e == nil || e.parseErr != nil || e.parser == nil || e.root == ast.NoNode {
+		return nil
 	}
-	p, _, err := parser.ParseSource([]byte(text), nil)
-	if err != nil {
+	if !e.callHierarchyReady {
+		e.callHierarchyDecls = buildCallHierarchyDecls(uri, e)
+		e.callHierarchyReady = true
+	}
+	return e.callHierarchyDecls
+}
+
+func (s *LSPServer) getCallHierarchyDecls(uri string) []callHierarchyDecl {
+	entry := s.getDocAnalysis(uri)
+	if entry == nil {
+		return nil
+	}
+	return entry.getCallHierarchyDecls(uri)
+}
+
+func (s *LSPServer) computePrepareCallHierarchy(uri string, pos lspPosition) []lspCallHierarchyItem {
+	entry := s.getDocAnalysis(uri)
+	if entry == nil || entry.parseErr != nil || entry.parser == nil {
 		return []lspCallHierarchyItem{}
 	}
 
-	_, symName := tokenAtPosition(p, pos)
+	_, symName := tokenAtPosition(entry.parser, pos)
 	if symName == "" {
 		return []lspCallHierarchyItem{}
 	}
 
-	for _, decl := range collectCallHierarchyDecls(uri, text) {
+	for _, decl := range entry.getCallHierarchyDecls(uri) {
 		if decl.item.Name == symName {
 			return []lspCallHierarchyItem{decl.item}
 		}
@@ -2303,7 +2364,7 @@ func (s *LSPServer) computePrepareCallHierarchy(uri string, pos lspPosition) []l
 	}
 	sort.Strings(docURIs)
 	for _, docURI := range docURIs {
-		for _, decl := range collectCallHierarchyDecls(docURI, s.Docs[docURI]) {
+		for _, decl := range s.getCallHierarchyDecls(docURI) {
 			if decl.item.Name == symName {
 				return []lspCallHierarchyItem{decl.item}
 			}
@@ -2324,7 +2385,7 @@ func (s *LSPServer) computeIncomingCalls(target lspCallHierarchyItem) []lspCallH
 
 	var out []lspCallHierarchyIncomingCall
 	for _, docURI := range docURIs {
-		for _, decl := range collectCallHierarchyDecls(docURI, s.Docs[docURI]) {
+		for _, decl := range s.getCallHierarchyDecls(docURI) {
 			if ranges := decl.calls[target.Name]; len(ranges) > 0 {
 				out = append(out, lspCallHierarchyIncomingCall{
 					From:       decl.item,
@@ -2352,7 +2413,7 @@ func (s *LSPServer) computeOutgoingCalls(source lspCallHierarchyItem) []lspCallH
 	declByName := make(map[string]lspCallHierarchyItem)
 	var sourceDecl *callHierarchyDecl
 	for _, docURI := range docURIs {
-		decls := collectCallHierarchyDecls(docURI, s.Docs[docURI])
+		decls := s.getCallHierarchyDecls(docURI)
 		for i := range decls {
 			d := decls[i]
 			if _, exists := declByName[d.item.Name]; !exists || docURI == source.URI {
@@ -2383,17 +2444,17 @@ func (s *LSPServer) computeOutgoingCalls(source lspCallHierarchyItem) []lspCallH
 	return out
 }
 
-func collectCallHierarchyDecls(uri, text string) []callHierarchyDecl {
-	p, root, err := parser.ParseSource([]byte(text), nil)
-	if err != nil || root == ast.NoNode {
+func buildCallHierarchyDecls(uri string, entry *lspDocAnalysis) []callHierarchyDecl {
+	if entry == nil || entry.parseErr != nil || entry.parser == nil || entry.root == ast.NoNode {
 		return nil
 	}
-	chk := types.NewChecker(p.Arena, nil)
-	chk.AttachSource(p.Source(), p.Tokens())
-	_, _ = chk.Infer(root)
-
+	p := entry.parser
+	chk := entry.checker
 	toks := p.Tokens()
-	lines := strings.Split(text, "\n")
+	bounds := entry.getLineBounds()
+	lines := strings.Split(entry.text, "\n")
+	visited := make([]uint32, len(p.Arena.Nodes))
+	var visitGen uint32
 	var out []callHierarchyDecl
 
 	for id := 1; id < len(p.Arena.Nodes); id++ {
@@ -2403,13 +2464,16 @@ func collectCallHierarchyDecls(uri, text string) []callHierarchyDecl {
 			if n.Op == 1 || n.Data == 0 {
 				continue
 			}
+			if int(n.TokenIdx) >= len(toks) {
+				continue
+			}
 			name := p.Arena.Strings.String(token.StringID(n.Data))
 			if name == "" {
 				continue
 			}
 			selRng := tokenRangeForDecl(p, int(n.TokenIdx), name)
 			fullRng := selRng
-			minL, maxL := nodeLineBounds(p.Arena, toks, ast.NodeID(id), make(map[ast.NodeID]bool))
+			minL, maxL := int(bounds[id].min), int(bounds[id].max)
 			if minL >= 0 && maxL >= minL && maxL < len(lines) {
 				fullRng = lspRange{
 					Start: lspPosition{Line: minL, Character: selRng.Start.Character},
@@ -2421,7 +2485,7 @@ func collectCallHierarchyDecls(uri, text string) []callHierarchyDecl {
 				symKind = 12 // Function
 			}
 			var detail string
-			if id < len(chk.NodeTypes) && chk.NodeTypes[id] != types.NoType {
+			if chk != nil && id < len(chk.NodeTypes) && chk.NodeTypes[id] != types.NoType {
 				detail = chk.Types.Format(chk.NodeTypes[id])
 			}
 			decl := callHierarchyDecl{
@@ -2435,23 +2499,26 @@ func collectCallHierarchyDecls(uri, text string) []callHierarchyDecl {
 				},
 				calls: make(map[string][]lspRange),
 			}
-			collectSubtreeIdentCalls(p, ast.NodeID(n.Left), make(map[ast.NodeID]bool), &decl)
+			visitGen++
+			collectSubtreeIdentCalls(p, ast.NodeID(n.Left), visited, visitGen, &decl)
 			out = append(out, decl)
 		}
 	}
 	return out
 }
 
-func collectSubtreeIdentCalls(p *parser.Parser, id ast.NodeID, visited map[ast.NodeID]bool, decl *callHierarchyDecl) {
-	if id == ast.NoNode || int(id) >= len(p.Arena.Nodes) || visited[id] {
+func collectSubtreeIdentCalls(p *parser.Parser, id ast.NodeID, visited []uint32, gen uint32, decl *callHierarchyDecl) {
+	if id == ast.NoNode || int(id) >= len(p.Arena.Nodes) || visited[id] == gen {
 		return
 	}
-	visited[id] = true
+	visited[id] = gen
 	n := p.Arena.Nodes[id]
 
 	switch n.Kind {
+	case ast.KindOpen:
+		// Do not descend into imported external module nodes.
 	case ast.KindIdent:
-		if n.Data != 0 {
+		if n.Data != 0 && int(n.TokenIdx) < len(p.Tokens()) {
 			callee := p.Arena.Strings.String(token.StringID(n.Data))
 			if callee != "" {
 				rng := tokenRangeForDecl(p, int(n.TokenIdx), callee)
@@ -2466,35 +2533,35 @@ func collectSubtreeIdentCalls(p *parser.Parser, id ast.NodeID, visited map[ast.N
 		ast.KindPatList, ast.KindPatRecord, ast.KindTypeTuple,
 		ast.KindSig, ast.KindInterpolatedString, ast.KindActivePattern:
 		for _, ch := range p.Arena.ExtraSlice(n.Left, n.Right) {
-			collectSubtreeIdentCalls(p, ast.NodeID(ch), visited, decl)
+			collectSubtreeIdentCalls(p, ast.NodeID(ch), visited, gen, decl)
 		}
 	case ast.KindMember:
-		collectSubtreeIdentCalls(p, ast.NodeID(n.Left), visited, decl)
+		collectSubtreeIdentCalls(p, ast.NodeID(n.Left), visited, gen, decl)
 	case ast.KindFunctor:
 		if ast.NodeID(n.Left) != ast.NoNode {
-			collectSubtreeIdentCalls(p, ast.NodeID(p.Arena.Get(ast.NodeID(n.Left)).Right), visited, decl)
+			collectSubtreeIdentCalls(p, ast.NodeID(p.Arena.Get(ast.NodeID(n.Left)).Right), visited, gen, decl)
 		}
-		collectSubtreeIdentCalls(p, ast.NodeID(n.Right), visited, decl)
+		collectSubtreeIdentCalls(p, ast.NodeID(n.Right), visited, gen, decl)
 	case ast.KindLet, ast.KindLetMutable, ast.KindLetRec, ast.KindUse:
 		if n.Op == 1 {
 			for _, ch := range p.Arena.ExtraSlice(n.Left, 3) {
-				collectSubtreeIdentCalls(p, ast.NodeID(ch), visited, decl)
+				collectSubtreeIdentCalls(p, ast.NodeID(ch), visited, gen, decl)
 			}
 		} else {
 			// Skip n.Left of nested let bindings (collected under their own declaration),
 			// and continue walking n.Right (`in` body).
-			collectSubtreeIdentCalls(p, ast.NodeID(n.Right), visited, decl)
+			collectSubtreeIdentCalls(p, ast.NodeID(n.Right), visited, gen, decl)
 		}
 	case ast.KindIf:
-		collectSubtreeIdentCalls(p, ast.NodeID(n.Left), visited, decl)
-		collectSubtreeIdentCalls(p, ast.NodeID(n.Right), visited, decl)
-		collectSubtreeIdentCalls(p, ast.NodeID(n.Data), visited, decl)
+		collectSubtreeIdentCalls(p, ast.NodeID(n.Left), visited, gen, decl)
+		collectSubtreeIdentCalls(p, ast.NodeID(n.Right), visited, gen, decl)
+		collectSubtreeIdentCalls(p, ast.NodeID(n.Data), visited, gen, decl)
 	case ast.KindMatchArm:
-		collectSubtreeIdentCalls(p, ast.NodeID(n.Data), visited, decl)
-		collectSubtreeIdentCalls(p, ast.NodeID(n.Right), visited, decl)
+		collectSubtreeIdentCalls(p, ast.NodeID(n.Data), visited, gen, decl)
+		collectSubtreeIdentCalls(p, ast.NodeID(n.Right), visited, gen, decl)
 	default:
-		collectSubtreeIdentCalls(p, ast.NodeID(n.Left), visited, decl)
-		collectSubtreeIdentCalls(p, ast.NodeID(n.Right), visited, decl)
+		collectSubtreeIdentCalls(p, ast.NodeID(n.Left), visited, gen, decl)
+		collectSubtreeIdentCalls(p, ast.NodeID(n.Right), visited, gen, decl)
 	}
 }
 
@@ -2506,14 +2573,11 @@ func tokenIdxRange(src []byte, toks []token.Token, idx int, fallbackText string)
 }
 
 func (s *LSPServer) computeDocumentHighlights(uri string, pos lspPosition) []lspDocumentHighlight {
-	text, ok := s.Docs[uri]
-	if !ok {
+	entry := s.getDocAnalysis(uri)
+	if entry == nil || entry.parseErr != nil || entry.parser == nil {
 		return []lspDocumentHighlight{}
 	}
-	p, _, err := parser.ParseSource([]byte(text), nil)
-	if err != nil {
-		return []lspDocumentHighlight{}
-	}
+	p := entry.parser
 
 	toks := p.Tokens()
 	src := p.Source()
@@ -2523,32 +2587,33 @@ func (s *LSPServer) computeDocumentHighlights(uri string, pos lspPosition) []lsp
 	}
 
 	writeTokIdxs := make(map[int]bool)
-	symID := p.Arena.Strings.InternString(symName)
-	for id := 1; id < len(p.Arena.Nodes); id++ {
-		n := p.Arena.Nodes[id]
-		switch n.Kind {
-		case ast.KindLet, ast.KindLetRec, ast.KindLetMutable, ast.KindUse:
-			if token.StringID(n.Data) == symID {
-				startIdx := int(n.TokenIdx)
-				for i := startIdx; i < len(toks) && i <= startIdx+5; i++ {
-					if toks[i].Kind == token.TokenIdent && string(toks[i].Slice(src)) == symName {
-						writeTokIdxs[i] = true
-						break
+	if symID, ok := p.Arena.Strings.LookupString(symName); ok {
+		for id := 1; id < len(p.Arena.Nodes); id++ {
+			n := p.Arena.Nodes[id]
+			switch n.Kind {
+			case ast.KindLet, ast.KindLetRec, ast.KindLetMutable, ast.KindUse:
+				if token.StringID(n.Data) == symID {
+					startIdx := int(n.TokenIdx)
+					for i := startIdx; i < len(toks) && i <= startIdx+5; i++ {
+						if toks[i].Kind == token.TokenIdent && string(toks[i].Slice(src)) == symName {
+							writeTokIdxs[i] = true
+							break
+						}
 					}
 				}
-			}
-		case ast.KindLambda:
-			if ast.NodeID(n.Left) != ast.NoNode {
-				pn := p.Arena.Get(ast.NodeID(n.Left))
-				if pn.Kind == ast.KindIdent && token.StringID(pn.Data) == symID {
-					writeTokIdxs[int(pn.TokenIdx)] = true
+			case ast.KindLambda:
+				if ast.NodeID(n.Left) != ast.NoNode {
+					pn := p.Arena.Get(ast.NodeID(n.Left))
+					if pn.Kind == ast.KindIdent && token.StringID(pn.Data) == symID {
+						writeTokIdxs[int(pn.TokenIdx)] = true
+					}
 				}
-			}
-		case ast.KindMutate:
-			if ast.NodeID(n.Left) != ast.NoNode {
-				ln := p.Arena.Get(ast.NodeID(n.Left))
-				if ln.Kind == ast.KindIdent && token.StringID(ln.Data) == symID {
-					writeTokIdxs[int(ln.TokenIdx)] = true
+			case ast.KindMutate:
+				if ast.NodeID(n.Left) != ast.NoNode {
+					ln := p.Arena.Get(ast.NodeID(n.Left))
+					if ln.Kind == ast.KindIdent && token.StringID(ln.Data) == symID {
+						writeTokIdxs[int(ln.TokenIdx)] = true
+					}
 				}
 			}
 		}
@@ -2598,77 +2663,160 @@ func (s *LSPServer) computeDocumentHighlights(uri string, pos lspPosition) []lsp
 	return highlights
 }
 
-func nodeTokenSpan(arena *ast.Arena, toks []token.Token, id ast.NodeID, visited map[ast.NodeID]bool) (int, int) {
-	if id == ast.NoNode || int(id) >= len(arena.Nodes) || visited[id] {
+type tokenSpanComputer struct {
+	arena *ast.Arena
+	toks  []token.Token
+	spans []nodeIntBounds
+	state []uint8 // 0=unvisited, 1=visiting, 2=done
+}
+
+func (c *tokenSpanComputer) visit(id ast.NodeID) (int32, int32) {
+	if id == ast.NoNode || int(id) >= len(c.arena.Nodes) {
 		return -1, -1
 	}
-	visited[id] = true
-	n := arena.Nodes[id]
-	minT, maxT := -1, -1
+	switch c.state[id] {
+	case 2:
+		b := c.spans[id]
+		return b.min, b.max
+	case 1:
+		return -1, -1
+	}
+	c.state[id] = 1
+	n := c.arena.Nodes[id]
+	minT, maxT := int32(-1), int32(-1)
 	if n.Kind != ast.KindProgram && n.Kind != ast.KindBlock &&
-		(n.TokenIdx > 0 || id == 1) && int(n.TokenIdx) < len(toks) && toks[n.TokenIdx].Line > 0 {
-		idx := int(n.TokenIdx)
+		(n.TokenIdx > 0 || id == 1) && int(n.TokenIdx) < len(c.toks) && c.toks[n.TokenIdx].Line > 0 {
+		idx := int32(n.TokenIdx)
 		minT, maxT = idx, idx
 		if n.Kind == ast.KindLet || n.Kind == ast.KindLetRec || n.Kind == ast.KindLetMutable || n.Kind == ast.KindUse {
 			for j := idx - 1; j >= 0 && j >= idx-3; j-- {
-				if toks[j].Line == toks[idx].Line && (toks[j].Kind == token.TokenLet || toks[j].Kind == token.TokenUse) {
+				if c.toks[j].Line == c.toks[idx].Line && (c.toks[j].Kind == token.TokenLet || c.toks[j].Kind == token.TokenUse) {
 					minT = j
 					break
 				}
 			}
 		}
 	}
-	merge := func(child ast.NodeID) {
-		cMin, cMax := nodeTokenSpan(arena, toks, child, visited)
-		if cMin >= 0 {
-			if minT < 0 || cMin < minT {
-				minT = cMin
-			}
-			if cMax > maxT {
-				maxT = cMax
-			}
-		}
-	}
 
 	switch n.Kind {
-	case ast.KindIdent:
-		// Leaf node (Left/Right may carry non-NodeID payloads on functor params).
+	case ast.KindIdent, ast.KindOpen:
+		// Leaf node (Ident Left/Right may carry non-NodeID payloads on functor params;
+		// Open Left points to an imported external module).
 	case ast.KindProgram, ast.KindBlock, ast.KindTuple, ast.KindList, ast.KindArray,
 		ast.KindRecordLit, ast.KindRecordType, ast.KindDUType, ast.KindPatTuple,
 		ast.KindPatList, ast.KindPatRecord, ast.KindTypeTuple,
 		ast.KindSig, ast.KindInterpolatedString, ast.KindActivePattern:
-		for _, ch := range arena.ExtraSlice(n.Left, n.Right) {
-			merge(ast.NodeID(ch))
+		for _, ch := range c.arena.ExtraSlice(n.Left, n.Right) {
+			cMin, cMax := c.visit(ast.NodeID(ch))
+			minT, maxT = mergeIntBounds(minT, maxT, cMin, cMax)
 		}
 	case ast.KindMember:
-		merge(ast.NodeID(n.Left))
+		cMin, cMax := c.visit(ast.NodeID(n.Left))
+		minT, maxT = mergeIntBounds(minT, maxT, cMin, cMax)
 	case ast.KindFunctor:
 		if ast.NodeID(n.Left) != ast.NoNode {
-			merge(ast.NodeID(arena.Get(ast.NodeID(n.Left)).Right))
+			cMin, cMax := c.visit(ast.NodeID(c.arena.Get(ast.NodeID(n.Left)).Right))
+			minT, maxT = mergeIntBounds(minT, maxT, cMin, cMax)
 		}
-		merge(ast.NodeID(n.Right))
+		cMin, cMax := c.visit(ast.NodeID(n.Right))
+		minT, maxT = mergeIntBounds(minT, maxT, cMin, cMax)
 	case ast.KindLet, ast.KindLetMutable, ast.KindLetRec, ast.KindUse:
 		if n.Op == 1 {
-			for _, ch := range arena.ExtraSlice(n.Left, 3) {
-				merge(ast.NodeID(ch))
+			for _, ch := range c.arena.ExtraSlice(n.Left, 3) {
+				cMin, cMax := c.visit(ast.NodeID(ch))
+				minT, maxT = mergeIntBounds(minT, maxT, cMin, cMax)
 			}
 		} else {
-			merge(ast.NodeID(n.Left))
-			merge(ast.NodeID(n.Right))
+			cMin, cMax := c.visit(ast.NodeID(n.Left))
+			minT, maxT = mergeIntBounds(minT, maxT, cMin, cMax)
+			cMin, cMax = c.visit(ast.NodeID(n.Right))
+			minT, maxT = mergeIntBounds(minT, maxT, cMin, cMax)
 		}
 	case ast.KindIf:
-		merge(ast.NodeID(n.Left))
-		merge(ast.NodeID(n.Right))
-		merge(ast.NodeID(n.Data))
+		cMin, cMax := c.visit(ast.NodeID(n.Left))
+		minT, maxT = mergeIntBounds(minT, maxT, cMin, cMax)
+		cMin, cMax = c.visit(ast.NodeID(n.Right))
+		minT, maxT = mergeIntBounds(minT, maxT, cMin, cMax)
+		cMin, cMax = c.visit(ast.NodeID(n.Data))
+		minT, maxT = mergeIntBounds(minT, maxT, cMin, cMax)
 	case ast.KindMatchArm:
-		merge(ast.NodeID(n.Left))
-		merge(ast.NodeID(n.Data))
-		merge(ast.NodeID(n.Right))
+		cMin, cMax := c.visit(ast.NodeID(n.Left))
+		minT, maxT = mergeIntBounds(minT, maxT, cMin, cMax)
+		cMin, cMax = c.visit(ast.NodeID(n.Data))
+		minT, maxT = mergeIntBounds(minT, maxT, cMin, cMax)
+		cMin, cMax = c.visit(ast.NodeID(n.Right))
+		minT, maxT = mergeIntBounds(minT, maxT, cMin, cMax)
 	default:
-		merge(ast.NodeID(n.Left))
-		merge(ast.NodeID(n.Right))
+		cMin, cMax := c.visit(ast.NodeID(n.Left))
+		minT, maxT = mergeIntBounds(minT, maxT, cMin, cMax)
+		cMin, cMax = c.visit(ast.NodeID(n.Right))
+		minT, maxT = mergeIntBounds(minT, maxT, cMin, cMax)
 	}
+
+	c.spans[id] = nodeIntBounds{min: minT, max: maxT}
+	c.state[id] = 2
 	return minT, maxT
+}
+
+func computeAllNodeTokenSpans(arena *ast.Arena, toks []token.Token) []nodeIntBounds {
+	n := len(arena.Nodes)
+	comp := tokenSpanComputer{
+		arena: arena,
+		toks:  toks,
+		spans: make([]nodeIntBounds, n),
+		state: make([]uint8, n),
+	}
+	for id := 1; id < n; id++ {
+		if comp.state[id] == 0 {
+			comp.visit(ast.NodeID(id))
+		}
+	}
+	return comp.spans
+}
+
+func (e *lspDocAnalysis) getTokenSpans() []nodeIntBounds {
+	if e == nil || e.parser == nil {
+		return nil
+	}
+	if e.tokenSpans == nil {
+		e.tokenSpans = computeAllNodeTokenSpans(e.parser.Arena, e.parser.Tokens())
+	}
+	return e.tokenSpans
+}
+
+func (e *lspDocAnalysis) getSelectionNodeRanges() []lspRange {
+	if e == nil || e.parseErr != nil || e.parser == nil {
+		return nil
+	}
+	if e.selectionReady {
+		return e.selectionRanges
+	}
+	p := e.parser
+	toks := p.Tokens()
+	src := p.Source()
+	spans := e.getTokenSpans()
+
+	nodeRanges := make([]lspRange, 0, len(p.Arena.Nodes))
+	seen := make(map[lspRange]struct{}, len(p.Arena.Nodes))
+	for id := 1; id < len(p.Arena.Nodes); id++ {
+		n := p.Arena.Nodes[id]
+		if n.Kind == ast.KindProgram || n.Kind == ast.KindBlock {
+			continue
+		}
+		b := spans[id]
+		if b.min >= 0 && b.max >= b.min {
+			startRng := tokenIdxRange(src, toks, int(b.min), " ")
+			endRng := tokenIdxRange(src, toks, int(b.max), " ")
+			r := lspRange{Start: startRng.Start, End: endRng.End}
+			if _, dup := seen[r]; !dup {
+				seen[r] = struct{}{}
+				nodeRanges = append(nodeRanges, r)
+			}
+		}
+	}
+	e.selectionRanges = nodeRanges
+	e.selectionReady = true
+	return e.selectionRanges
 }
 
 func rangeContainsPos(r lspRange, pos lspPosition) bool {
@@ -2702,35 +2850,26 @@ func rangeSpanLess(a, b lspRange) bool {
 }
 
 func (s *LSPServer) computeSelectionRanges(uri string, positions []lspPosition) []lspSelectionRange {
-	text, ok := s.Docs[uri]
-	if !ok {
+	entry := s.getDocAnalysis(uri)
+	if entry == nil || entry.parseErr != nil || entry.parser == nil {
 		return []lspSelectionRange{}
 	}
-	p, _, err := parser.ParseSource([]byte(text), nil)
-	if err != nil {
-		return []lspSelectionRange{}
-	}
+	p := entry.parser
 	toks := p.Tokens()
 	src := p.Source()
-	lines := strings.Split(text, "\n")
+	text := entry.text
+	lastNL := strings.LastIndexByte(text, '\n')
+	lastLineIdx := strings.Count(text, "\n")
+	lastLine := text
+	if lastNL >= 0 {
+		lastLine = text[lastNL+1:]
+	}
 	docRange := lspRange{
 		Start: lspPosition{Line: 0, Character: 0},
-		End:   lspPosition{Line: max(0, len(lines)-1), Character: utf16Len(lines[max(0, len(lines)-1)])},
+		End:   lspPosition{Line: lastLineIdx, Character: utf16Len(lastLine)},
 	}
 
-	var nodeRanges []lspRange
-	for id := 1; id < len(p.Arena.Nodes); id++ {
-		n := p.Arena.Nodes[id]
-		if n.Kind == ast.KindProgram || n.Kind == ast.KindBlock {
-			continue
-		}
-		minT, maxT := nodeTokenSpan(p.Arena, toks, ast.NodeID(id), make(map[ast.NodeID]bool))
-		if minT >= 0 && maxT >= minT {
-			startRng := tokenIdxRange(src, toks, minT, " ")
-			endRng := tokenIdxRange(src, toks, maxT, " ")
-			nodeRanges = append(nodeRanges, lspRange{Start: startRng.Start, End: endRng.End})
-		}
-	}
+	nodeRanges := entry.getSelectionNodeRanges()
 
 	out := make([]lspSelectionRange, 0, len(positions))
 	for _, pos := range positions {
@@ -2813,10 +2952,11 @@ func (s *LSPServer) computeDocumentLinks(uri string) []lspDocumentLink {
 		}
 	}
 
-	p, _, err := parser.ParseSource([]byte(text), nil)
-	if err != nil {
+	entry := s.getDocAnalysis(uri)
+	if entry == nil || entry.parseErr != nil || entry.parser == nil {
 		return links
 	}
+	p := entry.parser
 	toks := p.Tokens()
 	src := p.Source()
 	for i, tk := range toks {

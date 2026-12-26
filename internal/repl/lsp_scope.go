@@ -22,16 +22,27 @@ type diskDocCacheEntry struct {
 	analysis *lspDocAnalysis
 }
 
+type nodeIntBounds struct {
+	min int32
+	max int32
+}
+
 type lspDocAnalysis struct {
-	text     string
-	version  int
-	parser   *parser.Parser
-	root     ast.NodeID
-	parseErr error
-	checker  *types.Checker
-	inferErr error
-	warnings []string
-	scopes   *lexicalScopeIndex
+	text               string
+	version            int
+	parser             *parser.Parser
+	root               ast.NodeID
+	parseErr           error
+	checker            *types.Checker
+	inferErr           error
+	warnings           []string
+	scopes             *lexicalScopeIndex
+	lineBounds         []nodeIntBounds
+	tokenSpans         []nodeIntBounds
+	selectionRanges    []lspRange
+	selectionReady     bool
+	callHierarchyDecls []callHierarchyDecl
+	callHierarchyReady bool
 }
 
 type lexicalDecl struct {
