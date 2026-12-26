@@ -15,7 +15,6 @@ import (
 	"fml/internal/ast"
 	"fml/internal/lexer"
 	"fml/internal/parser"
-	"fml/internal/project"
 	"fml/internal/token"
 	"fml/internal/types"
 )
@@ -227,19 +226,17 @@ func (s *LSPServer) completeOpenModules(uri string, arena *ast.Arena, chk *types
 	for modID := range chk.Functors.Modules {
 		add(arena.Strings.String(modID), "module")
 	}
-	// 3. Sibling / fml.toml source-root & dependency modules on disk.
+	// 3. Sibling / fml.toml source-root & dependency modules on disk (cached).
 	if local := uriToLocalPath(uri); local != "" {
+		cleanLocal := filepath.Clean(local)
 		scanDir := func(dir, prefix string) {
-			entries, err := os.ReadDir(dir)
-			if err != nil {
-				return
-			}
-			for _, e := range entries {
-				if e.IsDir() || !strings.HasSuffix(e.Name(), ".fml") || strings.HasSuffix(e.Name(), "_test.fml") {
+			files := s.getDirFMLFiles(dir)
+			for _, name := range files {
+				if strings.HasSuffix(name, "_test.fml") {
 					continue
 				}
-				stem := strings.TrimSuffix(e.Name(), ".fml")
-				if filepath.Join(dir, e.Name()) == local {
+				stem := strings.TrimSuffix(name, ".fml")
+				if filepath.Join(dir, name) == cleanLocal {
 					continue
 				}
 				if prefix != "" {
@@ -253,17 +250,16 @@ func (s *LSPServer) completeOpenModules(uri string, arena *ast.Arena, chk *types
 				}
 			}
 		}
-		scanDir(filepath.Dir(local), "")
-		if manifest, err := project.Discover(local); err == nil && manifest != nil {
-			if paths, err := manifest.ResolvePaths(); err == nil && paths != nil {
-				for _, sd := range paths.SearchDirs {
-					scanDir(sd, "")
-				}
-				for depName, dirs := range paths.DepDirs {
-					add(depName, "package dependency")
-					for _, dd := range dirs {
-						scanDir(dd, depName)
-					}
+		localDir := filepath.Dir(cleanLocal)
+		scanDir(localDir, "")
+		if paths, _ := s.getProjectPaths(localDir); paths != nil {
+			for _, sd := range paths.SearchDirs {
+				scanDir(sd, "")
+			}
+			for depName, dirs := range paths.DepDirs {
+				add(depName, "package dependency")
+				for _, dd := range dirs {
+					scanDir(dd, depName)
 				}
 			}
 		}
@@ -681,46 +677,15 @@ func (s *LSPServer) computeWorkspaceSymbols(query string) []lspWorkspaceSymbol {
 
 	// 2. Discover workspace roots + fml.toml project directories for closed .fml files on disk.
 	roots := s.collectWorkspaceSearchDirs()
-	seenFiles := make(map[string]bool)
-	var diskFiles []string
-	const maxWorkspaceFiles = 512
-	for _, rootDir := range roots {
-		_ = filepath.WalkDir(rootDir, func(path string, d fs.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				if d != nil && d.IsDir() {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			if d.IsDir() {
-				name := d.Name()
-				if name != "." && (strings.HasPrefix(name, ".") || name == "node_modules" || name == "vendor") {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			if strings.HasSuffix(d.Name(), ".fml") {
-				clean := filepath.Clean(path)
-				if !openPaths[clean] && !seenFiles[clean] {
-					seenFiles[clean] = true
-					diskFiles = append(diskFiles, clean)
-					if len(diskFiles) >= maxWorkspaceFiles {
-						return fs.SkipAll
-					}
-				}
-			}
-			return nil
-		})
-		if len(diskFiles) >= maxWorkspaceFiles {
-			break
-		}
-	}
-	sort.Strings(diskFiles)
+	allDiskFiles := s.getWorkspaceDiskFiles(roots)
 
 	if s.diskCache == nil {
 		s.diskCache = make(map[string]*diskSymbolCacheEntry)
 	}
-	for _, fp := range diskFiles {
+	for _, fp := range allDiskFiles {
+		if openPaths[fp] {
+			continue
+		}
 		info, err := os.Stat(fp)
 		if err != nil {
 			delete(s.diskCache, fp)
@@ -764,8 +729,90 @@ func (s *LSPServer) computeWorkspaceSymbols(query string) []lspWorkspaceSymbol {
 	return out
 }
 
+func (s *LSPServer) getWorkspaceDiskFiles(roots []string) []string {
+	if len(roots) == 0 {
+		return nil
+	}
+	if s.workspaceWalkCache != nil && len(s.workspaceWalkCache.roots) == len(roots) {
+		sameRoots := true
+		for i := range roots {
+			if s.workspaceWalkCache.roots[i] != roots[i] {
+				sameRoots = false
+				break
+			}
+		}
+		if sameRoots {
+			valid := true
+			for d, st := range s.workspaceWalkCache.dirStamps {
+				info, err := os.Stat(d)
+				if err != nil || !info.IsDir() || !st.matches(info) {
+					valid = false
+					break
+				}
+			}
+			if valid {
+				return s.workspaceWalkCache.files
+			}
+		}
+	}
+
+	now := time.Now()
+	dirStamps := make(map[string]dirStamp)
+	seenFiles := make(map[string]bool)
+	var diskFiles []string
+	const maxWorkspaceFiles = 512
+	for _, rootDir := range roots {
+		_ = filepath.WalkDir(rootDir, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				if d != nil && d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if d.IsDir() {
+				name := d.Name()
+				if name != "." && (strings.HasPrefix(name, ".") || name == "node_modules" || name == "vendor") {
+					return filepath.SkipDir
+				}
+				cleanDir := filepath.Clean(path)
+				if _, recorded := dirStamps[cleanDir]; !recorded {
+					if info, err := d.Info(); err == nil {
+						dirStamps[cleanDir] = dirStamp{modTime: info.ModTime(), capturedAt: now}
+					}
+				}
+				return nil
+			}
+			if strings.HasSuffix(d.Name(), ".fml") {
+				clean := filepath.Clean(path)
+				if !seenFiles[clean] {
+					seenFiles[clean] = true
+					diskFiles = append(diskFiles, clean)
+					if len(diskFiles) >= maxWorkspaceFiles {
+						return fs.SkipAll
+					}
+				}
+			}
+			return nil
+		})
+		if len(diskFiles) >= maxWorkspaceFiles {
+			break
+		}
+	}
+	sort.Strings(diskFiles)
+
+	rootsCopy := make([]string, len(roots))
+	copy(rootsCopy, roots)
+	s.workspaceWalkCache = &workspaceWalkCacheEntry{
+		roots:     rootsCopy,
+		dirStamps: dirStamps,
+		files:     diskFiles,
+	}
+	return diskFiles
+}
+
 func (s *LSPServer) collectWorkspaceSearchDirs() []string {
 	seen := make(map[string]bool)
+	checkedManifestDirs := make(map[string]bool)
 	var dirs []string
 	addDir := func(d string) {
 		if d == "" {
@@ -777,32 +824,44 @@ func (s *LSPServer) collectWorkspaceSearchDirs() []string {
 			dirs = append(dirs, clean)
 		}
 	}
-	addManifestFor := func(p string) {
-		if m, err := project.Discover(p); err == nil && m != nil {
-			if paths, err := m.ResolvePaths(); err == nil && paths != nil {
-				for _, td := range paths.TrackedDirs {
-					addDir(td)
-				}
+	addManifestForDir := func(dir string) {
+		if dir == "" {
+			return
+		}
+		clean := filepath.Clean(dir)
+		if checkedManifestDirs[clean] {
+			return
+		}
+		checkedManifestDirs[clean] = true
+		if paths, _ := s.getProjectPaths(clean); paths != nil {
+			for _, td := range paths.TrackedDirs {
+				addDir(td)
 			}
 		}
 	}
 	for _, wr := range s.WorkspaceRoots {
 		addDir(wr)
-		addManifestFor(wr)
+		addManifestForDir(wr)
 	}
 	for uri := range s.Docs {
 		if lp := uriToLocalPath(uri); lp != "" {
-			addManifestFor(lp)
+			addManifestForDir(filepath.Dir(lp))
 		}
 	}
+	sort.Strings(dirs)
 	return dirs
 }
 
 func (s *LSPServer) extractWorkspaceSymbolsFromText(uri, text string) []lspWorkspaceSymbol {
+	var openEnt *lspDocAnalysis
 	var p *parser.Parser
 	var root ast.NodeID
 	if _, isOpen := s.Docs[uri]; isOpen {
 		if ent := s.getDocAnalysis(uri); ent != nil && ent.parser != nil && ent.root != ast.NoNode {
+			if ent.workspaceSymbolsReady {
+				return ent.workspaceSymbols
+			}
+			openEnt = ent
 			p = ent.parser
 			root = ent.root
 		}
@@ -901,6 +960,10 @@ func (s *LSPServer) extractWorkspaceSymbolsFromText(uri, text string) []lspWorks
 		}
 	}
 	walk(root, "")
+	if openEnt != nil {
+		openEnt.workspaceSymbols = out
+		openEnt.workspaceSymbolsReady = true
+	}
 	return out
 }
 

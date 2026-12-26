@@ -55,15 +55,16 @@ type Manifest struct {
 	Dependencies map[string]Dependency
 }
 
-// Discover walks upward from startPath (a file or directory) to locate the
-// nearest fml.toml manifest. Returns (nil, nil) when no manifest exists.
-func Discover(startPath string) (*Manifest, error) {
+// DiscoverPath walks upward from startPath (a file or directory) to locate the
+// nearest fml.toml manifest file path without reading or parsing it. Returns
+// ("", nil) when no manifest exists.
+func DiscoverPath(startPath string) (string, error) {
 	if startPath == "" {
-		return nil, nil
+		return "", nil
 	}
 	abs, err := filepath.Abs(startPath)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	dir := abs
 	if info, statErr := os.Stat(abs); statErr == nil && !info.IsDir() {
@@ -75,16 +76,26 @@ func Discover(startPath string) (*Manifest, error) {
 	for {
 		cand := filepath.Join(dir, ManifestFilename)
 		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
-			return Load(cand)
+			return cand, nil
 		} else if err != nil && !os.IsNotExist(err) {
-			return nil, err
+			return "", err
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			return nil, nil
+			return "", nil
 		}
 		dir = parent
 	}
+}
+
+// Discover walks upward from startPath (a file or directory) to locate the
+// nearest fml.toml manifest. Returns (nil, nil) when no manifest exists.
+func Discover(startPath string) (*Manifest, error) {
+	cand, err := DiscoverPath(startPath)
+	if err != nil || cand == "" {
+		return nil, err
+	}
+	return Load(cand)
 }
 
 // Load reads and parses an fml.toml manifest from disk.
@@ -362,6 +373,18 @@ func validateWithinRoot(rootDir, rawPath, fieldName string) (string, error) {
 }
 
 func validateDepPath(baseRoot, workspaceRoot, rawPath, depName string, checkSymlinks bool) (string, error) {
+	var realWS string
+	var hasRealWS bool
+	if checkSymlinks && workspaceRoot != "" {
+		if rw, err := filepath.EvalSymlinks(filepath.Clean(workspaceRoot)); err == nil {
+			realWS = rw
+			hasRealWS = true
+		}
+	}
+	return validateDepPathWithRealWS(baseRoot, workspaceRoot, realWS, hasRealWS, rawPath, depName, checkSymlinks, nil)
+}
+
+func validateDepPathWithRealWS(baseRoot, workspaceRoot, realWS string, hasRealWS bool, rawPath, depName string, checkSymlinks bool, checkedSymlinks map[string]bool) (string, error) {
 	if strings.ContainsRune(rawPath, 0) {
 		return "", fmt.Errorf("dependency %q path %q contains NUL byte", depName, rawPath)
 	}
@@ -395,13 +418,14 @@ func validateDepPath(baseRoot, workspaceRoot, rawPath, depName string, checkSyml
 		if err != nil || relWS == "." || relWS == ".." || strings.HasPrefix(relWS, ".."+string(filepath.Separator)) {
 			return "", fmt.Errorf("dependency %q path %q escapes workspace root %q", depName, rawPath, wsClean)
 		}
-		if checkSymlinks {
+		if checkSymlinks && hasRealWS && !checkedSymlinks[resolved] {
 			if realResolved, err := filepath.EvalSymlinks(resolved); err == nil {
-				if realWS, wsErr := filepath.EvalSymlinks(wsClean); wsErr == nil {
-					relReal, relErr := filepath.Rel(realWS, realResolved)
-					if relErr != nil || relReal == "." || relReal == ".." || strings.HasPrefix(relReal, ".."+string(filepath.Separator)) {
-						return "", fmt.Errorf("dependency %q path %q resolves via symlink outside workspace root", depName, rawPath)
-					}
+				relReal, relErr := filepath.Rel(realWS, realResolved)
+				if relErr != nil || relReal == "." || relReal == ".." || strings.HasPrefix(relReal, ".."+string(filepath.Separator)) {
+					return "", fmt.Errorf("dependency %q path %q resolves via symlink outside workspace root", depName, rawPath)
+				}
+				if checkedSymlinks != nil {
+					checkedSymlinks[resolved] = true
 				}
 			}
 		}
@@ -447,19 +471,31 @@ func (m *Manifest) ResolvePaths() (*ResolutionPaths, error) {
 	}
 
 	wsRoot := workspaceRootFor(m.RootDir)
+	var realWS string
+	var hasRealWS bool
+	if wsRoot != "" {
+		if rw, err := filepath.EvalSymlinks(filepath.Clean(wsRoot)); err == nil {
+			realWS = rw
+			hasRealWS = true
+		}
+	}
+	checkedSymlinks := make(map[string]bool)
+	manifestDepDirs := make(map[string][]string)
+	noManifestRoots := make(map[string]bool)
+
+	appendUniqueDir := func(dst []string, d string) []string {
+		clean := filepath.Clean(d)
+		for _, ex := range dst {
+			if ex == clean {
+				return dst
+			}
+		}
+		return append(dst, clean)
+	}
 	appendDepDirs := func(name string, dirs []string) {
 		existing := res.DepDirs[name]
 		for _, d := range dirs {
-			dup := false
-			for _, ex := range existing {
-				if ex == d {
-					dup = true
-					break
-				}
-			}
-			if !dup {
-				existing = append(existing, d)
-			}
+			existing = appendUniqueDir(existing, d)
 		}
 		res.DepDirs[name] = existing
 	}
@@ -474,14 +510,22 @@ func (m *Manifest) ResolvePaths() (*ResolutionPaths, error) {
 		if cur.ManifestPath != "" {
 			res.Manifests = append(res.Manifests, cur.ManifestPath)
 		}
+		var curDirs []string
 		for _, sd := range cur.Build.SrcDirs {
 			d, err := validateWithinRoot(cur.RootDir, sd, "src_dirs")
 			if err != nil {
 				return err
 			}
 			addSearch(d)
+			if cur.ManifestPath != "" {
+				curDirs = appendUniqueDir(curDirs, d)
+			}
 		}
 		addSearch(cur.RootDir)
+		if cur.ManifestPath != "" {
+			curDirs = appendUniqueDir(curDirs, cur.RootDir)
+			manifestDepDirs[key] = curDirs
+		}
 
 		depNames := make([]string, 0, len(cur.Dependencies))
 		for name := range cur.Dependencies {
@@ -497,9 +541,16 @@ func (m *Manifest) ResolvePaths() (*ResolutionPaths, error) {
 				}
 				return fmt.Errorf("dependency %q must specify a non-empty path", name)
 			}
-			depRoot, err := validateDepPath(cur.RootDir, wsRoot, dep.Path, name, true)
+			depRoot, err := validateDepPathWithRealWS(cur.RootDir, wsRoot, realWS, hasRealWS, dep.Path, name, true, checkedSymlinks)
 			if err != nil {
 				return err
+			}
+
+			depKey := filepath.Clean(depRoot)
+			// Reuse already-loaded diamond/cyclic dependency manifests without re-stat'ing or re-parsing fml.toml.
+			if cachedDirs, ok := manifestDepDirs[depKey]; ok {
+				appendDepDirs(name, cachedDirs)
+				continue
 			}
 
 			var depDirs []string
@@ -515,25 +566,29 @@ func (m *Manifest) ResolvePaths() (*ResolutionPaths, error) {
 			}
 
 			// If dependency has its own fml.toml, honor its src_dirs and transitive deps.
-			depManifestPath := filepath.Join(depRoot, ManifestFilename)
-			if info, err := os.Stat(depManifestPath); err == nil && !info.IsDir() {
-				depManifest, err := Load(depManifestPath)
-				if err != nil {
-					return fmt.Errorf("loading dependency %q manifest: %w", name, err)
-				}
-				for _, sd := range depManifest.Build.SrcDirs {
-					d, err := validateWithinRoot(depRoot, sd, fmt.Sprintf("dependency %q src_dirs", name))
+			if !noManifestRoots[depKey] {
+				depManifestPath := filepath.Join(depRoot, ManifestFilename)
+				if info, err := os.Stat(depManifestPath); err == nil && !info.IsDir() {
+					depManifest, err := Load(depManifestPath)
 					if err != nil {
+						return fmt.Errorf("loading dependency %q manifest: %w", name, err)
+					}
+					for _, sd := range depManifest.Build.SrcDirs {
+						d, err := validateWithinRoot(depRoot, sd, fmt.Sprintf("dependency %q src_dirs", name))
+						if err != nil {
+							return err
+						}
+						addDepDir(d)
+					}
+					addDepDir(depRoot)
+					manifestDepDirs[depKey] = depDirs
+					appendDepDirs(name, depDirs)
+					if err := walk(depManifest); err != nil {
 						return err
 					}
-					addDepDir(d)
+					continue
 				}
-				addDepDir(depRoot)
-				appendDepDirs(name, depDirs)
-				if err := walk(depManifest); err != nil {
-					return err
-				}
-				continue
+				noManifestRoots[depKey] = true
 			}
 
 			if len(dep.SrcDirs) > 0 {
@@ -608,19 +663,19 @@ func ResolveModuleFile(modName, baseDir string, searchDirs []string, depDirs map
 				return path, true
 			}
 		}
-		depNames := make([]string, 0, len(depDirs))
+		var matchedDeps []string
+		firstSnake := toSnakeCase(firstSeg)
 		for depName := range depDirs {
-			if depName != firstSeg {
-				depNames = append(depNames, depName)
+			if depName != firstSeg && (strings.EqualFold(depName, firstSeg) || toSnakeCase(depName) == firstSnake) {
+				matchedDeps = append(matchedDeps, depName)
 			}
 		}
-		sort.Strings(depNames)
-		firstSnake := toSnakeCase(firstSeg)
-		for _, depName := range depNames {
-			if strings.EqualFold(depName, firstSeg) || toSnakeCase(depName) == firstSnake {
-				if path, found := searchDep(depName, depDirs[depName]); found {
-					return path, true
-				}
+		if len(matchedDeps) > 1 {
+			sort.Strings(matchedDeps)
+		}
+		for _, depName := range matchedDeps {
+			if path, found := searchDep(depName, depDirs[depName]); found {
+				return path, true
 			}
 		}
 	}
@@ -637,6 +692,27 @@ func ResolveModuleFile(modName, baseDir string, searchDirs []string, depDirs map
 }
 
 func findModuleInDir(modName, dir string) (string, bool) {
+	if !strings.Contains(modName, ".") {
+		cand := filepath.Join(dir, modName+".fml")
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			return cand, true
+		}
+		lower := strings.ToLower(modName)
+		if lower != modName {
+			cand = filepath.Join(dir, lower+".fml")
+			if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+				return cand, true
+			}
+		}
+		snake := toSnakeCase(modName)
+		if snake != modName && snake != lower {
+			cand = filepath.Join(dir, snake+".fml")
+			if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+				return cand, true
+			}
+		}
+		return "", false
+	}
 	cands := moduleFileCandidates(modName)
 	for _, rel := range cands {
 		cand := filepath.Join(dir, rel+".fml")

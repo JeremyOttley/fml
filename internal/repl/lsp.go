@@ -26,18 +26,23 @@ import (
 // The server reads Content-Length frames, parses the buffer into a flat Arena,
 // checks types, and maps cursor positions to the 16-byte Token slice.
 type LSPServer struct {
-	mu             sync.Mutex
-	Docs           map[string]string
-	Versions       map[string]int
-	WorkspaceRoots []string
-	cache          map[string]*lspDocAnalysis
-	diskCache      map[string]*diskSymbolCacheEntry
-	diskDocCache   map[string]*diskDocCacheEntry
-	shuttingDown   bool
-	ExitCode       int
-	CacheHits      int
-	CacheMisses    int
-	Out            io.Writer
+	mu                 sync.Mutex
+	Docs               map[string]string
+	Versions           map[string]int
+	WorkspaceRoots     []string
+	cache              map[string]*lspDocAnalysis
+	diskCache          map[string]*diskSymbolCacheEntry
+	diskDocCache       map[string]*diskDocCacheEntry
+	projectPathsCache  map[string]*projectPathsCacheEntry
+	projectCacheGen    uint64
+	modResolveCache    map[modResolveKey]*modResolveCacheEntry
+	dirFMLCache        map[string]*dirFMLCacheEntry
+	workspaceWalkCache *workspaceWalkCacheEntry
+	shuttingDown       bool
+	ExitCode           int
+	CacheHits          int
+	CacheMisses        int
+	Out                io.Writer
 }
 
 type rpcError struct {

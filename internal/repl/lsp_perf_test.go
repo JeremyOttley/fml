@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func buildNestedFML(depth int) string {
@@ -464,5 +466,275 @@ func BenchmarkLSPDocumentLinksCached(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = srv.computeDocumentLinks(uri)
+	}
+}
+
+func setupM5F03Workspace(t testing.TB, extraFiles int) (string, string, string, string) {
+	t.Helper()
+	ws := t.TempDir()
+
+	depDir := filepath.Join(ws, "dep_lib")
+	depSrc := filepath.Join(depDir, "src")
+	if err := os.MkdirAll(depSrc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(depDir, "fml.toml"), []byte("[package]\nname = \"dep_lib\"\n[build]\nsrc_dirs = [\"src\"]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(depSrc, "DepMod.fml"), []byte("let depHelper x = x + 10\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	appDir := filepath.Join(ws, "app")
+	appSrc := filepath.Join(appDir, "src")
+	if err := os.MkdirAll(appSrc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := filepath.Join(appDir, "fml.toml")
+	manifestText := "[package]\nname = \"app\"\n[build]\nsrc_dirs = [\"src\"]\n[dependencies]\ndep_lib = { path = \"../dep_lib\" }\n"
+	if err := os.WriteFile(manifestPath, []byte(manifestText), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	helperPath := filepath.Join(appSrc, "Helper.fml")
+	if err := os.WriteFile(helperPath, []byte("let helperCalc x = x * 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < extraFiles; i++ {
+		p := filepath.Join(appSrc, fmt.Sprintf("Extra%02d.fml", i))
+		if err := os.WriteFile(p, []byte(fmt.Sprintf("let extraFn%02d x = x + %d\n", i, i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mainPath := filepath.Join(appSrc, "Main.fml")
+	mainSrc := "open Helper\nopen DepMod\nlet runMain v = helperCalc v + depHelper v\nopen \n"
+	if err := os.WriteFile(mainPath, []byte(mainSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return appDir, manifestPath, mainPath, helperPath
+}
+
+func TestM5F03_ProjectDiscoveryAndWorkspaceCaches(t *testing.T) {
+	appDir, manifestPath, mainPath, helperPath := setupM5F03Workspace(t, 12)
+	var out bytes.Buffer
+	srv := NewLSPServer(&out)
+	srv.WorkspaceRoots = []string{appDir}
+
+	mainURI := localPathToURI(mainPath)
+	mainSrcBytes, err := os.ReadFile(mainPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.HandleJSONRPC(marshalLSPRequest(t, 0, "textDocument/didOpen", map[string]any{
+		"textDocument": map[string]any{"uri": mainURI, "version": 1, "text": string(mainSrcBytes)},
+	}))
+
+	// 1. Cross-file module lookup (Helper and DepMod) hits cache on repeat calls.
+	u1, e1 := srv.findModuleDocAnalysis(mainURI, "Helper")
+	if u1 == "" || e1 == nil {
+		t.Fatalf("expected Helper module analysis, got (%q, %v)", u1, e1)
+	}
+	uDep, eDep := srv.findModuleDocAnalysis(mainURI, "DepMod")
+	if uDep == "" || eDep == nil {
+		t.Fatalf("expected DepMod module analysis, got (%q, %v)", uDep, eDep)
+	}
+	hitsBefore := srv.CacheHits
+	missesBefore := srv.CacheMisses
+	if u1b, e1b := srv.findModuleDocAnalysis(mainURI, "Helper"); u1b != u1 || e1b == nil {
+		t.Fatalf("expected cached Helper lookup, got (%q, %v)", u1b, e1b)
+	}
+	if srv.CacheHits <= hitsBefore || srv.CacheMisses != missesBefore {
+		t.Fatalf("expected cache hit on repeated findModuleDocAnalysis (hits %d->%d, misses %d->%d)", hitsBefore, srv.CacheHits, missesBefore, srv.CacheMisses)
+	}
+
+	// 2. open module completion includes Helper and dep_lib.
+	compItems := srv.computeCompletion(mainURI, lspPosition{Line: 3, Character: 5})
+	hasLabel := func(items []lspCompletionItem, label string) bool {
+		for _, it := range items {
+			if it.Label == label {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasLabel(compItems, "Helper") || !hasLabel(compItems, "dep_lib") {
+		t.Fatalf("expected Helper and dep_lib in open completions, got %+v", compItems)
+	}
+
+	// 3. workspace/symbol finds symbols across open + closed project/dep files.
+	wsSyms := srv.computeWorkspaceSymbols("helperCalc")
+	if len(wsSyms) == 0 || wsSyms[0].Name != "helperCalc" {
+		t.Fatalf("expected helperCalc in workspace symbols, got %+v", wsSyms)
+	}
+
+	// 4. Editing Helper.fml on disk invalidates disk symbol & disk doc caches.
+	if err := os.WriteFile(helperPath, []byte("let helperCalcRenamed x = x * 3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wsSymsAfterEdit := srv.computeWorkspaceSymbols("helperCalcRenamed")
+	if len(wsSymsAfterEdit) == 0 || wsSymsAfterEdit[0].Name != "helperCalcRenamed" {
+		t.Fatalf("expected helperCalcRenamed after disk edit, got %+v", wsSymsAfterEdit)
+	}
+
+	// 5. Adding a new .fml file in src/ is picked up by open completion & workspace/symbol.
+	newModPath := filepath.Join(filepath.Dir(mainPath), "BrandNewMod.fml")
+	if err := os.WriteFile(newModPath, []byte("let brandNewSym x = x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	compAfterAdd := srv.computeCompletion(mainURI, lspPosition{Line: 3, Character: 5})
+	if !hasLabel(compAfterAdd, "BrandNewMod") {
+		t.Fatalf("expected BrandNewMod in open completions after file creation, got %+v", compAfterAdd)
+	}
+	wsAfterAdd := srv.computeWorkspaceSymbols("brandNewSym")
+	if len(wsAfterAdd) == 0 || wsAfterAdd[0].Name != "brandNewSym" {
+		t.Fatalf("expected brandNewSym in workspace symbols after file creation, got %+v", wsAfterAdd)
+	}
+
+	// 6. Updating fml.toml to add a new src_dirs root invalidates project path caches.
+	extraRoot := filepath.Join(appDir, "extra_src")
+	if err := os.MkdirAll(extraRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extraRoot, "ExtraRootMod.fml"), []byte("let extraRootFn x = x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	updatedManifest := "[package]\nname = \"app\"\n[build]\nsrc_dirs = [\"src\", \"extra_src\"]\n[dependencies]\ndep_lib = { path = \"../dep_lib\" }\n"
+	if err := os.WriteFile(manifestPath, []byte(updatedManifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Trigger via didSave on fml.toml as well as direct stat check.
+	srv.HandleJSONRPC(marshalLSPRequest(t, 0, "textDocument/didSave", map[string]any{
+		"textDocument": map[string]any{"uri": localPathToURI(manifestPath)},
+	}))
+	if uExtra, eExtra := srv.findModuleDocAnalysis(mainURI, "ExtraRootMod"); uExtra == "" || eExtra == nil {
+		t.Fatalf("expected ExtraRootMod to resolve after fml.toml update, got (%q, %v)", uExtra, eExtra)
+	}
+	wsExtra := srv.computeWorkspaceSymbols("extraRootFn")
+	if len(wsExtra) == 0 || wsExtra[0].Name != "extraRootFn" {
+		t.Fatalf("expected extraRootFn in workspace symbols after fml.toml update, got %+v", wsExtra)
+	}
+}
+
+func TestM5F03_ConcurrentProjectAndWorkspaceQueriesRaceSafety(t *testing.T) {
+	appDir, manifestPath, mainPath, _ := setupM5F03Workspace(t, 8)
+	var out bytes.Buffer
+	srv := NewLSPServer(&out)
+	srv.WorkspaceRoots = []string{appDir}
+	mainURI := localPathToURI(mainPath)
+	raw, err := os.ReadFile(mainPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.HandleJSONRPC(marshalLSPRequest(t, 0, "textDocument/didOpen", map[string]any{
+		"textDocument": map[string]any{"uri": mainURI, "version": 1, "text": string(raw)},
+	}))
+
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 8; i++ {
+				switch (worker + i) % 3 {
+				case 0:
+					srv.HandleJSONRPC(marshalLSPRequest(t, worker*100+i+1, "textDocument/definition", map[string]any{
+						"textDocument": map[string]any{"uri": mainURI},
+						"position":     lspPosition{Line: 2, Character: 18},
+					}))
+				case 1:
+					srv.HandleJSONRPC(marshalLSPRequest(t, worker*100+i+1, "textDocument/completion", map[string]any{
+						"textDocument": map[string]any{"uri": mainURI},
+						"position":     lspPosition{Line: 3, Character: 5},
+					}))
+				case 2:
+					srv.HandleJSONRPC(marshalLSPRequest(t, worker*100+i+1, "workspace/symbol", map[string]any{
+						"query": "extra",
+					}))
+				}
+				if worker == 0 && i == 4 {
+					srv.HandleJSONRPC(marshalLSPRequest(t, 0, "textDocument/didSave", map[string]any{
+						"textDocument": map[string]any{"uri": localPathToURI(manifestPath)},
+					}))
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func ageDirTree(t testing.TB, root string) {
+	t.Helper()
+	past := time.Now().Add(-2 * time.Second)
+	var dirs []string
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			dirs = append(dirs, p)
+		} else {
+			_ = os.Chtimes(p, past, past)
+		}
+		return nil
+	})
+	for i := len(dirs) - 1; i >= 0; i-- {
+		_ = os.Chtimes(dirs[i], past, past)
+	}
+}
+
+func BenchmarkLSPFindModuleDocAnalysisCached(b *testing.B) {
+	appDir, _, mainPath, _ := setupM5F03Workspace(b, 20)
+	ageDirTree(b, filepath.Dir(appDir))
+	srv := NewLSPServer(&bytes.Buffer{})
+	srv.WorkspaceRoots = []string{appDir}
+	mainURI := localPathToURI(mainPath)
+	raw, err := os.ReadFile(mainPath)
+	if err != nil {
+		b.Fatal(err)
+	}
+	srv.Docs[mainURI] = string(raw)
+	_, _ = srv.findModuleDocAnalysis(mainURI, "DepMod")
+	_, _ = srv.findModuleDocAnalysis(mainURI, "List")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = srv.findModuleDocAnalysis(mainURI, "DepMod")
+		_, _ = srv.findModuleDocAnalysis(mainURI, "List")
+	}
+}
+
+func BenchmarkLSPCompleteOpenModulesCached(b *testing.B) {
+	appDir, _, mainPath, _ := setupM5F03Workspace(b, 20)
+	ageDirTree(b, filepath.Dir(appDir))
+	srv := NewLSPServer(&bytes.Buffer{})
+	srv.WorkspaceRoots = []string{appDir}
+	mainURI := localPathToURI(mainPath)
+	srv.Docs[mainURI] = "open Helper\nopen DepMod\nlet runMain v = helperCalc v + depHelper v\n"
+	ent := srv.getDocAnalysis(mainURI)
+	_ = srv.completeOpenModules(mainURI, ent.parser.Arena, ent.checker, "")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = srv.completeOpenModules(mainURI, ent.parser.Arena, ent.checker, "")
+	}
+}
+
+func BenchmarkLSPWorkspaceSymbolsCached(b *testing.B) {
+	appDir, _, mainPath, _ := setupM5F03Workspace(b, 30)
+	ageDirTree(b, filepath.Dir(appDir))
+	srv := NewLSPServer(&bytes.Buffer{})
+	srv.WorkspaceRoots = []string{appDir}
+	mainURI := localPathToURI(mainPath)
+	raw, err := os.ReadFile(mainPath)
+	if err != nil {
+		b.Fatal(err)
+	}
+	srv.Docs[mainURI] = string(raw)
+	_ = srv.computeWorkspaceSymbols("extra")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = srv.computeWorkspaceSymbols("extra")
 	}
 }

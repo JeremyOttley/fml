@@ -15,6 +15,63 @@ import (
 	"fml/internal/types"
 )
 
+const lspRacyModTimeWindow = 15 * time.Millisecond
+
+type fileStamp struct {
+	modTime    time.Time
+	size       int64
+	capturedAt time.Time
+}
+
+func (st fileStamp) matches(info os.FileInfo) bool {
+	if info.Size() != st.size || !info.ModTime().Equal(st.modTime) {
+		return false
+	}
+	return st.capturedAt.Sub(st.modTime) >= lspRacyModTimeWindow
+}
+
+type dirStamp struct {
+	modTime    time.Time
+	capturedAt time.Time
+}
+
+func (st dirStamp) matches(info os.FileInfo) bool {
+	if !info.ModTime().Equal(st.modTime) {
+		return false
+	}
+	return st.capturedAt.Sub(st.modTime) >= lspRacyModTimeWindow
+}
+
+type projectPathsCacheEntry struct {
+	hasManifest    bool
+	manifestPath   string
+	manifestStamps map[string]fileStamp
+	paths          *project.ResolutionPaths
+	gen            uint64
+}
+
+type modResolveKey struct {
+	dir     string
+	modName string
+}
+
+type modResolveCacheEntry struct {
+	path       string
+	projectGen uint64
+	dirStamps  map[string]dirStamp
+}
+
+type dirFMLCacheEntry struct {
+	stamp dirStamp
+	files []string
+}
+
+type workspaceWalkCacheEntry struct {
+	roots     []string
+	dirStamps map[string]dirStamp
+	files     []string
+}
+
 type diskDocCacheEntry struct {
 	modTime  time.Time
 	size     int64
@@ -28,21 +85,23 @@ type nodeIntBounds struct {
 }
 
 type lspDocAnalysis struct {
-	text               string
-	version            int
-	parser             *parser.Parser
-	root               ast.NodeID
-	parseErr           error
-	checker            *types.Checker
-	inferErr           error
-	warnings           []string
-	scopes             *lexicalScopeIndex
-	lineBounds         []nodeIntBounds
-	tokenSpans         []nodeIntBounds
-	selectionRanges    []lspRange
-	selectionReady     bool
-	callHierarchyDecls []callHierarchyDecl
-	callHierarchyReady bool
+	text                  string
+	version               int
+	parser                *parser.Parser
+	root                  ast.NodeID
+	parseErr              error
+	checker               *types.Checker
+	inferErr              error
+	warnings              []string
+	scopes                *lexicalScopeIndex
+	lineBounds            []nodeIntBounds
+	tokenSpans            []nodeIntBounds
+	selectionRanges       []lspRange
+	selectionReady        bool
+	callHierarchyDecls    []callHierarchyDecl
+	callHierarchyReady    bool
+	workspaceSymbols      []lspWorkspaceSymbol
+	workspaceSymbolsReady bool
 }
 
 type lexicalDecl struct {
@@ -128,6 +187,15 @@ func (s *LSPServer) invalidateCache(changedURI string) {
 		clean := filepath.Clean(lp)
 		delete(s.diskCache, clean)
 		delete(s.diskDocCache, clean)
+		if filepath.Base(clean) == project.ManifestFilename {
+			s.projectPathsCache = nil
+			s.modResolveCache = nil
+			s.dirFMLCache = nil
+			s.workspaceWalkCache = nil
+			s.projectCacheGen++
+		} else {
+			delete(s.dirFMLCache, filepath.Dir(clean))
+		}
 	}
 	if s.cache == nil {
 		return
@@ -691,6 +759,137 @@ func docURIModuleStem(uri string) string {
 	return strings.TrimSuffix(base, ".fml")
 }
 
+func (s *LSPServer) getProjectPaths(startDir string) (*project.ResolutionPaths, uint64) {
+	if startDir == "" {
+		return nil, s.projectCacheGen
+	}
+	cleanDir := filepath.Clean(startDir)
+	if s.projectPathsCache != nil {
+		if cached, ok := s.projectPathsCache[cleanDir]; ok {
+			if cached.hasManifest {
+				valid := true
+				for mp, st := range cached.manifestStamps {
+					info, err := os.Stat(mp)
+					if err != nil || info.IsDir() || !st.matches(info) {
+						valid = false
+						break
+					}
+				}
+				if valid {
+					return cached.paths, cached.gen
+				}
+			} else {
+				// Negative cache: re-check only if a local fml.toml appeared in cleanDir.
+				if _, err := os.Stat(filepath.Join(cleanDir, project.ManifestFilename)); os.IsNotExist(err) {
+					return nil, cached.gen
+				}
+			}
+		}
+	}
+
+	s.projectCacheGen++
+	gen := s.projectCacheGen
+	entry := &projectPathsCacheEntry{gen: gen}
+
+	manifestPath, err := project.DiscoverPath(cleanDir)
+	if err == nil && manifestPath != "" {
+		if manifest, loadErr := project.Load(manifestPath); loadErr == nil && manifest != nil {
+			if paths, resErr := manifest.ResolvePaths(); resErr == nil && paths != nil {
+				now := time.Now()
+				stamps := make(map[string]fileStamp, len(paths.Manifests)+1)
+				recordStamp := func(mp string) {
+					if mp == "" {
+						return
+					}
+					if _, exists := stamps[mp]; exists {
+						return
+					}
+					if info, stErr := os.Stat(mp); stErr == nil && !info.IsDir() {
+						stamps[mp] = fileStamp{modTime: info.ModTime(), size: info.Size(), capturedAt: now}
+					}
+				}
+				recordStamp(manifestPath)
+				for _, mp := range paths.Manifests {
+					recordStamp(mp)
+				}
+				entry.hasManifest = true
+				entry.manifestPath = manifestPath
+				entry.manifestStamps = stamps
+				entry.paths = paths
+			}
+		}
+	}
+
+	if s.projectPathsCache == nil {
+		s.projectPathsCache = make(map[string]*projectPathsCacheEntry)
+	}
+	s.projectPathsCache[cleanDir] = entry
+	return entry.paths, entry.gen
+}
+
+func (s *LSPServer) getDirFMLFiles(dir string) []string {
+	if dir == "" {
+		return nil
+	}
+	cleanDir := filepath.Clean(dir)
+	info, err := os.Stat(cleanDir)
+	if err != nil || !info.IsDir() {
+		delete(s.dirFMLCache, cleanDir)
+		return nil
+	}
+	if s.dirFMLCache != nil {
+		if cached, ok := s.dirFMLCache[cleanDir]; ok && cached.stamp.matches(info) {
+			return cached.files
+		}
+	}
+	entries, err := os.ReadDir(cleanDir)
+	if err != nil {
+		return nil
+	}
+	now := time.Now()
+	files := make([]string, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".fml") {
+			continue
+		}
+		files = append(files, e.Name())
+	}
+	if s.dirFMLCache == nil {
+		s.dirFMLCache = make(map[string]*dirFMLCacheEntry)
+	}
+	s.dirFMLCache[cleanDir] = &dirFMLCacheEntry{
+		stamp: dirStamp{modTime: info.ModTime(), capturedAt: now},
+		files: files,
+	}
+	return files
+}
+
+func (s *LSPServer) loadDiskDocAnalysis(clean string, info os.FileInfo) (string, *lspDocAnalysis) {
+	if s.diskDocCache != nil {
+		if cached, ok := s.diskDocCache[clean]; ok && cached.size == info.Size() && cached.modTime.Equal(info.ModTime()) {
+			s.CacheHits++
+			return cached.uri, cached.analysis
+		}
+	}
+	b, readErr := os.ReadFile(clean)
+	if readErr != nil {
+		return "", nil
+	}
+	s.CacheMisses++
+	targetURI := localPathToURI(clean)
+	ent := analyzeDocumentText(targetURI, string(b), 0)
+	if s.diskDocCache == nil {
+		s.diskDocCache = make(map[string]*diskDocCacheEntry)
+	}
+	s.diskDocCache[clean] = &diskDocCacheEntry{
+		modTime:  info.ModTime(),
+		size:     info.Size(),
+		uri:      targetURI,
+		analysis: ent,
+	}
+	return targetURI, ent
+}
+
 func (s *LSPServer) findModuleDocAnalysis(fromURI, modName string) (string, *lspDocAnalysis) {
 	// 1. Prefer open documents in the workspace matching module name or filename.
 	var uris []string
@@ -715,46 +914,85 @@ func (s *LSPServer) findModuleDocAnalysis(fromURI, modName string) (string, *lsp
 		}
 	}
 
-	// 2. Fallback to disk via fml.toml manifest paths and fromURI's directory.
+	// 2. Fallback to disk via cached fml.toml manifest paths and fromURI's directory.
 	local := uriToLocalPath(fromURI)
 	if local == "" {
 		return "", nil
 	}
-	dir := filepath.Dir(local)
+	dir := filepath.Clean(filepath.Dir(local))
+	paths, projGen := s.getProjectPaths(dir)
 	var searchDirs []string
 	var depDirs map[string][]string
-	if manifest, err := project.Discover(local); err == nil && manifest != nil {
-		if paths, err := manifest.ResolvePaths(); err == nil && paths != nil {
-			searchDirs = paths.SearchDirs
-			depDirs = paths.DepDirs
+	if paths != nil {
+		searchDirs = paths.SearchDirs
+		depDirs = paths.DepDirs
+	}
+
+	key := modResolveKey{dir: dir, modName: modName}
+	if s.modResolveCache != nil {
+		if cached, ok := s.modResolveCache[key]; ok && cached.projectGen == projGen {
+			if cached.path != "" {
+				if info, err := os.Stat(cached.path); err == nil && !info.IsDir() {
+					return s.loadDiskDocAnalysis(cached.path, info)
+				}
+			} else {
+				valid := true
+				for d, st := range cached.dirStamps {
+					info, err := os.Stat(d)
+					if err != nil || !info.IsDir() || !st.matches(info) {
+						valid = false
+						break
+					}
+				}
+				if valid {
+					return "", nil
+				}
+			}
 		}
+	}
+
+	if s.modResolveCache == nil {
+		s.modResolveCache = make(map[modResolveKey]*modResolveCacheEntry)
 	}
 	if cand, ok := project.ResolveModuleFile(modName, dir, searchDirs, depDirs); ok {
 		clean := filepath.Clean(cand)
-		info, err := os.Stat(clean)
-		if err == nil {
-			if s.diskDocCache != nil {
-				if cached, ok := s.diskDocCache[clean]; ok && cached.size == info.Size() && cached.modTime.Equal(info.ModTime()) {
-					s.CacheHits++
-					return cached.uri, cached.analysis
-				}
+		if info, err := os.Stat(clean); err == nil && !info.IsDir() {
+			s.modResolveCache[key] = &modResolveCacheEntry{
+				path:       clean,
+				projectGen: projGen,
 			}
-			if b, readErr := os.ReadFile(clean); readErr == nil {
-				s.CacheMisses++
-				targetURI := localPathToURI(clean)
-				ent := analyzeDocumentText(targetURI, string(b), 0)
-				if s.diskDocCache == nil {
-					s.diskDocCache = make(map[string]*diskDocCacheEntry)
-				}
-				s.diskDocCache[clean] = &diskDocCacheEntry{
-					modTime:  info.ModTime(),
-					size:     info.Size(),
-					uri:      targetURI,
-					analysis: ent,
-				}
-				return targetURI, ent
-			}
+			return s.loadDiskDocAnalysis(clean, info)
 		}
+	}
+
+	// Record negative lookup with directory mtimes so newly added files invalidate automatically.
+	now := time.Now()
+	dirStamps := make(map[string]dirStamp, 1+len(searchDirs))
+	recordDir := func(d string) {
+		if d == "" {
+			return
+		}
+		cleanD := filepath.Clean(d)
+		if _, exists := dirStamps[cleanD]; exists {
+			return
+		}
+		if info, err := os.Stat(cleanD); err == nil && info.IsDir() {
+			dirStamps[cleanD] = dirStamp{modTime: info.ModTime(), capturedAt: now}
+		}
+	}
+	recordDir(dir)
+	for _, sd := range searchDirs {
+		recordDir(sd)
+	}
+	for _, dirs := range depDirs {
+		for _, dd := range dirs {
+			recordDir(dd)
+		}
+	}
+	s.modResolveCache[key] = &modResolveCacheEntry{
+		path:       "",
+		projectGen: projGen,
+		dirStamps:  dirStamps,
 	}
 	return "", nil
 }
