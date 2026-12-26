@@ -2106,55 +2106,413 @@ func evalInlineConstExpr(prog *Program, id InstrID, paramToArg map[token.StringI
 	return IRInstr{}, false
 }
 
-func eliminateDeadBindings(prog *Program, fnEnv map[token.StringID]IRInstr, userSyms, nonFlatSyms, mutableSyms map[token.StringID]bool) bool {
-	changed := false
-	liveUses, reachable := computeLiveSymbolUsesAndReachable(prog)
+const multiScopeID = ^uint32(0)
 
-	// 1. Eliminate scoped `let x = rhs in x` and `let unused = pure in body`
-	for i := 0; i < len(prog.Instrs); i++ {
-		if i < len(reachable) && !reachable[i] {
-			continue
+type liveScopeInfo struct {
+	nodeScope    []uint32 // 0 = unreachable, multiScopeID = reached in >=2 distinct scopes
+	enterTime    []uint32 // DFS entry timestamp on first visit
+	exitTime     []uint32 // DFS exit timestamp on first visit
+	uses         []uint32 // dense live-use count indexed by token.StringID (for ID < len(uses))
+	soleVarPlus1 []uint32 // dense sole IRVar InstrID+1 indexed by token.StringID (0 = none/multiple)
+	usesOverflow map[token.StringID]uint32
+	soleOverflow map[token.StringID]InstrID
+}
+
+func (info *liveScopeInfo) addUse(sym token.StringID, varID InstrID) {
+	if sym == token.NoString {
+		return
+	}
+	if int(sym) < len(info.uses) {
+		info.uses[sym]++
+		if info.uses[sym] == 1 && varID != NoInstr {
+			info.soleVarPlus1[sym] = uint32(varID) + 1
+		} else {
+			info.soleVarPlus1[sym] = 0
 		}
-		ins := prog.Instrs[i]
-		if ins.Kind == IRLet && ins.Flags == 0 && InstrID(ins.Arg1) != NoInstr &&
-			int(ins.Arg0) < len(prog.Instrs) && int(ins.Arg1) < len(prog.Instrs) {
-			sym := token.StringID(ins.Data)
-			if !nonFlatSyms[sym] {
-				bodyIns := prog.Instrs[ins.Arg1]
-				if bodyIns.Kind == IRVar && token.StringID(bodyIns.Data) == sym {
-					prog.Instrs[i] = prog.Instrs[ins.Arg0]
-					changed = true
-					continue
+		return
+	}
+	if info.usesOverflow == nil {
+		info.usesOverflow = make(map[token.StringID]uint32)
+	}
+	info.usesOverflow[sym]++
+	if info.usesOverflow[sym] == 1 && varID != NoInstr {
+		if info.soleOverflow == nil {
+			info.soleOverflow = make(map[token.StringID]InstrID)
+		}
+		info.soleOverflow[sym] = varID
+	} else if info.soleOverflow != nil {
+		delete(info.soleOverflow, sym)
+	}
+}
+
+func (info *liveScopeInfo) useCount(sym token.StringID) uint32 {
+	if int(sym) < len(info.uses) {
+		return info.uses[sym]
+	}
+	return info.usesOverflow[sym]
+}
+
+func (info *liveScopeInfo) clearUses(sym token.StringID) {
+	if int(sym) < len(info.uses) {
+		info.uses[sym] = 0
+		info.soleVarPlus1[sym] = 0
+		return
+	}
+	if info.usesOverflow != nil {
+		info.usesOverflow[sym] = 0
+	}
+	if info.soleOverflow != nil {
+		delete(info.soleOverflow, sym)
+	}
+}
+
+func (info *liveScopeInfo) soleVarID(sym token.StringID) (InstrID, bool) {
+	if int(sym) < len(info.soleVarPlus1) {
+		v := info.soleVarPlus1[sym]
+		if v == 0 {
+			return NoInstr, false
+		}
+		return InstrID(v - 1), true
+	}
+	if info.soleOverflow == nil {
+		return NoInstr, false
+	}
+	id, ok := info.soleOverflow[sym]
+	return id, ok
+}
+
+// analyzeLiveAndSameScopeUses computes reachability, total live symbol uses,
+// substitution scope IDs (partitioned at IRFn, loop, and IRStore boundaries),
+// DFS enter/exit timestamps, and each single-use symbol's sole IRVar InstrID
+// in a single O(N) pass.
+func analyzeLiveAndSameScopeUses(prog *Program) liveScopeInfo {
+	n := len(prog.Instrs)
+	symCap := 0
+	if prog.Strings != nil {
+		symCap = prog.Strings.Len() + 1
+	}
+	info := liveScopeInfo{
+		nodeScope:    make([]uint32, n),
+		enterTime:    make([]uint32, n),
+		exitTime:     make([]uint32, n),
+		uses:         make([]uint32, symCap),
+		soleVarPlus1: make([]uint32, symCap),
+	}
+
+	var nextScope uint32 = 2
+	var tick uint32
+	var walk func(id InstrID, curScope uint32)
+	walk = func(id InstrID, curScope uint32) {
+		if id == NoInstr || int(id) >= len(prog.Instrs) {
+			return
+		}
+		prevScope := info.nodeScope[id]
+		firstVisit := prevScope == 0
+		if !firstVisit {
+			if prevScope == curScope || prevScope == multiScopeID {
+				return
+			}
+			curScope = multiScopeID
+		}
+		info.nodeScope[id] = curScope
+		if firstVisit {
+			tick++
+			info.enterTime[id] = tick
+		}
+
+		ins := prog.Instrs[id]
+		switch ins.Kind {
+		case IRConst:
+		case IRVar:
+			if firstVisit {
+				info.addUse(token.StringID(ins.Data), id)
+			}
+		case IRLet, IRApp:
+			walk(InstrID(ins.Arg0), curScope)
+			walk(InstrID(ins.Arg1), curScope)
+		case IRFn:
+			if firstVisit {
+				childScope := nextScope
+				nextScope++
+				walk(InstrID(ins.Arg0), childScope)
+			}
+		case IRSwitch:
+			walk(InstrID(ins.Arg0), curScope)
+			walk(InstrID(ins.Aux), curScope)
+			count := uint32(ins.Data)
+			for i := uint32(0); i < count; i++ {
+				idx := ins.Arg1 + i*2 + 1
+				if int(idx) < len(prog.Extra) {
+					walk(InstrID(prog.Extra[idx]), curScope)
 				}
-				if isPureExpr(prog, prog.Instrs[ins.Arg0], fnEnv, userSyms, mutableSyms) {
-					uses := liveUses[sym]
-					if uses == 0 {
-						prog.Instrs[i] = prog.Instrs[ins.Arg1]
-						changed = true
-						continue
+			}
+		case IRPrim:
+			switch ins.SubOp {
+			case PrimWhile, PrimForIn, PrimForTo:
+				if firstVisit {
+					s0 := nextScope
+					nextScope++
+					walk(InstrID(ins.Arg0), s0)
+					s1 := nextScope
+					nextScope++
+					walk(InstrID(ins.Arg1), s1)
+				}
+			case PrimSeqBlock:
+				for i := uint32(0); i < ins.Arg1; i++ {
+					if int(ins.Arg0+i) < len(prog.Extra) {
+						walk(InstrID(prog.Extra[ins.Arg0+i]), curScope)
 					}
-					rhs := prog.Instrs[ins.Arg0]
-					if uses == 1 && isInlinablePurePrim(prog, rhs, fnEnv, userSyms, mutableSyms) &&
-						countSameScopeVarUses(prog, InstrID(ins.Arg1), sym, make(map[InstrID]bool)) == 1 {
-						replaceSameScopeVar(prog, InstrID(ins.Arg1), sym, rhs, make(map[InstrID]bool))
-						prog.Instrs[i] = prog.Instrs[ins.Arg1]
-						liveUses[sym] = 0
-						changed = true
+				}
+			case PrimSprintf:
+				for i := uint32(0); i < ins.Arg1; i += 2 {
+					if int(ins.Arg0+i) < len(prog.Extra) {
+						walk(InstrID(prog.Extra[ins.Arg0+i]), curScope)
 					}
+				}
+			case PrimNeg, PrimNot, PrimRaise, PrimSeqGen:
+				walk(InstrID(ins.Arg0), curScope)
+			default:
+				walk(InstrID(ins.Arg0), curScope)
+				walk(InstrID(ins.Arg1), curScope)
+			}
+		case IRAlloc:
+			switch ins.SubOp {
+			case AllocADT:
+				walk(InstrID(ins.Arg0), curScope)
+			case AllocRecord:
+				if ins.Flags != 0 {
+					walk(InstrID(ins.Aux), curScope)
+				}
+				for i := uint32(0); i+1 < ins.Arg1; i += 2 {
+					if int(ins.Arg0+i+1) < len(prog.Extra) {
+						walk(InstrID(prog.Extra[ins.Arg0+i+1]), curScope)
+					}
+				}
+			case AllocTuple, AllocList, AllocArray:
+				for i := uint32(0); i < ins.Arg1; i++ {
+					if int(ins.Arg0+i) < len(prog.Extra) {
+						walk(InstrID(prog.Extra[ins.Arg0+i]), curScope)
+					}
+				}
+			}
+		case IRLoad:
+			if firstVisit && ins.SubOp == LoadRecordField && ins.Aux != 0 {
+				info.addUse(token.StringID(ins.Aux), NoInstr)
+			}
+			walk(InstrID(ins.Arg0), curScope)
+			if ins.SubOp == LoadADTPayload && ins.Arg1 != 0 && InstrID(ins.Arg1) != NoInstr {
+				walk(InstrID(ins.Arg1), curScope)
+			}
+		case IRStore:
+			if firstVisit {
+				if ins.SubOp == StoreVar && ins.Data != 0 {
+					info.addUse(token.StringID(ins.Data), NoInstr)
+				}
+				s := nextScope
+				nextScope++
+				switch ins.SubOp {
+				case StoreVar:
+					walk(InstrID(ins.Arg1), s)
+				case StoreArrayElem:
+					walk(InstrID(ins.Arg0), s)
+					walk(InstrID(ins.Arg1), s)
+					walk(InstrID(ins.Aux), s)
+				case StoreRecordField:
+					walk(InstrID(ins.Arg0), s)
+					walk(InstrID(ins.Arg1), s)
+				}
+			}
+		}
+
+		if firstVisit {
+			info.exitTime[id] = tick
+		}
+	}
+
+	walk(prog.Root, 1)
+	if prog.Strings != nil {
+		for _, ins := range prog.Instrs {
+			if ins.Kind == IRLet && ins.Data != 0 {
+				sym := token.StringID(ins.Data)
+				b := prog.Strings.Bytes(sym)
+				if (len(b) >= 6 && string(b[:6]) == "bench_") || (len(b) >= 5 && string(b[:5]) == "test_") {
+					info.addUse(sym, NoInstr)
+					s := nextScope
+					nextScope++
+					walk(InstrID(ins.Arg0), s)
 				}
 			}
 		}
 	}
+	return info
+}
 
-	// 2. Recompute reachable variable uses from Root if step 1 modified bindings
-	usedSyms := liveUses
-	if changed {
-		usedSyms, reachable = computeLiveSymbolUsesAndReachable(prog)
+func eliminateDeadBindings(prog *Program, fnEnv map[token.StringID]IRInstr, userSyms, nonFlatSyms, mutableSyms map[token.StringID]bool) bool {
+	changed := false
+	info := analyzeLiveAndSameScopeUses(prog)
+
+	var elimTargetPlus1 []uint32
+	setElim := func(id, target InstrID) {
+		if elimTargetPlus1 == nil {
+			elimTargetPlus1 = make([]uint32, len(prog.Instrs))
+		}
+		elimTargetPlus1[id] = uint32(target) + 1
 	}
 
-	// 3. Prune dead pure non-final elements and fuse single-use pure bindings in PrimSeqBlock instructions
+	// 1a. Substitute single-use same-scope pure primitives in scoped IRLet bindings
+	// before any in-place IRLet collapse can copy an IRVar into a new InstrID slot.
 	for i := 0; i < len(prog.Instrs); i++ {
-		if i < len(reachable) && !reachable[i] {
+		if i < len(info.nodeScope) && info.nodeScope[i] == 0 {
+			continue
+		}
+		ins := prog.Instrs[i]
+		if ins.Kind != IRLet || ins.Flags != 0 || InstrID(ins.Arg1) == NoInstr ||
+			int(ins.Arg0) >= len(prog.Instrs) || int(ins.Arg1) >= len(prog.Instrs) {
+			continue
+		}
+		sym := token.StringID(ins.Data)
+		if nonFlatSyms[sym] || info.useCount(sym) != 1 {
+			continue
+		}
+		varID, ok := info.soleVarID(sym)
+		if !ok || int(varID) >= len(prog.Instrs) || prog.Instrs[varID].Kind != IRVar {
+			continue
+		}
+		letScope := info.nodeScope[i]
+		if letScope == 0 || letScope == multiScopeID || info.nodeScope[varID] != letScope {
+			continue
+		}
+		if info.enterTime[varID] < info.enterTime[ins.Arg1] || info.enterTime[varID] > info.exitTime[ins.Arg1] {
+			continue
+		}
+		rhs := prog.Instrs[ins.Arg0]
+		if !isInlinablePurePrim(prog, rhs, fnEnv, userSyms, mutableSyms) {
+			continue
+		}
+		prog.Instrs[varID] = rhs
+		info.clearUses(sym)
+		setElim(InstrID(i), InstrID(ins.Arg1))
+		changed = true
+	}
+
+	// 1b. Eliminate scoped `let x = rhs in x`, unused pure `let`, and substituted `let`s.
+	for i := 0; i < len(prog.Instrs); i++ {
+		if i < len(info.nodeScope) && info.nodeScope[i] == 0 {
+			continue
+		}
+		if elimTargetPlus1 != nil && elimTargetPlus1[i] != 0 {
+			continue
+		}
+		ins := prog.Instrs[i]
+		if ins.Kind != IRLet || ins.Flags != 0 || InstrID(ins.Arg1) == NoInstr ||
+			int(ins.Arg0) >= len(prog.Instrs) || int(ins.Arg1) >= len(prog.Instrs) {
+			continue
+		}
+		sym := token.StringID(ins.Data)
+		if nonFlatSyms[sym] {
+			continue
+		}
+		bodyIns := prog.Instrs[ins.Arg1]
+		if bodyIns.Kind == IRVar && token.StringID(bodyIns.Data) == sym {
+			setElim(InstrID(i), InstrID(ins.Arg0))
+			changed = true
+			continue
+		}
+		if info.useCount(sym) == 0 && isPureExpr(prog, prog.Instrs[ins.Arg0], fnEnv, userSyms, mutableSyms) {
+			setElim(InstrID(i), InstrID(ins.Arg1))
+			changed = true
+		}
+	}
+
+	if elimTargetPlus1 != nil {
+		for i := 0; i < len(elimTargetPlus1); i++ {
+			if elimTargetPlus1[i] == 0 {
+				continue
+			}
+			target := InstrID(elimTargetPlus1[i] - 1)
+			steps := 0
+			for int(target) < len(elimTargetPlus1) && elimTargetPlus1[target] != 0 {
+				next := InstrID(elimTargetPlus1[target] - 1)
+				if next == target || steps >= len(elimTargetPlus1) {
+					break
+				}
+				target = next
+				steps++
+			}
+			cur := InstrID(i)
+			for cur != target && int(cur) < len(elimTargetPlus1) && elimTargetPlus1[cur] != 0 {
+				next := InstrID(elimTargetPlus1[cur] - 1)
+				elimTargetPlus1[cur] = uint32(target) + 1
+				if next == cur {
+					break
+				}
+				cur = next
+			}
+			if int(target) < len(prog.Instrs) && target != InstrID(i) {
+				prog.Instrs[i] = prog.Instrs[target]
+			}
+		}
+	}
+
+	// 2. Recompute reachable variable uses and scope info from Root if step 1 modified bindings
+	if changed {
+		info = analyzeLiveAndSameScopeUses(prog)
+	}
+
+	// 3a. Fuse single-use pure primitives inside PrimSeqBlock instructions before any
+	// PrimSeqBlock collapse can copy an IRVar into a new InstrID slot.
+	var substitutedLet []bool
+	for i := 0; i < len(prog.Instrs); i++ {
+		if i < len(info.nodeScope) && info.nodeScope[i] == 0 {
+			continue
+		}
+		ins := prog.Instrs[i]
+		if ins.Kind != IRPrim || ins.SubOp != PrimSeqBlock || ins.Arg1 < 2 || int(ins.Arg0+ins.Arg1) > len(prog.Extra) {
+			continue
+		}
+		blockExit := info.exitTime[i]
+		for j := uint32(0); j < ins.Arg1-1; j++ {
+			chID := InstrID(prog.Extra[ins.Arg0+j])
+			if int(chID) >= len(prog.Instrs) {
+				continue
+			}
+			chIns := prog.Instrs[chID]
+			if chIns.Kind != IRLet || chIns.Flags != 0 || InstrID(chIns.Arg1) != NoInstr ||
+				int(chIns.Arg0) >= len(prog.Instrs) {
+				continue
+			}
+			sym := token.StringID(chIns.Data)
+			if nonFlatSyms[sym] || info.useCount(sym) != 1 {
+				continue
+			}
+			varID, ok := info.soleVarID(sym)
+			if !ok || int(varID) >= len(prog.Instrs) || prog.Instrs[varID].Kind != IRVar {
+				continue
+			}
+			letScope := info.nodeScope[chID]
+			if letScope == 0 || letScope == multiScopeID || info.nodeScope[varID] != letScope {
+				continue
+			}
+			if info.enterTime[varID] <= info.exitTime[chID] || info.enterTime[varID] > blockExit {
+				continue
+			}
+			rhs := prog.Instrs[chIns.Arg0]
+			if !isInlinablePurePrim(prog, rhs, fnEnv, userSyms, mutableSyms) {
+				continue
+			}
+			prog.Instrs[varID] = rhs
+			info.clearUses(sym)
+			if substitutedLet == nil {
+				substitutedLet = make([]bool, len(prog.Instrs))
+			}
+			substitutedLet[chID] = true
+			changed = true
+		}
+	}
+
+	// 3b. Prune dead pure non-final elements and collapse single-element/trailing bindings in PrimSeqBlock instructions
+	for i := 0; i < len(prog.Instrs); i++ {
+		if i < len(info.nodeScope) && info.nodeScope[i] == 0 {
 			continue
 		}
 		ins := prog.Instrs[i]
@@ -2169,11 +2527,14 @@ func eliminateDeadBindings(prog *Program, fnEnv map[token.StringID]IRInstr, user
 			}
 			continue
 		}
-		var kept []InstrID
+		kept := make([]InstrID, 0, ins.Arg1)
 		for j := uint32(0); j < ins.Arg1; j++ {
 			chID := InstrID(prog.Extra[ins.Arg0+j])
 			isLast := j == ins.Arg1-1
 			if !isLast && int(chID) < len(prog.Instrs) {
+				if substitutedLet != nil && substitutedLet[chID] {
+					continue
+				}
 				chIns := prog.Instrs[chID]
 				if chIns.Kind == IRConst || chIns.Kind == IRVar {
 					changed = true
@@ -2183,28 +2544,9 @@ func eliminateDeadBindings(prog *Program, fnEnv map[token.StringID]IRInstr, user
 					int(chIns.Arg0) < len(prog.Instrs) {
 					sym := token.StringID(chIns.Data)
 					rhs := prog.Instrs[chIns.Arg0]
-					if !nonFlatSyms[sym] && usedSyms[sym] == 0 && isPureExpr(prog, rhs, fnEnv, userSyms, mutableSyms) {
+					if !nonFlatSyms[sym] && info.useCount(sym) == 0 && isPureExpr(prog, rhs, fnEnv, userSyms, mutableSyms) {
 						changed = true
 						continue
-					}
-					if !nonFlatSyms[sym] && usedSyms[sym] == 1 && isInlinablePurePrim(prog, rhs, fnEnv, userSyms, mutableSyms) {
-						remUses := 0
-						cntVisited := make(map[InstrID]bool)
-						for k := j + 1; k < ins.Arg1; k++ {
-							remUses += countSameScopeVarUses(prog, InstrID(prog.Extra[ins.Arg0+k]), sym, cntVisited)
-							if remUses > 1 {
-								break
-							}
-						}
-						if remUses == 1 {
-							repVisited := make(map[InstrID]bool)
-							for k := j + 1; k < ins.Arg1; k++ {
-								replaceSameScopeVar(prog, InstrID(prog.Extra[ins.Arg0+k]), sym, rhs, repVisited)
-							}
-							usedSyms[sym] = 0
-							changed = true
-							continue
-						}
 					}
 				}
 			}
@@ -2231,10 +2573,10 @@ func eliminateDeadBindings(prog *Program, fnEnv map[token.StringID]IRInstr, user
 				if prevIns.Kind == IRLet && prevIns.Flags == 0 && InstrID(prevIns.Arg1) == NoInstr &&
 					lastIns.Kind == IRVar && lastIns.Data == prevIns.Data && prevIns.Data != 0 {
 					sym := token.StringID(prevIns.Data)
-					if !nonFlatSyms[sym] && usedSyms[sym] == 1 {
+					if !nonFlatSyms[sym] && info.useCount(sym) == 1 {
 						kept[len(kept)-2] = InstrID(prevIns.Arg0)
 						kept = kept[:len(kept)-1]
-						usedSyms[sym] = 0
+						info.clearUses(sym)
 						changed = true
 					}
 				}
@@ -2263,188 +2605,6 @@ func isInlinablePurePrim(prog *Program, ins IRInstr, fnEnv map[token.StringID]IR
 		return isPureExpr(prog, ins, fnEnv, userSyms, mutableSyms)
 	}
 	return false
-}
-
-func countSameScopeVarUses(prog *Program, id InstrID, target token.StringID, visited map[InstrID]bool) int {
-	if id == NoInstr || int(id) >= len(prog.Instrs) || visited[id] {
-		return 0
-	}
-	visited[id] = true
-	ins := prog.Instrs[id]
-	switch ins.Kind {
-	case IRConst, IRFn:
-		return 0
-	case IRVar:
-		if token.StringID(ins.Data) == target {
-			return 1
-		}
-		return 0
-	case IRLet:
-		c := countSameScopeVarUses(prog, InstrID(ins.Arg0), target, visited)
-		if InstrID(ins.Arg1) != NoInstr {
-			c += countSameScopeVarUses(prog, InstrID(ins.Arg1), target, visited)
-		}
-		return c
-	case IRApp:
-		return countSameScopeVarUses(prog, InstrID(ins.Arg0), target, visited) +
-			countSameScopeVarUses(prog, InstrID(ins.Arg1), target, visited)
-	case IRSwitch:
-		c := countSameScopeVarUses(prog, InstrID(ins.Arg0), target, visited)
-		count := uint32(ins.Data)
-		for i := uint32(0); i < count; i++ {
-			idx := ins.Arg1 + i*2 + 1
-			if int(idx) < len(prog.Extra) {
-				c += countSameScopeVarUses(prog, InstrID(prog.Extra[idx]), target, visited)
-			}
-		}
-		if InstrID(ins.Aux) != NoInstr {
-			c += countSameScopeVarUses(prog, InstrID(ins.Aux), target, visited)
-		}
-		return c
-	case IRPrim:
-		if ins.SubOp == PrimWhile || ins.SubOp == PrimForIn || ins.SubOp == PrimForTo {
-			return 0
-		}
-		if ins.SubOp == PrimSeqBlock {
-			c := 0
-			for i := uint32(0); i < ins.Arg1; i++ {
-				if int(ins.Arg0+i) < len(prog.Extra) {
-					c += countSameScopeVarUses(prog, InstrID(prog.Extra[ins.Arg0+i]), target, visited)
-				}
-			}
-			return c
-		}
-		if ins.SubOp == PrimSprintf {
-			c := 0
-			for i := uint32(0); i < ins.Arg1; i += 2 {
-				if int(ins.Arg0+i) < len(prog.Extra) {
-					c += countSameScopeVarUses(prog, InstrID(prog.Extra[ins.Arg0+i]), target, visited)
-				}
-			}
-			return c
-		}
-		c := countSameScopeVarUses(prog, InstrID(ins.Arg0), target, visited)
-		if InstrID(ins.Arg1) != NoInstr {
-			c += countSameScopeVarUses(prog, InstrID(ins.Arg1), target, visited)
-		}
-		return c
-	case IRAlloc:
-		if ins.SubOp == AllocADT {
-			return countSameScopeVarUses(prog, InstrID(ins.Arg0), target, visited)
-		}
-		if ins.SubOp == AllocRecord {
-			c := 0
-			if ins.Flags != 0 {
-				c += countSameScopeVarUses(prog, InstrID(ins.Aux), target, visited)
-			}
-			for i := uint32(0); i+1 < ins.Arg1; i += 2 {
-				if int(ins.Arg0+i+1) < len(prog.Extra) {
-					c += countSameScopeVarUses(prog, InstrID(prog.Extra[ins.Arg0+i+1]), target, visited)
-				}
-			}
-			return c
-		}
-		c := 0
-		for i := uint32(0); i < ins.Arg1; i++ {
-			if int(ins.Arg0+i) < len(prog.Extra) {
-				c += countSameScopeVarUses(prog, InstrID(prog.Extra[ins.Arg0+i]), target, visited)
-			}
-		}
-		return c
-	case IRLoad:
-		c := countSameScopeVarUses(prog, InstrID(ins.Arg0), target, visited)
-		if ins.SubOp == LoadADTPayload && ins.Arg1 != 0 && InstrID(ins.Arg1) != NoInstr {
-			c += countSameScopeVarUses(prog, InstrID(ins.Arg1), target, visited)
-		}
-		return c
-	}
-	return 0
-}
-
-func replaceSameScopeVar(prog *Program, id InstrID, target token.StringID, replacement IRInstr, visited map[InstrID]bool) {
-	if id == NoInstr || int(id) >= len(prog.Instrs) || visited[id] {
-		return
-	}
-	visited[id] = true
-	ins := prog.Instrs[id]
-	switch ins.Kind {
-	case IRConst, IRFn:
-		return
-	case IRVar:
-		if token.StringID(ins.Data) == target {
-			prog.Instrs[id] = replacement
-		}
-	case IRLet:
-		replaceSameScopeVar(prog, InstrID(ins.Arg0), target, replacement, visited)
-		if InstrID(ins.Arg1) != NoInstr {
-			replaceSameScopeVar(prog, InstrID(ins.Arg1), target, replacement, visited)
-		}
-	case IRApp:
-		replaceSameScopeVar(prog, InstrID(ins.Arg0), target, replacement, visited)
-		replaceSameScopeVar(prog, InstrID(ins.Arg1), target, replacement, visited)
-	case IRSwitch:
-		replaceSameScopeVar(prog, InstrID(ins.Arg0), target, replacement, visited)
-		count := uint32(ins.Data)
-		for i := uint32(0); i < count; i++ {
-			idx := ins.Arg1 + i*2 + 1
-			if int(idx) < len(prog.Extra) {
-				replaceSameScopeVar(prog, InstrID(prog.Extra[idx]), target, replacement, visited)
-			}
-		}
-		if InstrID(ins.Aux) != NoInstr {
-			replaceSameScopeVar(prog, InstrID(ins.Aux), target, replacement, visited)
-		}
-	case IRPrim:
-		if ins.SubOp == PrimWhile || ins.SubOp == PrimForIn || ins.SubOp == PrimForTo {
-			return
-		}
-		if ins.SubOp == PrimSeqBlock {
-			for i := uint32(0); i < ins.Arg1; i++ {
-				if int(ins.Arg0+i) < len(prog.Extra) {
-					replaceSameScopeVar(prog, InstrID(prog.Extra[ins.Arg0+i]), target, replacement, visited)
-				}
-			}
-			return
-		}
-		if ins.SubOp == PrimSprintf {
-			for i := uint32(0); i < ins.Arg1; i += 2 {
-				if int(ins.Arg0+i) < len(prog.Extra) {
-					replaceSameScopeVar(prog, InstrID(prog.Extra[ins.Arg0+i]), target, replacement, visited)
-				}
-			}
-			return
-		}
-		replaceSameScopeVar(prog, InstrID(ins.Arg0), target, replacement, visited)
-		if InstrID(ins.Arg1) != NoInstr {
-			replaceSameScopeVar(prog, InstrID(ins.Arg1), target, replacement, visited)
-		}
-	case IRAlloc:
-		if ins.SubOp == AllocADT {
-			replaceSameScopeVar(prog, InstrID(ins.Arg0), target, replacement, visited)
-			return
-		}
-		if ins.SubOp == AllocRecord {
-			if ins.Flags != 0 {
-				replaceSameScopeVar(prog, InstrID(ins.Aux), target, replacement, visited)
-			}
-			for i := uint32(0); i+1 < ins.Arg1; i += 2 {
-				if int(ins.Arg0+i+1) < len(prog.Extra) {
-					replaceSameScopeVar(prog, InstrID(prog.Extra[ins.Arg0+i+1]), target, replacement, visited)
-				}
-			}
-			return
-		}
-		for i := uint32(0); i < ins.Arg1; i++ {
-			if int(ins.Arg0+i) < len(prog.Extra) {
-				replaceSameScopeVar(prog, InstrID(prog.Extra[ins.Arg0+i]), target, replacement, visited)
-			}
-		}
-	case IRLoad:
-		replaceSameScopeVar(prog, InstrID(ins.Arg0), target, replacement, visited)
-		if ins.SubOp == LoadADTPayload && ins.Arg1 != 0 && InstrID(ins.Arg1) != NoInstr {
-			replaceSameScopeVar(prog, InstrID(ins.Arg1), target, replacement, visited)
-		}
-	}
 }
 
 func tryFoldLoad(prog *Program, ins IRInstr, fnEnv, allocEnv map[token.StringID]IRInstr, userSyms, nonFlatSyms, mutableSyms map[token.StringID]bool) (IRInstr, bool) {

@@ -1,6 +1,8 @@
 package ir
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 
 	"fml/internal/parser"
@@ -830,5 +832,281 @@ let switchAndLoadFold (c: bool) (n: int) (xs: int list) =
 	singleSeq := IRInstr{Kind: IRPrim, SubOp: PrimSeqBlock, Arg0: s, Arg1: cnt}
 	if folded, ok := tryFoldPrim(prog, singleSeq, nil, nil); !ok || folded.Kind != IRConst || folded.Data != 77 {
 		t.Fatalf("expected 1-elem PrimSeqBlock to fold to ConstInt(77), got ok=%v %+v", ok, folded)
+	}
+}
+
+func TestEliminateDeadBindingsLinearAndInvariants(t *testing.T) {
+	t.Parallel()
+
+	compileAndOpt := func(t *testing.T, src string) *Program {
+		t.Helper()
+		p, root, err := parser.ParseSource([]byte(src), nil)
+		if err != nil {
+			t.Fatalf("parse failed: %v", err)
+		}
+		chk := types.NewChecker(p.Arena, nil)
+		if _, err := chk.Infer(root); err != nil {
+			t.Fatalf("infer failed: %v", err)
+		}
+		prog := Lower(p.Arena, chk.Types, root)
+		Optimize(prog)
+		if err := Verify(prog); err != nil {
+			t.Fatalf("IR verify failed: %v", err)
+		}
+		return prog
+	}
+
+	t.Run("chained_scoped_lets_and_unused_intervening_let", func(t *testing.T) {
+		t.Parallel()
+		// Tests both chained substitution and an unused let sitting directly between
+		// a single-use binding and its sole IRVar use (where collapsing the unused let
+		// must not leave a stale IRVar copy).
+		src := `
+fn (x: int) ->
+    let a = x + 1 in
+    let unused = 999 in
+    let b = a * 2 in
+    let unused2 = 888 in
+    let c = b + 3 in
+    c
+`
+		prog := compileAndOpt(t, src)
+		fnIns := prog.Instrs[prog.Root]
+		if fnIns.Kind != IRFn {
+			t.Fatalf("expected root IRFn, got %+v", fnIns)
+		}
+		body := prog.Instrs[fnIns.Arg0]
+		if body.Kind != IRPrim || body.SubOp != PrimAdd {
+			t.Fatalf("expected chained single-use lets to fuse into PrimAdd, got %+v", body)
+		}
+		// Ensure no IRLet remains reachable inside the function body and no unbound temp IRVars remain.
+		uses, live := computeLiveSymbolUsesAndReachable(prog)
+		paramSym := token.StringID(fnIns.Data)
+		for sym := range uses {
+			if sym != paramSym {
+				t.Fatalf("unexpected remaining live symbol %q (only param %q expected)", prog.Strings.String(sym), prog.Strings.String(paramSym))
+			}
+		}
+		for i, ins := range prog.Instrs {
+			if live[i] && ins.Kind == IRLet {
+				t.Fatalf("expected all single-use/unused IRLets eliminated, found live IRLet at %d", i)
+			}
+		}
+	})
+
+	t.Run("wide_seqblock_single_use_fusing", func(t *testing.T) {
+		t.Parallel()
+		var sb strings.Builder
+		sb.WriteString("fn (x: int) ->\n")
+		const n = 40
+		for i := 0; i < n; i++ {
+			fmt.Fprintf(&sb, "    let t%d = x + %d\n", i, i+1)
+		}
+		sb.WriteString("    t0")
+		for i := 1; i < n; i++ {
+			fmt.Fprintf(&sb, " + t%d", i)
+		}
+		sb.WriteByte('\n')
+
+		prog := compileAndOpt(t, sb.String())
+		fnIns := prog.Instrs[prog.Root]
+		if fnIns.Kind != IRFn {
+			t.Fatalf("expected root IRFn, got %+v", fnIns)
+		}
+		_, live := computeLiveSymbolUsesAndReachable(prog)
+		for i, ins := range prog.Instrs {
+			if live[i] && ins.Kind == IRLet {
+				t.Fatalf("expected all wide single-use PrimSeqBlock lets fused, found live IRLet %q at %d",
+					prog.Strings.String(token.StringID(ins.Data)), i)
+			}
+		}
+	})
+
+	t.Run("does_not_inline_across_fn_boundary", func(t *testing.T) {
+		t.Parallel()
+		src := `
+fn (x: int) ->
+    let hoisted = x + 1 in
+    fn (y: int) -> hoisted + y
+`
+		prog := compileAndOpt(t, src)
+		outerFn := prog.Instrs[prog.Root]
+		if outerFn.Kind != IRFn {
+			t.Fatalf("expected outer IRFn, got %+v", outerFn)
+		}
+		// `hoisted` must NOT be inlined into the inner lambda; IRLet must survive.
+		body := prog.Instrs[outerFn.Arg0]
+		if body.Kind != IRLet {
+			t.Fatalf("expected hoisted IRLet to remain outside inner IRFn, got %+v", body)
+		}
+	})
+
+	t.Run("does_not_inline_across_loop_boundary", func(t *testing.T) {
+		t.Parallel()
+		src := `
+fn (x: int) ->
+    let hoisted = x + 1
+    let mutable acc = 0
+    for i = 1 to 10 do
+        acc <- acc + hoisted
+    acc
+`
+		prog := compileAndOpt(t, src)
+		_, live := computeLiveSymbolUsesAndReachable(prog)
+		hoistedFound := false
+		for i, ins := range prog.Instrs {
+			if live[i] && ins.Kind == IRLet && strings.HasPrefix(prog.Strings.String(token.StringID(ins.Data)), "hoisted") {
+				hoistedFound = true
+				break
+			}
+		}
+		if !hoistedFound {
+			t.Fatalf("expected hoisted IRLet to stay outside for-loop body")
+		}
+	})
+
+	t.Run("nested_single_elem_seqblock_with_lower_id", func(t *testing.T) {
+		t.Parallel()
+		// Hand-craft IR where inner 1-element PrimSeqBlock wrapping IRVar(a) has a
+		// lower InstrID than the outer PrimSeqBlock defining IRLet(a, x + 1).
+		// Phase 3a must substitute IRVar(a) BEFORE Phase 3b collapses innerBlock.
+		st := token.NewStringTable(64, 512)
+		symX := st.InternString("x")
+		symA := st.InternString("a")
+		prog := &Program{Strings: st}
+
+		idVarX := prog.Emit(IRInstr{Kind: IRVar, Data: uint64(symX)})
+		idOne := prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: 1})
+		idAdd := prog.Emit(IRInstr{Kind: IRPrim, SubOp: PrimAdd, Arg0: uint32(idVarX), Arg1: uint32(idOne)})
+		idVarA := prog.Emit(IRInstr{Kind: IRVar, Data: uint64(symA)})
+		sInner, cInner := prog.AddExtra([]InstrID{idVarA})
+		idInnerSeq := prog.Emit(IRInstr{Kind: IRPrim, SubOp: PrimSeqBlock, Arg0: sInner, Arg1: cInner})
+		idLetA := prog.Emit(IRInstr{Kind: IRLet, Data: uint64(symA), Arg0: uint32(idAdd), Arg1: uint32(NoInstr)})
+		sOuter, cOuter := prog.AddExtra([]InstrID{idLetA, idInnerSeq})
+		idOuterSeq := prog.Emit(IRInstr{Kind: IRPrim, SubOp: PrimSeqBlock, Arg0: sOuter, Arg1: cOuter})
+		prog.Root = prog.Emit(IRInstr{Kind: IRFn, Data: uint64(symX), Arg0: uint32(idOuterSeq)})
+
+		mutableSyms, nonFlatSyms := collectSymbolSafety(prog)
+		changed := eliminateDeadBindings(prog, map[token.StringID]IRInstr{}, map[token.StringID]bool{symX: true, symA: true}, nonFlatSyms, mutableSyms)
+		if !changed {
+			t.Fatalf("expected eliminateDeadBindings to fuse let a")
+		}
+		if err := Verify(prog); err != nil {
+			t.Fatalf("IR verify failed: %v", err)
+		}
+		uses := computeLiveSymbolUses(prog)
+		if uses[symA] != 0 {
+			t.Fatalf("expected no stale IRVar(a) after collapse, got uses[a]=%d", uses[symA])
+		}
+		fnBody := prog.Instrs[prog.Instrs[prog.Root].Arg0]
+		if fnBody.Kind != IRPrim || fnBody.SubOp != PrimAdd {
+			t.Fatalf("expected collapsed body to be PrimAdd(x, 1), got %+v", fnBody)
+		}
+	})
+}
+
+func buildSeqBlockBenchProgram(n int) (*Program, map[token.StringID]IRInstr, map[token.StringID]bool, map[token.StringID]bool, map[token.StringID]bool) {
+	st := token.NewStringTable(64, 512)
+	symX := st.InternString("x")
+	prog := &Program{Strings: st}
+
+	idVarX := prog.Emit(IRInstr{Kind: IRVar, Data: uint64(symX)})
+	stmts := make([]InstrID, 0, n+1)
+	var sumID InstrID
+	for i := 0; i < n; i++ {
+		sym := st.InternString(fmt.Sprintf("v%d", i))
+		idC := prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: uint64(i + 1)})
+		idAdd := prog.Emit(IRInstr{Kind: IRPrim, SubOp: PrimAdd, Arg0: uint32(idVarX), Arg1: uint32(idC)})
+		idLet := prog.Emit(IRInstr{Kind: IRLet, Data: uint64(sym), Arg0: uint32(idAdd), Arg1: uint32(NoInstr)})
+		stmts = append(stmts, idLet)
+
+		idUse := prog.Emit(IRInstr{Kind: IRVar, Data: uint64(sym)})
+		if i == 0 {
+			sumID = idUse
+		} else {
+			sumID = prog.Emit(IRInstr{Kind: IRPrim, SubOp: PrimAdd, Arg0: uint32(sumID), Arg1: uint32(idUse)})
+		}
+	}
+	stmts = append(stmts, sumID)
+	s, c := prog.AddExtra(stmts)
+	seqID := prog.Emit(IRInstr{Kind: IRPrim, SubOp: PrimSeqBlock, Arg0: s, Arg1: c})
+	prog.Root = prog.Emit(IRInstr{Kind: IRFn, Data: uint64(symX), Arg0: uint32(seqID)})
+
+	mutableSyms, nonFlatSyms := collectSymbolSafety(prog)
+	userSyms := map[token.StringID]bool{symX: true}
+	return prog, map[token.StringID]IRInstr{}, userSyms, nonFlatSyms, mutableSyms
+}
+
+func buildScopedLetChainBenchProgram(n int) (*Program, map[token.StringID]IRInstr, map[token.StringID]bool, map[token.StringID]bool, map[token.StringID]bool) {
+	st := token.NewStringTable(64, 512)
+	symX := st.InternString("x")
+	prog := &Program{Strings: st}
+
+	idVarX := prog.Emit(IRInstr{Kind: IRVar, Data: uint64(symX)})
+	syms := make([]token.StringID, n)
+	rhsIDs := make([]InstrID, n)
+	var sumID InstrID
+	for i := 0; i < n; i++ {
+		sym := st.InternString(fmt.Sprintf("s%d", i))
+		syms[i] = sym
+		idC := prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: uint64(i + 1)})
+		rhsIDs[i] = prog.Emit(IRInstr{Kind: IRPrim, SubOp: PrimAdd, Arg0: uint32(idVarX), Arg1: uint32(idC)})
+		idUse := prog.Emit(IRInstr{Kind: IRVar, Data: uint64(sym)})
+		if i == 0 {
+			sumID = idUse
+		} else {
+			sumID = prog.Emit(IRInstr{Kind: IRPrim, SubOp: PrimAdd, Arg0: uint32(sumID), Arg1: uint32(idUse)})
+		}
+	}
+	body := sumID
+	for i := n - 1; i >= 0; i-- {
+		body = prog.Emit(IRInstr{Kind: IRLet, Data: uint64(syms[i]), Arg0: uint32(rhsIDs[i]), Arg1: uint32(body)})
+	}
+	prog.Root = prog.Emit(IRInstr{Kind: IRFn, Data: uint64(symX), Arg0: uint32(body)})
+
+	mutableSyms, nonFlatSyms := collectSymbolSafety(prog)
+	userSyms := map[token.StringID]bool{symX: true}
+	return prog, map[token.StringID]IRInstr{}, userSyms, nonFlatSyms, mutableSyms
+}
+
+func BenchmarkEliminateDeadBindingsSeqBlock(b *testing.B) {
+	for _, n := range []int{64, 256, 1024} {
+		b.Run(fmt.Sprintf("N=%d", n), func(b *testing.B) {
+			tmpl, fnEnv, userSyms, nonFlatSyms, mutableSyms := buildSeqBlockBenchProgram(n)
+			work := &Program{
+				Instrs:  make([]IRInstr, len(tmpl.Instrs)),
+				Extra:   make([]uint32, len(tmpl.Extra)),
+				Strings: tmpl.Strings,
+				Root:    tmpl.Root,
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				work.Instrs = append(work.Instrs[:0], tmpl.Instrs...)
+				work.Extra = append(work.Extra[:0], tmpl.Extra...)
+				eliminateDeadBindings(work, fnEnv, userSyms, nonFlatSyms, mutableSyms)
+			}
+		})
+	}
+}
+
+func BenchmarkEliminateDeadBindingsLetChain(b *testing.B) {
+	for _, n := range []int{64, 256, 1024} {
+		b.Run(fmt.Sprintf("N=%d", n), func(b *testing.B) {
+			tmpl, fnEnv, userSyms, nonFlatSyms, mutableSyms := buildScopedLetChainBenchProgram(n)
+			work := &Program{
+				Instrs:  make([]IRInstr, len(tmpl.Instrs)),
+				Extra:   make([]uint32, len(tmpl.Extra)),
+				Strings: tmpl.Strings,
+				Root:    tmpl.Root,
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				work.Instrs = append(work.Instrs[:0], tmpl.Instrs...)
+				work.Extra = append(work.Extra[:0], tmpl.Extra...)
+				eliminateDeadBindings(work, fnEnv, userSyms, nonFlatSyms, mutableSyms)
+			}
+		})
 	}
 }
