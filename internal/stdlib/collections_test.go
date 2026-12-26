@@ -622,3 +622,373 @@ let total = tf1 + tf2 + cnt + List.length ks + List.length vs + List.length tl +
 		}
 	}
 }
+
+func TestM5F04AVLSortedConstructionAndSetAlgebra(t *testing.T) {
+	// Verify O(N) sorted builders maintain strict AVL invariants and minimal height for sizes 0..129.
+	for n := 0; n <= 129; n++ {
+		nodes := make([]*AVLNode, n)
+		keys := make([]runtime.Value, n)
+		for i := 0; i < n; i++ {
+			k := runtime.IntVal{V: int64(i * 2)}
+			keys[i] = k
+			nodes[i] = &AVLNode{Key: k, Val: runtime.IntVal{V: int64(i * 10)}}
+		}
+		tNodes := avlBuildFromSortedNodes(nodes)
+		h1, c1 := verifyAVLInvariants(t, tNodes)
+		if c1 != int64(n) {
+			t.Fatalf("avlBuildFromSortedNodes(%d): count=%d", n, c1)
+		}
+		tKeys := avlBuildFromSortedKeys(keys)
+		h2, c2 := verifyAVLInvariants(t, tKeys)
+		if c2 != int64(n) || h1 != h2 {
+			t.Fatalf("avlBuildFromSortedKeys(%d): count=%d h1=%d h2=%d", n, c2, h1, h2)
+		}
+		if n > 0 {
+			maxMinimalH := int8(1)
+			for x := n; x > 1; x >>= 1 {
+				maxMinimalH++
+			}
+			if h1 > maxMinimalH {
+				t.Fatalf("non-minimal height for n=%d: got %d want <= %d", n, h1, maxMinimalH)
+			}
+		}
+	}
+
+	buildSet := func(vals []int64) *AVLNode {
+		var r *AVLNode
+		for _, x := range vals {
+			r = AVLInsert(r, runtime.IntVal{V: x}, runtime.Unit)
+		}
+		return r
+	}
+	toInts := func(r *AVLNode) []int64 {
+		var ns []*AVLNode
+		AVLInOrder(r, &ns)
+		out := make([]int64, len(ns))
+		for i, n := range ns {
+			out[i] = n.Key.(runtime.IntVal).V
+		}
+		return out
+	}
+	equalInts := func(a, b []int64) bool {
+		if len(a) != len(b) {
+			return false
+		}
+		for i := range a {
+			if a[i] != b[i] {
+				return false
+			}
+		}
+		return true
+	}
+
+	// Build balanced and heavily skewed sets to exercise both two-pointer merge and skewed paths.
+	bigVals := make([]int64, 400)
+	for i := range bigVals {
+		bigVals[i] = int64(i * 2) // 0, 2, 4, ..., 798
+	}
+	bigSet := buildSet(bigVals)
+	midVals := make([]int64, 300)
+	for i := range midVals {
+		midVals[i] = int64(i*2 + 200) // 200, 202, ..., 798 (overlap 200..798)
+	}
+	midVals = append(midVals, 801, 803, 805)
+	midSet := buildSet(midVals)
+	tinySet := buildSet([]int64{4, 100, 999})
+	disjointTiny := buildSet([]int64{1, 3, 5})
+
+	pairs := []struct {
+		name string
+		a, b *AVLNode
+	}{
+		{"nil_nil", nil, nil},
+		{"nil_tiny", nil, tinySet},
+		{"tiny_nil", tinySet, nil},
+		{"same_ptr", bigSet, bigSet},
+		{"comparable_overlap", bigSet, midSet},
+		{"skewed_big_tiny", bigSet, tinySet},
+		{"skewed_tiny_big", tinySet, bigSet},
+		{"skewed_disjoint", bigSet, disjointTiny},
+		{"skewed_disjoint_rev", disjointTiny, bigSet},
+	}
+
+	for _, tc := range pairs {
+		t.Run(tc.name, func(t *testing.T) {
+			origA := toInts(tc.a)
+			origB := toInts(tc.b)
+			setA := make(map[int64]bool, len(origA))
+			for _, x := range origA {
+				setA[x] = true
+			}
+			setB := make(map[int64]bool, len(origB))
+			for _, x := range origB {
+				setB[x] = true
+			}
+
+			u := avlSetUnion(tc.a, tc.b)
+			verifyAVLInvariants(t, u)
+			uMap := make(map[int64]bool)
+			for _, x := range toInts(u) {
+				uMap[x] = true
+			}
+			for x := range setA {
+				if !uMap[x] {
+					t.Fatalf("union missing %d from A", x)
+				}
+			}
+			for x := range setB {
+				if !uMap[x] {
+					t.Fatalf("union missing %d from B", x)
+				}
+			}
+			if len(uMap) != int(AVLCount(u)) {
+				t.Fatalf("union count mismatch")
+			}
+
+			inter := avlSetIntersect(tc.a, tc.b)
+			verifyAVLInvariants(t, inter)
+			interInts := toInts(inter)
+			wantInterCount := 0
+			for x := range setA {
+				if setB[x] {
+					wantInterCount++
+				}
+			}
+			if len(interInts) != wantInterCount {
+				t.Fatalf("intersect count mismatch: got %d want %d", len(interInts), wantInterCount)
+			}
+			for _, x := range interInts {
+				if !setA[x] || !setB[x] {
+					t.Fatalf("intersect unexpected element %d", x)
+				}
+			}
+
+			diff := avlSetDiff(tc.a, tc.b)
+			verifyAVLInvariants(t, diff)
+			diffInts := toInts(diff)
+			wantDiffCount := 0
+			for x := range setA {
+				if !setB[x] {
+					wantDiffCount++
+				}
+			}
+			if len(diffInts) != wantDiffCount {
+				t.Fatalf("diff count mismatch: got %d want %d", len(diffInts), wantDiffCount)
+			}
+			for _, x := range diffInts {
+				if !setA[x] || setB[x] {
+					t.Fatalf("diff unexpected element %d", x)
+				}
+			}
+
+			// Verify isSubset / isSuperset consistency.
+			wantSub := true
+			for x := range setA {
+				if !setB[x] {
+					wantSub = false
+					break
+				}
+			}
+			if got := avlIsSubset(tc.a, tc.b); got != wantSub {
+				t.Fatalf("avlIsSubset: got %v want %v", got, wantSub)
+			}
+
+			// Verify persistent inputs are untouched.
+			if !equalInts(toInts(tc.a), origA) || !equalInts(toInts(tc.b), origB) {
+				t.Fatalf("input sets mutated")
+			}
+		})
+	}
+
+	// Verify AVLDelete on a missing key returns the exact same pointer with zero allocations.
+	var missingKey runtime.Value = runtime.IntVal{V: 777}
+	gotDel := AVLDelete(bigSet, missingKey)
+	if gotDel != bigSet {
+		t.Fatalf("expected AVLDelete of missing key to return original root pointer")
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		_ = AVLDelete(bigSet, missingKey)
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs on missing-key AVLDelete, got %v", allocs)
+	}
+}
+
+func TestM5F04ShortCircuitAndEvaluationOrder(t *testing.T) {
+	t.Parallel()
+	src := `
+let rec buildMap n acc =
+    if n < 0 then acc
+    else buildMap (n - 1) (Map.add n (n * 10) acc)
+
+let rec buildSet n acc =
+    if n < 0 then acc
+    else buildSet (n - 1) (Set.add n acc)
+
+let m = buildMap 199 Map.empty
+let s = buildSet 199 Set.empty
+
+let mutable c1 = 0
+let r1 = Map.exists (fn k _ ->
+    c1 <- c1 + 1
+    k == 0) m
+
+let mutable c2 = 0
+let r2 = Map.forall (fn k _ ->
+    c2 <- c2 + 1
+    k > 0) m
+
+let mutable c3 = 0
+let r3 = Map.findKey (fn k _ ->
+    c3 <- c3 + 1
+    k == 2) m
+
+let mutable c4 = 0
+let r4 =
+    match Map.tryFindKey (fn k _ ->
+        c4 <- c4 + 1
+        k == 3) m with
+    | Some k -> k
+    | None -> -1
+
+let mutable c5 = 0
+let r5 = Set.exists (fn x ->
+    c5 <- c5 + 1
+    x == 0) s
+
+let mutable c6 = 0
+let r6 = Set.forall (fn x ->
+    c6 <- c6 + 1
+    x > 0) s
+
+// Verify strict ascending order in Map.map and Set.map (both monotonic and non-monotonic)
+let mSmall = Map.ofList [(3, 30); (1, 10); (2, 20)]
+let orderBuf = StringBuilder.create ()
+let mMapped = Map.map (fn k v ->
+    StringBuilder.append orderBuf ($"{k},")
+    v + 1) mSmall
+let orderStr = StringBuilder.toString orderBuf
+
+let sSmall = Set.ofList [1; 2; 3; 4; 5; 6]
+let sMono = Set.map (fn x -> x * 2) sSmall
+let sDup = Set.map (fn x -> x / 2) sSmall
+let sRev = Set.map (fn x -> 0 - x) sSmall
+
+// Edge cases: filter none/all, partition all-yes/all-no/empty
+let mfNone = Map.filter (fn _ _ -> false) mSmall
+let mfAll = Map.filter (fn _ _ -> true) mSmall
+let mpEmpty = Map.partition (fn _ _ -> true) Map.empty
+let mpAllYes = Map.partition (fn _ _ -> true) mSmall
+let mpAllNo = Map.partition (fn _ _ -> false) mSmall
+
+let sfNone = Set.filter (fn _ -> false) sSmall
+let sfAll = Set.filter (fn _ -> true) sSmall
+let spEmpty = Set.partition (fn _ -> true) Set.empty
+let spAllYes = Set.partition (fn _ -> true) sSmall
+let spAllNo = Set.partition (fn _ -> false) sSmall
+
+let ok =
+    r1 && (not r2) && r3 == 2 && r4 == 3 && r5 && (not r6)
+    && c1 == 1 && c2 == 1 && c3 == 3 && c4 == 4 && c5 == 1 && c6 == 1
+    && orderStr == "1,2,3,"
+    && Map.find 2 mMapped == 21
+    && Set.count sMono == 6 && Set.minElement sMono == 2 && Set.maxElement sMono == 12
+    && Set.count sDup == 4 && Set.minElement sDup == 0 && Set.maxElement sDup == 3
+    && Set.count sRev == 6 && Set.minElement sRev == -6 && Set.maxElement sRev == -1
+    && Map.isEmpty mfNone && Map.count mfAll == 3
+    && Map.isEmpty (fst mpEmpty) && Map.isEmpty (snd mpEmpty)
+    && Map.count (fst mpAllYes) == 3 && Map.isEmpty (snd mpAllYes)
+    && Map.isEmpty (fst mpAllNo) && Map.count (snd mpAllNo) == 3
+    && Set.isEmpty sfNone && Set.count sfAll == 6
+    && Set.isEmpty (fst spEmpty) && Set.isEmpty (snd spEmpty)
+    && Set.count (fst spAllYes) == 6 && Set.isEmpty (snd spAllYes)
+    && Set.isEmpty (fst spAllNo) && Set.count (snd spAllNo) == 6
+    && List.length (Map.keys mSmall) == 3
+    && List.length (Map.values mSmall) == 3
+    && List.length (Map.toList mSmall) == 3
+    && List.length (Set.toList sSmall) == 6
+ok
+`
+	res := runWithAllStdlib(t, src)
+	if bv, ok := res.(runtime.BoolVal); !ok || !bv.V {
+		t.Fatalf("expected true from M5-F04 short-circuit/order/edge-case test, got %v", res)
+	}
+}
+
+func BenchmarkM5F04AVLBuildFromSorted(b *testing.B) {
+	const n = 500
+	nodes := make([]*AVLNode, n)
+	for i := 0; i < n; i++ {
+		k := runtime.IntVal{V: int64(i)}
+		nodes[i] = &AVLNode{Key: k, Val: k}
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = avlBuildFromSortedNodes(nodes)
+	}
+}
+
+func BenchmarkM5F04SetUnion(b *testing.B) {
+	const n = 500
+	var s1, s2 *AVLNode
+	for i := 0; i < n; i++ {
+		s1 = AVLInsert(s1, runtime.IntVal{V: int64(i * 2)}, runtime.Unit)
+		s2 = AVLInsert(s2, runtime.IntVal{V: int64(i*2 + 1)}, runtime.Unit)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = avlSetUnion(s1, s2)
+	}
+}
+
+func BenchmarkM5F04SetIntersect(b *testing.B) {
+	const n = 500
+	var s1, s2 *AVLNode
+	for i := 0; i < n; i++ {
+		s1 = AVLInsert(s1, runtime.IntVal{V: int64(i)}, runtime.Unit)
+		s2 = AVLInsert(s2, runtime.IntVal{V: int64(i + n/2)}, runtime.Unit)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = avlSetIntersect(s1, s2)
+	}
+}
+
+func BenchmarkM5F04SetDiff(b *testing.B) {
+	const n = 500
+	var s1, s2 *AVLNode
+	for i := 0; i < n; i++ {
+		s1 = AVLInsert(s1, runtime.IntVal{V: int64(i)}, runtime.Unit)
+		s2 = AVLInsert(s2, runtime.IntVal{V: int64(i * 2)}, runtime.Unit)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = avlSetDiff(s1, s2)
+	}
+}
+
+func BenchmarkM5F04SetIsSubsetEarlyExit(b *testing.B) {
+	const n = 1000
+	var s1, s2 *AVLNode
+	for i := 0; i < n; i++ {
+		s1 = AVLInsert(s1, runtime.IntVal{V: int64(i)}, runtime.Unit)
+		s2 = AVLInsert(s2, runtime.IntVal{V: int64(i + 10000)}, runtime.Unit)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = avlIsSubset(s1, s2)
+	}
+}
+
+func BenchmarkM5F04MapKeysToList(b *testing.B) {
+	const n = 500
+	var m *AVLNode
+	for i := 0; i < n; i++ {
+		k := runtime.IntVal{V: int64(i)}
+		m = AVLInsert(m, k, k)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = avlKeysToList(m, runtime.EmptyList)
+	}
+}

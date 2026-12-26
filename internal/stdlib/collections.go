@@ -82,43 +82,36 @@ func balanceFactor(n *AVLNode) int8 {
 	return nodeHeight(n.Left) - nodeHeight(n.Right)
 }
 
-func rotateRight(y *AVLNode) *AVLNode {
-	x := y.Left
-	t2 := x.Right
-	newY := AcquireAVLNode(y.Key, y.Val, t2, y.Right)
-	return AcquireAVLNode(x.Key, x.Val, x.Left, newY)
-}
-
-func rotateLeft(x *AVLNode) *AVLNode {
-	y := x.Right
-	t2 := y.Left
-	newX := AcquireAVLNode(x.Key, x.Val, x.Left, t2)
-	return AcquireAVLNode(y.Key, y.Val, newX, y.Right)
-}
-
-func rebalance(n *AVLNode) *AVLNode {
-	bf := balanceFactor(n)
+// newBalancedAVLNode constructs a height-balanced persistent AVLNode for
+// (k, v, left, right) without allocating transient intermediate nodes during
+// single or double rotations. Existing child subtrees are never mutated.
+func newBalancedAVLNode(k, v runtime.Value, left, right *AVLNode) *AVLNode {
+	bf := nodeHeight(left) - nodeHeight(right)
 	if bf > 1 {
-		if balanceFactor(n.Left) < 0 {
-			leftRot := rotateLeft(n.Left)
-			tmp := AcquireAVLNode(n.Key, n.Val, leftRot, n.Right)
-			res := rotateRight(tmp)
-			ReleaseAVLNode(tmp)
-			return res
+		if balanceFactor(left) < 0 {
+			// LR double rotation.
+			lr := left.Right
+			newL := AcquireAVLNode(left.Key, left.Val, left.Left, lr.Left)
+			newR := AcquireAVLNode(k, v, lr.Right, right)
+			return AcquireAVLNode(lr.Key, lr.Val, newL, newR)
 		}
-		return rotateRight(n)
+		// LL single right rotation.
+		newR := AcquireAVLNode(k, v, left.Right, right)
+		return AcquireAVLNode(left.Key, left.Val, left.Left, newR)
 	}
 	if bf < -1 {
-		if balanceFactor(n.Right) > 0 {
-			rightRot := rotateRight(n.Right)
-			tmp := AcquireAVLNode(n.Key, n.Val, n.Left, rightRot)
-			res := rotateLeft(tmp)
-			ReleaseAVLNode(tmp)
-			return res
+		if balanceFactor(right) > 0 {
+			// RL double rotation.
+			rl := right.Left
+			newL := AcquireAVLNode(k, v, left, rl.Left)
+			newR := AcquireAVLNode(right.Key, right.Val, rl.Right, right.Right)
+			return AcquireAVLNode(rl.Key, rl.Val, newL, newR)
 		}
-		return rotateLeft(n)
+		// RR single left rotation.
+		newL := AcquireAVLNode(k, v, left, right.Left)
+		return AcquireAVLNode(right.Key, right.Val, newL, right.Right)
 	}
-	return n
+	return AcquireAVLNode(k, v, left, right)
 }
 
 // AVLInsert returns a new persistent AVL tree with (k, v) inserted or updated,
@@ -133,25 +126,54 @@ func AVLInsert(root *AVLNode, k, v runtime.Value) *AVLNode {
 	}
 	if cmp < 0 {
 		newLeft := AVLInsert(root.Left, k, v)
-		return rebalance(AcquireAVLNode(root.Key, root.Val, newLeft, root.Right))
+		return newBalancedAVLNode(root.Key, root.Val, newLeft, root.Right)
 	}
 	newRight := AVLInsert(root.Right, k, v)
-	return rebalance(AcquireAVLNode(root.Key, root.Val, root.Left, newRight))
+	return newBalancedAVLNode(root.Key, root.Val, root.Left, newRight)
 }
 
-// AVLFind searches for key k in root in O(log N) time.
-func AVLFind(root *AVLNode, k runtime.Value) (runtime.Value, bool) {
+func avlInsertIfAbsent(root *AVLNode, k, v runtime.Value) *AVLNode {
+	if root == nil {
+		return AcquireAVLNode(k, v, nil, nil)
+	}
+	cmp := runtime.CompareValues(k, root.Key)
+	if cmp == 0 {
+		return root
+	}
+	if cmp < 0 {
+		newLeft := avlInsertIfAbsent(root.Left, k, v)
+		if newLeft == root.Left {
+			return root
+		}
+		return newBalancedAVLNode(root.Key, root.Val, newLeft, root.Right)
+	}
+	newRight := avlInsertIfAbsent(root.Right, k, v)
+	if newRight == root.Right {
+		return root
+	}
+	return newBalancedAVLNode(root.Key, root.Val, root.Left, newRight)
+}
+
+func avlFindNode(root *AVLNode, k runtime.Value) *AVLNode {
 	curr := root
 	for curr != nil {
 		cmp := runtime.CompareValues(k, curr.Key)
 		if cmp == 0 {
-			return curr.Val, true
+			return curr
 		}
 		if cmp < 0 {
 			curr = curr.Left
 		} else {
 			curr = curr.Right
 		}
+	}
+	return nil
+}
+
+// AVLFind searches for key k in root in O(log N) time.
+func AVLFind(root *AVLNode, k runtime.Value) (runtime.Value, bool) {
+	if n := avlFindNode(root, k); n != nil {
+		return n.Val, true
 	}
 	return nil, false
 }
@@ -172,6 +194,14 @@ func avlMaxNode(n *AVLNode) *AVLNode {
 	return curr
 }
 
+func avlDeleteMin(n *AVLNode) (*AVLNode, *AVLNode) {
+	if n.Left == nil {
+		return n, n.Right
+	}
+	minNode, newLeft := avlDeleteMin(n.Left)
+	return minNode, newBalancedAVLNode(n.Key, n.Val, newLeft, n.Right)
+}
+
 // AVLDelete returns a new persistent AVL tree with key k removed in O(log N)
 // time, leaving the original tree root unmodified.
 func AVLDelete(root *AVLNode, k runtime.Value) *AVLNode {
@@ -181,11 +211,17 @@ func AVLDelete(root *AVLNode, k runtime.Value) *AVLNode {
 	cmp := runtime.CompareValues(k, root.Key)
 	if cmp < 0 {
 		newLeft := AVLDelete(root.Left, k)
-		return rebalance(AcquireAVLNode(root.Key, root.Val, newLeft, root.Right))
+		if newLeft == root.Left {
+			return root
+		}
+		return newBalancedAVLNode(root.Key, root.Val, newLeft, root.Right)
 	}
 	if cmp > 0 {
 		newRight := AVLDelete(root.Right, k)
-		return rebalance(AcquireAVLNode(root.Key, root.Val, root.Left, newRight))
+		if newRight == root.Right {
+			return root
+		}
+		return newBalancedAVLNode(root.Key, root.Val, root.Left, newRight)
 	}
 	if root.Left == nil {
 		return root.Right
@@ -193,9 +229,8 @@ func AVLDelete(root *AVLNode, k runtime.Value) *AVLNode {
 	if root.Right == nil {
 		return root.Left
 	}
-	succ := avlMinNode(root.Right)
-	newRight := AVLDelete(root.Right, succ.Key)
-	return rebalance(AcquireAVLNode(succ.Key, succ.Val, root.Left, newRight))
+	succ, newRight := avlDeleteMin(root.Right)
+	return newBalancedAVLNode(succ.Key, succ.Val, root.Left, newRight)
 }
 
 // AVLInOrder appends all nodes of root in ascending key order into out.
@@ -203,9 +238,549 @@ func AVLInOrder(root *AVLNode, out *[]*AVLNode) {
 	if root == nil {
 		return
 	}
-	AVLInOrder(root.Left, out)
+	need := len(*out) + int(root.Size)
+	if cap(*out) < need {
+		grown := make([]*AVLNode, len(*out), need)
+		copy(grown, *out)
+		*out = grown
+	}
+	avlInOrderAppend(root, out)
+}
+
+func avlInOrderAppend(root *AVLNode, out *[]*AVLNode) {
+	if root == nil {
+		return
+	}
+	avlInOrderAppend(root.Left, out)
 	*out = append(*out, root)
-	AVLInOrder(root.Right, out)
+	avlInOrderAppend(root.Right, out)
+}
+
+func avlFillInOrder(n *AVLNode, dst []*AVLNode, idx int) int {
+	if n == nil {
+		return idx
+	}
+	idx = avlFillInOrder(n.Left, dst, idx)
+	dst[idx] = n
+	return avlFillInOrder(n.Right, dst, idx+1)
+}
+
+// avlBuildFromSortedNodes builds a minimally-tall, balanced persistent AVL tree
+// in O(N) time with zero comparisons and zero rotations from a strictly
+// ascending slice of nodes.
+func avlBuildFromSortedNodes(nodes []*AVLNode) *AVLNode {
+	n := len(nodes)
+	if n == 0 {
+		return nil
+	}
+	mid := n / 2
+	src := nodes[mid]
+	left := avlBuildFromSortedNodes(nodes[:mid])
+	right := avlBuildFromSortedNodes(nodes[mid+1:])
+	return AcquireAVLNode(src.Key, src.Val, left, right)
+}
+
+func avlBuildFromSortedKeys(keys []runtime.Value) *AVLNode {
+	n := len(keys)
+	if n == 0 {
+		return nil
+	}
+	mid := n / 2
+	left := avlBuildFromSortedKeys(keys[:mid])
+	right := avlBuildFromSortedKeys(keys[mid+1:])
+	return AcquireAVLNode(keys[mid], runtime.Unit, left, right)
+}
+
+func avlKeysToList(n *AVLNode, tail *runtime.ListVal) *runtime.ListVal {
+	if n == nil {
+		return tail
+	}
+	tail = avlKeysToList(n.Right, tail)
+	tail = &runtime.ListVal{Head: n.Key, Tail: tail}
+	return avlKeysToList(n.Left, tail)
+}
+
+func avlValuesToList(n *AVLNode, tail *runtime.ListVal) *runtime.ListVal {
+	if n == nil {
+		return tail
+	}
+	tail = avlValuesToList(n.Right, tail)
+	tail = &runtime.ListVal{Head: n.Val, Tail: tail}
+	return avlValuesToList(n.Left, tail)
+}
+
+func avlPairsToList(n *AVLNode, tail *runtime.ListVal) *runtime.ListVal {
+	if n == nil {
+		return tail
+	}
+	tail = avlPairsToList(n.Right, tail)
+	tail = &runtime.ListVal{
+		Head: runtime.TupleVal{Elems: []runtime.Value{n.Key, n.Val}},
+		Tail: tail,
+	}
+	return avlPairsToList(n.Left, tail)
+}
+
+func avlMapValues(v *runtime.VM, fn runtime.Value, n *AVLNode) (*AVLNode, error) {
+	if n == nil {
+		return nil, nil
+	}
+	left, err := avlMapValues(v, fn, n.Left)
+	if err != nil {
+		return nil, err
+	}
+	mappedVal, err := v.Apply2(fn, n.Key, n.Val)
+	if err != nil {
+		return nil, err
+	}
+	right, err := avlMapValues(v, fn, n.Right)
+	if err != nil {
+		return nil, err
+	}
+	return AcquireAVLNode(n.Key, runtime.Deref(mappedVal), left, right), nil
+}
+
+func avlFilterMapCollect(v *runtime.VM, pred runtime.Value, n *AVLNode, kept []*AVLNode) ([]*AVLNode, error) {
+	if n == nil {
+		return kept, nil
+	}
+	var err error
+	kept, err = avlFilterMapCollect(v, pred, n.Left, kept)
+	if err != nil {
+		return nil, err
+	}
+	keepVal, err := v.Apply2(pred, n.Key, n.Val)
+	if err != nil {
+		return nil, err
+	}
+	if bv, ok := runtime.Deref(keepVal).(runtime.BoolVal); ok && bv.V {
+		kept = append(kept, n)
+	}
+	return avlFilterMapCollect(v, pred, n.Right, kept)
+}
+
+func avlPartitionMapCollect(v *runtime.VM, pred runtime.Value, n *AVLNode, yes, no []*AVLNode) ([]*AVLNode, []*AVLNode, error) {
+	if n == nil {
+		return yes, no, nil
+	}
+	var err error
+	yes, no, err = avlPartitionMapCollect(v, pred, n.Left, yes, no)
+	if err != nil {
+		return nil, nil, err
+	}
+	res, err := v.Apply2(pred, n.Key, n.Val)
+	if err != nil {
+		return nil, nil, err
+	}
+	if bv, ok := runtime.Deref(res).(runtime.BoolVal); ok && bv.V {
+		yes = append(yes, n)
+	} else {
+		no = append(no, n)
+	}
+	return avlPartitionMapCollect(v, pred, n.Right, yes, no)
+}
+
+func avlFoldMap(v *runtime.VM, folder, state runtime.Value, n *AVLNode, foldArgs *[3]runtime.Value) (runtime.Value, error) {
+	if n == nil {
+		return state, nil
+	}
+	var err error
+	state, err = avlFoldMap(v, folder, state, n.Left, foldArgs)
+	if err != nil {
+		return nil, err
+	}
+	foldArgs[0] = state
+	foldArgs[1] = n.Key
+	foldArgs[2] = n.Val
+	state, err = v.ApplyN(folder, foldArgs[:])
+	if err != nil {
+		return nil, err
+	}
+	return avlFoldMap(v, folder, state, n.Right, foldArgs)
+}
+
+func avlExistsMap(v *runtime.VM, pred runtime.Value, n *AVLNode) (bool, error) {
+	if n == nil {
+		return false, nil
+	}
+	found, err := avlExistsMap(v, pred, n.Left)
+	if err != nil || found {
+		return found, err
+	}
+	res, err := v.Apply2(pred, n.Key, n.Val)
+	if err != nil {
+		return false, err
+	}
+	if bv, ok := runtime.Deref(res).(runtime.BoolVal); ok && bv.V {
+		return true, nil
+	}
+	return avlExistsMap(v, pred, n.Right)
+}
+
+func avlForallMap(v *runtime.VM, pred runtime.Value, n *AVLNode) (bool, error) {
+	if n == nil {
+		return true, nil
+	}
+	okAll, err := avlForallMap(v, pred, n.Left)
+	if err != nil || !okAll {
+		return okAll, err
+	}
+	res, err := v.Apply2(pred, n.Key, n.Val)
+	if err != nil {
+		return false, err
+	}
+	if bv, ok := runtime.Deref(res).(runtime.BoolVal); !ok || !bv.V {
+		return false, nil
+	}
+	return avlForallMap(v, pred, n.Right)
+}
+
+func avlFindKeyMap(v *runtime.VM, pred runtime.Value, n *AVLNode) (runtime.Value, bool, error) {
+	if n == nil {
+		return nil, false, nil
+	}
+	k, found, err := avlFindKeyMap(v, pred, n.Left)
+	if err != nil || found {
+		return k, found, err
+	}
+	res, err := v.Apply2(pred, n.Key, n.Val)
+	if err != nil {
+		return nil, false, err
+	}
+	if bv, ok := runtime.Deref(res).(runtime.BoolVal); ok && bv.V {
+		return n.Key, true, nil
+	}
+	return avlFindKeyMap(v, pred, n.Right)
+}
+
+func avlInsertAllSet(dst, src *AVLNode) *AVLNode {
+	if src == nil {
+		return dst
+	}
+	dst = avlInsertAllSet(dst, src.Left)
+	dst = AVLInsert(dst, src.Key, runtime.Unit)
+	return avlInsertAllSet(dst, src.Right)
+}
+
+func avlInsertAllSetIfAbsent(dst, src *AVLNode) *AVLNode {
+	if src == nil {
+		return dst
+	}
+	dst = avlInsertAllSetIfAbsent(dst, src.Left)
+	dst = avlInsertIfAbsent(dst, src.Key, runtime.Unit)
+	return avlInsertAllSetIfAbsent(dst, src.Right)
+}
+
+func avlDeleteAllSet(dst, src *AVLNode) *AVLNode {
+	if src == nil || dst == nil {
+		return dst
+	}
+	dst = avlDeleteAllSet(dst, src.Left)
+	dst = AVLDelete(dst, src.Key)
+	return avlDeleteAllSet(dst, src.Right)
+}
+
+func avlIntersectProbeLeft(s1, s2 *AVLNode, kept []*AVLNode) []*AVLNode {
+	if s1 == nil {
+		return kept
+	}
+	kept = avlIntersectProbeLeft(s1.Left, s2, kept)
+	if avlFindNode(s2, s1.Key) != nil {
+		kept = append(kept, s1)
+	}
+	return avlIntersectProbeLeft(s1.Right, s2, kept)
+}
+
+func avlIntersectProbeRight(s1, s2 *AVLNode, kept []*AVLNode) []*AVLNode {
+	if s2 == nil {
+		return kept
+	}
+	kept = avlIntersectProbeRight(s1, s2.Left, kept)
+	if hit := avlFindNode(s1, s2.Key); hit != nil {
+		kept = append(kept, hit)
+	}
+	return avlIntersectProbeRight(s1, s2.Right, kept)
+}
+
+func avlSetUnion(s1, s2 *AVLNode) *AVLNode {
+	if s1 == nil {
+		return s2
+	}
+	if s2 == nil || s1 == s2 {
+		return s1
+	}
+	c1 := int(s1.Size)
+	c2 := int(s2.Size)
+	if c2*16 < c1 {
+		return avlInsertAllSet(s1, s2)
+	}
+	if c1*16 < c2 {
+		return avlInsertAllSetIfAbsent(s2, s1)
+	}
+	buf := make([]*AVLNode, c1+c2)
+	n1 := buf[:c1]
+	n2 := buf[c1:]
+	avlFillInOrder(s1, n1, 0)
+	avlFillInOrder(s2, n2, 0)
+	merged := make([]*AVLNode, 0, c1+c2)
+	i, j := 0, 0
+	for i < c1 && j < c2 {
+		cmp := runtime.CompareValues(n1[i].Key, n2[j].Key)
+		if cmp < 0 {
+			merged = append(merged, n1[i])
+			i++
+		} else if cmp > 0 {
+			merged = append(merged, n2[j])
+			j++
+		} else {
+			merged = append(merged, n2[j])
+			i++
+			j++
+		}
+	}
+	if i < c1 {
+		merged = append(merged, n1[i:]...)
+	}
+	if j < c2 {
+		merged = append(merged, n2[j:]...)
+	}
+	return avlBuildFromSortedNodes(merged)
+}
+
+func avlSetIntersect(s1, s2 *AVLNode) *AVLNode {
+	if s1 == nil || s2 == nil {
+		return nil
+	}
+	if s1 == s2 {
+		return s1
+	}
+	c1 := int(s1.Size)
+	c2 := int(s2.Size)
+	if c1*16 < c2 {
+		kept := avlIntersectProbeLeft(s1, s2, make([]*AVLNode, 0, c1))
+		if len(kept) == c1 {
+			return s1
+		}
+		return avlBuildFromSortedNodes(kept)
+	}
+	if c2*16 < c1 {
+		kept := avlIntersectProbeRight(s1, s2, make([]*AVLNode, 0, c2))
+		return avlBuildFromSortedNodes(kept)
+	}
+	buf := make([]*AVLNode, c1+c2)
+	n1 := buf[:c1]
+	n2 := buf[c1:]
+	avlFillInOrder(s1, n1, 0)
+	avlFillInOrder(s2, n2, 0)
+	i, j, w := 0, 0, 0
+	for i < c1 && j < c2 {
+		cmp := runtime.CompareValues(n1[i].Key, n2[j].Key)
+		if cmp < 0 {
+			i++
+		} else if cmp > 0 {
+			j++
+		} else {
+			n1[w] = n1[i]
+			w++
+			i++
+			j++
+		}
+	}
+	if w == 0 {
+		return nil
+	}
+	if w == c1 {
+		return s1
+	}
+	return avlBuildFromSortedNodes(n1[:w])
+}
+
+func avlSetDiff(s1, s2 *AVLNode) *AVLNode {
+	if s1 == nil || s1 == s2 {
+		return nil
+	}
+	if s2 == nil {
+		return s1
+	}
+	c1 := int(s1.Size)
+	c2 := int(s2.Size)
+	if c2*16 < c1 {
+		return avlDeleteAllSet(s1, s2)
+	}
+	buf := make([]*AVLNode, c1+c2)
+	n1 := buf[:c1]
+	n2 := buf[c1:]
+	avlFillInOrder(s1, n1, 0)
+	avlFillInOrder(s2, n2, 0)
+	i, j, w := 0, 0, 0
+	for i < c1 && j < c2 {
+		cmp := runtime.CompareValues(n1[i].Key, n2[j].Key)
+		if cmp < 0 {
+			n1[w] = n1[i]
+			w++
+			i++
+		} else if cmp > 0 {
+			j++
+		} else {
+			i++
+			j++
+		}
+	}
+	if i < c1 {
+		w += copy(n1[w:], n1[i:])
+	}
+	if w == 0 {
+		return nil
+	}
+	if w == c1 {
+		return s1
+	}
+	return avlBuildFromSortedNodes(n1[:w])
+}
+
+func avlIsSubset(sub, super *AVLNode) bool {
+	if sub == nil || sub == super {
+		return true
+	}
+	if super == nil || sub.Size > super.Size {
+		return false
+	}
+	return avlIsSubsetWalk(sub, super)
+}
+
+func avlIsSubsetWalk(sub, super *AVLNode) bool {
+	if sub == nil {
+		return true
+	}
+	if avlFindNode(super, sub.Key) == nil {
+		return false
+	}
+	return avlIsSubsetWalk(sub.Left, super) && avlIsSubsetWalk(sub.Right, super)
+}
+
+func avlMapSetCollect(v *runtime.VM, fn runtime.Value, n *AVLNode, sorted *[]runtime.Value, fallback *bool, res **AVLNode) error {
+	if n == nil {
+		return nil
+	}
+	if err := avlMapSetCollect(v, fn, n.Left, sorted, fallback, res); err != nil {
+		return err
+	}
+	mapped, err := v.Apply(fn, n.Key)
+	if err != nil {
+		return err
+	}
+	k := runtime.Deref(mapped)
+	if *fallback {
+		*res = AVLInsert(*res, k, runtime.Unit)
+	} else {
+		s := *sorted
+		if len(s) == 0 {
+			*sorted = append(s, k)
+		} else {
+			cmp := runtime.CompareValues(s[len(s)-1], k)
+			if cmp < 0 {
+				*sorted = append(s, k)
+			} else if cmp == 0 {
+				s[len(s)-1] = k
+			} else {
+				*fallback = true
+				*res = AVLInsert(avlBuildFromSortedKeys(s), k, runtime.Unit)
+			}
+		}
+	}
+	return avlMapSetCollect(v, fn, n.Right, sorted, fallback, res)
+}
+
+func avlFilterSetCollect(v *runtime.VM, pred runtime.Value, n *AVLNode, kept []*AVLNode) ([]*AVLNode, error) {
+	if n == nil {
+		return kept, nil
+	}
+	var err error
+	kept, err = avlFilterSetCollect(v, pred, n.Left, kept)
+	if err != nil {
+		return nil, err
+	}
+	keep, err := v.Apply(pred, n.Key)
+	if err != nil {
+		return nil, err
+	}
+	if bv, ok := runtime.Deref(keep).(runtime.BoolVal); ok && bv.V {
+		kept = append(kept, n)
+	}
+	return avlFilterSetCollect(v, pred, n.Right, kept)
+}
+
+func avlPartitionSetCollect(v *runtime.VM, pred runtime.Value, n *AVLNode, yes, no []*AVLNode) ([]*AVLNode, []*AVLNode, error) {
+	if n == nil {
+		return yes, no, nil
+	}
+	var err error
+	yes, no, err = avlPartitionSetCollect(v, pred, n.Left, yes, no)
+	if err != nil {
+		return nil, nil, err
+	}
+	res, err := v.Apply(pred, n.Key)
+	if err != nil {
+		return nil, nil, err
+	}
+	if bv, ok := runtime.Deref(res).(runtime.BoolVal); ok && bv.V {
+		yes = append(yes, n)
+	} else {
+		no = append(no, n)
+	}
+	return avlPartitionSetCollect(v, pred, n.Right, yes, no)
+}
+
+func avlFoldSet(v *runtime.VM, folder, state runtime.Value, n *AVLNode) (runtime.Value, error) {
+	if n == nil {
+		return state, nil
+	}
+	var err error
+	state, err = avlFoldSet(v, folder, state, n.Left)
+	if err != nil {
+		return nil, err
+	}
+	state, err = v.Apply2(folder, state, n.Key)
+	if err != nil {
+		return nil, err
+	}
+	return avlFoldSet(v, folder, state, n.Right)
+}
+
+func avlExistsSet(v *runtime.VM, pred runtime.Value, n *AVLNode) (bool, error) {
+	if n == nil {
+		return false, nil
+	}
+	found, err := avlExistsSet(v, pred, n.Left)
+	if err != nil || found {
+		return found, err
+	}
+	res, err := v.Apply(pred, n.Key)
+	if err != nil {
+		return false, err
+	}
+	if bv, ok := runtime.Deref(res).(runtime.BoolVal); ok && bv.V {
+		return true, nil
+	}
+	return avlExistsSet(v, pred, n.Right)
+}
+
+func avlForallSet(v *runtime.VM, pred runtime.Value, n *AVLNode) (bool, error) {
+	if n == nil {
+		return true, nil
+	}
+	okAll, err := avlForallSet(v, pred, n.Left)
+	if err != nil || !okAll {
+		return okAll, err
+	}
+	res, err := v.Apply(pred, n.Key)
+	if err != nil {
+		return false, err
+	}
+	if bv, ok := runtime.Deref(res).(runtime.BoolVal); !ok || !bv.V {
+		return false, nil
+	}
+	return avlForallSet(v, pred, n.Right)
 }
 
 // AVLCount returns the total number of entries in root in O(1) time.
@@ -360,13 +935,7 @@ func RegisterCollections(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			var nodes []*AVLNode
-			AVLInOrder(m, &nodes)
-			out := make([]runtime.Value, len(nodes))
-			for i, n := range nodes {
-				out[i] = n.Key
-			}
-			return runtime.SliceToList(out), nil
+			return avlKeysToList(m, runtime.EmptyList), nil
 		},
 	}
 	mapValues := &runtime.BuiltinVal{
@@ -377,13 +946,7 @@ func RegisterCollections(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			var nodes []*AVLNode
-			AVLInOrder(m, &nodes)
-			out := make([]runtime.Value, len(nodes))
-			for i, n := range nodes {
-				out[i] = n.Val
-			}
-			return runtime.SliceToList(out), nil
+			return avlValuesToList(m, runtime.EmptyList), nil
 		},
 	}
 	mapToList := &runtime.BuiltinVal{
@@ -394,21 +957,26 @@ func RegisterCollections(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			var nodes []*AVLNode
-			AVLInOrder(m, &nodes)
-			out := make([]runtime.Value, len(nodes))
-			for i, n := range nodes {
-				out[i] = runtime.TupleVal{Elems: []runtime.Value{n.Key, n.Val}}
-			}
-			return runtime.SliceToList(out), nil
+			return avlPairsToList(m, runtime.EmptyList), nil
 		},
 	}
 	mapOfList := &runtime.BuiltinVal{
 		Name:  "Map.ofList",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			items := runtime.ListToSlice(runtime.Deref(args[0]))
 			var res *AVLNode
+			arg := runtime.Deref(args[0])
+			if lv, ok := arg.(*runtime.ListVal); ok {
+				for curr := lv; curr != nil && !curr.Empty; curr = curr.Tail {
+					tv, ok := runtime.Deref(curr.Head).(runtime.TupleVal)
+					if !ok || len(tv.Elems) < 2 {
+						return nil, fmt.Errorf("Map.ofList: expected (key, value) tuple, got %v", curr.Head)
+					}
+					res = AVLInsert(res, runtime.Deref(tv.Elems[0]), runtime.Deref(tv.Elems[1]))
+				}
+				return wrapMap(res), nil
+			}
+			items := runtime.ListToSlice(arg)
 			for _, elem := range items {
 				tv, ok := runtime.Deref(elem).(runtime.TupleVal)
 				if !ok || len(tv.Elems) < 2 {
@@ -428,15 +996,12 @@ func RegisterCollections(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			var nodes []*AVLNode
-			AVLInOrder(m, &nodes)
-			var res *AVLNode
-			for _, n := range nodes {
-				mappedVal, err := v.Apply2(fn, n.Key, n.Val)
-				if err != nil {
-					return nil, err
-				}
-				res = AVLInsert(res, n.Key, runtime.Deref(mappedVal))
+			if m == nil {
+				return emptyMap, nil
+			}
+			res, err := avlMapValues(v, fn, m)
+			if err != nil {
+				return nil, err
 			}
 			return wrapMap(res), nil
 		},
@@ -450,19 +1015,21 @@ func RegisterCollections(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			var nodes []*AVLNode
-			AVLInOrder(m, &nodes)
-			var res *AVLNode
-			for _, n := range nodes {
-				keepVal, err := v.Apply2(pred, n.Key, n.Val)
-				if err != nil {
-					return nil, err
-				}
-				if bv, ok := runtime.Deref(keepVal).(runtime.BoolVal); ok && bv.V {
-					res = AVLInsert(res, n.Key, n.Val)
-				}
+			if m == nil {
+				return emptyMap, nil
 			}
-			return wrapMap(res), nil
+			var stackBuf [16]*AVLNode
+			kept, err := avlFilterMapCollect(v, pred, m, stackBuf[:0])
+			if err != nil {
+				return nil, err
+			}
+			if len(kept) == 0 {
+				return emptyMap, nil
+			}
+			if len(kept) == int(m.Size) {
+				return wrapMap(m), nil
+			}
+			return wrapMap(avlBuildFromSortedNodes(kept)), nil
 		},
 	}
 	mapFold := &runtime.BuiltinVal{
@@ -475,20 +1042,8 @@ func RegisterCollections(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			var nodes []*AVLNode
-			AVLInOrder(m, &nodes)
 			var foldArgs [3]runtime.Value
-			for _, n := range nodes {
-				foldArgs[0] = state
-				foldArgs[1] = n.Key
-				foldArgs[2] = n.Val
-				var err error
-				state, err = v.ApplyN(folder, foldArgs[:])
-				if err != nil {
-					return nil, err
-				}
-			}
-			return state, nil
+			return avlFoldMap(v, folder, state, m, &foldArgs)
 		},
 	}
 	mapIsEmpty := &runtime.BuiltinVal{
@@ -511,18 +1066,11 @@ func RegisterCollections(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			var nodes []*AVLNode
-			AVLInOrder(m, &nodes)
-			for _, n := range nodes {
-				res, err := v.Apply2(pred, n.Key, n.Val)
-				if err != nil {
-					return nil, err
-				}
-				if bv, ok := runtime.Deref(res).(runtime.BoolVal); ok && bv.V {
-					return runtime.BoolVal{V: true}, nil
-				}
+			found, err := avlExistsMap(v, pred, m)
+			if err != nil {
+				return nil, err
 			}
-			return runtime.BoolVal{V: false}, nil
+			return runtime.BoolVal{V: found}, nil
 		},
 	}
 	mapForall := &runtime.BuiltinVal{
@@ -534,18 +1082,11 @@ func RegisterCollections(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			var nodes []*AVLNode
-			AVLInOrder(m, &nodes)
-			for _, n := range nodes {
-				res, err := v.Apply2(pred, n.Key, n.Val)
-				if err != nil {
-					return nil, err
-				}
-				if bv, ok := runtime.Deref(res).(runtime.BoolVal); !ok || !bv.V {
-					return runtime.BoolVal{V: false}, nil
-				}
+			okAll, err := avlForallMap(v, pred, m)
+			if err != nil {
+				return nil, err
 			}
-			return runtime.BoolVal{V: true}, nil
+			return runtime.BoolVal{V: okAll}, nil
 		},
 	}
 	mapFindKey := &runtime.BuiltinVal{
@@ -557,16 +1098,12 @@ func RegisterCollections(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			var nodes []*AVLNode
-			AVLInOrder(m, &nodes)
-			for _, n := range nodes {
-				res, err := v.Apply2(pred, n.Key, n.Val)
-				if err != nil {
-					return nil, err
-				}
-				if bv, ok := runtime.Deref(res).(runtime.BoolVal); ok && bv.V {
-					return n.Key, nil
-				}
+			k, found, err := avlFindKeyMap(v, pred, m)
+			if err != nil {
+				return nil, err
+			}
+			if found {
+				return k, nil
 			}
 			return nil, fmt.Errorf("Map.findKey: no matching key found")
 		},
@@ -580,16 +1117,12 @@ func RegisterCollections(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			var nodes []*AVLNode
-			AVLInOrder(m, &nodes)
-			for _, n := range nodes {
-				res, err := v.Apply2(pred, n.Key, n.Val)
-				if err != nil {
-					return nil, err
-				}
-				if bv, ok := runtime.Deref(res).(runtime.BoolVal); ok && bv.V {
-					return runtime.ADTVal{Tag: someTag, TagName: "Some", Payload: n.Key}, nil
-				}
+			k, found, err := avlFindKeyMap(v, pred, m)
+			if err != nil {
+				return nil, err
+			}
+			if found {
+				return runtime.ADTVal{Tag: someTag, TagName: "Some", Payload: k}, nil
 			}
 			return runtime.ADTVal{Tag: noneTag, TagName: "None"}, nil
 		},
@@ -603,21 +1136,24 @@ func RegisterCollections(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			var nodes []*AVLNode
-			AVLInOrder(m, &nodes)
-			var yes, no *AVLNode
-			for _, n := range nodes {
-				res, err := v.Apply2(pred, n.Key, n.Val)
-				if err != nil {
-					return nil, err
-				}
-				if bv, ok := runtime.Deref(res).(runtime.BoolVal); ok && bv.V {
-					yes = AVLInsert(yes, n.Key, n.Val)
-				} else {
-					no = AVLInsert(no, n.Key, n.Val)
-				}
+			if m == nil {
+				return runtime.TupleVal{Elems: []runtime.Value{emptyMap, emptyMap}}, nil
 			}
-			return runtime.TupleVal{Elems: []runtime.Value{wrapMap(yes), wrapMap(no)}}, nil
+			var yesBuf, noBuf [16]*AVLNode
+			yesNodes, noNodes, err := avlPartitionMapCollect(v, pred, m, yesBuf[:0], noBuf[:0])
+			if err != nil {
+				return nil, err
+			}
+			if len(yesNodes) == 0 {
+				return runtime.TupleVal{Elems: []runtime.Value{emptyMap, wrapMap(m)}}, nil
+			}
+			if len(noNodes) == 0 {
+				return runtime.TupleVal{Elems: []runtime.Value{wrapMap(m), emptyMap}}, nil
+			}
+			return runtime.TupleVal{Elems: []runtime.Value{
+				wrapMap(avlBuildFromSortedNodes(yesNodes)),
+				wrapMap(avlBuildFromSortedNodes(noNodes)),
+			}}, nil
 		},
 	}
 
@@ -705,13 +1241,7 @@ func RegisterCollections(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			var nodes []*AVLNode
-			AVLInOrder(s2, &nodes)
-			res := s1
-			for _, n := range nodes {
-				res = AVLInsert(res, n.Key, runtime.Unit)
-			}
-			return wrapSet(res), nil
+			return wrapSet(avlSetUnion(s1, s2)), nil
 		},
 	}
 	setIntersect := &runtime.BuiltinVal{
@@ -726,15 +1256,7 @@ func RegisterCollections(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			var nodes []*AVLNode
-			AVLInOrder(s1, &nodes)
-			var res *AVLNode
-			for _, n := range nodes {
-				if _, ok := AVLFind(s2, n.Key); ok {
-					res = AVLInsert(res, n.Key, runtime.Unit)
-				}
-			}
-			return wrapSet(res), nil
+			return wrapSet(avlSetIntersect(s1, s2)), nil
 		},
 	}
 	setDiff := &runtime.BuiltinVal{
@@ -749,13 +1271,7 @@ func RegisterCollections(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			var nodes []*AVLNode
-			AVLInOrder(s2, &nodes)
-			res := s1
-			for _, n := range nodes {
-				res = AVLDelete(res, n.Key)
-			}
-			return wrapSet(res), nil
+			return wrapSet(avlSetDiff(s1, s2)), nil
 		},
 	}
 	setIsSubset := &runtime.BuiltinVal{
@@ -770,14 +1286,7 @@ func RegisterCollections(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			var nodes []*AVLNode
-			AVLInOrder(s1, &nodes)
-			for _, n := range nodes {
-				if _, ok := AVLFind(s2, n.Key); !ok {
-					return runtime.BoolVal{V: false}, nil
-				}
-			}
-			return runtime.BoolVal{V: true}, nil
+			return runtime.BoolVal{V: avlIsSubset(s1, s2)}, nil
 		},
 	}
 	setToList := &runtime.BuiltinVal{
@@ -788,21 +1297,22 @@ func RegisterCollections(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			var nodes []*AVLNode
-			AVLInOrder(s, &nodes)
-			out := make([]runtime.Value, len(nodes))
-			for i, n := range nodes {
-				out[i] = n.Key
-			}
-			return runtime.SliceToList(out), nil
+			return avlKeysToList(s, runtime.EmptyList), nil
 		},
 	}
 	setOfList := &runtime.BuiltinVal{
 		Name:  "Set.ofList",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			items := runtime.ListToSlice(runtime.Deref(args[0]))
 			var res *AVLNode
+			arg := runtime.Deref(args[0])
+			if lv, ok := arg.(*runtime.ListVal); ok {
+				for curr := lv; curr != nil && !curr.Empty; curr = curr.Tail {
+					res = AVLInsert(res, runtime.Deref(curr.Head), runtime.Unit)
+				}
+				return wrapSet(res), nil
+			}
+			items := runtime.ListToSlice(arg)
 			for _, elem := range items {
 				res = AVLInsert(res, runtime.Deref(elem), runtime.Unit)
 			}
@@ -818,15 +1328,18 @@ func RegisterCollections(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			var nodes []*AVLNode
-			AVLInOrder(s, &nodes)
+			if s == nil {
+				return emptySet, nil
+			}
+			var stackBuf [16]runtime.Value
+			sorted := stackBuf[:0]
+			var fallback bool
 			var res *AVLNode
-			for _, n := range nodes {
-				mapped, err := v.Apply(fn, n.Key)
-				if err != nil {
-					return nil, err
-				}
-				res = AVLInsert(res, runtime.Deref(mapped), runtime.Unit)
+			if err := avlMapSetCollect(v, fn, s, &sorted, &fallback, &res); err != nil {
+				return nil, err
+			}
+			if !fallback {
+				res = avlBuildFromSortedKeys(sorted)
 			}
 			return wrapSet(res), nil
 		},
@@ -840,19 +1353,21 @@ func RegisterCollections(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			var nodes []*AVLNode
-			AVLInOrder(s, &nodes)
-			var res *AVLNode
-			for _, n := range nodes {
-				keep, err := v.Apply(pred, n.Key)
-				if err != nil {
-					return nil, err
-				}
-				if bv, ok := runtime.Deref(keep).(runtime.BoolVal); ok && bv.V {
-					res = AVLInsert(res, n.Key, runtime.Unit)
-				}
+			if s == nil {
+				return emptySet, nil
 			}
-			return wrapSet(res), nil
+			var stackBuf [16]*AVLNode
+			kept, err := avlFilterSetCollect(v, pred, s, stackBuf[:0])
+			if err != nil {
+				return nil, err
+			}
+			if len(kept) == 0 {
+				return emptySet, nil
+			}
+			if len(kept) == int(s.Size) {
+				return wrapSet(s), nil
+			}
+			return wrapSet(avlBuildFromSortedNodes(kept)), nil
 		},
 	}
 	setFold := &runtime.BuiltinVal{
@@ -865,16 +1380,7 @@ func RegisterCollections(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			var nodes []*AVLNode
-			AVLInOrder(s, &nodes)
-			for _, n := range nodes {
-				var err error
-				state, err = v.Apply2(folder, state, n.Key)
-				if err != nil {
-					return nil, err
-				}
-			}
-			return state, nil
+			return avlFoldSet(v, folder, state, s)
 		},
 	}
 	setIsEmpty := &runtime.BuiltinVal{
@@ -900,14 +1406,7 @@ func RegisterCollections(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			var nodes []*AVLNode
-			AVLInOrder(s2, &nodes)
-			for _, n := range nodes {
-				if _, ok := AVLFind(s1, n.Key); !ok {
-					return runtime.BoolVal{V: false}, nil
-				}
-			}
-			return runtime.BoolVal{V: true}, nil
+			return runtime.BoolVal{V: avlIsSubset(s2, s1)}, nil
 		},
 	}
 	setExists := &runtime.BuiltinVal{
@@ -919,18 +1418,11 @@ func RegisterCollections(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			var nodes []*AVLNode
-			AVLInOrder(s, &nodes)
-			for _, n := range nodes {
-				res, err := v.Apply(pred, n.Key)
-				if err != nil {
-					return nil, err
-				}
-				if bv, ok := runtime.Deref(res).(runtime.BoolVal); ok && bv.V {
-					return runtime.BoolVal{V: true}, nil
-				}
+			found, err := avlExistsSet(v, pred, s)
+			if err != nil {
+				return nil, err
 			}
-			return runtime.BoolVal{V: false}, nil
+			return runtime.BoolVal{V: found}, nil
 		},
 	}
 	setForall := &runtime.BuiltinVal{
@@ -942,18 +1434,11 @@ func RegisterCollections(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			var nodes []*AVLNode
-			AVLInOrder(s, &nodes)
-			for _, n := range nodes {
-				res, err := v.Apply(pred, n.Key)
-				if err != nil {
-					return nil, err
-				}
-				if bv, ok := runtime.Deref(res).(runtime.BoolVal); !ok || !bv.V {
-					return runtime.BoolVal{V: false}, nil
-				}
+			okAll, err := avlForallSet(v, pred, s)
+			if err != nil {
+				return nil, err
 			}
-			return runtime.BoolVal{V: true}, nil
+			return runtime.BoolVal{V: okAll}, nil
 		},
 	}
 	setPartition := &runtime.BuiltinVal{
@@ -965,21 +1450,24 @@ func RegisterCollections(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			var nodes []*AVLNode
-			AVLInOrder(s, &nodes)
-			var yes, no *AVLNode
-			for _, n := range nodes {
-				res, err := v.Apply(pred, n.Key)
-				if err != nil {
-					return nil, err
-				}
-				if bv, ok := runtime.Deref(res).(runtime.BoolVal); ok && bv.V {
-					yes = AVLInsert(yes, n.Key, runtime.Unit)
-				} else {
-					no = AVLInsert(no, n.Key, runtime.Unit)
-				}
+			if s == nil {
+				return runtime.TupleVal{Elems: []runtime.Value{emptySet, emptySet}}, nil
 			}
-			return runtime.TupleVal{Elems: []runtime.Value{wrapSet(yes), wrapSet(no)}}, nil
+			var yesBuf, noBuf [16]*AVLNode
+			yesNodes, noNodes, err := avlPartitionSetCollect(v, pred, s, yesBuf[:0], noBuf[:0])
+			if err != nil {
+				return nil, err
+			}
+			if len(yesNodes) == 0 {
+				return runtime.TupleVal{Elems: []runtime.Value{emptySet, wrapSet(s)}}, nil
+			}
+			if len(noNodes) == 0 {
+				return runtime.TupleVal{Elems: []runtime.Value{wrapSet(s), emptySet}}, nil
+			}
+			return runtime.TupleVal{Elems: []runtime.Value{
+				wrapSet(avlBuildFromSortedNodes(yesNodes)),
+				wrapSet(avlBuildFromSortedNodes(noNodes)),
+			}}, nil
 		},
 	}
 	setMinElement := &runtime.BuiltinVal{
