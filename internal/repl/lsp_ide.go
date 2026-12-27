@@ -35,32 +35,66 @@ var fmlCompletionKeywords = []string{
 	"while", "async", "task", "seq", "return", "yield", "true", "false", "not",
 }
 
+func lineBoundsAt(text string, targetLine int) (int, int, bool) {
+	if targetLine < 0 {
+		return 0, 0, false
+	}
+	start := 0
+	for cur := 0; cur < targetLine; cur++ {
+		nl := strings.IndexByte(text[start:], '\n')
+		if nl < 0 {
+			return 0, 0, false
+		}
+		start += nl + 1
+	}
+	if nl := strings.IndexByte(text[start:], '\n'); nl >= 0 {
+		return start, start + nl, true
+	}
+	return start, len(text), true
+}
+
+func lineAt(text string, targetLine int) (string, bool) {
+	start, end, ok := lineBoundsAt(text, targetLine)
+	if !ok {
+		return "", false
+	}
+	return text[start:end], true
+}
+
 // resilientDocAnalysis returns a parsed & type-checked analysis for uri,
-// falling back to a sanitized buffer with the incomplete cursor line stubbed
-// out so completion and signature help keep working mid-edit.
+// falling back to a cached sanitized buffer with the incomplete cursor line
+// stubbed out so completion and signature help keep working mid-edit.
 func (s *LSPServer) resilientDocAnalysis(uri, text string, cursorLine int) *lspDocAnalysis {
-	if ent := s.getDocAnalysis(uri); ent != nil && ent.parseErr == nil && ent.parser != nil && ent.checker != nil {
+	ent := s.getDocAnalysis(uri)
+	if ent != nil && ent.parseErr == nil && ent.parser != nil && ent.checker != nil {
 		return ent
 	}
-	lines := strings.Split(text, "\n")
-	if cursorLine >= 0 && cursorLine < len(lines) {
-		// Try replacing the incomplete cursor line with `()` (keeping indent).
-		sanitized := make([]string, len(lines))
-		copy(sanitized, lines)
-		indent := leadingSpaces(lines[cursorLine])
-		sanitized[cursorLine] = indent + "()"
-		if ent := analyzeDocumentText(uri, strings.Join(sanitized, "\n"), 0); ent != nil && ent.parseErr == nil {
-			return ent
+	if ent != nil && ent.resilientCache != nil {
+		if cached, ok := ent.resilientCache[cursorLine]; ok {
+			return cached
 		}
-		// Try truncating to preceding lines only.
-		if cursorLine > 0 {
-			prior := strings.Join(lines[:cursorLine], "\n") + "\n"
-			if ent := analyzeDocumentText(uri, prior, 0); ent != nil && ent.parseErr == nil {
-				return ent
+	}
+	res := ent
+	if lineStart, lineEnd, ok := lineBoundsAt(text, cursorLine); ok {
+		// Try replacing the incomplete cursor line with `()` (keeping indent).
+		indent := leadingSpaces(text[lineStart:lineEnd])
+		sanitized := text[:lineStart] + indent + "()" + text[lineEnd:]
+		if alt := analyzeDocumentText(uri, sanitized, 0); alt != nil && alt.parseErr == nil {
+			res = alt
+		} else if cursorLine > 0 {
+			// Try truncating to preceding lines only (text[:lineStart] already ends with '\n').
+			if alt := analyzeDocumentText(uri, text[:lineStart], 0); alt != nil && alt.parseErr == nil {
+				res = alt
 			}
 		}
 	}
-	return s.getDocAnalysis(uri)
+	if ent != nil {
+		if ent.resilientCache == nil {
+			ent.resilientCache = make(map[int]*lspDocAnalysis, 2)
+		}
+		ent.resilientCache[cursorLine] = res
+	}
+	return res
 }
 
 func leadingSpaces(line string) string {
@@ -76,10 +110,8 @@ func (s *LSPServer) computeCompletion(uri string, pos lspPosition) []lspCompleti
 	if !ok {
 		return nil
 	}
-	lines := strings.Split(text, "\n")
 	var linePrefix string
-	if pos.Line >= 0 && pos.Line < len(lines) {
-		line := lines[pos.Line]
+	if line, hasLine := lineAt(text, pos.Line); hasLine {
 		byteOff := utf16ColToUTF8ByteOffset(line, pos.Character)
 		linePrefix = line[:byteOff]
 	}
@@ -136,37 +168,60 @@ func (s *LSPServer) computeCompletion(uri string, pos lspPosition) []lspCompleti
 			if n.Data == 0 {
 				continue
 			}
-			name := ent.parser.Arena.Strings.String(token.StringID(n.Data))
-			if name == "" || strings.HasPrefix(name, "__") {
-				continue
-			}
-			var detail string
-			if ent.checker != nil && id < len(ent.checker.NodeTypes) && ent.checker.NodeTypes[id] != types.NoType {
-				detail = ent.checker.Types.Format(ent.checker.NodeTypes[id])
-			}
+			var kind int
+			var sortGroup string
+			var needType bool
+			var staticPrefix string
 			switch n.Kind {
 			case ast.KindLet, ast.KindLetRec, ast.KindLetMutable, ast.KindUse:
-				kind := 6 // Variable
+				kind = 6 // Variable
 				if n.Op == 0 && ast.NodeID(n.Left) != ast.NoNode && ent.parser.Arena.Get(ast.NodeID(n.Left)).Kind == ast.KindLambda {
 					kind = 3 // Function
 				}
-				addItem(name, kind, detail, "1")
+				sortGroup = "1"
+				needType = true
 			case ast.KindModule, ast.KindFunctor:
-				addItem(name, 9, "module "+name, "1")
+				kind = 9
+				sortGroup = "1"
+				staticPrefix = "module "
 			case ast.KindDUCase, ast.KindExceptionDecl:
-				addItem(name, 20, detail, "2")
+				kind = 20
+				sortGroup = "2"
+				needType = true
 			case ast.KindRecordType, ast.KindDUType, ast.KindTypeAlias, ast.KindClass, ast.KindInterface, ast.KindSig:
-				addItem(name, 22, "type "+name, "2")
+				kind = 22
+				sortGroup = "2"
+				staticPrefix = "type "
+			default:
+				continue
 			}
+			name := ent.parser.Arena.Strings.String(token.StringID(n.Data))
+			if name == "" || seen[name] || strings.HasPrefix(name, "__") || !strings.HasPrefix(name, identPrefix) {
+				continue
+			}
+			var detail string
+			if needType {
+				if ent.checker != nil && id < len(ent.checker.NodeTypes) && ent.checker.NodeTypes[id] != types.NoType {
+					detail = ent.checker.Types.Format(ent.checker.NodeTypes[id])
+				}
+			} else {
+				detail = staticPrefix + name
+			}
+			addItem(name, kind, detail, sortGroup)
 		}
 	}
 
-	// Stdlib & top-level scope symbols + modules.
+	// Stdlib & top-level scope symbols + modules (filter before Types.Format).
 	for symID, b := range chk.Scopes[0] {
 		fullName := arena.Strings.String(symID)
 		if idx := strings.IndexByte(fullName, '.'); idx > 0 {
 			modName := fullName[:idx]
-			addItem(modName, 9, "module "+modName, "3")
+			if modName != "" && !seen[modName] && strings.HasPrefix(modName, identPrefix) {
+				addItem(modName, 9, "module "+modName, "3")
+			}
+			continue
+		}
+		if fullName == "" || seen[fullName] || !strings.HasPrefix(fullName, identPrefix) {
 			continue
 		}
 		ty := chk.Types.Find(b.Scheme.Body)
@@ -177,13 +232,17 @@ func (s *LSPServer) computeCompletion(uri string, pos lspPosition) []lspCompleti
 		addItem(fullName, kind, chk.Types.Format(b.Scheme.Body), "3")
 	}
 
-	// Constructors from type-checker (including Some/None/Ok/Error and opened DU constructors).
+	// Constructors from type-checker (filter before Types.Format).
 	for ctorID, info := range chk.Constructors {
+		ctorName := arena.Strings.String(ctorID)
+		if ctorName == "" || seen[ctorName] || !strings.HasPrefix(ctorName, identPrefix) {
+			continue
+		}
 		detail := chk.Types.Format(info.ADTType)
 		if info.Payload != types.NoType {
 			detail = chk.Types.Format(info.Payload) + " -> " + detail
 		}
-		addItem(arena.Strings.String(ctorID), 20, detail, "2")
+		addItem(ctorName, 20, detail, "2")
 	}
 
 	// Keywords (only when prefix is non-empty or general completion requested).
@@ -291,15 +350,16 @@ func (s *LSPServer) completeDotMembers(uri string, ent *lspDocAnalysis, arena *a
 	for symID, b := range chk.Scopes[0] {
 		fullName := arena.Strings.String(symID)
 		if strings.HasPrefix(fullName, prefix) {
-			member := strings.TrimPrefix(fullName, prefix)
-			if !strings.Contains(member, ".") {
-				kind := 6
-				ty := chk.Types.Find(b.Scheme.Body)
-				if ty != types.NoType && int(ty) < len(chk.Types.Nodes) && chk.Types.Nodes[ty].Kind == types.TyArrow {
-					kind = 3
-				}
-				add(member, kind, chk.Types.Format(b.Scheme.Body))
+			member := fullName[len(prefix):]
+			if member == "" || seen[member] || strings.Contains(member, ".") || !strings.HasPrefix(member, memPrefix) {
+				continue
 			}
+			kind := 6
+			ty := chk.Types.Find(b.Scheme.Body)
+			if ty != types.NoType && int(ty) < len(chk.Types.Nodes) && chk.Types.Nodes[ty].Kind == types.TyArrow {
+				kind = 3
+			}
+			add(member, kind, chk.Types.Format(b.Scheme.Body))
 		}
 	}
 
@@ -308,6 +368,9 @@ func (s *LSPServer) completeDotMembers(uri string, ent *lspDocAnalysis, arena *a
 	if modDef, ok := chk.Functors.Modules[modSym]; ok {
 		for symID, scheme := range modDef.Exports {
 			name := arena.Strings.String(symID)
+			if name == "" || seen[name] || !strings.HasPrefix(name, memPrefix) {
+				continue
+			}
 			kind := 6
 			ty := chk.Types.Find(scheme.Body)
 			if ty != types.NoType && int(ty) < len(chk.Types.Nodes) && chk.Types.Nodes[ty].Kind == types.TyArrow {
@@ -324,6 +387,9 @@ func (s *LSPServer) completeDotMembers(uri string, ent *lspDocAnalysis, arena *a
 				n := modEnt.parser.Arena.Nodes[id]
 				if (n.Kind == ast.KindLet || n.Kind == ast.KindLetRec || n.Kind == ast.KindLetMutable) && n.Data != 0 {
 					name := modEnt.parser.Arena.Strings.String(token.StringID(n.Data))
+					if name == "" || seen[name] || !strings.HasPrefix(name, memPrefix) {
+						continue
+					}
 					var detail string
 					if id < len(modEnt.checker.NodeTypes) && modEnt.checker.NodeTypes[id] != types.NoType {
 						detail = modEnt.checker.Types.Format(modEnt.checker.NodeTypes[id])
@@ -361,6 +427,9 @@ func (s *LSPServer) completeDotMembers(uri string, ent *lspDocAnalysis, arena *a
 		if tn.Kind == types.TyRecord {
 			for fID, fTy := range chk.Types.RowFields[recvTy] {
 				fName := arena.Strings.String(fID)
+				if fName == "" || seen[fName] || !strings.HasPrefix(fName, memPrefix) {
+					continue
+				}
 				add(fName, 5, chk.Types.Format(fTy)) // Field
 			}
 		}
@@ -370,7 +439,11 @@ func (s *LSPServer) completeDotMembers(uri string, ent *lspDocAnalysis, arena *a
 			for symID, b := range chk.Scopes[0] {
 				full := arena.Strings.String(symID)
 				if strings.HasPrefix(full, typePrefix) {
-					add(strings.TrimPrefix(full, typePrefix), 2, chk.Types.Format(b.Scheme.Body)) // Method
+					mName := full[len(typePrefix):]
+					if mName == "" || seen[mName] || !strings.HasPrefix(mName, memPrefix) {
+						continue
+					}
+					add(mName, 2, chk.Types.Format(b.Scheme.Body)) // Method
 				}
 			}
 		}
@@ -506,11 +579,10 @@ func (s *LSPServer) computeSignatureHelp(uri string, pos lspPosition) *lspSignat
 	if !ok {
 		return nil
 	}
-	lines := strings.Split(text, "\n")
-	if pos.Line < 0 || pos.Line >= len(lines) {
+	line, hasLine := lineAt(text, pos.Line)
+	if !hasLine {
 		return nil
 	}
-	line := lines[pos.Line]
 	byteOff := utf16ColToUTF8ByteOffset(line, pos.Character)
 	prefix := line[:byteOff]
 
@@ -1002,151 +1074,254 @@ type rawSemanticToken struct {
 	tokMod  int
 }
 
+const (
+	semFlagType    uint8 = 1 << 0
+	semFlagCtor    uint8 = 1 << 1
+	semFlagFunc    uint8 = 1 << 2
+	semFlagParam   uint8 = 1 << 3
+	semFlagMod     uint8 = 1 << 4
+	semFlagMutable uint8 = 1 << 5
+)
+
+const (
+	semTokDecl  uint8 = 1 << 0
+	semTokParam uint8 = 1 << 1
+)
+
+type semanticTokenIndex struct {
+	symFlags map[token.StringID]uint8
+	tokFlags []uint8
+}
+
+var semBuiltinTypeNames = []string{
+	"int", "float", "string", "bool", "unit", "list", "array", "option",
+	"Result", "Map", "Set", "Dict", "StringBuilder", "Chan", "SelectCase", "Seq", "Async",
+}
+
+func (e *lspDocAnalysis) getSemanticTokenIndex() *semanticTokenIndex {
+	if e == nil || e.parseErr != nil || e.parser == nil {
+		return nil
+	}
+	if e.semIdx != nil {
+		return e.semIdx
+	}
+	p := e.parser
+	chk := e.checker
+	toks := p.Tokens()
+	src := p.Source()
+
+	symFlags := make(map[token.StringID]uint8, len(semBuiltinTypeNames)+64)
+	tokFlags := make([]uint8, len(toks))
+
+	for _, builtinTy := range semBuiltinTypeNames {
+		symFlags[p.Arena.Strings.InternString(builtinTy)] |= semFlagType
+	}
+	if chk != nil {
+		for cID := range chk.Constructors {
+			symFlags[cID] |= semFlagCtor
+		}
+		for symID, b := range chk.Scopes[0] {
+			full := p.Arena.Strings.String(symID)
+			if idx := strings.IndexByte(full, '.'); idx > 0 {
+				symFlags[p.Arena.Strings.InternString(full[:idx])] |= semFlagMod
+			}
+			ty := chk.Types.Find(b.Scheme.Body)
+			if ty != types.NoType && int(ty) < len(chk.Types.Nodes) && chk.Types.Nodes[ty].Kind == types.TyArrow {
+				symFlags[symID] |= semFlagFunc
+			}
+		}
+		for mID := range chk.Functors.Modules {
+			symFlags[mID] |= semFlagMod
+		}
+	}
+
+	markDecl := func(sym token.StringID, tokIdx uint32) {
+		if sym == token.NoString {
+			return
+		}
+		name := p.Arena.Strings.String(sym)
+		startIdx := int(tokIdx)
+		for i := startIdx; i < len(toks) && i <= startIdx+6; i++ {
+			if string(toks[i].Slice(src)) == name {
+				tokFlags[i] |= semTokDecl
+				break
+			}
+		}
+	}
+
+	for id := 1; id < len(p.Arena.Nodes); id++ {
+		n := p.Arena.Nodes[id]
+		sym := token.StringID(n.Data)
+		switch n.Kind {
+		case ast.KindRecordType, ast.KindDUType, ast.KindMeasure, ast.KindTypeIdent,
+			ast.KindTypeAlias, ast.KindSig, ast.KindClass, ast.KindInterface, ast.KindTypeExt:
+			if sym != token.NoString {
+				symFlags[sym] |= semFlagType
+			}
+		case ast.KindDUCase, ast.KindExceptionDecl:
+			if sym != token.NoString {
+				symFlags[sym] |= semFlagCtor
+			}
+		case ast.KindModule, ast.KindFunctor, ast.KindNamespace:
+			if sym != token.NoString {
+				symFlags[sym] |= semFlagMod
+				markDecl(sym, n.TokenIdx)
+			}
+		case ast.KindOpen:
+			if sym != token.NoString {
+				symFlags[sym] |= semFlagMod
+			}
+		case ast.KindValDecl:
+			if sym != token.NoString {
+				markDecl(sym, n.TokenIdx)
+				if ast.NodeID(n.Left) != ast.NoNode && p.Arena.Get(ast.NodeID(n.Left)).Kind == ast.KindTypeArrow {
+					symFlags[sym] |= semFlagFunc
+				}
+			}
+		case ast.KindMember:
+			if sym != token.NoString && token.TokenKind(n.Op) != token.TokenInherit {
+				markDecl(sym, n.TokenIdx)
+				if n.Flags&ast.FlagMutable != 0 {
+					symFlags[sym] |= semFlagMutable
+				}
+				if token.TokenKind(n.Op) != token.TokenVal && ast.NodeID(n.Left) != ast.NoNode {
+					lk := p.Arena.Get(ast.NodeID(n.Left)).Kind
+					if lk == ast.KindLambda || (n.Flags&ast.FlagAbstract != 0 && lk == ast.KindTypeArrow) {
+						symFlags[sym] |= semFlagFunc
+					}
+				}
+			}
+		case ast.KindLet, ast.KindLetRec, ast.KindLetMutable, ast.KindUse:
+			if sym != token.NoString {
+				markDecl(sym, n.TokenIdx)
+				if n.Kind == ast.KindLetMutable || n.Flags&ast.FlagMutable != 0 {
+					symFlags[sym] |= semFlagMutable
+				}
+				if n.Op == 0 && ast.NodeID(n.Left) != ast.NoNode && p.Arena.Get(ast.NodeID(n.Left)).Kind == ast.KindLambda {
+					symFlags[sym] |= semFlagFunc
+				}
+			}
+		case ast.KindLambda:
+			if sym != token.NoString {
+				symFlags[sym] |= semFlagParam
+			}
+			if ast.NodeID(n.Left) != ast.NoNode {
+				pn := p.Arena.Get(ast.NodeID(n.Left))
+				if pn.Kind == ast.KindIdent && int(pn.TokenIdx) < len(tokFlags) {
+					tokFlags[pn.TokenIdx] |= semTokParam | semTokDecl
+				}
+			}
+		}
+	}
+
+	e.semIdx = &semanticTokenIndex{
+		symFlags: symFlags,
+		tokFlags: tokFlags,
+	}
+	return e.semIdx
+}
+
+func (e *lspDocAnalysis) getCommentTokens(src []byte) []rawSemanticToken {
+	if e == nil {
+		return scanCommentSemanticTokens(src)
+	}
+	if !e.commentTokensReady {
+		e.commentTokens = scanCommentSemanticTokens(src)
+		e.commentTokensReady = true
+	}
+	return e.commentTokens
+}
+
+func rawSemTokInRange(rt rawSemanticToken, rng lspRange) bool {
+	if rt.line < rng.Start.Line || rt.line > rng.End.Line {
+		return false
+	}
+	if rt.line == rng.Start.Line && rt.col+rt.length <= rng.Start.Character {
+		return false
+	}
+	if rt.line == rng.End.Line && rt.col >= rng.End.Character {
+		return false
+	}
+	return true
+}
+
 func (s *LSPServer) collectSemanticTokens(uri string) []rawSemanticToken {
+	return s.collectSemanticTokensFiltered(uri, false, lspRange{})
+}
+
+func (s *LSPServer) collectSemanticTokensFiltered(uri string, hasRange bool, rng lspRange) []rawSemanticToken {
 	text, ok := s.Docs[uri]
 	if !ok {
 		return nil
 	}
-	src := []byte(text)
-
-	// Extract comments directly from raw source (`// ...` and `(* ... *)`).
-	var out []rawSemanticToken
-	out = append(out, scanCommentSemanticTokens(src)...)
 
 	ent := s.getDocAnalysis(uri)
 	var toks []token.Token
 	var p *parser.Parser
-	var chk *types.Checker
+	var src []byte
+	var semIdx *semanticTokenIndex
 	if ent != nil && ent.parseErr == nil && ent.parser != nil {
 		p = ent.parser
-		chk = ent.checker
+		src = p.Source()
 		toks = p.Tokens()
+		semIdx = ent.getSemanticTokenIndex()
 	} else {
 		// Graceful lexer-only fallback so highlighting stays alive while typing.
+		src = []byte(text)
 		lex := lexer.New(src, nil)
 		toks = lex.ScanAll()
 	}
 
-	typeSyms := make(map[token.StringID]bool)
-	ctorSyms := make(map[token.StringID]bool)
-	funcSyms := make(map[token.StringID]bool)
-	paramSyms := make(map[token.StringID]bool)
-	modSyms := make(map[token.StringID]bool)
-	mutableSyms := make(map[token.StringID]bool)
-	paramTokIdxs := make(map[int]bool)
-	declTokIdxs := make(map[int]bool)
-
-	if p != nil {
-		for _, builtinTy := range []string{"int", "float", "string", "bool", "unit", "list", "array", "option", "Result", "Map", "Set", "Dict", "StringBuilder", "Chan", "SelectCase", "Seq", "Async"} {
-			typeSyms[p.Arena.Strings.InternString(builtinTy)] = true
-		}
-		if chk != nil {
-			for cID := range chk.Constructors {
-				ctorSyms[cID] = true
+	var out []rawSemanticToken
+	comments := ent.getCommentTokens(src)
+	if !hasRange {
+		out = make([]rawSemanticToken, 0, len(comments)+len(toks))
+		out = append(out, comments...)
+	} else if len(comments) > 0 {
+		ci := sort.Search(len(comments), func(i int) bool {
+			return comments[i].line >= rng.Start.Line
+		})
+		for ; ci < len(comments); ci++ {
+			rt := comments[ci]
+			if rt.line > rng.End.Line {
+				break
 			}
-			for symID, b := range chk.Scopes[0] {
-				full := p.Arena.Strings.String(symID)
-				if idx := strings.IndexByte(full, '.'); idx > 0 {
-					modSyms[p.Arena.Strings.InternString(full[:idx])] = true
-				}
-				ty := chk.Types.Find(b.Scheme.Body)
-				if ty != types.NoType && int(ty) < len(chk.Types.Nodes) && chk.Types.Nodes[ty].Kind == types.TyArrow {
-					funcSyms[symID] = true
-				}
-			}
-			for mID := range chk.Functors.Modules {
-				modSyms[mID] = true
-			}
-		}
-
-		markDecl := func(sym token.StringID, tokIdx uint32) {
-			if sym == token.NoString {
-				return
-			}
-			name := p.Arena.Strings.String(sym)
-			startIdx := int(tokIdx)
-			for i := startIdx; i < len(toks) && i <= startIdx+6; i++ {
-				if string(toks[i].Slice(src)) == name {
-					declTokIdxs[i] = true
-					break
-				}
-			}
-		}
-
-		for id := 1; id < len(p.Arena.Nodes); id++ {
-			n := p.Arena.Nodes[id]
-			sym := token.StringID(n.Data)
-			switch n.Kind {
-			case ast.KindRecordType, ast.KindDUType, ast.KindMeasure, ast.KindTypeIdent,
-				ast.KindTypeAlias, ast.KindSig, ast.KindClass, ast.KindInterface, ast.KindTypeExt:
-				if sym != token.NoString {
-					typeSyms[sym] = true
-				}
-			case ast.KindDUCase, ast.KindExceptionDecl:
-				if sym != token.NoString {
-					ctorSyms[sym] = true
-				}
-			case ast.KindModule, ast.KindFunctor, ast.KindNamespace:
-				if sym != token.NoString {
-					modSyms[sym] = true
-					markDecl(sym, n.TokenIdx)
-				}
-			case ast.KindOpen:
-				if sym != token.NoString {
-					modSyms[sym] = true
-				}
-			case ast.KindValDecl:
-				if sym != token.NoString {
-					markDecl(sym, n.TokenIdx)
-					if ast.NodeID(n.Left) != ast.NoNode && p.Arena.Get(ast.NodeID(n.Left)).Kind == ast.KindTypeArrow {
-						funcSyms[sym] = true
-					}
-				}
-			case ast.KindMember:
-				if sym != token.NoString && token.TokenKind(n.Op) != token.TokenInherit {
-					markDecl(sym, n.TokenIdx)
-					if n.Flags&ast.FlagMutable != 0 {
-						mutableSyms[sym] = true
-					}
-					if token.TokenKind(n.Op) != token.TokenVal && ast.NodeID(n.Left) != ast.NoNode {
-						lk := p.Arena.Get(ast.NodeID(n.Left)).Kind
-						if lk == ast.KindLambda || (n.Flags&ast.FlagAbstract != 0 && lk == ast.KindTypeArrow) {
-							funcSyms[sym] = true
-						}
-					}
-				}
-			case ast.KindLet, ast.KindLetRec, ast.KindLetMutable, ast.KindUse:
-				if sym != token.NoString {
-					markDecl(sym, n.TokenIdx)
-					if n.Kind == ast.KindLetMutable || n.Flags&ast.FlagMutable != 0 {
-						mutableSyms[sym] = true
-					}
-					if n.Op == 0 && ast.NodeID(n.Left) != ast.NoNode && p.Arena.Get(ast.NodeID(n.Left)).Kind == ast.KindLambda {
-						funcSyms[sym] = true
-					}
-				}
-			case ast.KindLambda:
-				if sym != token.NoString {
-					paramSyms[sym] = true
-				}
-				if ast.NodeID(n.Left) != ast.NoNode {
-					pn := p.Arena.Get(ast.NodeID(n.Left))
-					if pn.Kind == ast.KindIdent {
-						paramTokIdxs[int(pn.TokenIdx)] = true
-						declTokIdxs[int(pn.TokenIdx)] = true
-					}
-				}
+			if rawSemTokInRange(rt, rng) {
+				out = append(out, rt)
 			}
 		}
 	}
 
+	startI := 0
+	if hasRange && len(toks) > 0 {
+		startI = sort.Search(len(toks), func(i int) bool {
+			return int(toks[i].Line)-1 >= rng.Start.Line
+		})
+	}
+
+	// Incremental UTF-16 line/column cursor: strictly O(N) across monotonic tokens.
+	curLine := -1
+	curOff := 0
+	curCol := 0
+
 	// Token type indices matching legend:
 	// 0: keyword, 1: type, 2: enumMember, 3: function, 4: parameter, 5: variable,
 	// 6: number, 7: string, 8: operator, 9: namespace, 10: comment
-	for i, tk := range toks {
+	for i := startI; i < len(toks); i++ {
+		tk := toks[i]
 		if tk.Kind <= token.TokenSemi || tk.End <= tk.Start {
 			continue
 		}
+		tokLine := max(0, int(tk.Line)-1)
+		if hasRange {
+			if tokLine > rng.End.Line {
+				break
+			}
+			if tokLine < rng.Start.Line {
+				continue
+			}
+		}
+
 		tokType := -1
 		tokMod := 0
 
@@ -1165,29 +1340,35 @@ func (s *LSPServer) collectSemanticTokens(uri string) []rawSemanticToken {
 		case tk.Kind >= token.TokenAssign && tk.Kind <= token.TokenQMark:
 			tokType = 8
 		case tk.Kind == token.TokenIdent:
-			lexeme := string(tk.Slice(src))
-			if p != nil {
-				sid := p.Arena.Strings.InternString(lexeme)
-				if declTokIdxs[i] {
+			if p != nil && semIdx != nil {
+				var flags uint8
+				if sid, found := p.Arena.Strings.LookupString(string(tk.Slice(src))); found {
+					flags = semIdx.symFlags[sid]
+				}
+				var tFlags uint8
+				if i < len(semIdx.tokFlags) {
+					tFlags = semIdx.tokFlags[i]
+				}
+				if tFlags&semTokDecl != 0 {
 					tokMod |= 1 // declaration
 				}
 				switch {
-				case typeSyms[sid]:
+				case flags&semFlagType != 0:
 					tokType = 1
-				case ctorSyms[sid]:
+				case flags&semFlagCtor != 0:
 					tokType = 2
-				case modSyms[sid]:
+				case flags&semFlagMod != 0:
 					tokType = 9 // namespace/module
-				case paramTokIdxs[i] || paramSyms[sid]:
+				case (tFlags&semTokParam != 0) || (flags&semFlagParam != 0):
 					tokType = 4
-				case funcSyms[sid]:
+				case flags&semFlagFunc != 0:
 					tokType = 3
-					if !mutableSyms[sid] {
+					if flags&semFlagMutable == 0 {
 						tokMod |= 2 // readonly
 					}
 				default:
 					tokType = 5
-					if !mutableSyms[sid] {
+					if flags&semFlagMutable == 0 {
 						tokMod |= 2 // readonly
 					}
 				}
@@ -1199,25 +1380,51 @@ func (s *LSPServer) collectSemanticTokens(uri string) []rawSemanticToken {
 		if tokType < 0 {
 			continue
 		}
-		rng := tokenSpanUTF16(src, tk, "")
-		tokLen := rng.End.Character - rng.Start.Character
-		if rng.End.Line != rng.Start.Line {
-			// LSP semantic tokens are single-line; clamp to end of starting line.
+
+		var startCol, tokLen int
+		if len(src) > 0 && int(tk.Start) <= len(src) && int(tk.End) <= len(src) && tk.Start <= tk.End {
 			startOff := int(tk.Start)
-			if nl := bytes.IndexByte(src[startOff:], '\n'); nl >= 0 {
-				tokLen = utf16LenBytes(src[startOff : startOff+nl])
+			endOff := int(tk.End)
+			if tokLine != curLine || startOff < curOff {
+				lineStart := bytes.LastIndexByte(src[:startOff], '\n') + 1
+				curLine = tokLine
+				curOff = startOff
+				curCol = utf16LenBytes(src[lineStart:startOff])
+			} else {
+				curCol += utf16LenBytes(src[curOff:startOff])
+				curOff = startOff
 			}
+			startCol = curCol
+			tokBytes := src[startOff:endOff]
+			if nl := bytes.IndexByte(tokBytes, '\n'); nl >= 0 {
+				// LSP semantic tokens are single-line; clamp to end of starting line.
+				tokLen = utf16LenBytes(tokBytes[:nl])
+				curLine = -1
+			} else {
+				tokLen = utf16LenBytes(tokBytes)
+				curOff = endOff
+				curCol += tokLen
+			}
+		} else {
+			span := tokenSpanUTF16(src, tk, "")
+			tokLine = span.Start.Line
+			startCol = span.Start.Character
+			tokLen = span.End.Character - span.Start.Character
 		}
 		if tokLen <= 0 {
 			continue
 		}
-		out = append(out, rawSemanticToken{
-			line:    rng.Start.Line,
-			col:     rng.Start.Character,
+		rt := rawSemanticToken{
+			line:    tokLine,
+			col:     startCol,
 			length:  tokLen,
 			tokType: tokType,
 			tokMod:  tokMod,
-		})
+		}
+		if hasRange && !rawSemTokInRange(rt, rng) {
+			continue
+		}
+		out = append(out, rt)
 	}
 
 	sort.Slice(out, func(i, j int) bool {
@@ -1378,19 +1585,5 @@ func (s *LSPServer) computeSemanticTokens(uri string) *lspSemanticTokens {
 }
 
 func (s *LSPServer) computeSemanticTokensRange(uri string, rng lspRange) *lspSemanticTokens {
-	all := s.collectSemanticTokens(uri)
-	var filtered []rawSemanticToken
-	for _, rt := range all {
-		if rt.line < rng.Start.Line || rt.line > rng.End.Line {
-			continue
-		}
-		if rt.line == rng.Start.Line && rt.col+rt.length <= rng.Start.Character {
-			continue
-		}
-		if rt.line == rng.End.Line && rt.col >= rng.End.Character {
-			continue
-		}
-		filtered = append(filtered, rt)
-	}
-	return encodeSemanticTokens(filtered)
+	return encodeSemanticTokens(s.collectSemanticTokensFiltered(uri, true, rng))
 }

@@ -738,3 +738,316 @@ func BenchmarkLSPWorkspaceSymbolsCached(b *testing.B) {
 		_ = srv.computeWorkspaceSymbols("extra")
 	}
 }
+
+func buildLargeFMLDoc(numFuncs int) string {
+	var sb strings.Builder
+	sb.WriteString("/// header doc comment\n")
+	sb.WriteString("(* block (* nested *) comment *)\n")
+	sb.WriteString("let seedVal = 42\n")
+	for i := 0; i < numFuncs; i++ {
+		fmt.Fprintf(&sb, "let fn%03d x = x + %d\n", i, i)
+	}
+	return sb.String()
+}
+
+func buildLongLineFML(terms int) string {
+	var sb strings.Builder
+	sb.WriteString("let s = \"😀αβ\" \n")
+	sb.WriteString("let bigSum = 0")
+	for i := 1; i <= terms; i++ {
+		fmt.Fprintf(&sb, " + %d", i)
+	}
+	sb.WriteString("\n")
+	return sb.String()
+}
+
+func TestM5F05_ResilientDocAnalysisCacheAndLazyCompletion(t *testing.T) {
+	var out bytes.Buffer
+	srv := NewLSPServer(&out)
+	uri := "file:///mid_edit.fml"
+	srcV1 := strings.Join([]string{
+		"let alphaAdd a b = a + b",
+		"let alphaScale x = x * 2",
+		"let cur = alpha",
+		"let callLine = alphaAdd (1, ",
+		"",
+	}, "\n")
+
+	srv.HandleJSONRPC(marshalLSPRequest(t, 0, "textDocument/didOpen", map[string]any{
+		"textDocument": map[string]any{"uri": uri, "version": 1, "text": srcV1},
+	}))
+
+	// Mid-edit completion on line 2 (`let cur = alpha`) when line 3 has a syntax error.
+	items1 := srv.computeCompletion(uri, lspPosition{Line: 2, Character: 15})
+	foundAdd, foundScale := false, false
+	for _, it := range items1 {
+		if it.Label == "alphaAdd" && it.Detail != "" {
+			foundAdd = true
+		}
+		if it.Label == "alphaScale" && it.Detail != "" {
+			foundScale = true
+		}
+		if !strings.HasPrefix(it.Label, "alpha") {
+			t.Fatalf("unexpected non-matching completion item %q for prefix \"alpha\"", it.Label)
+		}
+	}
+	if !foundAdd || !foundScale {
+		t.Fatalf("expected alphaAdd and alphaScale with types in resilient completion, got %+v", items1)
+	}
+
+	// Signature help on incomplete call line 3 (`let callLine = alphaAdd (1, `).
+	sig1 := srv.computeSignatureHelp(uri, lspPosition{Line: 3, Character: 28})
+	if sig1 == nil || len(sig1.Signatures) == 0 || sig1.ActiveParameter != 1 {
+		t.Fatalf("expected signature help with activeParameter=1 on incomplete line, got %+v", sig1)
+	}
+
+	// Repeat both calls: must reuse cached resilient fallback without extra misses.
+	missesBefore := srv.CacheMisses
+	items2 := srv.computeCompletion(uri, lspPosition{Line: 2, Character: 15})
+	sig2 := srv.computeSignatureHelp(uri, lspPosition{Line: 3, Character: 28})
+	if len(items2) != len(items1) || sig2 == nil || sig2.ActiveParameter != 1 {
+		t.Fatalf("cached resilient results mismatch: items=%d/%d sig=%+v", len(items1), len(items2), sig2)
+	}
+	if srv.CacheMisses != missesBefore {
+		t.Fatalf("expected 0 extra cache misses on repeated mid-edit requests, got %d -> %d", missesBefore, srv.CacheMisses)
+	}
+
+	// didChange must invalidate resilient fallback cache.
+	srcV2 := strings.Join([]string{
+		"let alphaRenamed a b = a + b",
+		"let cur = alpha",
+		"let broken = (",
+		"",
+	}, "\n")
+	srv.HandleJSONRPC(marshalLSPRequest(t, 0, "textDocument/didChange", map[string]any{
+		"textDocument":   map[string]any{"uri": uri, "version": 2},
+		"contentChanges": []map[string]any{{"text": srcV2}},
+	}))
+	itemsV2 := srv.computeCompletion(uri, lspPosition{Line: 1, Character: 15})
+	foundRenamed := false
+	for _, it := range itemsV2 {
+		if it.Label == "alphaRenamed" {
+			foundRenamed = true
+		}
+		if it.Label == "alphaAdd" {
+			t.Fatalf("stale alphaAdd survived didChange resilient cache invalidation")
+		}
+	}
+	if !foundRenamed {
+		t.Fatalf("expected alphaRenamed after didChange, got %+v", itemsV2)
+	}
+}
+
+func TestM5F15_SemanticTokensIncrementalUTF16AndRangeAndHover(t *testing.T) {
+	var out bytes.Buffer
+	srv := NewLSPServer(&out)
+	uri := "file:///sem_utf16.fml"
+	src := strings.Join([]string{
+		"// comment with emoji 😀",
+		"let emoji = \"😀αβ\" + \"ok\"",
+		"let multi = \"line1",
+		"line2\"",
+		"(* nested (* block",
+		"   comment *) end *)",
+		buildLongLineFML(40),
+		"let finalFn a = a + bigSum",
+		"",
+	}, "\n")
+
+	srv.HandleJSONRPC(marshalLSPRequest(t, 0, "textDocument/didOpen", map[string]any{
+		"textDocument": map[string]any{"uri": uri, "version": 1, "text": src},
+	}))
+
+	fullRaw := srv.collectSemanticTokens(uri)
+	if len(fullRaw) < 80 {
+		t.Fatalf("expected >=80 semantic tokens, got %d", len(fullRaw))
+	}
+
+	// Verify UTF-16 column accuracy on emoji line: `let emoji = "😀αβ" + "ok"`
+	// `"😀αβ"` starts at col 12, UTF-16 len = 1(")+2(😀)+1(α)+1(β)+1(") = 6, so `+` is at col 19.
+	foundPlusAt19 := false
+	for _, rt := range fullRaw {
+		if rt.line == 1 && rt.col == 19 && rt.length == 1 && rt.tokType == 8 {
+			foundPlusAt19 = true
+			break
+		}
+	}
+	if !foundPlusAt19 {
+		t.Fatalf("expected '+' operator at UTF-16 col 19 after emoji string on line 1")
+	}
+
+	// Verify computeSemanticTokensRange matches exact filtering of full tokens across multiple ranges.
+	ranges := []lspRange{
+		{Start: lspPosition{Line: 0, Character: 0}, End: lspPosition{Line: 2, Character: 15}},
+		{Start: lspPosition{Line: 1, Character: 12}, End: lspPosition{Line: 1, Character: 21}},
+		{Start: lspPosition{Line: 4, Character: 0}, End: lspPosition{Line: 7, Character: 30}},
+		{Start: lspPosition{Line: 7, Character: 0}, End: lspPosition{Line: 9, Character: 100}},
+	}
+	for _, rng := range ranges {
+		got := srv.computeSemanticTokensRange(uri, rng)
+		var expectedRaw []rawSemanticToken
+		for _, rt := range fullRaw {
+			if rt.line < rng.Start.Line || rt.line > rng.End.Line {
+				continue
+			}
+			if rt.line == rng.Start.Line && rt.col+rt.length <= rng.Start.Character {
+				continue
+			}
+			if rt.line == rng.End.Line && rt.col >= rng.End.Character {
+				continue
+			}
+			expectedRaw = append(expectedRaw, rt)
+		}
+		want := encodeSemanticTokens(expectedRaw)
+		if len(got.Data) != len(want.Data) {
+			t.Fatalf("range %+v: semantic tokens len=%d want=%d", rng, len(got.Data), len(want.Data))
+		}
+		for i := range got.Data {
+			if got.Data[i] != want.Data[i] {
+				t.Fatalf("range %+v: token data[%d]=%d want=%d", rng, i, got.Data[i], want.Data[i])
+			}
+		}
+	}
+
+	// Verify tokenAtPosition (binary search) and computeHover (O(1) index) on a large document.
+	largeURI := "file:///large_hover.fml"
+	largeSrc := buildLargeFMLDoc(300)
+	srv.HandleJSONRPC(marshalLSPRequest(t, 0, "textDocument/didOpen", map[string]any{
+		"textDocument": map[string]any{"uri": largeURI, "version": 1, "text": largeSrc},
+	}))
+	// Line 302 is `let fn299 x = x + 299` (3 header lines: 0, 1, 2; fn000 on line 3; fn299 on line 302).
+	h := srv.computeHover(largeURI, lspPosition{Line: 302, Character: 5})
+	if !strings.Contains(h, "fn299") || !strings.Contains(h, "int -> int") {
+		t.Fatalf("expected hover for fn299 : int -> int, got %q", h)
+	}
+	// End-of-token boundary hover (right after `fn299` at Character: 9) must still resolve fn299.
+	hEnd := srv.computeHover(largeURI, lspPosition{Line: 302, Character: 9})
+	if !strings.Contains(hEnd, "fn299") {
+		t.Fatalf("expected end-of-token hover for fn299, got %q", hEnd)
+	}
+	// Literal hover (`299` at end of line 302).
+	hLit := srv.computeHover(largeURI, lspPosition{Line: 302, Character: 19})
+	if !strings.Contains(hLit, "int") {
+		t.Fatalf("expected int hover on literal 299, got %q", hLit)
+	}
+}
+
+func TestM5F05_M5F15_ConcurrentRaceSafety(t *testing.T) {
+	var out bytes.Buffer
+	srv := NewLSPServer(&out)
+	uri := "file:///race_f05_f15.fml"
+	src := buildLargeFMLDoc(40) + "let broken = fn0\n"
+	srv.HandleJSONRPC(marshalLSPRequest(t, 0, "textDocument/didOpen", map[string]any{
+		"textDocument": map[string]any{"uri": uri, "version": 1, "text": src},
+	}))
+
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < 10; i++ {
+				switch (worker + i) % 4 {
+				case 0:
+					srv.HandleJSONRPC(marshalLSPRequest(t, worker*100+i+1, "textDocument/completion", map[string]any{
+						"textDocument": map[string]any{"uri": uri},
+						"position":     lspPosition{Line: 43, Character: 16},
+					}))
+				case 1:
+					srv.HandleJSONRPC(marshalLSPRequest(t, worker*100+i+1, "textDocument/semanticTokens/full", map[string]any{
+						"textDocument": map[string]any{"uri": uri},
+					}))
+				case 2:
+					srv.HandleJSONRPC(marshalLSPRequest(t, worker*100+i+1, "textDocument/semanticTokens/range", map[string]any{
+						"textDocument": map[string]any{"uri": uri},
+						"range":        lspRange{Start: lspPosition{Line: 10, Character: 0}, End: lspPosition{Line: 20, Character: 30}},
+					}))
+				case 3:
+					srv.HandleJSONRPC(marshalLSPRequest(t, worker*100+i+1, "textDocument/hover", map[string]any{
+						"textDocument": map[string]any{"uri": uri},
+						"position":     lspPosition{Line: 35, Character: 5},
+					}))
+				}
+				if worker == 0 && i == 5 {
+					srv.HandleJSONRPC(marshalLSPRequest(t, 0, "textDocument/didChange", map[string]any{
+						"textDocument":   map[string]any{"uri": uri, "version": 2},
+						"contentChanges": []map[string]any{{"text": buildLargeFMLDoc(40) + "let ok = fn010 1\n"}},
+					}))
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func BenchmarkLSPCompletionMidEditResilient(b *testing.B) {
+	srv := NewLSPServer(&bytes.Buffer{})
+	uri := "file:///bench_resilient.fml"
+	src := buildLargeFMLDoc(60) + "let cur = fn05\nlet incomplete = (\n"
+	srv.Docs[uri] = src
+	pos := lspPosition{Line: 63, Character: 14}
+	_ = srv.computeCompletion(uri, pos)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = srv.computeCompletion(uri, pos)
+	}
+}
+
+func BenchmarkLSPCompletionPrefixed(b *testing.B) {
+	srv := NewLSPServer(&bytes.Buffer{})
+	uri := "file:///bench_comp_pref.fml"
+	src := buildLargeFMLDoc(60) + "let cur = fn050 1\n"
+	srv.Docs[uri] = src
+	_ = srv.getDocAnalysis(uri)
+	pos := lspPosition{Line: 63, Character: 14}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = srv.computeCompletion(uri, pos)
+	}
+}
+
+func BenchmarkLSPSemanticTokensLongLine(b *testing.B) {
+	srv := NewLSPServer(&bytes.Buffer{})
+	uri := "file:///bench_sem_long.fml"
+	srv.Docs[uri] = buildLongLineFML(300)
+	_ = srv.getDocAnalysis(uri)
+	_ = srv.computeSemanticTokens(uri)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = srv.computeSemanticTokens(uri)
+	}
+}
+
+func BenchmarkLSPSemanticTokensRangeViewport(b *testing.B) {
+	srv := NewLSPServer(&bytes.Buffer{})
+	uri := "file:///bench_sem_range.fml"
+	srv.Docs[uri] = buildLargeFMLDoc(500)
+	_ = srv.getDocAnalysis(uri)
+	rng := lspRange{
+		Start: lspPosition{Line: 250, Character: 0},
+		End:   lspPosition{Line: 270, Character: 40},
+	}
+	_ = srv.computeSemanticTokensRange(uri, rng)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = srv.computeSemanticTokensRange(uri, rng)
+	}
+}
+
+func BenchmarkLSPHoverLargeDoc(b *testing.B) {
+	srv := NewLSPServer(&bytes.Buffer{})
+	uri := "file:///bench_hover_large.fml"
+	srv.Docs[uri] = buildLargeFMLDoc(500)
+	_ = srv.getDocAnalysis(uri)
+	pos := lspPosition{Line: 490, Character: 5}
+	_ = srv.computeHover(uri, pos)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = srv.computeHover(uri, pos)
+	}
+}

@@ -867,6 +867,31 @@ func utf16ColToUTF8ByteOffset(line string, utf16Col int) int {
 	return len(line)
 }
 
+func utf16ColToUTF8ByteOffsetBytes(line []byte, utf16Col int) int {
+	if utf16Col <= 0 {
+		return 0
+	}
+	u16 := 0
+	for i := 0; i < len(line); {
+		if line[i] < utf8.RuneSelf {
+			if u16+1 > utf16Col {
+				return i
+			}
+			u16++
+			i++
+			continue
+		}
+		r, sz := utf8.DecodeRune(line[i:])
+		rLen := utf16RuneLen(r)
+		if u16+rLen > utf16Col {
+			return i
+		}
+		u16 += rLen
+		i += sz
+	}
+	return len(line)
+}
+
 // lexerColToUTF16 converts a 1-based lexer column (UTF-8 bytes, with tab advancing by 4)
 // on line into a 0-based UTF-16 code unit offset.
 func lexerColToUTF16(line string, lexCol int) int {
@@ -909,8 +934,7 @@ func posToByteOffset(src []byte, pos lspPosition) (int, bool) {
 	if nl := bytes.IndexByte(src[lineStart:], '\n'); nl >= 0 {
 		lineEnd = lineStart + nl
 	}
-	lineStr := string(src[lineStart:lineEnd])
-	return lineStart + utf16ColToUTF8ByteOffset(lineStr, pos.Character), true
+	return lineStart + utf16ColToUTF8ByteOffsetBytes(src[lineStart:lineEnd], pos.Character), true
 }
 
 func tokenSpanUTF16(src []byte, tk token.Token, fallbackText string) lspRange {
@@ -1029,20 +1053,79 @@ func (s *LSPServer) analyzeAndPublishDiagnostics(uri, text string) {
 	})
 }
 
-// tokenAtPosition resolves the token index and lexeme at pos (UTF-16 coordinates),
-// preferring strict interior hits over end-of-token boundaries so punctuation like '('
-// does not shadow an immediately following identifier.
-func tokenAtPosition(p *parser.Parser, pos lspPosition) (int, string) {
+func (e *lspDocAnalysis) getLineStarts() []int {
+	if e == nil || e.parser == nil {
+		return nil
+	}
+	if e.lineStarts != nil {
+		return e.lineStarts
+	}
+	src := e.parser.Source()
+	starts := make([]int, 1, 16)
+	starts[0] = 0
+	for off := 0; off < len(src); {
+		nl := bytes.IndexByte(src[off:], '\n')
+		if nl < 0 {
+			break
+		}
+		off += nl + 1
+		starts = append(starts, off)
+	}
+	e.lineStarts = starts
+	return starts
+}
+
+func (e *lspDocAnalysis) posToByteOffset(pos lspPosition) (int, bool) {
+	if e == nil || e.parser == nil || pos.Line < 0 || pos.Character < 0 {
+		return 0, false
+	}
+	starts := e.getLineStarts()
+	if pos.Line >= len(starts) {
+		return 0, false
+	}
+	src := e.parser.Source()
+	lineStart := starts[pos.Line]
+	lineEnd := len(src)
+	if pos.Line+1 < len(starts) {
+		lineEnd = starts[pos.Line+1] - 1
+	}
+	return lineStart + utf16ColToUTF8ByteOffsetBytes(src[lineStart:lineEnd], pos.Character), true
+}
+
+func tokenAtByteOffset(p *parser.Parser, targetLine uint16, targetByte int) (int, string) {
+	toks := p.Tokens()
 	src := p.Source()
-	targetByte, ok := posToByteOffset(src, pos)
-	if !ok {
+	if len(toks) == 0 {
 		return -1, ""
 	}
-	targetLine := uint16(pos.Line + 1)
+	// Tokens are monotonically ordered by Start byte offset; binary search for the first token with Start > targetByte.
+	upper := sort.Search(len(toks), func(i int) bool {
+		return int(toks[i].Start) > targetByte
+	})
+	// Walk backward across tokens on targetLine whose End (or Start+1) can reach targetByte.
+	startIdx := upper
+	for startIdx > 0 {
+		tk := toks[startIdx-1]
+		if tk.Line < targetLine {
+			break
+		}
+		if tk.Kind > token.TokenSemi {
+			end := int(tk.End)
+			if end <= int(tk.Start) {
+				end = int(tk.Start) + 1
+			}
+			if end < targetByte {
+				break
+			}
+		}
+		startIdx--
+	}
+
 	tokIdx := -1
 	var symName string
 	fallbackIdent := false
-	for i, tk := range p.Tokens() {
+	for i := startIdx; i < upper; i++ {
+		tk := toks[i]
 		if tk.Kind <= token.TokenSemi || tk.Line != targetLine {
 			continue
 		}
@@ -1065,6 +1148,57 @@ func tokenAtPosition(p *parser.Parser, pos lspPosition) (int, string) {
 	return tokIdx, symName
 }
 
+// tokenAtPosition resolves the token index and lexeme at pos (UTF-16 coordinates),
+// preferring strict interior hits over end-of-token boundaries so punctuation like '('
+// does not shadow an immediately following identifier.
+func tokenAtPosition(p *parser.Parser, pos lspPosition) (int, string) {
+	src := p.Source()
+	targetByte, ok := posToByteOffset(src, pos)
+	if !ok {
+		return -1, ""
+	}
+	return tokenAtByteOffset(p, uint16(pos.Line+1), targetByte)
+}
+
+func (e *lspDocAnalysis) tokenAtPosition(pos lspPosition) (int, string) {
+	targetByte, ok := e.posToByteOffset(pos)
+	if !ok {
+		return -1, ""
+	}
+	return tokenAtByteOffset(e.parser, uint16(pos.Line+1), targetByte)
+}
+
+func (e *lspDocAnalysis) ensureHoverIndex() {
+	if e == nil || e.hoverReady || e.parser == nil || e.checker == nil {
+		return
+	}
+	p := e.parser
+	chk := e.checker
+	tokCount := len(p.Tokens())
+	byTok := make([]ast.NodeID, tokCount)
+	bySym := make(map[token.StringID]ast.NodeID)
+	nodeTypesLen := len(chk.NodeTypes)
+
+	for id := 1; id < len(p.Arena.Nodes) && id < nodeTypesLen; id++ {
+		if chk.NodeTypes[id] == types.NoType {
+			continue
+		}
+		n := p.Arena.Nodes[id]
+		if int(n.TokenIdx) < tokCount && byTok[n.TokenIdx] == ast.NoNode {
+			byTok[n.TokenIdx] = ast.NodeID(id)
+		}
+		if n.Data != 0 && (n.Kind == ast.KindLet || n.Kind == ast.KindLetRec || n.Kind == ast.KindLetMutable) {
+			sid := token.StringID(n.Data)
+			if _, exists := bySym[sid]; !exists {
+				bySym[sid] = ast.NodeID(id)
+			}
+		}
+	}
+	e.hoverByTok = byTok
+	e.hoverBySym = bySym
+	e.hoverReady = true
+}
+
 func (s *LSPServer) computeHover(uri string, pos lspPosition) string {
 	entry := s.getDocAnalysis(uri)
 	if entry == nil || entry.parseErr != nil || entry.parser == nil || entry.checker == nil {
@@ -1073,36 +1207,32 @@ func (s *LSPServer) computeHover(uri string, pos lspPosition) string {
 	p := entry.parser
 	chk := entry.checker
 
-	tokIdx, symName := tokenAtPosition(p, pos)
+	tokIdx, symName := entry.tokenAtPosition(pos)
+	entry.ensureHoverIndex()
 
-	// 1. Check if an AST node directly references tokIdx and has an inferred type
-	if tokIdx >= 0 {
-		for id := 1; id < len(p.Arena.Nodes); id++ {
+	// 1. Check if an AST node directly references tokIdx and has an inferred type (O(1))
+	if tokIdx >= 0 && tokIdx < len(entry.hoverByTok) {
+		if id := entry.hoverByTok[tokIdx]; id != ast.NoNode {
 			n := p.Arena.Nodes[id]
-			if int(n.TokenIdx) == tokIdx && id < len(chk.NodeTypes) && chk.NodeTypes[id] != types.NoType {
-				tyStr := chk.Types.Format(chk.NodeTypes[id])
-				if n.Data != 0 && (n.Kind == ast.KindLet || n.Kind == ast.KindLetRec || n.Kind == ast.KindLetMutable || n.Kind == ast.KindIdent) {
-					name := p.Arena.Strings.String(token.StringID(n.Data))
-					return fmt.Sprintf("```fml\nval %s : %s\n```", name, tyStr)
-				}
-				return fmt.Sprintf("```fml\n%s\n```", tyStr)
+			tyStr := chk.Types.Format(chk.NodeTypes[id])
+			if n.Data != 0 && (n.Kind == ast.KindLet || n.Kind == ast.KindLetRec || n.Kind == ast.KindLetMutable || n.Kind == ast.KindIdent) {
+				name := p.Arena.Strings.String(token.StringID(n.Data))
+				return fmt.Sprintf("```fml\nval %s : %s\n```", name, tyStr)
 			}
+			return fmt.Sprintf("```fml\n%s\n```", tyStr)
 		}
 	}
 
-	// 2. Fallback: find symbol by name in top-level declarations or global scope.
+	// 2. Fallback: find symbol by name in top-level declarations or global scope (O(1)).
 	if symName != "" {
-		symID := p.Arena.Strings.InternString(symName)
-		for id := 1; id < len(p.Arena.Nodes); id++ {
-			n := p.Arena.Nodes[id]
-			if (n.Kind == ast.KindLet || n.Kind == ast.KindLetRec || n.Kind == ast.KindLetMutable) &&
-				token.StringID(n.Data) == symID && id < len(chk.NodeTypes) && chk.NodeTypes[id] != types.NoType {
+		if symID, ok := p.Arena.Strings.LookupString(symName); ok {
+			if id, found := entry.hoverBySym[symID]; found {
 				return fmt.Sprintf("```fml\nval %s : %s\n```", symName, chk.Types.Format(chk.NodeTypes[id]))
 			}
-		}
-		if len(chk.Scopes) > 0 {
-			if b, found := chk.Scopes[0][symID]; found {
-				return fmt.Sprintf("```fml\nval %s : %s\n```", symName, chk.Types.Format(b.Scheme.Body))
+			if len(chk.Scopes) > 0 {
+				if b, found := chk.Scopes[0][symID]; found {
+					return fmt.Sprintf("```fml\nval %s : %s\n```", symName, chk.Types.Format(b.Scheme.Body))
+				}
 			}
 		}
 	}

@@ -102,6 +102,14 @@ type lspDocAnalysis struct {
 	callHierarchyReady    bool
 	workspaceSymbols      []lspWorkspaceSymbol
 	workspaceSymbolsReady bool
+	resilientCache        map[int]*lspDocAnalysis
+	lineStarts            []int
+	hoverByTok            []ast.NodeID
+	hoverBySym            map[token.StringID]ast.NodeID
+	hoverReady            bool
+	semIdx                *semanticTokenIndex
+	commentTokens         []rawSemanticToken
+	commentTokensReady    bool
 }
 
 type lexicalDecl struct {
