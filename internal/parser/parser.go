@@ -231,9 +231,38 @@ func ParseSourceInDir(src []byte, baseDir string, arena *ast.Arena) (*Parser, as
 	return p, root, nil
 }
 
+// ParseSourceWithPaths lexes and parses src using pre-resolved project paths,
+// skipping fml.toml discovery and manifest parsing. Pass paths == nil when no
+// project manifest applies to avoid redundant upward directory walks.
+func ParseSourceWithPaths(src []byte, baseDir string, paths *project.ResolutionPaths, arena *ast.Arena) (*Parser, ast.NodeID, error) {
+	lex := lexer.New(src, nil)
+	toks := lex.ScanAll()
+	p := newWithPath("", src, toks, arena, true)
+	p.BaseDir = baseDir
+	if paths != nil {
+		p.SearchDirs = paths.SearchDirs
+		p.DepDirs = paths.DepDirs
+	}
+	root := p.ParseProgram()
+	if len(p.Errors) > 0 {
+		return p, root, fmt.Errorf("parse error: %s", p.Errors[0])
+	}
+	return p, root, nil
+}
+
 // ParseFile reads path from disk and parses it with multi-file `open` resolution
 // rooted at filepath.Dir(path) and any discovered fml.toml manifest.
 func ParseFile(path string, arena *ast.Arena) (*Parser, ast.NodeID, error) {
+	return parseFileInternal(path, nil, true, arena)
+}
+
+// ParseFileWithPaths reads path from disk and parses it using pre-resolved
+// project paths, skipping fml.toml discovery and manifest parsing.
+func ParseFileWithPaths(path string, paths *project.ResolutionPaths, arena *ast.Arena) (*Parser, ast.NodeID, error) {
+	return parseFileInternal(path, paths, false, arena)
+}
+
+func parseFileInternal(path string, paths *project.ResolutionPaths, discoverProject bool, arena *ast.Arena) (*Parser, ast.NodeID, error) {
 	src, err := os.ReadFile(path)
 	if err != nil {
 		return nil, ast.NoNode, err
@@ -243,7 +272,12 @@ func ParseFile(path string, arena *ast.Arena) (*Parser, ast.NodeID, error) {
 	toks := lex.ScanAll()
 	p := newWithPath(path, src, toks, arena, true)
 	p.BaseDir = baseDir
-	p.configureProjectPaths(path)
+	if discoverProject {
+		p.configureProjectPaths(path)
+	} else if paths != nil {
+		p.SearchDirs = paths.SearchDirs
+		p.DepDirs = paths.DepDirs
+	}
 	baseName := filepath.Base(path)
 	if ext := filepath.Ext(baseName); ext != "" {
 		baseName = baseName[:len(baseName)-len(ext)]
@@ -828,7 +862,8 @@ func (p *Parser) parseIntTok(tok token.Token) int64 {
 		}
 	}
 	// Go's strconv.ParseInt(..., 0, 64) natively supports 0x, 0b, 0o, and '_' separators!
-	v, err := strconv.ParseInt(string(b), 0, 64)
+	s := unsafe.String(unsafe.SliceData(b), len(b))
+	v, err := strconv.ParseInt(s, 0, 64)
 	if err != nil {
 		p.errorf(tok, "invalid integer literal: %v", err)
 		return 0

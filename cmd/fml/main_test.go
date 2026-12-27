@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1473,5 +1474,61 @@ scaled 20 + bonus
 	code, stdout, stderr = runCLI("", "run")
 	if code != 0 || strings.TrimSpace(stdout) != "245" || stderr != "" {
 		t.Fatalf("after dep edit expected 245: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+}
+
+func TestM5F18ManifestReuseAndTestSuiteDirCache(t *testing.T) {
+	dir := t.TempDir()
+	// Multiple test files in the same directory share one manifest validation.
+	for i := 0; i < 3; i++ {
+		p := filepath.Join(dir, fmt.Sprintf("suite_%d_test.fml", i))
+		src := fmt.Sprintf("let _ = if %d + 1 = %d then () else failwith \"bad\"\n", i, i+1)
+		if err := os.WriteFile(p, []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out bytes.Buffer
+	if err := runTestSuite(dir, &out); err != nil {
+		t.Fatalf("runTestSuite failed: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "ok\t3 test file(s) passed") {
+		t.Fatalf("unexpected runTestSuite output:\n%s", out.String())
+	}
+
+	// Broken manifest in directory fails all tests cleanly via cached error.
+	badDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(badDir, "fml.toml"), []byte("[[[invalid"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		p := filepath.Join(badDir, fmt.Sprintf("bad_%d_test.fml", i))
+		if err := os.WriteFile(p, []byte("let x = 1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out.Reset()
+	if err := runTestSuite(badDir, &out); err == nil {
+		t.Fatalf("expected error for broken fml.toml in runTestSuite")
+	}
+
+	// runDoc formats single-pass without duplicate module record entries.
+	out.Reset()
+	if err := runDoc("List", &out); err != nil {
+		t.Fatalf("runDoc List failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "val List.map :") {
+		t.Fatalf("expected List.map in runDoc output:\n%s", out.String())
+	}
+}
+
+func BenchmarkM5F18RunDoc(b *testing.B) {
+	var buf bytes.Buffer
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		buf.Reset()
+		if err := runDoc("List", &buf); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

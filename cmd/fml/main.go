@@ -99,8 +99,14 @@ func ExecuteFile(path string, stdout io.Writer) (runtime.Value, error) {
 // ExecuteFileWithOptions compiles and evaluates a `.fml` file with optional
 // VM step-limit and timeout guards.
 func ExecuteFileWithOptions(path string, stdout io.Writer, opts ExecOptions) (runtime.Value, error) {
-	if err := validateProjectManifest(path); err != nil {
-		return nil, err
+	return executeFileWithOptions(path, stdout, opts, false)
+}
+
+func executeFileWithOptions(path string, stdout io.Writer, opts ExecOptions, manifestValidated bool) (runtime.Value, error) {
+	if !manifestValidated {
+		if err := validateProjectManifest(path); err != nil {
+			return nil, err
+		}
 	}
 	prog, err := codegen.CompileFile(path)
 	if err != nil {
@@ -234,6 +240,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	case "check":
 		targetPath := ""
+		var discoveredManifest *project.Manifest
 		if len(args) >= 2 {
 			for _, a := range args[1:] {
 				if strings.HasPrefix(a, "-") {
@@ -262,8 +269,9 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				return 1
 			}
 			targetPath = p
+			discoveredManifest = m
 		}
-		if err := validateProjectManifest(targetPath); err != nil {
+		if err := validateManifestOrPath(discoveredManifest, targetPath); err != nil {
 			fmt.Fprintf(stderr, "fml check error: %v\n", err)
 			return 1
 		}
@@ -275,23 +283,25 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		fmt.Fprint(stdout, summary)
 
 	case "build":
+		var cwdManifest *project.Manifest
 		if len(args) < 2 {
-			m, mErr := project.Discover(".")
+			var mErr error
+			cwdManifest, mErr = project.Discover(".")
 			if mErr != nil {
 				fmt.Fprintf(stderr, "fml build error: %v\n", mErr)
 				return 1
 			}
-			if m == nil {
+			if cwdManifest == nil {
 				fmt.Fprintln(stderr, "usage: fml build [--max-steps N] [--timeout 5s] [file.fml] [-o <binary>]")
 				return 1
 			}
 		}
-		srcPath, outBin, aotOpts, err := parseBuildArgs(args[1:])
+		srcPath, outBin, resolvedManifest, aotOpts, err := parseBuildArgsWithManifest(args[1:], cwdManifest)
 		if err != nil {
 			fmt.Fprintf(stderr, "fml build error: %v\n", err)
 			return 1
 		}
-		if err := validateProjectManifest(srcPath); err != nil {
+		if err := validateManifestOrPath(resolvedManifest, srcPath); err != nil {
 			fmt.Fprintf(stderr, "fml build error: %v\n", err)
 			return 1
 		}
@@ -308,23 +318,25 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		}
 
 	case "emit-go":
+		var cwdManifest *project.Manifest
 		if len(args) < 2 {
-			m, mErr := project.Discover(".")
+			var mErr error
+			cwdManifest, mErr = project.Discover(".")
 			if mErr != nil {
 				fmt.Fprintf(stderr, "fml emit-go error: %v\n", mErr)
 				return 1
 			}
-			if m == nil {
+			if cwdManifest == nil {
 				fmt.Fprintln(stderr, "usage: fml emit-go [--max-steps N] [--timeout 5s] [file.fml]")
 				return 1
 			}
 		}
-		srcPath, opts, err := parseRunArgs(args[1:])
+		srcPath, _, resolvedManifest, opts, err := parseRunArgsInternal(args[1:], cwdManifest)
 		if err != nil {
 			fmt.Fprintf(stderr, "fml emit-go error: %v\n", err)
 			return 1
 		}
-		if err := validateProjectManifest(srcPath); err != nil {
+		if err := validateManifestOrPath(resolvedManifest, srcPath); err != nil {
 			fmt.Fprintf(stderr, "fml emit-go error: %v\n", err)
 			return 1
 		}
@@ -345,31 +357,33 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		_, _ = stdout.Write(goSrc)
 
 	case "run":
+		var cwdManifest *project.Manifest
 		if len(args) < 2 {
-			m, mErr := project.Discover(".")
+			var mErr error
+			cwdManifest, mErr = project.Discover(".")
 			if mErr != nil {
 				fmt.Fprintf(stderr, "fml run error: %v\n", mErr)
 				return 1
 			}
-			if m == nil {
+			if cwdManifest == nil {
 				fmt.Fprintln(stderr, "usage: fml run [--max-steps N] [--timeout 5s] [file.fml] [-- args...]")
 				return 1
 			}
 		}
-		path, opts, err := parseRunArgs(args[1:])
+		path, _, resolvedManifest, opts, err := parseRunArgsInternal(args[1:], cwdManifest)
 		if err != nil {
 			fmt.Fprintf(stderr, "fml run error: %v\n", err)
 			return 1
 		}
-		return runCLIFile(path, stdout, stderr, opts)
+		return runCLIFileWithManifest(path, resolvedManifest, stdout, stderr, opts)
 
 	default:
-		path, opts, err := parseRunArgs(args)
+		path, _, resolvedManifest, opts, err := parseRunArgsInternal(args, nil)
 		if err != nil {
 			fmt.Fprintf(stderr, "fml error: %v\n", err)
 			return 1
 		}
-		return runCLIFile(path, stdout, stderr, opts)
+		return runCLIFileWithManifest(path, resolvedManifest, stdout, stderr, opts)
 	}
 	return 0
 }
@@ -416,23 +430,36 @@ func validateProjectManifest(startPath string) error {
 	return nil
 }
 
-func resolveManifestEntry() (string, error) {
-	m, err := project.Discover(".")
-	if err != nil {
-		return "", err
+func validateManifestOrPath(m *project.Manifest, startPath string) error {
+	if m != nil {
+		_, err := m.ResolvePaths()
+		return err
+	}
+	return validateProjectManifest(startPath)
+}
+
+func resolveManifestEntry(cached *project.Manifest) (string, *project.Manifest, error) {
+	m := cached
+	if m == nil {
+		var err error
+		m, err = project.Discover(".")
+		if err != nil {
+			return "", nil, err
+		}
 	}
 	if m == nil {
-		return "", fmt.Errorf("missing source file path (and no %s found)", project.ManifestFilename)
+		return "", nil, fmt.Errorf("missing source file path (and no %s found)", project.ManifestFilename)
 	}
-	return m.EntryPath()
+	entry, err := m.EntryPath()
+	return entry, m, err
 }
 
 func parseRunArgs(args []string) (string, ExecOptions, error) {
-	path, _, opts, err := parseRunArgsInternal(args)
+	path, _, _, opts, err := parseRunArgsInternal(args, nil)
 	return path, opts, err
 }
 
-func parseRunArgsInternal(args []string) (string, bool, ExecOptions, error) {
+func parseRunArgsInternal(args []string, cachedManifest *project.Manifest) (string, bool, *project.Manifest, ExecOptions, error) {
 	var opts ExecOptions
 	var filePath string
 	for i := 0; i < len(args); i++ {
@@ -444,11 +471,11 @@ func parseRunArgsInternal(args []string) (string, bool, ExecOptions, error) {
 		switch {
 		case arg == "--max-steps":
 			if i+1 >= len(args) {
-				return "", false, opts, fmt.Errorf("missing value for --max-steps")
+				return "", false, nil, opts, fmt.Errorf("missing value for --max-steps")
 			}
 			n, err := strconv.ParseInt(args[i+1], 10, 64)
 			if err != nil || n < 0 {
-				return "", false, opts, fmt.Errorf("invalid --max-steps value %q", args[i+1])
+				return "", false, nil, opts, fmt.Errorf("invalid --max-steps value %q", args[i+1])
 			}
 			opts.MaxSteps = n
 			i++
@@ -456,16 +483,16 @@ func parseRunArgsInternal(args []string) (string, bool, ExecOptions, error) {
 			raw := strings.TrimPrefix(arg, "--max-steps=")
 			n, err := strconv.ParseInt(raw, 10, 64)
 			if err != nil || n < 0 {
-				return "", false, opts, fmt.Errorf("invalid --max-steps value %q", raw)
+				return "", false, nil, opts, fmt.Errorf("invalid --max-steps value %q", raw)
 			}
 			opts.MaxSteps = n
 		case arg == "--timeout":
 			if i+1 >= len(args) {
-				return "", false, opts, fmt.Errorf("missing value for --timeout")
+				return "", false, nil, opts, fmt.Errorf("missing value for --timeout")
 			}
 			d, err := time.ParseDuration(args[i+1])
 			if err != nil || d < 0 {
-				return "", false, opts, fmt.Errorf("invalid --timeout value %q", args[i+1])
+				return "", false, nil, opts, fmt.Errorf("invalid --timeout value %q", args[i+1])
 			}
 			opts.Timeout = d
 			i++
@@ -473,29 +500,34 @@ func parseRunArgsInternal(args []string) (string, bool, ExecOptions, error) {
 			raw := strings.TrimPrefix(arg, "--timeout=")
 			d, err := time.ParseDuration(raw)
 			if err != nil || d < 0 {
-				return "", false, opts, fmt.Errorf("invalid --timeout value %q", raw)
+				return "", false, nil, opts, fmt.Errorf("invalid --timeout value %q", raw)
 			}
 			opts.Timeout = d
 		case strings.HasPrefix(arg, "-"):
-			return "", false, opts, fmt.Errorf("unknown flag %q", arg)
+			return "", false, nil, opts, fmt.Errorf("unknown flag %q", arg)
 		default:
 			if filePath != "" {
-				return "", false, opts, fmt.Errorf("unexpected extra argument %q (use '--' to pass program arguments)", arg)
+				return "", false, nil, opts, fmt.Errorf("unexpected extra argument %q (use '--' to pass program arguments)", arg)
 			}
 			filePath = arg
 		}
 	}
 	if filePath == "" {
-		entry, err := resolveManifestEntry()
+		entry, m, err := resolveManifestEntry(cachedManifest)
 		if err != nil {
-			return "", false, opts, err
+			return "", false, nil, opts, err
 		}
-		return entry, false, opts, nil
+		return entry, false, m, opts, nil
 	}
-	return filePath, true, opts, nil
+	return filePath, true, nil, opts, nil
 }
 
 func parseBuildArgs(args []string) (string, string, codegen.AOTOptions, error) {
+	srcPath, outBin, _, aotOpts, err := parseBuildArgsWithManifest(args, nil)
+	return srcPath, outBin, aotOpts, err
+}
+
+func parseBuildArgsWithManifest(args []string, cachedManifest *project.Manifest) (string, string, *project.Manifest, codegen.AOTOptions, error) {
 	var outBin string
 	filtered := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
@@ -506,7 +538,7 @@ func parseBuildArgs(args []string) (string, string, codegen.AOTOptions, error) {
 		}
 		if arg == "-o" {
 			if i+1 >= len(args) {
-				return "", "", codegen.AOTOptions{}, fmt.Errorf("missing value for -o")
+				return "", "", nil, codegen.AOTOptions{}, fmt.Errorf("missing value for -o")
 			}
 			outBin = args[i+1]
 			i++
@@ -515,7 +547,7 @@ func parseBuildArgs(args []string) (string, string, codegen.AOTOptions, error) {
 		if strings.HasPrefix(arg, "-o=") {
 			outBin = strings.TrimPrefix(arg, "-o=")
 			if outBin == "" {
-				return "", "", codegen.AOTOptions{}, fmt.Errorf("missing value for -o")
+				return "", "", nil, codegen.AOTOptions{}, fmt.Errorf("missing value for -o")
 			}
 			continue
 		}
@@ -529,35 +561,39 @@ func parseBuildArgs(args []string) (string, string, codegen.AOTOptions, error) {
 		}
 		filtered = append(filtered, arg)
 	}
-	srcPath, explicitFile, execOpts, err := parseRunArgsInternal(filtered)
+	srcPath, explicitFile, resolvedManifest, execOpts, err := parseRunArgsInternal(filtered, cachedManifest)
 	if err != nil {
-		return "", "", codegen.AOTOptions{}, err
+		return "", "", nil, codegen.AOTOptions{}, err
 	}
 	if outBin == "" {
-		if !explicitFile {
-			m, mErr := project.Discover(".")
-			if mErr != nil {
-				return "", "", codegen.AOTOptions{}, mErr
-			}
-			if m != nil {
-				outBin = m.OutputPath()
-			}
+		if !explicitFile && resolvedManifest != nil {
+			outBin = resolvedManifest.OutputPath()
 		}
 		if outBin == "" {
 			outBin = strings.TrimSuffix(filepath.Base(srcPath), filepath.Ext(srcPath))
 		}
 	}
-	return srcPath, outBin, codegen.AOTOptions{
+	return srcPath, outBin, resolvedManifest, codegen.AOTOptions{
 		MaxSteps: execOpts.MaxSteps,
 		Timeout:  execOpts.Timeout,
 	}, nil
 }
 
 func runCLIFile(path string, stdout, stderr io.Writer, opts ExecOptions) int {
+	return runCLIFileWithManifest(path, nil, stdout, stderr, opts)
+}
+
+func runCLIFileWithManifest(path string, m *project.Manifest, stdout, stderr io.Writer, opts ExecOptions) int {
 	if opts.Stderr == nil {
 		opts.Stderr = stderr
 	}
-	val, err := ExecuteFileWithOptions(path, stdout, opts)
+	if m != nil {
+		if _, err := m.ResolvePaths(); err != nil {
+			fmt.Fprintf(stderr, "fml error: %v\n", err)
+			return 1
+		}
+	}
+	val, err := executeFileWithOptions(path, stdout, opts, m != nil)
 	if err != nil {
 		fmt.Fprintf(stderr, "fml error: %v\n", err)
 		return 1
@@ -623,9 +659,22 @@ func runTestSuite(target string, out io.Writer) error {
 	passed := 0
 	failed := 0
 	var firstErr error
+	dirManifestErr := make(map[string]error)
 	for _, f := range files {
 		start := time.Now()
-		if _, err := ExecuteFile(f, out); err != nil {
+		dir := filepath.Dir(f)
+		mErr, checked := dirManifestErr[dir]
+		if !checked {
+			mErr = validateProjectManifest(f)
+			dirManifestErr[dir] = mErr
+		}
+		var err error
+		if mErr != nil {
+			err = mErr
+		} else {
+			_, err = executeFileWithOptions(f, out, ExecOptions{}, true)
+		}
+		if err != nil {
 			fmt.Fprintf(out, "FAIL\t%s: %v\n", f, err)
 			failed++
 			if firstErr == nil {
@@ -931,11 +980,12 @@ func runDoc(query string, out io.Writer) error {
 		if query == "" {
 			matches = append(matches, docEntry{name: name, sig: chk.Types.Format(b.Scheme.Body)})
 		} else if name == query || strings.HasPrefix(name, prefix) {
-			if name == query && strings.Contains(chk.Types.Format(b.Scheme.Body), "{ ") && !strings.Contains(query, ".") {
+			sig := chk.Types.Format(b.Scheme.Body)
+			if name == query && strings.Contains(sig, "{ ") && !strings.Contains(query, ".") {
 				// Skip module record entries because individual "Module.fn" entries are clearer.
 				continue
 			}
-			matches = append(matches, docEntry{name: name, sig: chk.Types.Format(b.Scheme.Body)})
+			matches = append(matches, docEntry{name: name, sig: sig})
 		}
 	}
 

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"fml/internal/ast"
+	"fml/internal/project"
 	"fml/internal/token"
 )
 
@@ -480,4 +481,98 @@ let res = v0 + v1 + v2 + v3
 			b.Fatal(err)
 		}
 	}
+}
+
+func TestM1F04ParseWithPathsSkipsManifestDiscovery(t *testing.T) {
+	dir := t.TempDir()
+	// Place a deliberately malformed fml.toml in dir; ParseSourceWithPaths /
+	// ParseFileWithPaths must NOT attempt project.Discover and must use the
+	// caller-provided ResolutionPaths instead.
+	if err := os.WriteFile(filepath.Join(dir, "fml.toml"), []byte("[[[broken toml"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srcDir := filepath.Join(dir, "lib")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "Ext.fml"), []byte("let answer = 42\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mainPath := filepath.Join(dir, "main.fml")
+	mainSrc := []byte("open Ext\nlet r = answer\n")
+	if err := os.WriteFile(mainPath, mainSrc, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	paths := &project.ResolutionPaths{SearchDirs: []string{srcDir}}
+	p, root, err := ParseSourceWithPaths(mainSrc, dir, paths, nil)
+	if err != nil || root == ast.NoNode {
+		t.Fatalf("ParseSourceWithPaths failed: err=%v root=%v", err, root)
+	}
+	if len(p.Arena.Sources.Files) != 2 {
+		t.Fatalf("expected Ext.fml to resolve via provided paths, got %d sources", len(p.Arena.Sources.Files))
+	}
+
+	pf, rootF, err := ParseFileWithPaths(mainPath, paths, nil)
+	if err != nil || rootF == ast.NoNode {
+		t.Fatalf("ParseFileWithPaths failed: err=%v root=%v", err, rootF)
+	}
+	if len(pf.Arena.Sources.Files) != 2 {
+		t.Fatalf("expected ParseFileWithPaths to resolve Ext.fml, got %d sources", len(pf.Arena.Sources.Files))
+	}
+}
+
+func TestM1F05ParseIntTokNonDecimalZeroAlloc(t *testing.T) {
+	src := []byte("let a = 0xDEAD_BEEF\nlet b = 0b1010_0101\nlet c = 0o755\nlet d = 1_000_000\n")
+	p, root, err := ParseSource(src, nil)
+	if err != nil || root == ast.NoNode {
+		t.Fatalf("ParseSource failed: %v", err)
+	}
+	// Verify parsed integer values directly.
+	var ints []int64
+	for i := 1; i < len(p.Arena.Nodes); i++ {
+		if p.Arena.Nodes[i].Kind == ast.KindInt {
+			ints = append(ints, int64(p.Arena.Nodes[i].Data))
+		}
+	}
+	want := []int64{0xDEADBEEF, 0b10100101, 0o755, 1000000}
+	if len(ints) != len(want) {
+		t.Fatalf("got %d ints %v, want %v", len(ints), ints, want)
+	}
+	for i := range want {
+		if ints[i] != want[i] {
+			t.Fatalf("int[%d] = %d, want %d", i, ints[i], want[i])
+		}
+	}
+	// Direct parseIntTok call on non-decimal literal must allocate 0 bytes.
+	tok := token.Token{Kind: token.TokenInt, Start: 8, End: 19}
+	allocs := testing.AllocsPerRun(100, func() {
+		if v := p.parseIntTok(tok); v != 0xDEADBEEF {
+			t.Fatalf("unexpected value %x", v)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs/op in parseIntTok fallback, got %v", allocs)
+	}
+}
+
+func BenchmarkM1F04ParseWithPaths(b *testing.B) {
+	dir := b.TempDir()
+	src := []byte("let x = 0x10_20 + 0b1101 + 1_000_000\n")
+	b.Run("WithPathsNil", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if _, _, err := ParseSourceWithPaths(src, dir, nil, nil); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("DiscoverEveryCall", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			if _, _, err := ParseSourceInDir(src, dir, nil); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
