@@ -7,13 +7,13 @@ Canonical progress tracker and cross-session handoff document for the 53 grounde
 ## Cross-Session Handoff
 
 - **Base Commit**: `277f7a5` (`chore(ci,fmt): gofmt wp12 IR test and run multi_file_project test & CLI args in CI`)
-- **Current Wave**: Wave 1 (finishing `M3`; `M2`, `M5-LSP` & `M5-Stdlib` DONE) + Wave 2 (`M1+M5-CLI`, `M4` paused until Wave 1 done)
-- **Completed Count**: `33/53` (Done: 33 | In Progress: 5 | Pending: 15)
-  - By Priority: `P0`: 9/9 (ALL P0 DONE), `P1`: 15/25, `P2`: 8/15, `P3`: 1/4
-  - By Milestone: `M1`: 0/5, `M2`: 9/9 (DONE), `M3`: 7/10, `M4`: 0/11, `M5`: 17/18 (`M5-LSP`: 7/7 DONE, `M5-Stdlib`: 10/10 DONE, `M5-CLI`: 0/1)
+- **Current Wave**: Wave 1 **COMPLETE** (`36/36`: `M2`, `M3`, `M5-LSP`, `M5-Stdlib` all DONE); Wave 2 (`M1+M5-CLI`, `M4`) queued/active
+- **Completed Count**: `36/53` (Done: 36 | In Progress: 2 | Pending: 15)
+  - By Priority: `P0`: 9/9 (ALL P0 DONE), `P1`: 16/25, `P2`: 10/15, `P3`: 1/4
+  - By Milestone: `M1`: 0/5, `M2`: 9/9 (DONE), `M3`: 10/10 (DONE), `M4`: 0/11, `M5`: 17/18 (`M5-LSP`: 7/7 DONE, `M5-Stdlib`: 10/10 DONE, `M5-CLI`: 0/1)
 - **Next Up**:
-  - Active: `M3-F08`..`M3-F10` (`codegen-eng`, final M3 & Wave 1 batch!). `M2`, `M5-LSP`, and `M5-Stdlib` complete!
-  - Remaining batches: Wave 2 (`M4-F01..F11`, `M1-F01..F05` + `M5-F18`).
+  - Wave 1 (`M2`, `M3`, `M5-LSP`, `M5-Stdlib`) is 100% landed and verified on `main`!
+  - Wave 2 remaining (17 findings): `M1` + `M5-F18` (`frontend-eng`: `M1-F01..F05`, `M5-F18`) and `M4` (`runtime-eng`: `M4-F01..F11`).
   - Wave 2 (queued after Wave 1): `M1` (`frontend-eng`: `M1-F01..F05`) + `M5-F18` (`cmd/fml/main.go`), `M4` (`runtime-eng`: `M4-F01..F11`).
 - **Active Risks / Notes**:
   - Zero external dependencies (`go.mod` must remain stdlib-only).
@@ -34,7 +34,7 @@ Canonical progress tracker and cross-session handoff document for the 53 grounde
 | Wave | Stream / Owner | Scope (Packages / Files) | Findings | Count | Status |
 |---|---|---|---|---|---|
 | Wave 1 | M2 (`types-eng`) | `internal/types/` | `M2-F01`..`M2-F09` | 9 | `done` (9/9) |
-| Wave 1 | M3 (`codegen-eng`) | `internal/ir/`, `internal/codegen/` | `M3-F01`..`M3-F10` | 10 | `in_progress` (7/10) |
+| Wave 1 | M3 (`codegen-eng`) | `internal/ir/`, `internal/codegen/` | `M3-F01`..`M3-F10` | 10 | `done` (10/10) |
 | Wave 1 | M5-LSP (`lsp-eng`) | `internal/repl/`, `internal/project/` | `M5-F01`..`M5-F03`, `M5-F05`, `M5-F15`..`M5-F17` | 7 | `done` (7/7) |
 | Wave 1 | M5-Stdlib (`stdlib-eng`) | `internal/stdlib/` | `M5-F04`, `M5-F06`..`M5-F14` | 10 | `done` (10/10) |
 | Wave 2 | M1 + M5-CLI (`frontend-eng`) | `internal/token/`, `internal/lexer/`, `internal/ast/`, `internal/parser/`, `cmd/fml/` | `M1-F01`..`M1-F05`, `M5-F18` | 6 | `in_progress` (0/6) |
@@ -67,9 +67,9 @@ Canonical progress tracker and cross-session handoff document for the 53 grounde
 | `M3-F05` | M3 | `P1` | `internal/ir/optimize.go`, `internal/codegen/codegen.go` | `done` | `f8369c7` | `TestM3F05CompactionAndDeadMutatedFieldRecovery`, `TestComputeMutatedFieldsPreservesPriorTurnsAfterAppendProgram`, `BenchmarkOptimizeM3F05` |
 | `M3-F06` | M3 | `P1` | `internal/codegen/codegen.go` | `done` | `44b2c11` | `TestM3F06FastEmitOptionsAndDisassembleParity`, `BenchmarkM3F06{Disassemble,EmitGoSourceBuildFast}` |
 | `M3-F07` | M3 | `P1` | `internal/codegen/codegen.go` | `done` | `44b2c11` | `TestM3F07CompileCacheStatFastPathConcurrencyAndEviction`, `BenchmarkM3F07CompileFileCacheHit` |
-| `M3-F08` | M3 | `P1` | `internal/ir/optimize.go`, `internal/ir/ir.go` | `in_progress` | — | — |
-| `M3-F09` | M3 | `P2` | `internal/ir/lower.go`, `internal/ir/match_compile.go` | `in_progress` | — | — |
-| `M3-F10` | M3 | `P2` | `internal/codegen/codegen.go` | `in_progress` | — | — |
+| `M3-F08` | M3 | `P1` | `internal/ir/optimize.go`, `internal/ir/ir.go` | `done` | `8270ab2` | `TestM3F08InlineUndoTrailAndReachableUsesParity`, `BenchmarkM3F08OptimizeInlineAndReachability` |
+| `M3-F09` | M3 | `P2` | `internal/ir/lower.go`, `internal/ir/match_compile.go` | `done` | `8270ab2` | `TestM3F09LowerCompStmtsFieldAccessAndLazyMatch`, `BenchmarkM3F09LowerCompExprAndRecords` |
+| `M3-F10` | M3 | `P2` | `internal/codegen/codegen.go` | `done` | `8270ab2` | `TestM3F10BatchedBoxedLoopAndEvalAOTLimits`, `BenchmarkM3F10BoxedAOTLoopExecution` |
 | `M4-F01` | M4 | `P1` | `internal/runtime/bytecode.go`, `internal/runtime/bytecode_compile.go` | `in_progress` | — | — |
 | `M4-F02` | M4 | `P1` | `internal/runtime/value.go` | `pending` | — | — |
 | `M4-F03` | M4 | `P1` | `internal/runtime/bytecode.go`, `internal/runtime/vm.go` | `pending` | — | — |
