@@ -1110,3 +1110,155 @@ func BenchmarkEliminateDeadBindingsLetChain(b *testing.B) {
 		})
 	}
 }
+
+func TestM3F05CompactionAndDeadMutatedFieldRecovery(t *testing.T) {
+	t.Parallel()
+
+	t.Run("compacts_dead_instrs_and_extra", func(t *testing.T) {
+		t.Parallel()
+		src := `
+let d1 = (10 + 20) * (30 + 40)
+let d2 = if false then d1 + 1 else d1 + 2
+let d3 = [1; 2; 3; 4; 5; 6; 7; 8]
+let keep = (20 + 22)
+keep
+`
+		p, root, err := parser.ParseSource([]byte(src), nil)
+		if err != nil {
+			t.Fatalf("parse failed: %v", err)
+		}
+		chk := types.NewChecker(p.Arena, nil)
+		if _, err := chk.Infer(root); err != nil {
+			t.Fatalf("infer failed: %v", err)
+		}
+		prog := Lower(p.Arena, chk.Types, root)
+		beforeInstrs := len(prog.Instrs)
+		Optimize(prog)
+		if err := Verify(prog); err != nil {
+			t.Fatalf("IR verify failed after compaction: %v", err)
+		}
+		if len(prog.Instrs) != 1 || prog.Root != 0 {
+			t.Fatalf("expected compacted single-const program (len=1, root=0), got len=%d (before=%d) root=%d",
+				len(prog.Instrs), beforeInstrs, prog.Root)
+		}
+		if prog.Instrs[0].Kind != IRConst || prog.Instrs[0].SubOp != ConstInt || int64(prog.Instrs[0].Data) != 42 {
+			t.Fatalf("expected ConstInt(42), got %+v", prog.Instrs[0])
+		}
+	})
+
+	t.Run("dead_record_store_pruned_restores_load_folding", func(t *testing.T) {
+		t.Parallel()
+		src := `
+type MutRec = { mutable X: int; Y: int }
+let r = { X = 10; Y = 32 }
+if false then
+    r.X <- 999
+else
+    ()
+r.X + r.Y
+`
+		p, root, err := parser.ParseSource([]byte(src), nil)
+		if err != nil {
+			t.Fatalf("parse failed: %v", err)
+		}
+		chk := types.NewChecker(p.Arena, nil)
+		if _, err := chk.Infer(root); err != nil {
+			t.Fatalf("infer failed: %v", err)
+		}
+		prog := Lower(p.Arena, chk.Types, root)
+		Optimize(prog)
+		if err := Verify(prog); err != nil {
+			t.Fatalf("IR verify failed: %v", err)
+		}
+		if mut := prog.ComputeMutatedFields(); len(mut) != 0 {
+			t.Fatalf("expected no mutated fields after dead store pruning, got %v", mut)
+		}
+		rootIns := prog.Instrs[prog.Root]
+		if rootIns.Kind != IRConst || rootIns.SubOp != ConstInt || int64(rootIns.Data) != 42 {
+			t.Fatalf("expected r.X + r.Y to fold to ConstInt(42) once dead store is pruned, got %+v", rootIns)
+		}
+	})
+
+	t.Run("load_adt_payload_fallback_never_remaps_to_zero", func(t *testing.T) {
+		t.Parallel()
+		st := token.NewStringTable(32, 256)
+		tagSome := st.InternString("Some")
+		symV := st.InternString("v")
+		prog := &Program{Strings: st}
+		// Dead instructions at indices 0..2
+		prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: 1})
+		prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: 2})
+		prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: 3})
+		// Reachable fallback at index 3 (lowest reachable ID!)
+		fbID := prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: 99})
+		// Reachable var at index 4
+		varID := prog.Emit(IRInstr{Kind: IRVar, Data: uint64(symV)})
+		// LoadADTPayload referencing fallback fbID (which is the lowest reachable ID!)
+		loadID := prog.Emit(IRInstr{Kind: IRLoad, SubOp: LoadADTPayload, Arg0: uint32(varID), Arg1: uint32(fbID), Data: uint64(tagSome)})
+		prog.Root = prog.Emit(IRInstr{Kind: IRFn, Data: uint64(symV), Arg0: uint32(loadID)})
+
+		compactReachable(prog)
+		if err := Verify(prog); err != nil {
+			t.Fatalf("Verify failed: %v", err)
+		}
+		fnIns := prog.Instrs[prog.Root]
+		loadIns := prog.Instrs[fnIns.Arg0]
+		if loadIns.Kind != IRLoad || loadIns.SubOp != LoadADTPayload {
+			t.Fatalf("expected LoadADTPayload, got %+v", loadIns)
+		}
+		if loadIns.Arg1 == 0 {
+			t.Fatalf("LoadADTPayload fallback Arg1 must never remap to 0 sentinel")
+		}
+		fbIns := prog.Instrs[loadIns.Arg1]
+		if fbIns.Kind != IRConst || fbIns.Data != 99 {
+			t.Fatalf("expected fallback ConstInt(99), got %+v", fbIns)
+		}
+	})
+}
+
+func BenchmarkOptimizeM3F05(b *testing.B) {
+	src := `
+type MutRec = { mutable X: int; Y: int; Z: int }
+let helper a b =
+    let r = { X = a + 1; Y = b * 2; Z = a - b }
+    if false then r.X <- 999 else ()
+    r.X + r.Y + r.Z
+let dead1 = (1 + 2) * (3 + 4) + (5 * 6)
+let dead2 = [1; 2; 3; 4; 5; 6; 7; 8; 9; 10]
+let f x =
+    let a = helper x 10
+    let b = helper a 20
+    let c = helper b 30
+    a + b + c
+f 5
+`
+	p, root, err := parser.ParseSource([]byte(src), nil)
+	if err != nil {
+		b.Fatalf("parse failed: %v", err)
+	}
+	chk := types.NewChecker(p.Arena, nil)
+	if _, err := chk.Infer(root); err != nil {
+		b.Fatalf("infer failed: %v", err)
+	}
+	tmpl := Lower(p.Arena, chk.Types, root)
+	cloneStrings := func(src *token.StringTable) *token.StringTable {
+		dst := token.NewStringTable(src.Len()*8+64, src.Len()+64)
+		for id := 1; id <= src.Len(); id++ {
+			dst.InternString(src.String(token.StringID(id)))
+		}
+		return dst
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		work := &Program{
+			Instrs:  append([]IRInstr(nil), tmpl.Instrs...),
+			Extra:   append([]uint32(nil), tmpl.Extra...),
+			Strings: cloneStrings(tmpl.Strings),
+			Root:    tmpl.Root,
+		}
+		b.StartTimer()
+		Optimize(work)
+	}
+}

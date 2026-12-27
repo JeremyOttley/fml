@@ -349,8 +349,8 @@ func EmitGoSourceWithOptions(prog *ir.Program, opts AOTOptions) ([]byte, error) 
 
 	// Emit direct compiled Go instruction evaluator `evalAOT` with TCO jump loop
 	// and unboxed scalar specialization (`int64`, `float64`, `bool`).
-	selfTailCalls := analyzeSelfTailCalls(prog)
 	scalars := analyzeAOTScalars(prog)
+	selfTailCalls := analyzeSelfTailCalls(prog, scalars.refCount)
 	emitAOTScalarHelpers(&buf)
 	emitAOTNativeFunctions(&buf, prog, scalars)
 	buf.WriteString("func evalAOT(vm *runtime.VM, id ir.InstrID, env *runtime.Env) (aotRes runtime.Value, aotErr error) {\n")
@@ -473,9 +473,12 @@ type selfTailCallInfo struct {
 // with IRFlagTailCall inside recursive functions (`let rec f p0 ... pn = body`).
 // AOT codegen converts these tail calls into in-place parameter updates and
 // `continue tcoLoop` jumps.
-func analyzeSelfTailCalls(prog *ir.Program) map[ir.InstrID]*selfTailCallInfo {
+func analyzeSelfTailCalls(prog *ir.Program, refCount []uint32) map[ir.InstrID]*selfTailCallInfo {
 	out := make(map[ir.InstrID]*selfTailCallInfo)
-	for _, ins := range prog.Instrs {
+	for i, ins := range prog.Instrs {
+		if refCount != nil && i < len(refCount) && refCount[i] == 0 {
+			continue
+		}
 		if ins.Kind != ir.IRLet || ins.Flags&ir.IRFlagRec == 0 || ins.Data == 0 {
 			continue
 		}
@@ -745,6 +748,20 @@ func mergeCompositeShapes(a, b *aotCompositeShape) (*aotCompositeShape, bool) {
 	}
 	if a.kind != b.kind {
 		return nil, false
+	}
+	if a.kind >= compTuple && a.kind <= compArray && sameCompositeShape(a, b) {
+		valid := true
+		if a.kind == compTuple || a.kind == compRecord {
+			for _, c := range a.components {
+				if !isNativeScalarKind(c) {
+					valid = false
+					break
+				}
+			}
+		}
+		if valid {
+			return a, true
+		}
 	}
 	switch a.kind {
 	case compTuple:
@@ -1171,16 +1188,15 @@ func resolveMathSymbol(prog *ir.Program, id ir.InstrID, scalars *aotScalarInfo) 
 // Record, Option, and Result expressions then compile to unboxed Go code.
 func analyzeAOTScalars(prog *ir.Program) *aotScalarInfo {
 	info := &aotScalarInfo{
-		instr:         make([]scalarKind, len(prog.Instrs)),
-		def:           make(map[ir.InstrID]scalarKind),
-		compInstr:     make([]*aotCompositeShape, len(prog.Instrs)),
-		compDef:       make(map[ir.InstrID]*aotCompositeShape),
-		adtCaseTag:    make(map[ir.InstrID]token.StringID),
-		varDef:        make(map[ir.InstrID]ir.InstrID),
-		storeDef:      make(map[ir.InstrID]ir.InstrID),
-		capturedDefs:  make(map[ir.InstrID]bool),
-		mutatedFields: prog.ComputeMutatedFields(),
-		refCount:      computeInstrRefCounts(prog),
+		instr:        make([]scalarKind, len(prog.Instrs)),
+		def:          make(map[ir.InstrID]scalarKind),
+		compInstr:    make([]*aotCompositeShape, len(prog.Instrs)),
+		compDef:      make(map[ir.InstrID]*aotCompositeShape),
+		adtCaseTag:   make(map[ir.InstrID]token.StringID),
+		varDef:       make(map[ir.InstrID]ir.InstrID),
+		storeDef:     make(map[ir.InstrID]ir.InstrID),
+		capturedDefs: make(map[ir.InstrID]bool),
+		refCount:     computeInstrRefCounts(prog),
 	}
 	if prog == nil || len(prog.Instrs) == 0 || prog.Root == ir.NoInstr {
 		return info
@@ -1189,12 +1205,27 @@ func analyzeAOTScalars(prog *ir.Program) *aotScalarInfo {
 	resolveLexicalDefs(prog, info)
 	markADTSwitchCasePayloads(prog, info)
 
+	reachableIDs := make([]ir.InstrID, 0, len(prog.Instrs))
+	for i := range prog.Instrs {
+		if info.refCount[i] > 0 {
+			reachableIDs = append(reachableIDs, ir.InstrID(i))
+			ins := prog.Instrs[i]
+			if ins.Kind == ir.IRStore && ins.SubOp == ir.StoreRecordField && ins.Data != 0 {
+				if info.mutatedFields == nil {
+					info.mutatedFields = make(map[token.StringID]bool, 4)
+				}
+				info.mutatedFields[token.StringID(ins.Data)] = true
+			}
+		}
+	}
+
 	type fnSig struct {
 		paramDefs []ir.InstrID
 		bodyID    ir.InstrID
 	}
 	fnSigs := make(map[ir.InstrID]fnSig)
-	for i, ins := range prog.Instrs {
+	for _, id := range reachableIDs {
+		ins := prog.Instrs[id]
 		if ins.Kind != ir.IRLet {
 			continue
 		}
@@ -1205,7 +1236,7 @@ func analyzeAOTScalars(prog *ir.Program) *aotScalarInfo {
 			curr = ir.InstrID(prog.Instrs[curr].Arg0)
 		}
 		if len(paramDefs) > 0 && curr != ir.NoInstr && int(curr) < len(prog.Instrs) {
-			fnSigs[ir.InstrID(i)] = fnSig{
+			fnSigs[id] = fnSig{
 				paramDefs: paramDefs,
 				bodyID:    curr,
 			}
@@ -1240,15 +1271,19 @@ func analyzeAOTScalars(prog *ir.Program) *aotScalarInfo {
 		if id == ir.NoInstr || int(id) >= len(info.compInstr) || sh == nil {
 			return false
 		}
-		merged, ok := mergeCompositeShapes(info.compInstr[id], sh)
+		cur := info.compInstr[id]
+		if cur == sh || sameCompositeShape(cur, sh) {
+			return false
+		}
+		merged, ok := mergeCompositeShapes(cur, sh)
 		if !ok {
-			if info.compInstr[id] != nil {
+			if cur != nil {
 				info.compInstr[id] = nil
 				return true
 			}
 			return false
 		}
-		if !sameCompositeShape(info.compInstr[id], merged) {
+		if !sameCompositeShape(cur, merged) {
 			info.compInstr[id] = merged
 			return true
 		}
@@ -1259,32 +1294,81 @@ func analyzeAOTScalars(prog *ir.Program) *aotScalarInfo {
 		if id == ir.NoInstr || sh == nil {
 			return false
 		}
-		merged, ok := mergeCompositeShapes(info.compDef[id], sh)
+		cur := info.compDef[id]
+		if cur == sh || sameCompositeShape(cur, sh) {
+			return false
+		}
+		merged, ok := mergeCompositeShapes(cur, sh)
 		if !ok {
-			if info.compDef[id] != nil {
+			if cur != nil {
 				delete(info.compDef, id)
 				return true
 			}
 			return false
 		}
-		if !sameCompositeShape(info.compDef[id], merged) {
+		if !sameCompositeShape(cur, merged) {
 			info.compDef[id] = merged
 			return true
 		}
 		return false
 	}
 
-	mutatedRecordFields := make(map[token.StringID]bool)
-	for _, ins := range prog.Instrs {
-		if ins.Kind == ir.IRStore && ins.SubOp == ir.StoreRecordField && ins.Data != 0 {
-			mutatedRecordFields[token.StringID(ins.Data)] = true
-		}
+	mutatedRecordFields := info.mutatedFields
+
+	type adtSingleKey struct {
+		tag token.StringID
+		pk  scalarKind
 	}
+	var adtSingleCache map[adtSingleKey]*aotCompositeShape
+	getSingleADTShape := func(tag token.StringID, pk scalarKind) *aotCompositeShape {
+		key := adtSingleKey{tag: tag, pk: pk}
+		if adtSingleCache != nil {
+			if sh := adtSingleCache[key]; sh != nil {
+				return sh
+			}
+		} else {
+			adtSingleCache = make(map[adtSingleKey]*aotCompositeShape, 8)
+		}
+		var comps []scalarKind
+		if isNativeScalarKind(pk) {
+			comps = []scalarKind{scalarInt, pk}
+		} else {
+			comps = []scalarKind{scalarInt}
+		}
+		sh := &aotCompositeShape{
+			kind:       compADT,
+			components: comps,
+			adtTags:    map[token.StringID]scalarKind{tag: pk},
+		}
+		adtSingleCache[key] = sh
+		return sh
+	}
+
+	var listShapes [6]*aotCompositeShape
+	var arrayShapes [6]*aotCompositeShape
+	getSliceShape := func(cKind compKind, elemK scalarKind) *aotCompositeShape {
+		if cKind == compList {
+			if sh := listShapes[elemK]; sh != nil {
+				return sh
+			}
+			sh := &aotCompositeShape{kind: compList, components: []scalarKind{elemK}}
+			listShapes[elemK] = sh
+			return sh
+		}
+		if sh := arrayShapes[elemK]; sh != nil {
+			return sh
+		}
+		sh := &aotCompositeShape{kind: compArray, components: []scalarKind{elemK}}
+		arrayShapes[elemK] = sh
+		return sh
+	}
+
+	var recFieldMap map[token.StringID]scalarKind
 
 	for pass := 0; pass < 10; pass++ {
 		changed := false
-		for i, ins := range prog.Instrs {
-			id := ir.InstrID(i)
+		for _, id := range reachableIDs {
+			ins := prog.Instrs[id]
 			switch ins.Kind {
 			case ir.IRConst:
 				switch ins.SubOp {
@@ -1306,7 +1390,13 @@ func analyzeAOTScalars(prog *ir.Program) *aotScalarInfo {
 				switch ins.SubOp {
 				case ir.AllocTuple:
 					if ins.Arg1 > 0 && int(ins.Arg0+ins.Arg1) <= len(prog.Extra) {
-						comps := make([]scalarKind, ins.Arg1)
+						var compBuf [8]scalarKind
+						var comps []scalarKind
+						if int(ins.Arg1) <= len(compBuf) {
+							comps = compBuf[:ins.Arg1]
+						} else {
+							comps = make([]scalarKind, ins.Arg1)
+						}
 						allOK := true
 						for j := uint32(0); j < ins.Arg1; j++ {
 							ch := ir.InstrID(prog.Extra[ins.Arg0+j])
@@ -1317,19 +1407,36 @@ func analyzeAOTScalars(prog *ir.Program) *aotScalarInfo {
 							comps[j] = info.instr[ch]
 						}
 						if allOK {
-							changed = setCompInstr(id, &aotCompositeShape{kind: compTuple, components: comps}) || changed
+							cur := info.compInstr[id]
+							matchesCur := cur != nil && cur.kind == compTuple && len(cur.components) == len(comps)
+							if matchesCur {
+								for j := range comps {
+									if cur.components[j] != comps[j] {
+										matchesCur = false
+										break
+									}
+								}
+							}
+							if !matchesCur {
+								heapComps := append([]scalarKind(nil), comps...)
+								changed = setCompInstr(id, &aotCompositeShape{kind: compTuple, components: heapComps}) || changed
+							}
 						}
 					}
 
 				case ir.AllocRecord:
 					if int(ins.Arg0+ins.Arg1) <= len(prog.Extra) {
-						fieldMap := make(map[token.StringID]scalarKind, ins.Arg1/2+4)
+						if recFieldMap == nil {
+							recFieldMap = make(map[token.StringID]scalarKind, ins.Arg1/2+4)
+						} else {
+							clear(recFieldMap)
+						}
 						allOK := true
 						if ins.Flags != 0 {
 							if int(ins.Aux) < len(info.compInstr) && info.compInstr[ins.Aux] != nil && info.compInstr[ins.Aux].kind == compRecord {
 								baseSh := info.compInstr[ins.Aux]
 								for idx, fID := range baseSh.fieldIDs {
-									fieldMap[fID] = baseSh.components[idx]
+									recFieldMap[fID] = baseSh.components[idx]
 								}
 							} else {
 								allOK = false
@@ -1342,37 +1449,49 @@ func analyzeAOTScalars(prog *ir.Program) *aotScalarInfo {
 								allOK = false
 								break
 							}
-							fieldMap[fID] = info.instr[valID]
+							recFieldMap[fID] = info.instr[valID]
 						}
-						if allOK && len(fieldMap) > 0 {
-							for fID := range fieldMap {
+						if allOK && len(recFieldMap) > 0 && len(mutatedRecordFields) > 0 {
+							for fID := range recFieldMap {
 								if mutatedRecordFields[fID] {
 									allOK = false
 									break
 								}
 							}
 						}
-						if allOK && len(fieldMap) > 0 {
-							fIDs := make([]token.StringID, 0, len(fieldMap))
-							for fID := range fieldMap {
-								fIDs = append(fIDs, fID)
+						if allOK && len(recFieldMap) > 0 {
+							cur := info.compInstr[id]
+							matchesCur := cur != nil && cur.kind == compRecord && len(cur.fieldIDs) == len(recFieldMap)
+							if matchesCur {
+								for idx, fID := range cur.fieldIDs {
+									if k, ok := recFieldMap[fID]; !ok || k != cur.components[idx] {
+										matchesCur = false
+										break
+									}
+								}
 							}
-							sort.Slice(fIDs, func(a, b int) bool { return fIDs[a] < fIDs[b] })
-							comps := make([]scalarKind, len(fIDs))
-							for idx, fID := range fIDs {
-								comps[idx] = fieldMap[fID]
+							if !matchesCur {
+								fIDs := make([]token.StringID, 0, len(recFieldMap))
+								for fID := range recFieldMap {
+									fIDs = append(fIDs, fID)
+								}
+								sort.Slice(fIDs, func(a, b int) bool { return fIDs[a] < fIDs[b] })
+								comps := make([]scalarKind, len(fIDs))
+								for idx, fID := range fIDs {
+									comps[idx] = recFieldMap[fID]
+								}
+								changed = setCompInstr(id, &aotCompositeShape{kind: compRecord, components: comps, fieldIDs: fIDs}) || changed
 							}
-							changed = setCompInstr(id, &aotCompositeShape{kind: compRecord, components: comps, fieldIDs: fIDs}) || changed
 						}
 					}
 
 				case ir.AllocADT:
 					tag := token.StringID(ins.Data)
 					if ir.InstrID(ins.Arg0) == ir.NoInstr {
-						changed = setCompInstr(id, newADTCompositeShape(map[token.StringID]scalarKind{tag: scalarUnknown})) || changed
+						changed = setCompInstr(id, getSingleADTShape(tag, scalarUnknown)) || changed
 					} else if int(ins.Arg0) < len(info.instr) && isNativeScalarKind(info.instr[ins.Arg0]) {
 						pk := info.instr[ins.Arg0]
-						changed = setCompInstr(id, newADTCompositeShape(map[token.StringID]scalarKind{tag: pk})) || changed
+						changed = setCompInstr(id, getSingleADTShape(tag, pk)) || changed
 					}
 
 				case ir.AllocList, ir.AllocArray:
@@ -1381,7 +1500,7 @@ func analyzeAOTScalars(prog *ir.Program) *aotScalarInfo {
 						cKind = compArray
 					}
 					if ins.Arg1 == 0 {
-						changed = setCompInstr(id, &aotCompositeShape{kind: cKind, components: []scalarKind{scalarUnknown}}) || changed
+						changed = setCompInstr(id, getSliceShape(cKind, scalarUnknown)) || changed
 					} else if int(ins.Arg0+ins.Arg1) <= len(prog.Extra) {
 						var elemK scalarKind
 						allOK := true
@@ -1394,13 +1513,14 @@ func analyzeAOTScalars(prog *ir.Program) *aotScalarInfo {
 							elemK = joinScalar(elemK, info.instr[ch])
 						}
 						if allOK && isNativeScalarKind(elemK) {
-							changed = setCompInstr(id, &aotCompositeShape{kind: cKind, components: []scalarKind{elemK}}) || changed
+							changed = setCompInstr(id, getSliceShape(cKind, elemK)) || changed
 						}
 					}
 				}
 
 			case ir.IRApp:
-				var revArgs []ir.InstrID
+				var revBuf [8]ir.InstrID
+				revArgs := revBuf[:0]
 				spine := id
 				for spine != ir.NoInstr && int(spine) < len(prog.Instrs) && prog.Instrs[spine].Kind == ir.IRApp {
 					revArgs = append(revArgs, ir.InstrID(prog.Instrs[spine].Arg1))
@@ -1826,7 +1946,7 @@ func analyzeAOTScalars(prog *ir.Program) *aotScalarInfo {
 				case ir.PrimCons:
 					changed = setInstr(id, scalarConflict) || changed
 					if int(arg0) < len(info.instr) && isNativeScalarKind(info.instr[arg0]) {
-						sh := &aotCompositeShape{kind: compList, components: []scalarKind{info.instr[arg0]}}
+						sh := getSliceShape(compList, info.instr[arg0])
 						changed = setCompInstr(id, sh) || changed
 						changed = setCompInstr(arg1, sh) || changed
 					}
@@ -1844,7 +1964,7 @@ func analyzeAOTScalars(prog *ir.Program) *aotScalarInfo {
 					changed = setInstr(id, scalarConflict) || changed
 					changed = setInstr(arg0, scalarInt) || changed
 					changed = setInstr(arg1, scalarInt) || changed
-					changed = setCompInstr(id, &aotCompositeShape{kind: compList, components: []scalarKind{scalarInt}}) || changed
+					changed = setCompInstr(id, getSliceShape(compList, scalarInt)) || changed
 				}
 			}
 		}
@@ -1888,24 +2008,109 @@ func analyzeAOTScalars(prog *ir.Program) *aotScalarInfo {
 		}
 	}
 
-	for len(candidates) > 0 {
-		removed := false
-		for letID, fn := range candidates {
+	if len(candidates) > 0 {
+		// Build candidate caller->callee dependency graph once so disqualifying
+		// a callee only re-validates its affected callers (O(F + E) instead of O(F^2)),
+		// and validate callees before callers via post-order traversal.
+		candIDs := make([]ir.InstrID, 0, len(candidates))
+		for letID := range candidates {
+			candIDs = append(candIDs, letID)
+		}
+		sort.Slice(candIDs, func(a, b int) bool { return candIDs[a] < candIDs[b] })
+
+		calleesOf := make(map[ir.InstrID][]ir.InstrID, len(candidates))
+		callersOf := make(map[ir.InstrID][]ir.InstrID, len(candidates))
+		visitStamp := make([]uint32, len(prog.Instrs))
+		var epoch uint32
+		seenEdge := make(map[ir.InstrID]uint32, len(candidates))
+		for _, letID := range candIDs {
+			epoch++
+			fn := candidates[letID]
+			var collectDeps func(id ir.InstrID)
+			collectDeps = func(id ir.InstrID) {
+				if id == ir.NoInstr || int(id) >= len(prog.Instrs) || visitStamp[id] == epoch {
+					return
+				}
+				visitStamp[id] = epoch
+				ins := prog.Instrs[id]
+				if ins.Kind == ir.IRVar {
+					if defID, ok := info.varDef[id]; ok && defID != letID {
+						if candidates[defID] != nil {
+							if seenEdge[defID] != epoch {
+								seenEdge[defID] = epoch
+								calleesOf[letID] = append(calleesOf[letID], defID)
+								callersOf[defID] = append(callersOf[defID], letID)
+							}
+						} else if int(defID) < len(prog.Instrs) && prog.Instrs[defID].Kind == ir.IRLet {
+							// Non-candidate lambda bindings may be inlined by resolveLambdaChain
+							// (e.g. List.map helper xs); follow through to any candidate callees.
+							rhs := ir.InstrID(prog.Instrs[defID].Arg0)
+							if rhs != ir.NoInstr && int(rhs) < len(prog.Instrs) && prog.Instrs[rhs].Kind == ir.IRFn {
+								collectDeps(rhs)
+							}
+						}
+					}
+					return
+				}
+				prog.VisitChildren(id, collectDeps)
+			}
+			collectDeps(fn.bodyID)
+		}
+
+		// Post-order DFS so callees are evaluated before their callers.
+		postOrder := make([]ir.InstrID, 0, len(candIDs))
+		color := make(map[ir.InstrID]uint8, len(candIDs))
+		var dfsOrder func(id ir.InstrID)
+		dfsOrder = func(id ir.InstrID) {
+			color[id] = 1
+			for _, callee := range calleesOf[id] {
+				if color[callee] == 0 {
+					dfsOrder(callee)
+				}
+			}
+			color[id] = 2
+			postOrder = append(postOrder, id)
+		}
+		for _, letID := range candIDs {
+			if color[letID] == 0 {
+				dfsOrder(letID)
+			}
+		}
+
+		queue := postOrder
+		inQueue := make(map[ir.InstrID]bool, len(candIDs))
+		for _, letID := range queue {
+			inQueue[letID] = true
+		}
+		validated := make(map[ir.InstrID]bool, len(candIDs))
+		for len(queue) > 0 {
+			letID := queue[0]
+			queue = queue[1:]
+			inQueue[letID] = false
+			fn := candidates[letID]
+			if fn == nil {
+				continue
+			}
 			vars := newNativeVarScope(len(fn.paramDefs) + 4)
 			for k, pDef := range fn.paramDefs {
 				vars.localVars[pDef] = fmt.Sprintf("p_%d", k)
 			}
-			bodyCode, ok := emitNativeBlock(prog, fn.bodyID, fn.retKind, fn.retComp, info, candidates, vars, letID)
+			hasTailLoop := false
+			bodyCode, ok := emitNativeBlockWithTailFlag(prog, fn.bodyID, fn.retKind, fn.retComp, info, candidates, vars, letID, &hasTailLoop)
 			if !ok {
 				delete(candidates, letID)
-				removed = true
+				delete(validated, letID)
+				for _, caller := range callersOf[letID] {
+					if candidates[caller] != nil && validated[caller] && !inQueue[caller] {
+						inQueue[caller] = true
+						queue = append(queue, caller)
+					}
+				}
 			} else {
+				validated[letID] = true
 				fn.bodyCode = bodyCode
-				fn.hasTailLoop = strings.Contains(bodyCode, "continue aotTailLoop")
+				fn.hasTailLoop = hasTailLoop
 			}
-		}
-		if !removed {
-			break
 		}
 	}
 	info.nativeFns = candidates
@@ -1913,7 +2118,10 @@ func analyzeAOTScalars(prog *ir.Program) *aotScalarInfo {
 }
 
 func markADTSwitchCasePayloads(prog *ir.Program, info *aotScalarInfo) {
-	for _, ins := range prog.Instrs {
+	for i, ins := range prog.Instrs {
+		if i < len(info.refCount) && info.refCount[i] == 0 {
+			continue
+		}
 		if ins.Kind != ir.IRSwitch || int(ins.Arg0) >= len(prog.Instrs) {
 			continue
 		}
@@ -2469,10 +2677,14 @@ func emitNativeStmtWithFB(prog *ir.Program, id ir.InstrID, scalars *aotScalarInf
 }
 
 func emitNativeBlock(prog *ir.Program, id ir.InstrID, retKind scalarKind, retComp *aotCompositeShape, scalars *aotScalarInfo, candidates map[ir.InstrID]*aotNativeFn, vars *nativeVarScope, selfLetID ir.InstrID) (string, bool) {
-	return emitNativeBlockWithFB(prog, id, retKind, retComp, scalars, candidates, vars, selfLetID, &nativeFallbackCtx{})
+	return emitNativeBlockWithFB(prog, id, retKind, retComp, scalars, candidates, vars, selfLetID, &nativeFallbackCtx{}, nil)
 }
 
-func emitNativeBlockWithFB(prog *ir.Program, id ir.InstrID, retKind scalarKind, retComp *aotCompositeShape, scalars *aotScalarInfo, candidates map[ir.InstrID]*aotNativeFn, vars *nativeVarScope, selfLetID ir.InstrID, fbCtx *nativeFallbackCtx) (string, bool) {
+func emitNativeBlockWithTailFlag(prog *ir.Program, id ir.InstrID, retKind scalarKind, retComp *aotCompositeShape, scalars *aotScalarInfo, candidates map[ir.InstrID]*aotNativeFn, vars *nativeVarScope, selfLetID ir.InstrID, hasTailLoop *bool) (string, bool) {
+	return emitNativeBlockWithFB(prog, id, retKind, retComp, scalars, candidates, vars, selfLetID, &nativeFallbackCtx{}, hasTailLoop)
+}
+
+func emitNativeBlockWithFB(prog *ir.Program, id ir.InstrID, retKind scalarKind, retComp *aotCompositeShape, scalars *aotScalarInfo, candidates map[ir.InstrID]*aotNativeFn, vars *nativeVarScope, selfLetID ir.InstrID, fbCtx *nativeFallbackCtx, hasTailLoop *bool) (string, bool) {
 	if id == ir.NoInstr || int(id) >= len(prog.Instrs) {
 		return "", false
 	}
@@ -2508,7 +2720,7 @@ func emitNativeBlockWithFB(prog *ir.Program, id ir.InstrID, retKind scalarKind, 
 			out.WriteString(bindCode)
 			curID = ir.InstrID(cIns.Arg1)
 		}
-		restCode, ok := emitNativeBlockWithFB(prog, curID, retKind, retComp, scalars, candidates, vars, selfLetID, fbCtx)
+		restCode, ok := emitNativeBlockWithFB(prog, curID, retKind, retComp, scalars, candidates, vars, selfLetID, fbCtx, hasTailLoop)
 		vars.unwind(mark)
 		if !ok {
 			return "", false
@@ -2548,7 +2760,7 @@ func emitNativeBlockWithFB(prog *ir.Program, id ir.InstrID, retKind scalarKind, 
 				out.WriteString(stmtCode)
 			}
 			lastChild := children[len(children)-1]
-			tailCode, ok := emitNativeBlockWithFB(prog, lastChild, retKind, retComp, scalars, candidates, vars, selfLetID, fbCtx)
+			tailCode, ok := emitNativeBlockWithFB(prog, lastChild, retKind, retComp, scalars, candidates, vars, selfLetID, fbCtx, hasTailLoop)
 			vars.unwind(mark)
 			if !ok {
 				return "", false
@@ -2569,11 +2781,11 @@ func emitNativeBlockWithFB(prog *ir.Program, id ir.InstrID, retKind scalarKind, 
 					if fbCtx != nil && isSharedFallbackTarget(prog, scalars, auxID) && !isIgnorableSwitchBranch(prog, auxID) && fbCtx.active[auxID] == nil {
 						fbEntry = fbCtx.register(scalars, auxID, false)
 					}
-					targetCode, okT := emitNativeBlockWithFB(prog, target, retKind, retComp, scalars, candidates, vars, selfLetID, fbCtx)
+					targetCode, okT := emitNativeBlockWithFB(prog, target, retKind, retComp, scalars, candidates, vars, selfLetID, fbCtx, hasTailLoop)
 					if fbEntry != nil {
 						delete(fbCtx.active, auxID)
 					}
-					auxCode, okA := emitNativeBlockWithFB(prog, auxID, retKind, retComp, scalars, candidates, vars, selfLetID, fbCtx)
+					auxCode, okA := emitNativeBlockWithFB(prog, auxID, retKind, retComp, scalars, candidates, vars, selfLetID, fbCtx, hasTailLoop)
 					if okT && okA {
 						cond := condExpr
 						if caseTag == 0 {
@@ -2601,7 +2813,7 @@ func emitNativeBlockWithFB(prog *ir.Program, id ir.InstrID, retKind scalarKind, 
 					continue
 				}
 				seenTags[caseTag] = true
-				cCode, okC := emitNativeBlockWithFB(prog, target, retKind, retComp, scalars, candidates, vars, selfLetID, fbCtx)
+				cCode, okC := emitNativeBlockWithFB(prog, target, retKind, retComp, scalars, candidates, vars, selfLetID, fbCtx, hasTailLoop)
 				if !okC {
 					if fbEntry != nil {
 						delete(fbCtx.active, auxID)
@@ -2626,7 +2838,7 @@ func emitNativeBlockWithFB(prog *ir.Program, id ir.InstrID, retKind scalarKind, 
 				}
 			} else {
 				var okD bool
-				dCode, okD = emitNativeBlockWithFB(prog, auxID, retKind, retComp, scalars, candidates, vars, selfLetID, fbCtx)
+				dCode, okD = emitNativeBlockWithFB(prog, auxID, retKind, retComp, scalars, candidates, vars, selfLetID, fbCtx, hasTailLoop)
 				if !okD {
 					return "", false
 				}
@@ -2643,7 +2855,8 @@ func emitNativeBlockWithFB(prog *ir.Program, id ir.InstrID, retKind scalarKind, 
 
 	case ir.IRApp:
 		if selfFn, okSelf := candidates[selfLetID]; okSelf && selfFn != nil {
-			var revArgs []ir.InstrID
+			var revBuf [8]ir.InstrID
+			revArgs := revBuf[:0]
 			spine := id
 			for spine != ir.NoInstr && int(spine) < len(prog.Instrs) && prog.Instrs[spine].Kind == ir.IRApp {
 				revArgs = append(revArgs, ir.InstrID(prog.Instrs[spine].Arg1))
@@ -2664,6 +2877,9 @@ func emitNativeBlockWithFB(prog *ir.Program, id ir.InstrID, retKind scalarKind, 
 					rhsArgs[k] = aExpr
 				}
 				if allArgsOK {
+					if hasTailLoop != nil {
+						*hasTailLoop = true
+					}
 					return fmt.Sprintf("\t// Native tail-call loop step (zero-allocation TCO)\n\t%s = %s\n\tcontinue aotTailLoop\n",
 						strings.Join(lhsParams, ", "), strings.Join(rhsArgs, ", ")), true
 				}

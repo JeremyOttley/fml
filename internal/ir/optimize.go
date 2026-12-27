@@ -22,19 +22,35 @@ func Optimize(prog *Program) {
 		return
 	}
 
-	alphaRenameLocals(prog)
-	mutableSyms, nonFlatSyms := collectSymbolSafety(prog)
-	prog.mutatedFields = collectMutatedFields(prog)
+	freeSyms := collectFreeVarSyms(prog)
+	alphaRenameLocalsWithFree(prog, freeSyms)
+	mutableSyms, nonFlatSyms := collectSymbolSafetyWithFree(prog, freeSyms)
+
+	constEnv := make(map[token.StringID]IRInstr)
+	copyEnv := make(map[token.StringID]token.StringID)
+	fnEnv := make(map[token.StringID]IRInstr)
+	allocEnv := make(map[token.StringID]IRInstr)
+	appEnv := make(map[token.StringID]uint32)
+	userSyms := make(map[token.StringID]bool)
+	hasAnyRecordStore := true
 
 	for pass := 0; pass < 8; pass++ {
 		changed := false
-		constEnv := make(map[token.StringID]IRInstr)
-		copyEnv := make(map[token.StringID]token.StringID)
-		fnEnv := make(map[token.StringID]IRInstr)
-		allocEnv := make(map[token.StringID]IRInstr)
-		appEnv := make(map[token.StringID]uint32)
-		userSyms := make(map[token.StringID]bool)
+		if pass > 0 {
+			clear(constEnv)
+			clear(copyEnv)
+			clear(fnEnv)
+			clear(allocEnv)
+			clear(appEnv)
+			clear(userSyms)
+		}
 		liveUses, reachable := computeLiveSymbolUsesAndReachable(prog)
+		if hasAnyRecordStore {
+			prog.mutatedFields = collectMutatedFieldsReachable(prog, reachable)
+			hasAnyRecordStore = len(prog.mutatedFields) > 0
+		} else {
+			prog.mutatedFields = nil
+		}
 
 		// Pre-collect all user-bound symbols so purity checks know every shadowed module name.
 		origLen := len(prog.Instrs)
@@ -150,6 +166,7 @@ func Optimize(prog *Program) {
 		}
 	}
 
+	compactReachable(prog)
 	ConvertClosures(prog)
 }
 
@@ -174,6 +191,13 @@ func alphaRenameLocals(prog *Program) {
 	if prog == nil || prog.Strings == nil || len(prog.Instrs) == 0 || prog.Root == NoInstr {
 		return
 	}
+	alphaRenameLocalsWithFree(prog, collectFreeVarSyms(prog))
+}
+
+func alphaRenameLocalsWithFree(prog *Program, freeSyms map[token.StringID]bool) {
+	if prog == nil || prog.Strings == nil || len(prog.Instrs) == 0 || prog.Root == NoInstr {
+		return
+	}
 
 	bindCounts := make(map[token.StringID]int, 32)
 	hasDup := false
@@ -194,7 +218,6 @@ func alphaRenameLocals(prog *Program) {
 			}
 		}
 	}
-	freeSyms := collectFreeVarSyms(prog)
 	for sym := range freeSyms {
 		if bindCounts[sym] > 0 {
 			bindCounts[sym]++
@@ -538,6 +561,10 @@ func (ar *alphaRenamer) walk(id InstrID) {
 }
 
 func collectSymbolSafety(prog *Program) (mutableSyms map[token.StringID]bool, nonFlatSyms map[token.StringID]bool) {
+	return collectSymbolSafetyWithFree(prog, collectFreeVarSyms(prog))
+}
+
+func collectSymbolSafetyWithFree(prog *Program, freeSyms map[token.StringID]bool) (mutableSyms map[token.StringID]bool, nonFlatSyms map[token.StringID]bool) {
 	letBindCounts := make(map[token.StringID]int)
 	fnParamCounts := make(map[token.StringID]int)
 	mutableSyms = make(map[token.StringID]bool)
@@ -591,7 +618,7 @@ func collectSymbolSafety(prog *Program) (mutableSyms map[token.StringID]bool, no
 			nonFlatSyms[sym] = true
 		}
 	}
-	for sym := range collectFreeVarSyms(prog) {
+	for sym := range freeSyms {
 		if letBindCounts[sym] > 0 {
 			nonFlatSyms[sym] = true
 		}
@@ -819,9 +846,12 @@ func collectFreeVarSyms(prog *Program) map[token.StringID]bool {
 	return free
 }
 
-func collectMutatedFields(prog *Program) map[token.StringID]bool {
+func collectMutatedFieldsReachable(prog *Program, reachable []bool) map[token.StringID]bool {
 	var mutated map[token.StringID]bool
-	for _, ins := range prog.Instrs {
+	for i, ins := range prog.Instrs {
+		if i < len(reachable) && !reachable[i] {
+			continue
+		}
 		if ins.Kind == IRStore && ins.SubOp == StoreRecordField && ins.Data != 0 {
 			if mutated == nil {
 				mutated = make(map[token.StringID]bool, 4)
@@ -830,6 +860,220 @@ func collectMutatedFields(prog *Program) map[token.StringID]bool {
 		}
 	}
 	return mutated
+}
+
+// compactReachable removes unreachable IRInstr entries and unreferenced Extra
+// slices left behind by Optimize, remapping all InstrIDs and Extra offsets in O(N).
+func compactReachable(prog *Program) {
+	if prog == nil || len(prog.Instrs) == 0 || prog.Root == NoInstr || int(prog.Root) >= len(prog.Instrs) {
+		return
+	}
+	n := len(prog.Instrs)
+	reachable := make([]bool, n)
+	var mark func(id InstrID)
+	mark = func(id InstrID) {
+		if id == NoInstr || int(id) >= n || reachable[id] {
+			return
+		}
+		reachable[id] = true
+		prog.VisitChildren(id, mark)
+	}
+	mark(prog.Root)
+	if prog.Strings != nil {
+		for i, ins := range prog.Instrs {
+			if ins.Kind == IRLet && ins.Data != 0 {
+				b := prog.Strings.Bytes(token.StringID(ins.Data))
+				if (len(b) >= 6 && string(b[:6]) == "bench_") || (len(b) >= 5 && string(b[:5]) == "test_") {
+					mark(InstrID(i))
+				}
+			}
+		}
+	}
+
+	liveCount := 0
+	liveExtra := 0
+	firstLive := NoInstr
+	for i := 0; i < n; i++ {
+		if !reachable[i] {
+			continue
+		}
+		if firstLive == NoInstr {
+			firstLive = InstrID(i)
+		}
+		liveCount++
+		ins := prog.Instrs[i]
+		switch ins.Kind {
+		case IRFn:
+			liveExtra += int(ins.Aux)
+		case IRSwitch:
+			liveExtra += int(ins.Data) * 2
+		case IRPrim:
+			if ins.SubOp == PrimSeqBlock || ins.SubOp == PrimSprintf {
+				liveExtra += int(ins.Arg1)
+			}
+		case IRAlloc:
+			if ins.SubOp != AllocADT {
+				liveExtra += int(ins.Arg1)
+			}
+		}
+	}
+	if liveCount == n && liveExtra == len(prog.Extra) {
+		return
+	}
+
+	// Preserve LoadADTPayload's non-zero Arg1 fallback sentinel: if any reachable
+	// LoadADTPayload uses firstLive as its fallback, reserve slot 0 so no fallback
+	// ever remaps to InstrID(0).
+	reserveZero := false
+	if firstLive != NoInstr {
+		for i := 0; i < n; i++ {
+			if !reachable[i] {
+				continue
+			}
+			ins := prog.Instrs[i]
+			if ins.Kind == IRLoad && ins.SubOp == LoadADTPayload && ins.Arg1 != 0 && InstrID(ins.Arg1) == firstLive {
+				reserveZero = true
+				break
+			}
+		}
+	}
+
+	remap := make([]InstrID, n)
+	for i := range remap {
+		remap[i] = NoInstr
+	}
+	nextID := InstrID(0)
+	if reserveZero {
+		nextID = 1
+	}
+	for i := 0; i < n; i++ {
+		if reachable[i] {
+			remap[i] = nextID
+			nextID++
+		}
+	}
+
+	mapID := func(raw uint32) uint32 {
+		if InstrID(raw) == NoInstr || int(raw) >= n {
+			return raw
+		}
+		return uint32(remap[raw])
+	}
+
+	newInstrs := make([]IRInstr, 0, int(nextID))
+	if reserveZero {
+		newInstrs = append(newInstrs, IRInstr{Kind: IRConst, SubOp: ConstUnit})
+	}
+	newExtra := make([]uint32, 0, liveExtra)
+
+	for i := 0; i < n; i++ {
+		if !reachable[i] {
+			continue
+		}
+		ins := prog.Instrs[i]
+		switch ins.Kind {
+		case IRConst, IRVar:
+		case IRLet, IRApp:
+			ins.Arg0 = mapID(ins.Arg0)
+			ins.Arg1 = mapID(ins.Arg1)
+		case IRFn:
+			ins.Arg0 = mapID(ins.Arg0)
+			if ins.Aux > 0 && int(ins.Arg1+ins.Aux) <= len(prog.Extra) {
+				start := uint32(len(newExtra))
+				newExtra = append(newExtra, prog.Extra[ins.Arg1:ins.Arg1+ins.Aux]...)
+				ins.Arg1 = start
+			}
+		case IRSwitch:
+			ins.Arg0 = mapID(ins.Arg0)
+			ins.Aux = mapID(ins.Aux)
+			count := uint32(ins.Data)
+			if count > 0 && int(ins.Arg1+count*2) <= len(prog.Extra) {
+				start := uint32(len(newExtra))
+				for c := uint32(0); c < count; c++ {
+					newExtra = append(newExtra, prog.Extra[ins.Arg1+c*2], mapID(prog.Extra[ins.Arg1+c*2+1]))
+				}
+				ins.Arg1 = start
+			}
+		case IRPrim:
+			switch ins.SubOp {
+			case PrimSeqBlock:
+				if ins.Arg1 > 0 && int(ins.Arg0+ins.Arg1) <= len(prog.Extra) {
+					start := uint32(len(newExtra))
+					for k := uint32(0); k < ins.Arg1; k++ {
+						newExtra = append(newExtra, mapID(prog.Extra[ins.Arg0+k]))
+					}
+					ins.Arg0 = start
+				}
+			case PrimSprintf:
+				if ins.Arg1 > 0 && int(ins.Arg0+ins.Arg1) <= len(prog.Extra) {
+					start := uint32(len(newExtra))
+					for k := uint32(0); k < ins.Arg1; k++ {
+						v := prog.Extra[ins.Arg0+k]
+						if k%2 == 0 {
+							v = mapID(v)
+						}
+						newExtra = append(newExtra, v)
+					}
+					ins.Arg0 = start
+				}
+			case PrimNeg, PrimNot, PrimRaise, PrimSeqGen:
+				ins.Arg0 = mapID(ins.Arg0)
+			default:
+				ins.Arg0 = mapID(ins.Arg0)
+				ins.Arg1 = mapID(ins.Arg1)
+			}
+		case IRAlloc:
+			switch ins.SubOp {
+			case AllocTuple, AllocArray, AllocList:
+				if ins.Arg1 > 0 && int(ins.Arg0+ins.Arg1) <= len(prog.Extra) {
+					start := uint32(len(newExtra))
+					for k := uint32(0); k < ins.Arg1; k++ {
+						newExtra = append(newExtra, mapID(prog.Extra[ins.Arg0+k]))
+					}
+					ins.Arg0 = start
+				}
+			case AllocRecord:
+				if ins.Flags != 0 {
+					ins.Aux = mapID(ins.Aux)
+				}
+				if ins.Arg1 > 0 && int(ins.Arg0+ins.Arg1) <= len(prog.Extra) {
+					start := uint32(len(newExtra))
+					for k := uint32(0); k < ins.Arg1; k++ {
+						v := prog.Extra[ins.Arg0+k]
+						if k%2 == 1 {
+							v = mapID(v)
+						}
+						newExtra = append(newExtra, v)
+					}
+					ins.Arg0 = start
+				}
+			case AllocADT:
+				ins.Arg0 = mapID(ins.Arg0)
+			}
+		case IRLoad:
+			ins.Arg0 = mapID(ins.Arg0)
+			if ins.SubOp == LoadADTPayload && ins.Arg1 != 0 && InstrID(ins.Arg1) != NoInstr {
+				ins.Arg1 = mapID(ins.Arg1)
+			}
+		case IRStore:
+			switch ins.SubOp {
+			case StoreVar:
+				ins.Arg1 = mapID(ins.Arg1)
+			case StoreArrayElem:
+				ins.Arg0 = mapID(ins.Arg0)
+				ins.Arg1 = mapID(ins.Arg1)
+				ins.Aux = mapID(ins.Aux)
+			case StoreRecordField:
+				ins.Arg0 = mapID(ins.Arg0)
+				ins.Arg1 = mapID(ins.Arg1)
+			}
+		}
+		newInstrs = append(newInstrs, ins)
+	}
+
+	prog.Instrs = newInstrs
+	prog.Extra = newExtra
+	prog.Root = remap[prog.Root]
 }
 
 func resolveKnownAlloc(prog *Program, id InstrID, fnEnv, allocEnv map[token.StringID]IRInstr, userSyms, nonFlatSyms, mutableSyms map[token.StringID]bool) (IRInstr, bool) {

@@ -369,3 +369,168 @@ func BenchmarkM3F03ResolveAndAnalyzeNestedLets(b *testing.B) {
 		})
 	}
 }
+
+func buildCandidateChainSource(chainLen, goodCount int) string {
+	var sb strings.Builder
+	// Non-native leaf function (returns int, takes int, but uses closure capture of mutable var so emitNativeBlock rejects it)
+	sb.WriteString("let leafBad (x: int) =\n")
+	sb.WriteString("    let mutable m = x\n")
+	sb.WriteString("    let inc = fn d ->\n")
+	sb.WriteString("        m <- m + d\n")
+	sb.WriteString("        m\n")
+	sb.WriteString("    inc 1\n\n")
+	for i := 1; i <= chainLen; i++ {
+		if i == 1 {
+			sb.WriteString("let bad1 (x: int) = leafBad (x + 1) + x\n")
+		} else {
+			fmt.Fprintf(&sb, "let bad%d (x: int) = bad%d (x + 1) + %d\n", i, i-1, i)
+		}
+	}
+	for i := 1; i <= goodCount; i++ {
+		fmt.Fprintf(&sb, "let good%d (x: int) =\n", i)
+		fmt.Fprintf(&sb, "    let a = x + %d\n", i)
+		fmt.Fprintf(&sb, "    let b = a * 2 + x\n")
+		fmt.Fprintf(&sb, "    if b > 10 then b - %d else b + %d\n", i, i)
+	}
+	fmt.Fprintf(&sb, "let rBad = bad%d 1\n", chainLen)
+	sb.WriteString("let rGood = good1 5")
+	for i := 2; i <= goodCount; i++ {
+		fmt.Fprintf(&sb, " + good%d 5", i)
+	}
+	sb.WriteString("\nrBad + rGood\n")
+	return sb.String()
+}
+
+func buildCompositeChurnSource(n int) string {
+	var sb strings.Builder
+	sb.WriteString("type Rec = { A: int; B: int; C: float; D: bool }\n")
+	sb.WriteString("type Val = | Num of int | Flag of bool | Empty\n")
+	sb.WriteString("let work (x: int) =\n")
+	for i := 0; i < n; i++ {
+		fmt.Fprintf(&sb, "    let r%d = { A = x + %d; B = x * 2; C = 1.5; D = x > %d }\n", i, i, i)
+		fmt.Fprintf(&sb, "    let v%d = if r%d.D then Num r%d.A else Empty\n", i, i, i)
+		fmt.Fprintf(&sb, "    let t%d = (r%d.A, r%d.B)\n", i, i, i)
+		fmt.Fprintf(&sb, "    let s%d = (match v%d with | Num k -> k | Flag _ -> 1 | Empty -> 0) + (match t%d with | (a, b) -> a + b)\n", i, i, i)
+	}
+	sb.WriteString("    s0")
+	for i := 1; i < n; i++ {
+		fmt.Fprintf(&sb, " + s%d", i)
+	}
+	sb.WriteString("\nwork 10\n")
+	return sb.String()
+}
+
+func TestM3F04AndM3F05CandidateWorklistAndDeadStoreRecovery(t *testing.T) {
+	t.Parallel()
+
+	t.Run("candidate_chain_worklist_and_valid_native_fns", func(t *testing.T) {
+		t.Parallel()
+		src := buildCandidateChainSource(15, 8) + "\n"
+		// Wrap output with printfn
+		idx := strings.LastIndex(src, "rBad + rGood")
+		src = src[:idx] + "printfn $\"{rBad}:{rGood}\"\n"
+
+		prog := compileSourceForCodegenTest(t, src, false)
+		info := analyzeAOTScalars(prog)
+		// All 8 good* functions must survive; all bad* and leafBad must be disqualified.
+		if len(info.nativeFns) != 8 {
+			t.Fatalf("expected exactly 8 native functions (good1..good8), got %d", len(info.nativeFns))
+		}
+		for _, fn := range info.nativeFns {
+			if !strings.HasPrefix(fn.name, "good") {
+				t.Fatalf("unexpected non-good function %q in nativeFns", fn.name)
+			}
+		}
+
+		tmpDir := t.TempDir()
+		srcPath := filepath.Join(tmpDir, "chain.fml")
+		binPath := filepath.Join(tmpDir, "chain_bin")
+		if err := os.WriteFile(srcPath, []byte(src), 0600); err != nil {
+			t.Fatalf("write source failed: %v", err)
+		}
+		if err := BuildBinary(srcPath, binPath); err != nil {
+			t.Fatalf("BuildBinary failed: %v", err)
+		}
+		out, err := exec.Command(binPath).CombinedOutput()
+		if err != nil {
+			t.Fatalf("binary failed: %v\noutput: %s", err, string(out))
+		}
+		if strings.TrimSpace(string(out)) == "" {
+			t.Fatalf("expected non-empty output")
+		}
+	})
+
+	t.Run("dead_record_store_does_not_block_native_compRecord", func(t *testing.T) {
+		t.Parallel()
+		src := `
+type Box = { mutable X: int; Y: int }
+
+let rec compute (n: int) (acc: int) =
+    if n <= 0 then acc
+    else
+        let r = { X = n + 1; Y = n * 2 }
+        if false then
+            r.X <- 999
+        else
+            ()
+        compute (n - 1) (acc + r.X + r.Y)
+
+printfn (compute 5 0)
+`
+		prog := compileSourceForCodegenTest(t, src, true)
+		goSrcBytes, err := EmitGoSource(prog)
+		if err != nil {
+			t.Fatalf("EmitGoSource failed: %v", err)
+		}
+		goSrc := string(goSrcBytes)
+		if !strings.Contains(goSrc, "// Native unboxed Go function for compute") {
+			t.Fatalf("expected dead IRStore(StoreRecordField) not to pessimize native compRecord for compute:\n%s", goSrc)
+		}
+
+		tmpDir := t.TempDir()
+		srcPath := filepath.Join(tmpDir, "deadstore.fml")
+		binPath := filepath.Join(tmpDir, "deadstore_bin")
+		if err := os.WriteFile(srcPath, []byte(src), 0600); err != nil {
+			t.Fatalf("write source failed: %v", err)
+		}
+		if err := BuildBinary(srcPath, binPath); err != nil {
+			t.Fatalf("BuildBinary failed: %v", err)
+		}
+		out, err := exec.Command(binPath).CombinedOutput()
+		if err != nil {
+			t.Fatalf("binary failed: %v\noutput: %s", err, string(out))
+		}
+		// sum_{n=1..5} (3*n + 1) = 4 + 7 + 10 + 13 + 16 = 50
+		if got := strings.TrimSpace(string(out)); got != "50" {
+			t.Fatalf("expected 50, got %q", got)
+		}
+	})
+}
+
+func BenchmarkM3F04AnalyzeAOTScalarsCandidateChain(b *testing.B) {
+	for _, f := range []int{20, 60} {
+		b.Run(fmt.Sprintf("Chain=%d", f), func(b *testing.B) {
+			prog := compileSourceForCodegenTest(b, buildCandidateChainSource(f, 20), false)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				info := analyzeAOTScalars(prog)
+				if len(info.nativeFns) != 20 {
+					b.Fatalf("expected 20 native fns, got %d", len(info.nativeFns))
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkM3F04AnalyzeAOTScalarsCompositeChurn(b *testing.B) {
+	prog := compileSourceForCodegenTest(b, buildCompositeChurnSource(24), false)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		info := analyzeAOTScalars(prog)
+		if len(info.nativeFns) == 0 {
+			b.Fatalf("expected native fn")
+		}
+	}
+}

@@ -558,8 +558,13 @@ func Verify(prog *Program) error {
 
 // ComputeMutatedFields returns the set of record field StringIDs targeted by
 // any IRStore(StoreRecordField) instruction in p, or nil if none exist.
+// Scans all p.Instrs rather than walking only from p.Root because multi-turn
+// REPL sessions use AppendProgram to update p.Root to the latest turn's delta
+// while closures from earlier turns remain live in VM globals. For whole-program
+// builds, ir.Optimize compacts unreachable instructions (including dead stores)
+// out of p.Instrs before codegen or VM execution.
 func (p *Program) ComputeMutatedFields() map[token.StringID]bool {
-	if p == nil {
+	if p == nil || len(p.Instrs) == 0 {
 		return nil
 	}
 	var mutated map[token.StringID]bool

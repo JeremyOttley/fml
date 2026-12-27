@@ -282,6 +282,68 @@ let testActive k n =
 	}
 }
 
+func TestComputeMutatedFieldsPreservesPriorTurnsAfterAppendProgram(t *testing.T) {
+	t.Parallel()
+	st := token.NewStringTable(2048, 256)
+	turn1Src := "type Box(v: int) =\n    member this.Get () = v\n"
+	a1 := ast.NewArena(256, 256, st)
+	p1, r1, err := parser.ParseSource([]byte(turn1Src), a1)
+	if err != nil {
+		t.Fatalf("parse turn1 failed: %v", err)
+	}
+	c1 := types.NewChecker(p1.Arena, nil)
+	if _, err := c1.Infer(r1); err != nil {
+		t.Fatalf("infer turn1 failed: %v", err)
+	}
+	prog := Lower(p1.Arena, c1.Types, r1)
+	turn1Stmts := len(p1.Arena.ExtraSlice(p1.Arena.Get(r1).Left, p1.Arena.Get(r1).Right))
+
+	mut1 := prog.ComputeMutatedFields()
+	if !mut1[st.InternString("Get")] {
+		t.Fatalf("expected turn1 class method record store \"Get\" in ComputeMutatedFields, got %v", mut1)
+	}
+
+	// 1. LowerFrom keeps prior-turn statements in Instrs while pointing Root only at
+	// statements from execFrom onward; ComputeMutatedFields must still retain "Get".
+	turn2Src := turn1Src + "let b = Box 7\nb.Get ()\n"
+	a2 := ast.NewArena(256, 256, st)
+	p2, r2, err := parser.ParseSource([]byte(turn2Src), a2)
+	if err != nil {
+		t.Fatalf("parse turn2 failed: %v", err)
+	}
+	c2 := types.NewChecker(p2.Arena, nil)
+	if _, err := c2.Infer(r2); err != nil {
+		t.Fatalf("infer turn2 failed: %v", err)
+	}
+	lowerFromDelta := LowerFrom(p2.Arena, c2.Types, r2, "", turn1Stmts)
+	if !lowerFromDelta.ComputeMutatedFields()[st.InternString("Get")] {
+		t.Fatalf("LowerFrom ComputeMutatedFields dropped prior-turn field \"Get\"")
+	}
+
+	// 2. AppendProgram appends a turn with zero record stores and moves prog.Root to
+	// the new delta root while turn 1's closures remain live in VM globals;
+	// ComputeMutatedFields must still retain turn 1's mutated fields.
+	a3 := ast.NewArena(64, 64, st)
+	p3, r3, err := parser.ParseSource([]byte("let z = 1 + 2\nz\n"), a3)
+	if err != nil {
+		t.Fatalf("parse turn3 failed: %v", err)
+	}
+	c3 := types.NewChecker(p3.Arena, nil)
+	if _, err := c3.Infer(r3); err != nil {
+		t.Fatalf("infer turn3 failed: %v", err)
+	}
+	pureDelta := Lower(p3.Arena, c3.Types, r3)
+	if len(pureDelta.ComputeMutatedFields()) != 0 {
+		t.Fatalf("expected pure delta to have no record stores, got %v", pureDelta.ComputeMutatedFields())
+	}
+	prog.Root = AppendProgram(prog, pureDelta)
+
+	mut2 := prog.ComputeMutatedFields()
+	if !mut2[st.InternString("Get")] {
+		t.Fatalf("ComputeMutatedFields dropped prior-turn mutated field \"Get\" after AppendProgram: %v", mut2)
+	}
+}
+
 func BenchmarkLowerAndOptimize(b *testing.B) {
 	src := []byte(`
 let xs = [1; 2; 3; 4; 5; 6; 7; 8]
