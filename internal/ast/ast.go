@@ -221,6 +221,27 @@ func (a *Arena) AddSource(path string, src []byte, tokens []token.Token) uint32 
 	return offset
 }
 
+// AddOwnedSource records a source file whose unpooled token slice ownership is
+// transferred to the Arena. When Arena.Tokens is empty, it adopts tokens
+// directly without allocating or copying; otherwise it appends as AddSource.
+func (a *Arena) AddOwnedSource(path string, src []byte, tokens []token.Token) uint32 {
+	offset := uint32(len(a.Tokens))
+	if len(tokens) > 0 {
+		if len(a.Tokens) == 0 && cap(a.Tokens) == 0 {
+			a.Tokens = tokens
+		} else {
+			a.Tokens = append(a.Tokens, tokens...)
+		}
+	}
+	a.Sources.Files = append(a.Sources.Files, SourceFile{
+		Path:       path,
+		Source:     src,
+		TokenStart: offset,
+		TokenCount: uint32(len(tokens)),
+	})
+	return offset
+}
+
 // NewArena creates a pre-allocated AST Arena with index 0 reserved as NoNode.
 func NewArena(nodeCap, extraCap int, strings *token.StringTable) *Arena {
 	if nodeCap < 256 {

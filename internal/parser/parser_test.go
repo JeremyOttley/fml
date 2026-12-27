@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -335,6 +336,147 @@ total + sumTree (Node (10, Leaf, Node (20, Leaf, Leaf)))
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		if _, _, err := ParseSource(src, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestM1F01OpenResolutionCacheAndAliasReuse(t *testing.T) {
+	dir := t.TempDir()
+	subDir := filepath.Join(dir, "Sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	helperPath := filepath.Join(dir, "Helper.fml")
+	if err := os.WriteFile(helperPath, []byte("let inc x = x + 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Symlink Alias.fml -> Helper.fml to exercise canonical file AST reuse under another module name.
+	aliasPath := filepath.Join(dir, "Alias.fml")
+	if err := os.Symlink(helperPath, aliasPath); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+	// Local shadowing: dir/Shadow.fml vs dir/Sub/Shadow.fml with different definitions.
+	if err := os.WriteFile(filepath.Join(dir, "Shadow.fml"), []byte("let v = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "Shadow.fml"), []byte("let v = 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Sub/Consumer.fml opens its local Shadow (v = 2) and repeated stdlib modules.
+	if err := os.WriteFile(filepath.Join(subDir, "Consumer.fml"), []byte("open List\nopen Shadow\nlet c = v\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mainSrc := []byte(`
+open List
+open Math
+open List
+open Math
+open Helper
+open Alias
+open Helper
+open Shadow
+open Sub.Consumer
+let res = inc 1
+`)
+	p, root, err := ParseSourceInDir(mainSrc, dir, nil)
+	if err != nil {
+		t.Fatalf("ParseSourceInDir failed: %v", err)
+	}
+	if root == ast.NoNode {
+		t.Fatalf("expected non-empty AST root")
+	}
+	// Helper.fml and Alias.fml resolve to the same canonical file; it must only be read/added once.
+	helperSourceCount := 0
+	for _, sf := range p.Arena.Sources.Files {
+		if canonicalPath(sf.Path) == canonicalPath(helperPath) {
+			helperSourceCount++
+		}
+	}
+	if helperSourceCount != 1 {
+		t.Fatalf("expected canonical Helper.fml to be added once despite Alias open, got %d", helperSourceCount)
+	}
+	// Both dir/Shadow.fml and dir/Sub/Shadow.fml must resolve distinctly (no BaseDir/SearchDirs cache collision).
+	shadowCanonSet := map[string]bool{}
+	for _, sf := range p.Arena.Sources.Files {
+		if filepath.Base(sf.Path) == "Shadow.fml" {
+			shadowCanonSet[canonicalPath(sf.Path)] = true
+		}
+	}
+	if len(shadowCanonSet) != 2 {
+		t.Fatalf("expected 2 distinct Shadow.fml files resolved for root and Sub, got %d", len(shadowCanonSet))
+	}
+	// Negative stdlib misses (List, Math) must be cached in openState.resolved.
+	if p.openState == nil {
+		t.Fatalf("expected openState to be populated")
+	}
+	if ents := p.openState.resolved[openResolveKey{baseDir: dir, modName: "List"}]; len(ents) == 0 || ents[0].found {
+		t.Fatalf("expected negative cache entry for open List, got %+v", ents)
+	}
+}
+
+func TestM1F03OwnedTokensAndSubTokBufReuse(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "ModC.fml"), []byte("let c = 3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ModB.fml"), []byte("open ModC\nlet b = c + 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ModA.fml"), []byte("open ModB\nlet a = b + 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Single-file parse adopts the lexer's token slice without copying.
+	singleP, _, err := ParseSourceInDir([]byte("let x = 1 + 2\n"), "", nil)
+	if err != nil {
+		t.Fatalf("single parse failed: %v", err)
+	}
+	if len(singleP.Tokens()) == 0 || &singleP.Tokens()[0] != &singleP.Arena.Tokens[0] {
+		t.Fatalf("expected single-file ParseSourceInDir to adopt token slice zero-copy")
+	}
+
+	// Multi-file transitive chain reuses openState.subTokBuf without corrupting earlier slices.
+	p, _, err := ParseSourceInDir([]byte("open ModA\nlet r = a\n"), dir, nil)
+	if err != nil {
+		t.Fatalf("multi-file parse failed: %v", err)
+	}
+	if p.openState == nil || cap(p.openState.subTokBuf) == 0 {
+		t.Fatalf("expected reusable subTokBuf to be populated")
+	}
+	if len(p.Arena.Sources.Files) != 4 {
+		t.Fatalf("expected 4 source files (root + ModA + ModB + ModC), got %d", len(p.Arena.Sources.Files))
+	}
+}
+
+func BenchmarkM1F01ParseOpenRepeatedAndMultiFile(b *testing.B) {
+	dir := b.TempDir()
+	for i := 0; i < 4; i++ {
+		name := fmt.Sprintf("Mod%d.fml", i)
+		body := fmt.Sprintf("open List\nopen Math\nlet v%d = %d\n", i, i)
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			b.Fatal(err)
+		}
+	}
+	src := []byte(`
+open List
+open Math
+open String
+open List
+open Math
+open Mod0
+open Mod1
+open Mod2
+open Mod3
+open Mod0
+open Mod1
+let res = v0 + v1 + v2 + v3
+`)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, _, err := ParseSourceInDir(src, dir, nil); err != nil {
 			b.Fatal(err)
 		}
 	}

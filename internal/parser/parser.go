@@ -31,6 +31,7 @@ type Parser struct {
 	LoadedModules      map[string]bool
 	visitingFiles      map[string]bool
 	loadedFiles        map[string]bool
+	openState          *openParseState
 	Errors             []string
 	placeholderParams  []ast.NodeID
 	placeholderBase    int
@@ -45,12 +46,77 @@ type Parser struct {
 	sidMatchArg        token.StringID
 }
 
-// New creates a Parser over src and tokens writing into arena.
-func New(src []byte, tokens []token.Token, arena *ast.Arena) *Parser {
-	return newWithPath("", src, tokens, arena)
+type openResolveKey struct {
+	baseDir string
+	modName string
 }
 
-func newWithPath(path string, src []byte, tokens []token.Token, arena *ast.Arena) *Parser {
+type openResolveEntry struct {
+	searchDirs []string
+	depDirs    map[string][]string
+	cand       string
+	canon      string
+	found      bool
+}
+
+// openParseState caches module resolution results, parsed canonical file AST
+// blocks, and a reusable lexer token buffer across recursive parseOpen calls.
+type openParseState struct {
+	resolved    map[openResolveKey][]openResolveEntry
+	parsedFiles map[string]ast.NodeID
+	subTokBuf   []token.Token
+}
+
+func (p *Parser) ensureOpenState() *openParseState {
+	if p.openState == nil {
+		p.openState = &openParseState{
+			resolved:    make(map[openResolveKey][]openResolveEntry, 16),
+			parsedFiles: make(map[string]ast.NodeID, 8),
+		}
+	}
+	return p.openState
+}
+
+func searchDirsEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	if &a[0] == &b[0] {
+		return true
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func depDirsEqual(a, b map[string][]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	if len(a) == 0 {
+		return true
+	}
+	for k, av := range a {
+		bv, ok := b[k]
+		if !ok || !searchDirsEqual(av, bv) {
+			return false
+		}
+	}
+	return true
+}
+
+// New creates a Parser over src and tokens writing into arena.
+func New(src []byte, tokens []token.Token, arena *ast.Arena) *Parser {
+	return newWithPath("", src, tokens, arena, false)
+}
+
+func newWithPath(path string, src []byte, tokens []token.Token, arena *ast.Arena, ownedTokens bool) *Parser {
 	if arena == nil {
 		nodeCap := max(256, len(tokens))
 		extraCap := max(256, len(tokens)/2)
@@ -58,7 +124,12 @@ func newWithPath(path string, src []byte, tokens []token.Token, arena *ast.Arena
 		symCap := max(128, len(tokens)/4)
 		arena = ast.NewArena(nodeCap, extraCap, token.NewLocalStringTable(byteCap, symCap))
 	}
-	tokOffset := arena.AddSource(path, src, tokens)
+	var tokOffset uint32
+	if ownedTokens {
+		tokOffset = arena.AddOwnedSource(path, src, tokens)
+	} else {
+		tokOffset = arena.AddSource(path, src, tokens)
+	}
 	return &Parser{
 		src:       src,
 		tokens:    tokens,
@@ -99,7 +170,7 @@ func appendSearchDir(dirs []string, dir string) []string {
 	}
 	clean := filepath.Clean(dir)
 	for _, d := range dirs {
-		if filepath.Clean(d) == clean {
+		if d == dir || d == clean || filepath.Clean(d) == clean {
 			return dirs
 		}
 	}
@@ -150,7 +221,7 @@ func (p *Parser) configureProjectPaths(startPath string) {
 func ParseSourceInDir(src []byte, baseDir string, arena *ast.Arena) (*Parser, ast.NodeID, error) {
 	lex := lexer.New(src, nil)
 	toks := lex.ScanAll()
-	p := New(src, toks, arena)
+	p := newWithPath("", src, toks, arena, true)
 	p.BaseDir = baseDir
 	p.configureProjectPaths(baseDir)
 	root := p.ParseProgram()
@@ -170,7 +241,7 @@ func ParseFile(path string, arena *ast.Arena) (*Parser, ast.NodeID, error) {
 	baseDir := filepath.Dir(path)
 	lex := lexer.New(src, nil)
 	toks := lex.ScanAll()
-	p := newWithPath(path, src, toks, arena)
+	p := newWithPath(path, src, toks, arena, true)
 	p.BaseDir = baseDir
 	p.configureProjectPaths(path)
 	baseName := filepath.Base(path)

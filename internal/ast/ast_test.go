@@ -108,6 +108,33 @@ func TestArenaSourceTableLookup(t *testing.T) {
 	}
 }
 
+func TestM1F03AddOwnedSourceZeroCopy(t *testing.T) {
+	arena := NewArena(64, 64, nil)
+	toks := []token.Token{
+		{Kind: token.TokenInt, Line: 1, Col: 1},
+		{Kind: token.TokenEOF, Line: 1, Col: 2},
+	}
+	off := arena.AddOwnedSource("a.fml", []byte("1"), toks)
+	if off != 0 {
+		t.Fatalf("expected offset 0, got %d", off)
+	}
+	if len(arena.Tokens) != len(toks) || &arena.Tokens[0] != &toks[0] {
+		t.Fatalf("expected AddOwnedSource to adopt token slice backing array without copying")
+	}
+	// Second file appends without corrupting first file's metadata.
+	toks2 := []token.Token{{Kind: token.TokenInt, Line: 1, Col: 1}}
+	off2 := arena.AddOwnedSource("b.fml", []byte("2"), toks2)
+	if off2 != 2 {
+		t.Fatalf("expected second offset 2, got %d", off2)
+	}
+	if sf, ok := arena.Sources.Lookup(0); !ok || sf.Path != "a.fml" {
+		t.Fatalf("expected a.fml at tok 0, got %+v (%v)", sf, ok)
+	}
+	if sf, ok := arena.Sources.Lookup(2); !ok || sf.Path != "b.fml" {
+		t.Fatalf("expected b.fml at tok 2, got %+v (%v)", sf, ok)
+	}
+}
+
 func BenchmarkArenaAddAndExtra(b *testing.B) {
 	st := token.NewStringTable(4096, 512)
 	arena := NewArena(4096, 4096, st)

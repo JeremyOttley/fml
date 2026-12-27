@@ -312,8 +312,34 @@ func (p *Parser) parseOpen() ast.NodeID {
 		if p.loadedFiles == nil {
 			p.loadedFiles = make(map[string]bool, 8)
 		}
-		if cand, ok := project.ResolveModuleFile(modName, p.BaseDir, p.SearchDirs, p.DepDirs); ok {
-			canon := canonicalPath(cand)
+		state := p.ensureOpenState()
+		rKey := openResolveKey{baseDir: p.BaseDir, modName: modName}
+		var cand, canon string
+		var ok, hit bool
+		for _, ent := range state.resolved[rKey] {
+			if searchDirsEqual(ent.searchDirs, p.SearchDirs) && depDirsEqual(ent.depDirs, p.DepDirs) {
+				cand = ent.cand
+				canon = ent.canon
+				ok = ent.found
+				hit = true
+				break
+			}
+		}
+		if !hit {
+			cand, ok = project.ResolveModuleFile(modName, p.BaseDir, p.SearchDirs, p.DepDirs)
+			if ok {
+				canon = canonicalPath(cand)
+			}
+			state.resolved[rKey] = append(state.resolved[rKey], openResolveEntry{
+				searchDirs: p.SearchDirs,
+				depDirs:    p.DepDirs,
+				cand:       cand,
+				canon:      canon,
+				found:      ok,
+			})
+		}
+
+		if ok {
 			if p.visitingFiles[canon] {
 				if localTokIdx < len(p.tokens) {
 					p.errorf(p.tokens[localTokIdx], "circular module import: %q", modName)
@@ -322,20 +348,43 @@ func (p *Parser) parseOpen() ast.NodeID {
 				}
 			} else if p.loadedFiles[canon] && p.LoadedModules[modName] {
 				// Already loaded under this module name; avoid re-parsing.
+			} else if bodyBlock, parsed := state.parsedFiles[canon]; p.loadedFiles[canon] && parsed && bodyBlock != ast.NoNode {
+				// Canonical file already parsed under another module alias; reuse its AST block.
+				p.LoadedModules[modName] = true
+				loadedModNode = p.Arena.Add(ast.Node{
+					Kind:     ast.KindModule,
+					TokenIdx: tokIdx,
+					Left:     uint32(bodyBlock),
+					Data:     uint64(modID),
+				})
 			} else {
 				raw, err := os.ReadFile(cand)
 				if err == nil {
 					p.visitingFiles[canon] = true
-					subLex := lexer.New(raw, nil)
+					subLex := lexer.New(raw, state.subTokBuf)
 					subToks := subLex.ScanAll()
-					subP := newWithPath(cand, raw, subToks, p.Arena)
-					subP.BaseDir = filepath.Dir(cand)
-					subP.SearchDirs = appendSearchDir(p.SearchDirs, p.BaseDir)
-					subP.DepDirs = p.DepDirs
-					subP.LoadedModules = p.LoadedModules
-					subP.visitingFiles = p.visitingFiles
-					subP.loadedFiles = p.loadedFiles
+					tokOffset := p.Arena.AddSource(cand, raw, subToks)
+					subSlice := p.Arena.Tokens[tokOffset : tokOffset+uint32(len(subToks))]
+					state.subTokBuf = subToks[:0]
+
+					scratchMark := len(p.scratch)
+					subP := &Parser{
+						src:           raw,
+						tokens:        subSlice,
+						pos:           0,
+						tokOffset:     tokOffset,
+						Arena:         p.Arena,
+						BaseDir:       filepath.Dir(cand),
+						SearchDirs:    appendSearchDir(p.SearchDirs, p.BaseDir),
+						DepDirs:       p.DepDirs,
+						LoadedModules: p.LoadedModules,
+						visitingFiles: p.visitingFiles,
+						loadedFiles:   p.loadedFiles,
+						openState:     state,
+						scratch:       p.scratch,
+					}
 					subRoot := subP.ParseProgram()
+					p.scratch = subP.scratch[:scratchMark]
 					delete(p.visitingFiles, canon)
 					p.loadedFiles[canon] = true
 					p.LoadedModules[modName] = true
@@ -348,6 +397,7 @@ func (p *Parser) parseOpen() ast.NodeID {
 						Left:     progNode.Left,
 						Right:    progNode.Right,
 					})
+					state.parsedFiles[canon] = bodyBlock
 					loadedModNode = p.Arena.Add(ast.Node{
 						Kind:     ast.KindModule,
 						TokenIdx: tokIdx,
