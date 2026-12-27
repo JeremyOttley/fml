@@ -7,13 +7,13 @@ Canonical progress tracker and cross-session handoff document for the 53 grounde
 ## Cross-Session Handoff
 
 - **Base Commit**: `277f7a5` (`chore(ci,fmt): gofmt wp12 IR test and run multi_file_project test & CLI args in CI`)
-- **Current Wave**: Wave 1 (finishing `M3`, `M5-Stdlib`; `M2` & `M5-LSP` DONE) + Wave 2 (`M1+M5-CLI`, `M4` active)
-- **Completed Count**: `26/53` (Done: 26 | In Progress: 7 | Pending: 20)
-  - By Priority: `P0`: 9/9 (ALL P0 DONE), `P1`: 11/25, `P2`: 5/15, `P3`: 1/4
-  - By Milestone: `M1`: 0/5, `M2`: 9/9 (DONE), `M3`: 3/10, `M4`: 0/11, `M5`: 14/18 (`M5-LSP`: 7/7 DONE, `M5-Stdlib`: 7/10, `M5-CLI`: 0/1)
+- **Current Wave**: Wave 1 (finishing `M3`; `M2`, `M5-LSP` & `M5-Stdlib` DONE) + Wave 2 (`M1+M5-CLI`, `M4` paused until Wave 1 done)
+- **Completed Count**: `29/53` (Done: 29 | In Progress: 4 | Pending: 20)
+  - By Priority: `P0`: 9/9 (ALL P0 DONE), `P1`: 11/25, `P2`: 8/15, `P3`: 1/4
+  - By Milestone: `M1`: 0/5, `M2`: 9/9 (DONE), `M3`: 3/10, `M4`: 0/11, `M5`: 17/18 (`M5-LSP`: 7/7 DONE, `M5-Stdlib`: 10/10 DONE, `M5-CLI`: 0/1)
 - **Next Up**:
-  - Active: `M3-F04` + `M3-F05` (`codegen-eng`), `M5-F12..F14` (verified, cherry-picking; final M5-Stdlib batch). Wave 2 paused to finish Wave 1 (`M4-F01` `runtime-eng`, `M1-F01` `frontend-eng`). `M2` & `M5-LSP` complete!
-  - Remaining batches: `M3-F06..F10`, `M4-F02..F11`, `M1-F02..F05` + `M5-F18`.
+  - Active: `M3-F04` + `M3-F05` (`codegen-eng`). `M2`, `M5-LSP`, and `M5-Stdlib` complete!
+  - Remaining batches: `M3-F06..F10` (completes Wave 1), then Wave 2 (`M4-F01..F11`, `M1-F01..F05` + `M5-F18`).
   - Wave 2 (queued after Wave 1): `M1` (`frontend-eng`: `M1-F01..F05`) + `M5-F18` (`cmd/fml/main.go`), `M4` (`runtime-eng`: `M4-F01..F11`).
 - **Active Risks / Notes**:
   - Zero external dependencies (`go.mod` must remain stdlib-only).
@@ -36,7 +36,7 @@ Canonical progress tracker and cross-session handoff document for the 53 grounde
 | Wave 1 | M2 (`types-eng`) | `internal/types/` | `M2-F01`..`M2-F09` | 9 | `done` (9/9) |
 | Wave 1 | M3 (`codegen-eng`) | `internal/ir/`, `internal/codegen/` | `M3-F01`..`M3-F10` | 10 | `in_progress` (3/10) |
 | Wave 1 | M5-LSP (`lsp-eng`) | `internal/repl/`, `internal/project/` | `M5-F01`..`M5-F03`, `M5-F05`, `M5-F15`..`M5-F17` | 7 | `done` (7/7) |
-| Wave 1 | M5-Stdlib (`stdlib-eng`) | `internal/stdlib/` | `M5-F04`, `M5-F06`..`M5-F14` | 10 | `in_progress` (7/10) |
+| Wave 1 | M5-Stdlib (`stdlib-eng`) | `internal/stdlib/` | `M5-F04`, `M5-F06`..`M5-F14` | 10 | `done` (10/10) |
 | Wave 2 | M1 + M5-CLI (`frontend-eng`) | `internal/token/`, `internal/lexer/`, `internal/ast/`, `internal/parser/`, `cmd/fml/` | `M1-F01`..`M1-F05`, `M5-F18` | 6 | `in_progress` (0/6) |
 | Wave 2 | M4 (`runtime-eng`) | `internal/runtime/` | `M4-F01`..`M4-F11` | 11 | `in_progress` (0/11) |
 
@@ -92,9 +92,9 @@ Canonical progress tracker and cross-session handoff document for the 53 grounde
 | `M5-F09` | M5-Stdlib | `P1` | `internal/stdlib/combinators.go`, `internal/stdlib/seq.go` | `done` | `237bb0c` | `TestM5F09ArrayAndSeqNoEagerSnapshot`, `BenchmarkM5F09{ArrayExistsEarlyExit,ArraySubSmall,SeqTakeFromArray}` |
 | `M5-F10` | M5-Stdlib | `P1` | `internal/stdlib/combinators.go` | `done` | `237bb0c` | `TestM5F10ListCombinatorsDirectTraversal`, `BenchmarkM5F10List{Collect,Partition,Zip}` |
 | `M5-F11` | M5-Stdlib | `P1` | `internal/stdlib/channel.go`, `internal/stdlib/mailbox.go` | `done` | `bf455da` | `TestM5F11{ChannelSelectFastPathsAndFallback,MailboxPooledReplySafety}`, `BenchmarkM5F11*` |
-| `M5-F12` | M5-Stdlib | `P2` | `internal/stdlib/io_net_json.go` | `in_progress` | — | — |
-| `M5-F13` | M5-Stdlib | `P2` | `internal/stdlib/combinators.go` | `in_progress` | — | — |
-| `M5-F14` | M5-Stdlib | `P2` | `internal/stdlib/combinators.go`, `internal/stdlib/io_net_json.go` | `in_progress` | — | — |
+| `M5-F12` | M5-Stdlib | `P2` | `internal/stdlib/io_net_json.go` | `done` | `8c4cf85` | `TestM5F12CsvDecodeHeaderInterningAndEdgeCases`, `BenchmarkM5F12CsvDecode` |
+| `M5-F13` | M5-Stdlib | `P2` | `internal/stdlib/combinators.go` | `done` | `8c4cf85` | `TestM5F13InlineFNVHashParityAndZeroAlloc`, `BenchmarkM5F13HashCompositeKey` |
+| `M5-F14` | M5-Stdlib | `P2` | `internal/stdlib/combinators.go`, `internal/stdlib/io_net_json.go` | `done` | `8c4cf85` | `TestM5F14SubstringAndLinesParity`, `BenchmarkM5F14{StringSubstringASCII,StringSubstringUTF8,StringLines,FileReadLines}` |
 | `M5-F15` | M5-LSP | `P2` | `internal/repl/lsp_ide.go`, `internal/repl/lsp.go` | `done` | `6c98077` | `TestM5F15_*`, `BenchmarkLSP{SemanticTokensLongLine,SemanticTokensRangeViewport,HoverLargeDoc}` |
 | `M5-F16` | M5-LSP | `P2` | `internal/repl/repl.go` | `done` | `33d3f9b` | `TestM5F16_IncrementalREPLEvalAndRollback`, `BenchmarkREPL{EvalLine,InspectType}DeepHistory` |
 | `M5-F17` | M5-LSP | `P2` | `internal/repl/repl.go` | `done` | `33d3f9b` | `TestM5F17_FormatSourcePooledDocsAndConcurrency`, `BenchmarkFormatSourceLarge` |
