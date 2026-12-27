@@ -133,6 +133,9 @@ func RegisterAsync(vm *runtime.VM) {
 				return nil, err
 			}
 			return wrapAsync(func(execVM *runtime.VM) (runtime.Value, error) {
+				if len(tasks) == 0 {
+					return runtime.EmptyList, nil
+				}
 				parentCtx := execVM.Ctx
 				if parentCtx == nil {
 					parentCtx = context.Background()

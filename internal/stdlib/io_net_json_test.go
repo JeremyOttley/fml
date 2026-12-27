@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	goruntime "runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -851,5 +854,238 @@ List.fold (fn acc x -> acc + x) 0 results
 	res := runWithAllStdlib(t, src)
 	if iv, ok := res.(runtime.IntVal); !ok || iv.V != 71 {
 		t.Fatalf("expected 71, got %v", res)
+	}
+}
+
+func TestM5F07HTTPWorkerPoolIsolationAndConcurrency(t *testing.T) {
+	t.Parallel()
+
+	newBaseVM := func() (*runtime.VM, token.StringID, token.StringID, token.StringID, token.StringID) {
+		prog := ir.NewProgram(16, token.NewStringTable(256, 32))
+		vm := runtime.NewVM(prog)
+		RegisterAll(vm)
+		return vm,
+			prog.Strings.InternString("Method"),
+			prog.Strings.InternString("Path"),
+			prog.Strings.InternString("Body"),
+			prog.Strings.InternString("Status")
+	}
+
+	t.Run("StepLimitResetsAcrossPooledRequests", func(t *testing.T) {
+		base, mID, pID, bID, sID := newBaseVM()
+		base.MaxSteps = 50
+		pool := newHTTPWorkerPool(base)
+
+		handler := &runtime.BuiltinVal{
+			Name:  "stepHandler",
+			Arity: 1,
+			Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+				rec := args[0].(*runtime.RecordVal)
+				pathVal, _ := rec.GetField(pID, "Path")
+				steps := int64(30)
+				if pathVal.String() == "/heavy" {
+					steps = 80
+				}
+				if err := v.CheckLimitsBatch(steps); err != nil {
+					return nil, err
+				}
+				resp := runtime.NewRecordVal(2, true)
+				resp.Fields = append(resp.Fields,
+					runtime.RecordField{ID: sID, Name: "Status", Val: runtime.IntVal{V: 201}},
+					runtime.RecordField{ID: bID, Name: "Body", Val: runtime.StringVal{V: "ok"}},
+				)
+				return resp, nil
+			},
+		}
+
+		// 10 sequential requests of 30 steps each (total 300 > MaxSteps=50) must all succeed.
+		for i := 0; i < 10; i++ {
+			rw := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/light", nil)
+			handleHTTPRequest(rw, req, base, pool, handler, mID, pID, bID, sID)
+			if rw.Code != 201 || rw.Body.String() != "ok" {
+				t.Fatalf("req %d: got status=%d body=%q, want 201/ok", i, rw.Code, rw.Body.String())
+			}
+		}
+
+		// Exceeding MaxSteps fails with 500, and the subsequent request still gets a clean budget.
+		rwFail := httptest.NewRecorder()
+		handleHTTPRequest(rwFail, httptest.NewRequest(http.MethodGet, "/heavy", nil), base, pool, handler, mID, pID, bID, sID)
+		if rwFail.Code != http.StatusInternalServerError {
+			t.Fatalf("expected 500 on step limit exceeded, got %d", rwFail.Code)
+		}
+		rwAfter := httptest.NewRecorder()
+		handleHTTPRequest(rwAfter, httptest.NewRequest(http.MethodGet, "/light", nil), base, pool, handler, mID, pID, bID, sID)
+		if rwAfter.Code != 201 {
+			t.Fatalf("expected clean step budget after error, got %d (%q)", rwAfter.Code, rwAfter.Body.String())
+		}
+	})
+
+	t.Run("GlobalsMutationsDoNotLeakAcrossRequests", func(t *testing.T) {
+		base, mID, pID, bID, sID := newBaseVM()
+		existingID := base.Prog.Strings.InternString("sharedConst")
+		leakedID := base.Prog.Strings.InternString("leakedKey")
+		base.Globals[existingID] = runtime.IntVal{V: 100}
+		// Include a non-comparable TupleVal global to prove sameRuntimeValueRef never panics.
+		tupleID := base.Prog.Strings.InternString("cfgTuple")
+		base.Globals[tupleID] = runtime.TupleVal{Elems: []runtime.Value{runtime.IntVal{V: 1}, runtime.StringVal{V: "a"}}}
+		pool := newHTTPWorkerPool(base)
+
+		var reqNum atomic.Int32
+		handler := &runtime.BuiltinVal{
+			Name:  "mutateGlobalsHandler",
+			Arity: 1,
+			Fn: func(v *runtime.VM, _ []runtime.Value) (runtime.Value, error) {
+				n := reqNum.Add(1)
+				if _, leaked := v.Globals[leakedID]; leaked {
+					return nil, fmt.Errorf("leaked global observed on request %d", n)
+				}
+				if got, ok := v.Globals[existingID]; !ok || !runtime.ValuesEqual(got, runtime.IntVal{V: 100}) {
+					return nil, fmt.Errorf("mutated existing global observed on request %d: %v", n, got)
+				}
+				if n == 1 {
+					v.Globals[leakedID] = runtime.IntVal{V: 999}
+				} else if n == 2 {
+					v.Globals[existingID] = runtime.IntVal{V: 777}
+				}
+				return runtime.StringVal{V: "clean"}, nil
+			},
+		}
+
+		for i := 0; i < 4; i++ {
+			rw := httptest.NewRecorder()
+			handleHTTPRequest(rw, httptest.NewRequest(http.MethodGet, "/", nil), base, pool, handler, mID, pID, bID, sID)
+			if rw.Code != http.StatusOK || rw.Body.String() != "clean" {
+				t.Fatalf("req %d failed: status=%d body=%q", i+1, rw.Code, rw.Body.String())
+			}
+		}
+	})
+
+	t.Run("PanicDoesNotReturnDirtyWorkerToPool", func(t *testing.T) {
+		base, mID, pID, bID, sID := newBaseVM()
+		leakedID := base.Prog.Strings.InternString("panicLeak")
+		pool := newHTTPWorkerPool(base)
+
+		var first atomic.Bool
+		handler := &runtime.BuiltinVal{
+			Name:  "panicHandler",
+			Arity: 1,
+			Fn: func(v *runtime.VM, _ []runtime.Value) (runtime.Value, error) {
+				if first.CompareAndSwap(false, true) {
+					v.Globals[leakedID] = runtime.IntVal{V: 1}
+					panic("boom")
+				}
+				if _, ok := v.Globals[leakedID]; ok {
+					return nil, fmt.Errorf("dirty panicked worker was reused")
+				}
+				return runtime.StringVal{V: "ok"}, nil
+			},
+		}
+
+		func() {
+			defer func() { _ = recover() }()
+			handleHTTPRequest(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil), base, pool, handler, mID, pID, bID, sID)
+		}()
+
+		rw := httptest.NewRecorder()
+		handleHTTPRequest(rw, httptest.NewRequest(http.MethodGet, "/", nil), base, pool, handler, mID, pID, bID, sID)
+		if rw.Code != http.StatusOK || rw.Body.String() != "ok" {
+			t.Fatalf("post-panic request failed: status=%d body=%q", rw.Code, rw.Body.String())
+		}
+	})
+
+	t.Run("ConcurrentRequestsRaceFree", func(t *testing.T) {
+		base, mID, pID, bID, sID := newBaseVM()
+		pool := newHTTPWorkerPool(base)
+
+		handler := &runtime.BuiltinVal{
+			Name:  "echoHandler",
+			Arity: 1,
+			Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+				rec := args[0].(*runtime.RecordVal)
+				pathVal, _ := rec.GetField(pID, "Path")
+				resp := runtime.NewRecordVal(2, true)
+				resp.Fields = append(resp.Fields,
+					runtime.RecordField{ID: sID, Name: "Status", Val: runtime.IntVal{V: 202}},
+					runtime.RecordField{ID: bID, Name: "Body", Val: pathVal},
+				)
+				return resp, nil
+			},
+		}
+
+		var wg sync.WaitGroup
+		for g := 0; g < 16; g++ {
+			wg.Add(1)
+			go func(id int) {
+				defer wg.Done()
+				for i := 0; i < 40; i++ {
+					path := fmt.Sprintf("/g%d/r%d", id, i)
+					rw := httptest.NewRecorder()
+					handleHTTPRequest(rw, httptest.NewRequest(http.MethodGet, path, nil), base, pool, handler, mID, pID, bID, sID)
+					if rw.Code != 202 || rw.Body.String() != path {
+						t.Errorf("unexpected response for %s: %d %q", path, rw.Code, rw.Body.String())
+						return
+					}
+				}
+			}(g)
+		}
+		wg.Wait()
+	})
+
+	t.Run("SameRuntimeValueRefAllTypes", func(t *testing.T) {
+		nan := runtime.FloatVal{V: math.NaN()}
+		if !sameRuntimeValueRef(nan, nan) {
+			t.Fatalf("expected NaN FloatVal to match itself by bits")
+		}
+		if !sameRuntimeValueRef(nil, nil) || sameRuntimeValueRef(nil, runtime.Unit) {
+			t.Fatalf("nil identity mismatch")
+		}
+		tup1 := runtime.TupleVal{Elems: []runtime.Value{runtime.IntVal{V: 1}}}
+		tup2 := runtime.TupleVal{Elems: []runtime.Value{runtime.IntVal{V: 2}}}
+		if !sameRuntimeValueRef(tup1, tup1) || sameRuntimeValueRef(tup1, tup2) {
+			t.Fatalf("tuple identity mismatch")
+		}
+	})
+}
+
+func BenchmarkM5F07HandleHTTPRequestPooled(b *testing.B) {
+	prog := ir.NewProgram(16, token.NewStringTable(256, 32))
+	base := runtime.NewVM(prog)
+	RegisterAll(base)
+	mID := prog.Strings.InternString("Method")
+	pID := prog.Strings.InternString("Path")
+	bID := prog.Strings.InternString("Body")
+	sID := prog.Strings.InternString("Status")
+	pool := newHTTPWorkerPool(base)
+
+	handler := &runtime.BuiltinVal{
+		Name:  "benchHandler",
+		Arity: 1,
+		Fn: func(_ *runtime.VM, _ []runtime.Value) (runtime.Value, error) {
+			resp := runtime.NewRecordVal(2, true)
+			resp.Fields = append(resp.Fields,
+				runtime.RecordField{ID: sID, Name: "Status", Val: runtime.IntVal{V: 200}},
+				runtime.RecordField{ID: bID, Name: "Body", Val: runtime.StringVal{V: "ok"}},
+			)
+			return resp, nil
+		},
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rw := httptest.NewRecorder()
+		req.Body = http.NoBody
+		handleHTTPRequest(rw, req, base, pool, handler, mID, pID, bID, sID)
+	}
+}
+
+func BenchmarkM5F07CloneVMPerRequest(b *testing.B) {
+	prog := ir.NewProgram(16, token.NewStringTable(256, 32))
+	base := runtime.NewVM(prog)
+	RegisterAll(base)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = cloneVMForAsync(base)
 	}
 }

@@ -1,7 +1,9 @@
 package stdlib
 
 import (
+	"fmt"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -534,4 +536,167 @@ a + "|" + b + "|" + c
 			t.Fatalf("expected all 3 handles disposed, got %d", disposed.Load())
 		}
 	})
+}
+
+func buildNestedQLet(depth int) runtime.Value {
+	// let v0 = 1 in let v1 = v0 + 1 in ... in v_{depth-1}
+	var body runtime.Value = makeQADT("QVar", runtime.StringVal{V: fmt.Sprintf("v%d", depth-1)})
+	for i := depth - 1; i >= 0; i-- {
+		var rhs runtime.Value
+		if i == 0 {
+			rhs = makeQADT("QInt", runtime.IntVal{V: 1})
+		} else {
+			rhs = makeQADT("QInfix", runtime.TupleVal{Elems: []runtime.Value{
+				runtime.StringVal{V: "+"},
+				makeQADT("QVar", runtime.StringVal{V: fmt.Sprintf("v%d", i-1)}),
+				makeQADT("QInt", runtime.IntVal{V: 1}),
+			}})
+		}
+		body = makeQADT("QLet", runtime.TupleVal{Elems: []runtime.Value{
+			runtime.StringVal{V: fmt.Sprintf("v%d", i)},
+			rhs,
+			body,
+		}})
+	}
+	return body
+}
+
+func TestM5F06QuotePersistentEnvIsolationAndShadowing(t *testing.T) {
+	t.Parallel()
+	vm := newMinimalStdlibVM()
+
+	// 1. Deep nested QLet chain (depth 80) evaluates accurately with persistent env.
+	deep := buildNestedQLet(80)
+	got, err := evalQuotedExpr(vm, deep, nil)
+	if err != nil {
+		t.Fatalf("deep QLet eval failed: %v", err)
+	}
+	if iv, ok := got.(runtime.IntVal); !ok || iv.V != 80 {
+		t.Fatalf("expected 80, got %v", got)
+	}
+
+	// 2. Shadowing isolation: (let x = 10 in (let x = 20 in x) + x) == 30
+	shadowExpr := makeQADT("QLet", runtime.TupleVal{Elems: []runtime.Value{
+		runtime.StringVal{V: "x"},
+		makeQADT("QInt", runtime.IntVal{V: 10}),
+		makeQADT("QInfix", runtime.TupleVal{Elems: []runtime.Value{
+			runtime.StringVal{V: "+"},
+			makeQADT("QLet", runtime.TupleVal{Elems: []runtime.Value{
+				runtime.StringVal{V: "x"},
+				makeQADT("QInt", runtime.IntVal{V: 20}),
+				makeQADT("QVar", runtime.StringVal{V: "x"}),
+			}}),
+			makeQADT("QVar", runtime.StringVal{V: "x"}),
+		}}),
+	}})
+	got, err = evalQuotedExpr(vm, shadowExpr, nil)
+	if err != nil || !runtime.ValuesEqual(got, runtime.IntVal{V: 30}) {
+		t.Fatalf("shadowing failed: got (%v, %v), want 30", got, err)
+	}
+
+	// 3. Closure capture isolation across sibling lambdas and repeated/concurrent calls.
+	// let a = 100 in (fn x -> a + x)
+	makeAdder := makeQADT("QLet", runtime.TupleVal{Elems: []runtime.Value{
+		runtime.StringVal{V: "a"},
+		makeQADT("QInt", runtime.IntVal{V: 100}),
+		makeQADT("QLambda", runtime.TupleVal{Elems: []runtime.Value{
+			runtime.StringVal{V: "x"},
+			makeQADT("QInfix", runtime.TupleVal{Elems: []runtime.Value{
+				runtime.StringVal{V: "+"},
+				makeQADT("QVar", runtime.StringVal{V: "a"}),
+				makeQADT("QVar", runtime.StringVal{V: "x"}),
+			}}),
+		}}),
+	}})
+	adderVal, err := evalQuotedExpr(vm, makeAdder, nil)
+	if err != nil {
+		t.Fatalf("closure eval failed: %v", err)
+	}
+	for i := int64(0); i < 10; i++ {
+		res, err := vm.Apply(adderVal, runtime.IntVal{V: i})
+		if err != nil || !runtime.ValuesEqual(res, runtime.IntVal{V: 100 + i}) {
+			t.Fatalf("closure call %d failed: got (%v, %v), want %d", i, res, err, 100+i)
+		}
+	}
+
+	// Verify concurrent invocations of distinct closures sharing the same captured env are race-free.
+	sharedEnv := &quoteEnv{name: "base", val: runtime.IntVal{V: 50}}
+	lamExpr := makeQADT("QLambda", runtime.TupleVal{Elems: []runtime.Value{
+		runtime.StringVal{V: "x"},
+		makeQADT("QInfix", runtime.TupleVal{Elems: []runtime.Value{
+			runtime.StringVal{V: "+"},
+			makeQADT("QVar", runtime.StringVal{V: "base"}),
+			makeQADT("QVar", runtime.StringVal{V: "x"}),
+		}}),
+	}})
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			wVM := vm.CloneForWorker()
+			var st quoteEvalState
+			fnVal, err := evalQuotedExprWithState(wVM, lamExpr, sharedEnv, &st)
+			if err != nil {
+				t.Errorf("goroutine %d closure creation failed: %v", id, err)
+				return
+			}
+			for j := 0; j < 20; j++ {
+				res, err := wVM.Apply(fnVal, runtime.IntVal{V: int64(id*100 + j)})
+				if err != nil || !runtime.ValuesEqual(res, runtime.IntVal{V: int64(50 + id*100 + j)}) {
+					t.Errorf("goroutine %d iter %d failed: got (%v, %v)", id, j, res, err)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func BenchmarkM5F06QuoteEvalNestedLet(b *testing.B) {
+	vm := newMinimalStdlibVM()
+	expr := buildNestedQLet(60)
+	quoteEval := vm.Globals[vm.Prog.Strings.InternString("Quote.eval")].(*runtime.BuiltinVal)
+	args := []runtime.Value{expr}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := quoteEval.Fn(vm, args); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkM5F06QuoteEvalClosureCalls(b *testing.B) {
+	vm := newMinimalStdlibVM()
+	// Wrap a lambda inside 30 nested QLet bindings, then invoke it 20 times.
+	lam := makeQADT("QLambda", runtime.TupleVal{Elems: []runtime.Value{
+		runtime.StringVal{V: "x"},
+		makeQADT("QInfix", runtime.TupleVal{Elems: []runtime.Value{
+			runtime.StringVal{V: "+"},
+			makeQADT("QVar", runtime.StringVal{V: "x"}),
+			makeQADT("QVar", runtime.StringVal{V: "v0"}),
+		}}),
+	}})
+	expr := lam
+	for i := 29; i >= 0; i-- {
+		expr = makeQADT("QLet", runtime.TupleVal{Elems: []runtime.Value{
+			runtime.StringVal{V: fmt.Sprintf("v%d", i)},
+			makeQADT("QInt", runtime.IntVal{V: int64(i + 1)}),
+			expr,
+		}})
+	}
+	quoteEval := vm.Globals[vm.Prog.Strings.InternString("Quote.eval")].(*runtime.BuiltinVal)
+	args := []runtime.Value{expr}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		fnVal, err := quoteEval.Fn(vm, args)
+		if err != nil {
+			b.Fatal(err)
+		}
+		for j := int64(0); j < 20; j++ {
+			if _, err := vm.Apply(fnVal, runtime.IntVal{V: j}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
 }

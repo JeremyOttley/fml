@@ -14,6 +14,32 @@ type quoteEvalState struct {
 	depth int
 }
 
+// quoteEnv is an immutable persistent linked lexical environment for Quote.eval.
+// Extending a scope (QLet) or capturing/invoking a closure (QLambda) is O(1)
+// with zero map copying and full lexical isolation.
+type quoteEnv struct {
+	name   string
+	val    runtime.Value
+	parent *quoteEnv
+}
+
+func (e *quoteEnv) lookup(name string) (runtime.Value, bool) {
+	for curr := e; curr != nil; curr = curr.parent {
+		if curr.name == name {
+			return curr.val, true
+		}
+	}
+	return nil, false
+}
+
+func quoteEnvFromMap(m map[string]runtime.Value) *quoteEnv {
+	var env *quoteEnv
+	for k, v := range m {
+		env = &quoteEnv{name: k, val: v, parent: env}
+	}
+	return env
+}
+
 var quoteBlockedGlobalPrefixes = []string{
 	"File",
 	"Http",
@@ -159,7 +185,8 @@ func RegisterCompAndQuotes(vm *runtime.VM) {
 		Name:  "Quote.eval",
 		Arity: 1,
 		Fn: func(vm *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			return evalQuotedExpr(vm, runtime.Deref(args[0]), map[string]runtime.Value{})
+			var state quoteEvalState
+			return evalQuotedExprWithState(vm, runtime.Deref(args[0]), nil, &state)
 		},
 	}
 	defineModuleRecord(vm, "Quote", map[string]runtime.Value{
@@ -237,10 +264,11 @@ func formatQuotedExpr(v runtime.Value) string {
 }
 
 func evalQuotedExpr(vm *runtime.VM, v runtime.Value, env map[string]runtime.Value) (runtime.Value, error) {
-	return evalQuotedExprWithState(vm, v, env, &quoteEvalState{})
+	var state quoteEvalState
+	return evalQuotedExprWithState(vm, v, quoteEnvFromMap(env), &state)
 }
 
-func evalQuotedExprWithState(vm *runtime.VM, v runtime.Value, env map[string]runtime.Value, state *quoteEvalState) (runtime.Value, error) {
+func evalQuotedExprWithState(vm *runtime.VM, v runtime.Value, env *quoteEnv, state *quoteEvalState) (runtime.Value, error) {
 	if vm != nil && vm.Ctx != nil {
 		select {
 		case <-vm.Ctx.Done():
@@ -266,7 +294,7 @@ func evalQuotedExprWithState(vm *runtime.VM, v runtime.Value, env map[string]run
 		return runtime.Deref(adt.Payload), nil
 	case "QVar":
 		name := runtime.Deref(adt.Payload).String()
-		if val, ok := env[name]; ok {
+		if val, ok := env.lookup(name); ok {
 			if err := checkQuoteValueAllowed(val); err != nil {
 				return nil, err
 			}
@@ -391,11 +419,7 @@ func evalQuotedExprWithState(vm *runtime.VM, v runtime.Value, env map[string]run
 		if err != nil {
 			return nil, err
 		}
-		childEnv := make(map[string]runtime.Value, len(env)+1)
-		for k, val := range env {
-			childEnv[k] = val
-		}
-		childEnv[name] = rhsVal
+		childEnv := &quoteEnv{name: name, val: rhsVal, parent: env}
 		return evalQuotedExprWithState(vm, tup.Elems[2], childEnv, state)
 	case "QLambda":
 		tup, ok := runtime.Deref(adt.Payload).(runtime.TupleVal)
@@ -404,19 +428,12 @@ func evalQuotedExprWithState(vm *runtime.VM, v runtime.Value, env map[string]run
 		}
 		param := runtime.Deref(tup.Elems[0]).String()
 		body := tup.Elems[1]
-		captured := make(map[string]runtime.Value, len(env))
-		for k, val := range env {
-			captured[k] = val
-		}
+		captured := env
 		return &runtime.BuiltinVal{
 			Name:  "quoted_lambda",
 			Arity: 1,
 			Fn: func(vm *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-				callEnv := make(map[string]runtime.Value, len(captured)+1)
-				for k, val := range captured {
-					callEnv[k] = val
-				}
-				callEnv[param] = runtime.Deref(args[0])
+				callEnv := &quoteEnv{name: param, val: runtime.Deref(args[0]), parent: captured}
 				return evalQuotedExprWithState(vm, body, callEnv, state)
 			},
 		}, nil

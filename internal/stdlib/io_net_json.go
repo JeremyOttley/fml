@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"os"
@@ -98,26 +99,157 @@ func decodeJSONStrict(str string) (any, error) {
 	return raw, nil
 }
 
+type httpGlobalEntry struct {
+	id  token.StringID
+	val runtime.Value
+}
+
+// httpWorkerPool recycles cloned worker VMs across HTTP requests while
+// guaranteeing per-request isolation of Steps, Allocs, Ctx, and Globals.
+type httpWorkerPool struct {
+	base        *runtime.VM
+	baseGlobals []httpGlobalEntry
+	pool        sync.Pool
+}
+
+func newHTTPWorkerPool(base *runtime.VM) *httpWorkerPool {
+	entries := make([]httpGlobalEntry, 0, len(base.Globals))
+	for k, v := range base.Globals {
+		entries = append(entries, httpGlobalEntry{id: k, val: v})
+	}
+	p := &httpWorkerPool{
+		base:        base,
+		baseGlobals: entries,
+	}
+	p.pool.New = func() any {
+		return cloneVMForAsync(base)
+	}
+	return p
+}
+
+func (p *httpWorkerPool) acquire(reqCtx context.Context) *runtime.VM {
+	w := p.pool.Get().(*runtime.VM)
+	atomic.StoreInt64(&w.Steps, 0)
+	atomic.StoreInt64(&w.Allocs, 0)
+	w.Ctx = reqCtx
+	return w
+}
+
+func (p *httpWorkerPool) release(w *runtime.VM, completed bool) {
+	w.Ctx = nil
+	if !completed {
+		return
+	}
+	if !p.globalsUnchanged(w.Globals) {
+		return
+	}
+	atomic.StoreInt64(&w.Steps, 0)
+	atomic.StoreInt64(&w.Allocs, 0)
+	p.pool.Put(w)
+}
+
+func (p *httpWorkerPool) globalsUnchanged(g map[token.StringID]runtime.Value) bool {
+	if len(g) != len(p.baseGlobals) {
+		return false
+	}
+	for _, e := range p.baseGlobals {
+		cur, ok := g[e.id]
+		if !ok || !sameRuntimeValueRef(cur, e.val) {
+			return false
+		}
+	}
+	return true
+}
+
+func sameRuntimeValueRef(a, b runtime.Value) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	switch va := a.(type) {
+	case *runtime.BuiltinVal:
+		vb, ok := b.(*runtime.BuiltinVal)
+		return ok && va == vb
+	case *runtime.ClosureVal:
+		vb, ok := b.(*runtime.ClosureVal)
+		return ok && va == vb
+	case *runtime.RecordVal:
+		vb, ok := b.(*runtime.RecordVal)
+		return ok && va == vb
+	case *runtime.NativeVal:
+		vb, ok := b.(*runtime.NativeVal)
+		return ok && va == vb
+	case *runtime.RefCell:
+		vb, ok := b.(*runtime.RefCell)
+		return ok && va == vb
+	case *runtime.ArrayVal:
+		vb, ok := b.(*runtime.ArrayVal)
+		return ok && va == vb
+	case *runtime.ListVal:
+		vb, ok := b.(*runtime.ListVal)
+		return ok && va == vb
+	case *runtime.DictVal:
+		vb, ok := b.(*runtime.DictVal)
+		return ok && va == vb
+	case *runtime.StringBuilderVal:
+		vb, ok := b.(*runtime.StringBuilderVal)
+		return ok && va == vb
+	case *runtime.ChanVal:
+		vb, ok := b.(*runtime.ChanVal)
+		return ok && va == vb
+	case *runtime.DisposableVal:
+		vb, ok := b.(*runtime.DisposableVal)
+		return ok && va == vb
+	case runtime.IntVal:
+		vb, ok := b.(runtime.IntVal)
+		return ok && va.V == vb.V
+	case runtime.BoolVal:
+		vb, ok := b.(runtime.BoolVal)
+		return ok && va.V == vb.V
+	case runtime.StringVal:
+		vb, ok := b.(runtime.StringVal)
+		return ok && va.V == vb.V
+	case runtime.FloatVal:
+		vb, ok := b.(runtime.FloatVal)
+		return ok && math.Float64bits(va.V) == math.Float64bits(vb.V)
+	case runtime.UnitVal:
+		_, ok := b.(runtime.UnitVal)
+		return ok
+	default:
+		return runtime.ValuesEqual(a, b)
+	}
+}
+
 func handleHTTPRequest(
 	w http.ResponseWriter,
 	r *http.Request,
 	baseWorkerVM *runtime.VM,
+	workerPool *httpWorkerPool,
 	handlerFn runtime.Value,
-	methodFieldID, pathFieldID, bodyFieldID token.StringID,
+	methodFieldID, pathFieldID, bodyFieldID, statusFieldID token.StringID,
 ) {
-	reqBody, readErr := readLimitedHTTPBody(r.Body, maxHTTPBodyBytes)
-	_ = r.Body.Close()
-	if readErr != nil {
-		w.WriteHeader(http.StatusRequestEntityTooLarge)
-		_, _ = w.Write([]byte(readErr.Error()))
-		return
+	var reqBodyStr string
+	if r.Body != nil {
+		if r.Body != http.NoBody {
+			reqBody, readErr := readLimitedHTTPBody(r.Body, maxHTTPBodyBytes)
+			_ = r.Body.Close()
+			if readErr != nil {
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				_, _ = io.WriteString(w, readErr.Error())
+				return
+			}
+			if len(reqBody) > 0 {
+				reqBodyStr = string(reqBody)
+			}
+		} else {
+			_ = r.Body.Close()
+		}
 	}
 
 	reqRec := runtime.NewRecordVal(3, true)
 	reqRec.Fields = append(reqRec.Fields,
 		runtime.RecordField{ID: methodFieldID, Name: "Method", Val: runtime.StringVal{V: r.Method}},
 		runtime.RecordField{ID: pathFieldID, Name: "Path", Val: runtime.StringVal{V: r.URL.Path}},
-		runtime.RecordField{ID: bodyFieldID, Name: "Body", Val: runtime.StringVal{V: string(reqBody)}},
+		runtime.RecordField{ID: bodyFieldID, Name: "Body", Val: runtime.StringVal{V: reqBodyStr}},
 	)
 
 	reqCtx := r.Context()
@@ -131,29 +263,46 @@ func handleHTTPRequest(
 		}()
 	}
 
-	workerVM := cloneVMForAsync(baseWorkerVM)
-	workerVM.Ctx = reqCtx
-	res, applyErr := workerVM.Apply(handlerFn, reqRec)
+	var res runtime.Value
+	var applyErr error
+	if workerPool != nil {
+		workerVM := workerPool.acquire(reqCtx)
+		completed := false
+		defer func() {
+			workerPool.release(workerVM, completed)
+		}()
+		res, applyErr = workerVM.Apply(handlerFn, reqRec)
+		completed = true
+	} else {
+		workerVM := baseWorkerVM
+		atomic.StoreInt64(&workerVM.Steps, 0)
+		atomic.StoreInt64(&workerVM.Allocs, 0)
+		workerVM.Ctx = reqCtx
+		defer func() {
+			workerVM.Ctx = nil
+		}()
+		res, applyErr = workerVM.Apply(handlerFn, reqRec)
+	}
 	if applyErr != nil {
 		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(applyErr.Error()))
+		_, _ = io.WriteString(w, applyErr.Error())
 		return
 	}
 
 	status := http.StatusOK
 	respBody := ""
 	if rec, ok := runtime.Deref(res).(*runtime.RecordVal); ok {
-		if stVal, hasSt := rec.GetField(token.NoString, "Status"); hasSt {
+		if stVal, hasSt := rec.GetField(statusFieldID, "Status"); hasSt {
 			if iv, okInt := runtime.Deref(stVal).(runtime.IntVal); okInt {
 				if iv.V < 100 || iv.V > 999 {
 					w.WriteHeader(http.StatusInternalServerError)
-					_, _ = w.Write([]byte(fmt.Sprintf("invalid HTTP status code %d: must be in [100, 999]", iv.V)))
+					_, _ = io.WriteString(w, fmt.Sprintf("invalid HTTP status code %d: must be in [100, 999]", iv.V))
 					return
 				}
 				status = int(iv.V)
 			}
 		}
-		if bdVal, hasBd := rec.GetField(token.NoString, "Body"); hasBd {
+		if bdVal, hasBd := rec.GetField(bodyFieldID, "Body"); hasBd {
 			if sv, okStr := runtime.Deref(bdVal).(runtime.StringVal); okStr {
 				respBody = sv.V
 			} else {
@@ -167,7 +316,7 @@ func handleHTTPRequest(
 	}
 
 	w.WriteHeader(status)
-	_, _ = w.Write([]byte(respBody))
+	_, _ = io.WriteString(w, respBody)
 }
 
 // RegisterAll binds the complete standard library (Map, Set, Dict, StringBuilder,
@@ -531,6 +680,7 @@ func RegisterIONetJSON(vm *runtime.VM) {
 	methodFieldID := vm.Prog.Strings.InternString("Method")
 	pathFieldID := vm.Prog.Strings.InternString("Path")
 	bodyFieldID := vm.Prog.Strings.InternString("Body")
+	statusFieldID := vm.Prog.Strings.InternString("Status")
 	urlFieldID := vm.Prog.Strings.InternString("url")
 	stopFieldID := vm.Prog.Strings.InternString("stop")
 
@@ -585,7 +735,7 @@ func RegisterIONetJSON(vm *runtime.VM) {
 					defer func() {
 						go stopFn()
 					}()
-					handleHTTPRequest(w, r, baseWorkerVM, handlerFn, methodFieldID, pathFieldID, bodyFieldID)
+					handleHTTPRequest(w, r, baseWorkerVM, nil, handlerFn, methodFieldID, pathFieldID, bodyFieldID, statusFieldID)
 				}),
 			}
 
@@ -628,6 +778,7 @@ func RegisterIONetJSON(vm *runtime.VM) {
 			// Snapshot parentVM globals synchronously before starting the server goroutine
 			// so concurrent execution in parentVM cannot race with HTTP request handling.
 			baseWorkerVM := cloneVMForAsync(parentVM)
+			workerPool := newHTTPWorkerPool(baseWorkerVM)
 
 			ln, err := net.Listen("tcp", addr)
 			if err != nil {
@@ -639,7 +790,7 @@ func RegisterIONetJSON(vm *runtime.VM) {
 				ReadTimeout:       30 * time.Second,
 				WriteTimeout:      30 * time.Second,
 				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					handleHTTPRequest(w, r, baseWorkerVM, handlerFn, methodFieldID, pathFieldID, bodyFieldID)
+					handleHTTPRequest(w, r, baseWorkerVM, workerPool, handlerFn, methodFieldID, pathFieldID, bodyFieldID, statusFieldID)
 				}),
 			}
 
