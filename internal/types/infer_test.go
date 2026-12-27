@@ -2505,3 +2505,204 @@ open File
 		}
 	})
 }
+
+func TestM2F07AndM2F09AllocFreePathsAndParity(t *testing.T) {
+	t.Parallel()
+
+	t.Run("tuples_small_and_large_expr_pat_type", func(t *testing.T) {
+		t.Parallel()
+		src := `
+let p : (int * string * bool) = (1, "a", true)
+let (x, y, z) = p
+let big : (int * int * int * int * int * int * int * int * int * int) = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+let (a1, a2, a3, a4, a5, a6, a7, a8, a9, a10) = big
+x + a1 + a10
+`
+		p, root, err := parser.ParseSource([]byte(src), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		chk := NewChecker(p.Arena, nil)
+		ty, err := chk.Infer(root)
+		if err != nil || chk.Types.Format(ty) != "int" {
+			t.Fatalf("expected int, got (%s, %v)", chk.Types.Format(ty), err)
+		}
+	})
+
+	t.Run("record_lit_small_large_dups_and_disambiguation", func(t *testing.T) {
+		t.Parallel()
+		src := `
+type Pt2 = { X: int; Y: int }
+type PtF = { X: float; Y: float }
+type BigRec = { F1: int; F2: int; F3: int; F4: int; F5: int; F6: int; F7: int; F8: int; F9: int; F10: int }
+let a = { X = 1; Y = 2 }
+let b = { X = 1.0; Y = 2.0 }
+let c = { F1 = 1; F2 = 2; F3 = 3; F4 = 4; F5 = 5; F6 = 6; F7 = 7; F8 = 8; F9 = 9; F10 = 10 }
+(a.X + c.F10, b.Y)
+`
+		p, root, err := parser.ParseSource([]byte(src), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		chk := NewChecker(p.Arena, nil)
+		ty, err := chk.Infer(root)
+		if err != nil || chk.Types.Format(ty) != "(int * float)" {
+			t.Fatalf("expected (int * float), got (%s, %v)", chk.Types.Format(ty), err)
+		}
+
+		// Duplicate field in <=8 fields record literal.
+		pDupS, rDupS, err := parser.ParseSource([]byte(`let r = { A = 1; B = 2; A = 3 }`), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		if _, err := NewChecker(pDupS.Arena, nil).Infer(rDupS); err == nil || !strings.Contains(err.Error(), "duplicate field") {
+			t.Fatalf("expected duplicate field error for small record, got: %v", err)
+		}
+
+		// Duplicate field in >8 fields record literal.
+		pDupL, rDupL, err := parser.ParseSource([]byte(`let r = { F1 = 1; F2 = 2; F3 = 3; F4 = 4; F5 = 5; F6 = 6; F7 = 7; F8 = 8; F9 = 9; F3 = 30 }`), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		if _, err := NewChecker(pDupL.Arena, nil).Infer(rDupL); err == nil || !strings.Contains(err.Error(), "duplicate field") {
+			t.Fatalf("expected duplicate field error for large record, got: %v", err)
+		}
+	})
+
+	t.Run("builtin_type_apps_and_comp_expr_sym_dispatch", func(t *testing.T) {
+		t.Parallel()
+		src := `
+let f (xs: int list) (o: string option) (a: bool array) (r: Result<int, string>) (m: Map<string, int>) (st: Set<int>) =
+    let t = async { return 42 }
+    let t2 = task { return "ok" }
+    let o2 = option { return 1 }
+    let r2 = result { return 2 }
+    (xs, o, a, r, m, st, t, t2, o2, r2)
+`
+		p, root, err := parser.ParseSource([]byte(src), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		chk := NewChecker(p.Arena, nil)
+		if _, err := chk.Infer(root); err != nil {
+			t.Fatalf("infer error: %v", err)
+		}
+
+		// Bare builtin generic type without arg must still error cleanly.
+		pBad, rBad, err := parser.ParseSource([]byte(`let f (x: list) = x`), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		if _, err := NewChecker(pBad.Arena, nil).Infer(rBad); err == nil || !strings.Contains(err.Error(), "expects 1 type argument(s), got 0") {
+			t.Fatalf("expected arity error for bare list, got: %v", err)
+		}
+	})
+
+	t.Run("module_signature_collectTypeVarNames_bytes_check", func(t *testing.T) {
+		t.Parallel()
+		src := `
+[<Measure>] type m
+module type S = sig
+    val id : 'a -> 'a
+    val scale : float<'u> -> float<'u>
+end
+module M : S =
+    let id x = x
+    let scale (x: float<'u>) = x + x
+(M.id 1, M.scale 2.0<m>)
+`
+		p, root, err := parser.ParseSource([]byte(src), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		chk := NewChecker(p.Arena, nil)
+		ty, err := chk.Infer(root)
+		if err != nil || chk.Types.Format(ty) != "(int * float<m>)" {
+			t.Fatalf("expected (int * float<m>), got (%s, %v)", chk.Types.Format(ty), err)
+		}
+	})
+}
+
+func BenchmarkM2F07M2F09(b *testing.B) {
+	b.Run("M2F07_TypeAppBuiltins", func(b *testing.B) {
+		src := `let f (a: int list) (b: string option) (c: Result<int, string>) (d: Map<string, int>) (e: (int * float * bool)) = a`
+		p, root, err := parser.ParseSource([]byte(src), nil)
+		if err != nil {
+			b.Fatal(err)
+		}
+		chk := NewChecker(p.Arena, nil)
+		if _, err := chk.Infer(root); err != nil {
+			b.Fatal(err)
+		}
+		var typeNodes []ast.NodeID
+		for i := 1; i < len(p.Arena.Nodes); i++ {
+			k := p.Arena.Nodes[i].Kind
+			if k == ast.KindTypeApp || k == ast.KindTypeTuple {
+				typeNodes = append(typeNodes, ast.NodeID(i))
+			}
+		}
+		baseNodes := len(chk.Types.Nodes)
+		baseExtra := len(chk.Types.Extra)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			for _, tid := range typeNodes {
+				if _, err := chk.resolveTypeAST(tid); err != nil {
+					b.Fatal(err)
+				}
+			}
+			chk.Types.Nodes = chk.Types.Nodes[:baseNodes]
+			chk.Types.Extra = chk.Types.Extra[:baseExtra]
+		}
+	})
+
+	b.Run("M2F07_RecordLitNominalSmall", func(b *testing.B) {
+		src := `
+type Point = { X: int; Y: int; Z: int }
+let mk () = { X = 1; Y = 2; Z = 3 }
+`
+		p, root, err := parser.ParseSource([]byte(src), nil)
+		if err != nil {
+			b.Fatal(err)
+		}
+		chk := NewChecker(p.Arena, nil)
+		if _, err := chk.Infer(root); err != nil {
+			b.Fatal(err)
+		}
+		recLitID := ast.NoNode
+		for i := 1; i < len(p.Arena.Nodes); i++ {
+			if p.Arena.Nodes[i].Kind == ast.KindRecordLit {
+				recLitID = ast.NodeID(i)
+				break
+			}
+		}
+		recLitNode := *p.Arena.Get(recLitID)
+		baseNodes := len(chk.Types.Nodes)
+		baseExtra := len(chk.Types.Extra)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := chk.inferRecordLit(recLitID, recLitNode, token.NoString); err != nil {
+				b.Fatal(err)
+			}
+			chk.Types.Nodes = chk.Types.Nodes[:baseNodes]
+			chk.Types.Extra = chk.Types.Extra[:baseExtra]
+		}
+	})
+
+	b.Run("M2F09_IsAsyncType", func(b *testing.B) {
+		arena := ast.NewArena(64, 64, nil)
+		chk := NewChecker(arena, nil)
+		asyncInt := chk.asyncOf(TypeInt)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, ok := chk.isAsyncType(asyncInt); !ok {
+				b.Fatal("expected async type")
+			}
+		}
+	})
+}

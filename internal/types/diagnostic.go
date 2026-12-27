@@ -154,6 +154,38 @@ func (c *Checker) findNodeTokenDepth(id ast.NodeID, tokens []token.Token, depth 
 	}
 }
 
+// diagNodeError records the innermost AST NodeID where an inference error
+// originated so recursive inferNode unwinding skips repeated FormatDiagnostic
+// calls and formats the diagnostic once at the top-level Infer entry point.
+type diagNodeError struct {
+	nodeID ast.NodeID
+	err    error
+}
+
+func (e *diagNodeError) Error() string { return e.err.Error() }
+func (e *diagNodeError) Unwrap() error { return e.err }
+
+// extractSourceLine slices the 1-based lineNum from src without allocating
+// an intermediate [][]byte slice over the entire source buffer.
+func extractSourceLine(src []byte, lineNum int) (string, bool) {
+	if lineNum < 1 {
+		return "", false
+	}
+	start := 0
+	for curLine := 1; curLine < lineNum; curLine++ {
+		nl := bytes.IndexByte(src[start:], '\n')
+		if nl < 0 {
+			return "", false
+		}
+		start += nl + 1
+	}
+	end := bytes.IndexByte(src[start:], '\n')
+	if end < 0 {
+		return string(src[start:]), true
+	}
+	return string(src[start : start+end]), true
+}
+
 // FormatDiagnostic formats err with a source snippet and `^~~~` caret underline
 // pointing at the token of nodeID.
 func (c *Checker) FormatDiagnostic(nodeID ast.NodeID, err error) error {
@@ -196,12 +228,10 @@ func (c *Checker) FormatDiagnostic(nodeID ast.NodeID, err error) error {
 		loc = fmt.Sprintf("%s: line %d, col %d", filePath, tk.Line, col)
 	}
 
-	lines := bytes.Split(src, []byte("\n"))
-	lineIdx := int(tk.Line) - 1
-	if lineIdx < 0 || lineIdx >= len(lines) {
+	srcLine, ok := extractSourceLine(src, int(tk.Line))
+	if !ok {
 		return fmt.Errorf("%w\n  --> %s", err, loc)
 	}
-	srcLine := string(lines[lineIdx])
 	spanLen := int(tk.End) - int(tk.Start)
 	if spanLen < 1 {
 		spanLen = 1

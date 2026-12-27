@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -202,6 +203,25 @@ type Checker struct {
 	symOk                      token.StringID
 	symError                   token.StringID
 	symWild                    token.StringID
+	symList                    token.StringID
+	symListCap                 token.StringID
+	symOption                  token.StringID
+	symOptionCap               token.StringID
+	symArray                   token.StringID
+	symArrayCap                token.StringID
+	symSeq                     token.StringID
+	symSeqCap                  token.StringID
+	symResult                  token.StringID
+	symResultCap               token.StringID
+	symAsync                   token.StringID
+	symAsyncCap                token.StringID
+	symTask                    token.StringID
+	symTaskCap                 token.StringID
+	symMap                     token.StringID
+	symDict                    token.StringID
+	symSet                     token.StringID
+	symChan                    token.StringID
+	symSelectCase              token.StringID
 	typeEnvUndoDepth           int
 	undoNamedTypes             []undoNamedTypeEntry
 	undoTypeAliases            []undoTypeAliasEntry
@@ -261,7 +281,26 @@ func (c *Checker) Infer(root ast.NodeID) (TypeID, error) {
 		copy(grown, c.NodeTypes)
 		c.NodeTypes = grown
 	}
-	return c.inferNode(root)
+	ty, err := c.inferNode(root)
+	if err != nil {
+		if de, ok := err.(*diagNodeError); ok {
+			nid := de.nodeID
+			if nid == ast.NoNode {
+				nid = root
+			}
+			return NoType, c.FormatDiagnostic(nid, de.err)
+		}
+		var de *diagNodeError
+		if errors.As(err, &de) {
+			nid := de.nodeID
+			if nid == ast.NoNode {
+				nid = root
+			}
+			return NoType, c.FormatDiagnostic(nid, err)
+		}
+		return NoType, c.FormatDiagnostic(root, err)
+	}
+	return ty, nil
 }
 
 func (c *Checker) registerBuiltins() {
@@ -271,6 +310,25 @@ func (c *Checker) registerBuiltins() {
 	c.symOk = s.InternString("Ok")
 	c.symError = s.InternString("Error")
 	c.symWild = s.InternString("_")
+	c.symList = s.InternString("list")
+	c.symListCap = s.InternString("List")
+	c.symOption = s.InternString("option")
+	c.symOptionCap = s.InternString("Option")
+	c.symArray = s.InternString("array")
+	c.symArrayCap = s.InternString("Array")
+	c.symSeq = s.InternString("seq")
+	c.symSeqCap = s.InternString("Seq")
+	c.symResult = s.InternString("result")
+	c.symResultCap = s.InternString("Result")
+	c.symAsync = s.InternString("async")
+	c.symAsyncCap = s.InternString("Async")
+	c.symTask = s.InternString("task")
+	c.symTaskCap = s.InternString("Task")
+	c.symMap = s.InternString("Map")
+	c.symDict = s.InternString("Dict")
+	c.symSet = s.InternString("Set")
+	c.symChan = s.InternString("Chan")
+	c.symSelectCase = s.InternString("SelectCase")
 
 	c.NamedTypes[s.InternString("unit")] = TypeUnit
 	c.NamedTypes[s.InternString("bool")] = TypeBool
@@ -746,9 +804,10 @@ func (c *Checker) registerCombinatorTypes() {
 }
 
 func (c *Checker) asyncOf(elem TypeID) TypeID {
-	asyncName := c.AST.Strings.InternString("Async")
-	start, count := c.Types.AddExtra([]TypeID{elem})
-	return c.Types.Add(TypeNode{Kind: TyADT, Name: asyncName, Left: start, Right: count})
+	var elemBuf [1]TypeID
+	elemBuf[0] = elem
+	start, count := c.Types.AddExtra(elemBuf[:])
+	return c.Types.Add(TypeNode{Kind: TyADT, Name: c.symAsyncCap, Left: start, Right: count})
 }
 
 func (c *Checker) isAsyncType(id TypeID) (TypeID, bool) {
@@ -757,7 +816,7 @@ func (c *Checker) isAsyncType(id TypeID) (TypeID, bool) {
 		return NoType, false
 	}
 	n := c.Types.Nodes[r]
-	if n.Kind == TyADT && n.Right == 1 && c.AST.Strings.String(n.Name) == "Async" {
+	if n.Kind == TyADT && n.Right == 1 && n.Name == c.symAsyncCap {
 		return c.Types.Extra[n.Left], true
 	}
 	return NoType, false
@@ -1553,7 +1612,19 @@ func (c *Checker) inferNode(id ast.NodeID) (TypeID, error) {
 	}
 	ty, err := c.inferNodeBody(id, n)
 	if err != nil {
-		return NoType, c.FormatDiagnostic(id, err)
+		if de, ok := err.(*diagNodeError); ok {
+			if de.nodeID == ast.NoNode {
+				if _, tk, ok := c.findNodeToken(id); ok && tk.Line > 0 {
+					de.nodeID = id
+				}
+			}
+			return NoType, de
+		}
+		nodeID := ast.NoNode
+		if _, tk, ok := c.findNodeToken(id); ok && tk.Line > 0 {
+			nodeID = id
+		}
+		return NoType, &diagNodeError{nodeID: nodeID, err: err}
 	}
 	return ty, nil
 }
@@ -1863,7 +1934,13 @@ func (c *Checker) inferNodeBody(id ast.NodeID, n ast.Node) (TypeID, error) {
 
 	case ast.KindTuple:
 		children := c.AST.ExtraSlice(n.Left, n.Right)
-		elemTys := make([]TypeID, len(children))
+		var stackElems [8]TypeID
+		var elemTys []TypeID
+		if len(children) <= len(stackElems) {
+			elemTys = stackElems[:len(children)]
+		} else {
+			elemTys = make([]TypeID, len(children))
+		}
 		for i, ch := range children {
 			t, err := c.inferNode(ast.NodeID(ch))
 			if err != nil {
@@ -2399,9 +2476,8 @@ func (c *Checker) inferNodeBody(id ast.NodeID, n ast.Node) (TypeID, error) {
 		}
 		c.recordNodeType(bodyID, bodyTy)
 
-		builderName := c.AST.Strings.String(builderSym)
-		switch builderName {
-		case "async", "task":
+		switch builderSym {
+		case c.symAsync, c.symTask:
 			rBody := c.Types.Find(bodyTy)
 			if _, isAsync := c.isAsyncType(rBody); isAsync {
 				return c.recordNodeType(id, rBody), nil
@@ -2414,13 +2490,13 @@ func (c *Checker) inferNodeBody(id ast.NodeID, n ast.Node) (TypeID, error) {
 				return NoType, err
 			}
 			return c.recordNodeType(id, c.Types.Find(asyncTy)), nil
-		case "option":
+		case c.symOption:
 			optTy := c.Types.Add(TypeNode{Kind: TyOption, Left: uint32(c.Types.FreshVar())})
 			if err := c.Types.Unify(bodyTy, optTy); err != nil {
 				return NoType, err
 			}
 			return c.recordNodeType(id, c.Types.Find(optTy)), nil
-		case "result":
+		case c.symResult:
 			resTy := c.Types.Add(TypeNode{Kind: TyResult, Left: uint32(c.Types.FreshVar()), Right: uint32(c.Types.FreshVar())})
 			if err := c.Types.Unify(bodyTy, resTy); err != nil {
 				return NoType, err
@@ -4063,16 +4139,34 @@ func (c *Checker) inferPatArgExpr(argID ast.NodeID) (TypeID, error) {
 
 func (c *Checker) inferRecordLit(id ast.NodeID, n ast.Node, expectedRecName token.StringID) (TypeID, error) {
 	fields := c.AST.ExtraSlice(n.Left, n.Right)
-	fNames := make([]token.StringID, len(fields))
-	fTypes := make([]TypeID, len(fields))
-	seenFields := make(map[token.StringID]struct{}, len(fields))
+	var stackNames [8]token.StringID
+	var stackTypes [8]TypeID
+	var fNames []token.StringID
+	var fTypes []TypeID
+	var seenFields map[token.StringID]struct{}
+	if len(fields) <= len(stackNames) {
+		fNames = stackNames[:len(fields)]
+		fTypes = stackTypes[:len(fields)]
+	} else {
+		fNames = make([]token.StringID, len(fields))
+		fTypes = make([]TypeID, len(fields))
+		seenFields = make(map[token.StringID]struct{}, len(fields))
+	}
 	for i, fNodeID := range fields {
 		fn := c.AST.Get(ast.NodeID(fNodeID))
 		fName := token.StringID(fn.Data)
-		if _, dup := seenFields[fName]; dup {
-			return NoType, fmt.Errorf("duplicate field %q in record literal", c.AST.Strings.String(fName))
+		if seenFields != nil {
+			if _, dup := seenFields[fName]; dup {
+				return NoType, fmt.Errorf("duplicate field %q in record literal", c.AST.Strings.String(fName))
+			}
+			seenFields[fName] = struct{}{}
+		} else {
+			for j := 0; j < i; j++ {
+				if fNames[j] == fName {
+					return NoType, fmt.Errorf("duplicate field %q in record literal", c.AST.Strings.String(fName))
+				}
+			}
 		}
-		seenFields[fName] = struct{}{}
 		fNames[i] = fName
 		fValTy, err := c.inferNode(ast.NodeID(fn.Left))
 		if err != nil {
@@ -4144,16 +4238,23 @@ func (c *Checker) inferRecordLit(id ast.NodeID, n ast.Node, expectedRecName toke
 	}
 	if matchedRec == token.NoString && len(fNames) > 0 {
 		cands := c.FieldToRec[fNames[0]]
+		var firstMatch token.StringID
 		var exactFieldSet []token.StringID
 		for _, rn := range cands {
 			recInfo := c.Records[rn]
 			if matchFieldSet(recInfo) {
-				exactFieldSet = append(exactFieldSet, rn)
+				if firstMatch == token.NoString {
+					firstMatch = rn
+				} else if exactFieldSet == nil {
+					exactFieldSet = []token.StringID{firstMatch, rn}
+				} else {
+					exactFieldSet = append(exactFieldSet, rn)
+				}
 			}
 		}
-		if len(exactFieldSet) == 1 {
-			matchedRec = exactFieldSet[0]
-		} else if len(exactFieldSet) > 1 {
+		if exactFieldSet == nil {
+			matchedRec = firstMatch
+		} else {
 			bestScore := -1
 			var bestRec token.StringID
 			for _, rn := range exactFieldSet {
@@ -4667,7 +4768,13 @@ func (c *Checker) bindPatternState(patID ast.NodeID, targetTy TypeID, state *pat
 		return c.Types.Unify(targetTy, TypeUnit)
 	case ast.KindPatTuple:
 		subs := c.AST.ExtraSlice(p.Left, p.Right)
-		elemTys := make([]TypeID, len(subs))
+		var stackElems [8]TypeID
+		var elemTys []TypeID
+		if len(subs) <= len(stackElems) {
+			elemTys = stackElems[:len(subs)]
+		} else {
+			elemTys = make([]TypeID, len(subs))
+		}
 		for i, sub := range subs {
 			ev := c.Types.FreshVar()
 			elemTys[i] = ev
@@ -5050,12 +5157,14 @@ func (c *Checker) resolveTypeASTWithSubst(nodeID ast.NodeID, subst map[token.Str
 	return c.resolveTypeASTWithEnvPtr(nodeID, nil, nil, visiting)
 }
 
-func builtinTypeCtorArity(name string) (int, bool) {
-	switch name {
-	case "list", "List", "option", "Option", "array", "Array", "seq", "Seq",
-		"async", "Async", "task", "Task", "Set", "Chan", "SelectCase":
+func (c *Checker) builtinTypeCtorAritySym(sym token.StringID) (int, bool) {
+	switch sym {
+	case c.symList, c.symListCap, c.symOption, c.symOptionCap,
+		c.symArray, c.symArrayCap, c.symSeq, c.symSeqCap,
+		c.symAsync, c.symAsyncCap, c.symTask, c.symTaskCap,
+		c.symSet, c.symChan, c.symSelectCase:
 		return 1, true
-	case "result", "Result", "Map", "Dict":
+	case c.symResult, c.symResultCap, c.symMap, c.symDict:
 		return 2, true
 	default:
 		return 0, false
@@ -5112,8 +5221,8 @@ func (c *Checker) resolveTypeASTWithEnvPtr(nodeID ast.NodeID, substPtr *map[toke
 			}
 			return ty, nil
 		}
-		s := c.AST.Strings.String(name)
-		if len(s) > 0 && s[0] == '\'' {
+		b := c.AST.Strings.Bytes(name)
+		if len(b) > 0 && b[0] == '\'' {
 			tv := c.Types.FreshVar()
 			if substPtr != nil {
 				if *substPtr == nil {
@@ -5123,10 +5232,10 @@ func (c *Checker) resolveTypeASTWithEnvPtr(nodeID ast.NodeID, substPtr *map[toke
 			}
 			return tv, nil
 		}
-		if arity, isBuiltin := builtinTypeCtorArity(s); isBuiltin {
-			return NoType, fmt.Errorf("type %q expects %d type argument(s), got 0", s, arity)
+		if arity, isBuiltin := c.builtinTypeCtorAritySym(name); isBuiltin {
+			return NoType, fmt.Errorf("type %q expects %d type argument(s), got 0", c.AST.Strings.String(name), arity)
 		}
-		return NoType, fmt.Errorf("unknown type %q", s)
+		return NoType, fmt.Errorf("unknown type %q", c.AST.Strings.String(name))
 	case ast.KindTypeArrow:
 		l, err := c.resolveTypeASTWithEnvPtr(ast.NodeID(n.Left), substPtr, envAliases, visiting)
 		if err != nil {
@@ -5139,7 +5248,13 @@ func (c *Checker) resolveTypeASTWithEnvPtr(nodeID ast.NodeID, substPtr *map[toke
 		return c.Types.Add(TypeNode{Kind: TyArrow, Left: uint32(l), Right: uint32(r)}), nil
 	case ast.KindTypeTuple:
 		children := c.AST.ExtraSlice(n.Left, n.Right)
-		elems := make([]TypeID, len(children))
+		var stackElems [8]TypeID
+		var elems []TypeID
+		if len(children) <= len(stackElems) {
+			elems = stackElems[:len(children)]
+		} else {
+			elems = make([]TypeID, len(children))
+		}
 		for i, ch := range children {
 			el, err := c.resolveTypeASTWithEnvPtr(ast.NodeID(ch), substPtr, envAliases, visiting)
 			if err != nil {
@@ -5152,26 +5267,39 @@ func (c *Checker) resolveTypeASTWithEnvPtr(nodeID ast.NodeID, substPtr *map[toke
 	case ast.KindTypeApp:
 		baseNode := c.AST.Get(ast.NodeID(n.Left))
 		baseSym := token.StringID(baseNode.Data)
-		baseName := c.AST.Strings.String(baseSym)
 
+		var stackArgNodes [8]ast.NodeID
 		var argNodes []ast.NodeID
 		var argNode *ast.Node
 		if n.Right != 0 {
 			argNode = c.AST.Get(ast.NodeID(n.Right))
 			if argNode.Kind == ast.KindBlock {
-				for _, ch := range c.AST.ExtraSlice(argNode.Left, argNode.Right) {
-					argNodes = append(argNodes, ast.NodeID(ch))
+				extra := c.AST.ExtraSlice(argNode.Left, argNode.Right)
+				if len(extra) <= len(stackArgNodes) {
+					argNodes = stackArgNodes[:len(extra)]
+				} else {
+					argNodes = make([]ast.NodeID, len(extra))
+				}
+				for i, ch := range extra {
+					argNodes[i] = ast.NodeID(ch)
 				}
 			} else {
-				argNodes = []ast.NodeID{ast.NodeID(n.Right)}
+				stackArgNodes[0] = ast.NodeID(n.Right)
+				argNodes = stackArgNodes[:1]
 			}
 		}
 
+		var stackResolved [8]TypeID
 		resolveArgs := func(expected int) ([]TypeID, error) {
 			if len(argNodes) != expected {
-				return nil, fmt.Errorf("type %q expects %d type argument(s), got %d", baseName, expected, len(argNodes))
+				return nil, fmt.Errorf("type %q expects %d type argument(s), got %d", c.AST.Strings.String(baseSym), expected, len(argNodes))
 			}
-			resolved := make([]TypeID, len(argNodes))
+			var resolved []TypeID
+			if len(argNodes) <= len(stackResolved) {
+				resolved = stackResolved[:len(argNodes)]
+			} else {
+				resolved = make([]TypeID, len(argNodes))
+			}
 			for i, an := range argNodes {
 				ty, err := c.resolveTypeASTWithEnvPtr(an, substPtr, envAliases, visiting)
 				if err != nil {
@@ -5204,51 +5332,51 @@ func (c *Checker) resolveTypeASTWithEnvPtr(nodeID ast.NodeID, substPtr *map[toke
 			return res, err
 		}
 
-		switch baseName {
-		case "list", "List":
+		switch baseSym {
+		case c.symList, c.symListCap:
 			args, err := resolveArgs(1)
 			if err != nil {
 				return NoType, err
 			}
 			return c.Types.Add(TypeNode{Kind: TyList, Left: uint32(args[0])}), nil
-		case "option", "Option":
+		case c.symOption, c.symOptionCap:
 			args, err := resolveArgs(1)
 			if err != nil {
 				return NoType, err
 			}
 			return c.Types.Add(TypeNode{Kind: TyOption, Left: uint32(args[0])}), nil
-		case "array", "Array":
+		case c.symArray, c.symArrayCap:
 			args, err := resolveArgs(1)
 			if err != nil {
 				return NoType, err
 			}
 			return c.Types.Add(TypeNode{Kind: TyArray, Left: uint32(args[0])}), nil
-		case "seq", "Seq":
+		case c.symSeq, c.symSeqCap:
 			args, err := resolveArgs(1)
 			if err != nil {
 				return NoType, err
 			}
 			return c.Types.Add(TypeNode{Kind: TySeq, Left: uint32(args[0])}), nil
-		case "result", "Result":
+		case c.symResult, c.symResultCap:
 			args, err := resolveArgs(2)
 			if err != nil {
 				return NoType, err
 			}
 			return c.Types.Add(TypeNode{Kind: TyResult, Left: uint32(args[0]), Right: uint32(args[1])}), nil
-		case "async", "Async", "task", "Task":
+		case c.symAsync, c.symAsyncCap, c.symTask, c.symTaskCap:
 			args, err := resolveArgs(1)
 			if err != nil {
 				return NoType, err
 			}
 			return c.asyncOf(args[0]), nil
-		case "Map", "Dict":
+		case c.symMap, c.symDict:
 			args, err := resolveArgs(2)
 			if err != nil {
 				return NoType, err
 			}
 			start, count := c.Types.AddExtra(args)
 			return c.Types.Add(TypeNode{Kind: TyADT, Name: baseSym, Left: start, Right: count}), nil
-		case "Set", "Chan", "SelectCase":
+		case c.symSet, c.symChan, c.symSelectCase:
 			args, err := resolveArgs(1)
 			if err != nil {
 				return NoType, err
@@ -5283,7 +5411,7 @@ func (c *Checker) resolveTypeASTWithEnvPtr(nodeID ast.NodeID, substPtr *map[toke
 						Right: count,
 					}), nil
 				}
-				return NoType, fmt.Errorf("type %q expects 0 type argument(s), got %d", baseName, len(argNodes))
+				return NoType, fmt.Errorf("type %q expects 0 type argument(s), got %d", c.AST.Strings.String(baseSym), len(argNodes))
 			}
 		}
 
@@ -5325,10 +5453,10 @@ func (c *Checker) resolveTypeASTWithEnvPtr(nodeID ast.NodeID, substPtr *map[toke
 					Right: count,
 				}), nil
 			}
-			return NoType, fmt.Errorf("type %q expects 0 type argument(s), got %d", baseName, len(argNodes))
+			return NoType, fmt.Errorf("type %q expects 0 type argument(s), got %d", c.AST.Strings.String(baseSym), len(argNodes))
 		}
 
-		return NoType, fmt.Errorf("unknown type %q", baseName)
+		return NoType, fmt.Errorf("unknown type %q", c.AST.Strings.String(baseSym))
 	default:
 		return c.Types.FreshVar(), nil
 	}

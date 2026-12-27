@@ -353,8 +353,8 @@ func (c *Checker) collectTypeVarNames(nodeID ast.NodeID, seen map[token.StringID
 	switch n.Kind {
 	case ast.KindTypeIdent:
 		name := token.StringID(n.Data)
-		s := c.AST.Strings.String(name)
-		if len(s) > 0 && s[0] == '\'' && !seen[name] {
+		b := c.AST.Strings.Bytes(name)
+		if len(b) > 0 && b[0] == '\'' && !seen[name] {
 			seen[name] = true
 			*order = append(*order, name)
 		}
@@ -371,8 +371,8 @@ func (c *Checker) collectTypeVarNames(nodeID ast.NodeID, seen map[token.StringID
 	case ast.KindMeasureUnit:
 		if n.Op == 0 {
 			name := token.StringID(n.Data)
-			s := c.AST.Strings.String(name)
-			if len(s) > 0 && s[0] == '\'' && !seen[name] {
+			b := c.AST.Strings.Bytes(name)
+			if len(b) > 0 && b[0] == '\'' && !seen[name] {
 				seen[name] = true
 				*order = append(*order, name)
 			}
