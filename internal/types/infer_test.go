@@ -2108,3 +2108,400 @@ func BenchmarkApplySubstM2F02(b *testing.B) {
 		}
 	})
 }
+
+func TestM2F05LazyTypeVarsAndPatternBinding(t *testing.T) {
+	t.Parallel()
+
+	t.Run("monomorphic_lets_and_annots_keep_activeTypeVars_nil", func(t *testing.T) {
+		t.Parallel()
+		src := `
+let a : int = 1
+let b : string = "hi"
+let f (x: int) (y: int) : int = x + y
+f a 2
+`
+		p, root, err := parser.ParseSource([]byte(src), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		chk := NewChecker(p.Arena, nil)
+		ty, err := chk.Infer(root)
+		if err != nil {
+			t.Fatalf("infer error: %v", err)
+		}
+		if got := chk.Types.Format(ty); got != "int" {
+			t.Fatalf("expected int, got %s", got)
+		}
+		if chk.activeTypeVars != nil {
+			t.Fatalf("expected activeTypeVars to remain nil")
+		}
+	})
+
+	t.Run("shared_type_var_across_let_params", func(t *testing.T) {
+		t.Parallel()
+		okSrc := "let choose (x: 'a) (y: 'a) = if true then x else y\nchoose 1 2"
+		p, root, err := parser.ParseSource([]byte(okSrc), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		chk := NewChecker(p.Arena, nil)
+		ty, err := chk.Infer(root)
+		if err != nil || chk.Types.Format(ty) != "int" {
+			t.Fatalf("expected int, got (%s, %v)", chk.Types.Format(ty), err)
+		}
+
+		badSrc := "let choose (x: 'a) (y: 'a) = if true then x else y\nchoose 1 \"oops\""
+		p2, root2, err := parser.ParseSource([]byte(badSrc), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		chk2 := NewChecker(p2.Arena, nil)
+		if _, err := chk2.Infer(root2); err == nil {
+			t.Fatalf("expected type mismatch when 'a is shared across params")
+		}
+	})
+
+	t.Run("shared_measure_var_across_let_params", func(t *testing.T) {
+		t.Parallel()
+		okSrc := "[<Measure>] type m\nlet addM (x: float<'u>) (y: float<'u>) = x + y\naddM 1.0<m> 2.0<m>"
+		p, root, err := parser.ParseSource([]byte(okSrc), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		chk := NewChecker(p.Arena, nil)
+		ty, err := chk.Infer(root)
+		if err != nil || chk.Types.Format(ty) != "float<m>" {
+			t.Fatalf("expected float<m>, got (%s, %v)", chk.Types.Format(ty), err)
+		}
+
+		badSrc := "[<Measure>] type m\n[<Measure>] type s\nlet addM (x: float<'u>) (y: float<'u>) = x + y\naddM 1.0<m> 2.0<s>"
+		p2, root2, err := parser.ParseSource([]byte(badSrc), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		chk2 := NewChecker(p2.Arena, nil)
+		if _, err := chk2.Infer(root2); err == nil {
+			t.Fatalf("expected measure mismatch when 'u is shared across params")
+		}
+	})
+
+	t.Run("nested_let_scopes_independent_type_vars", func(t *testing.T) {
+		t.Parallel()
+		src := `
+let f (x: 'a) =
+    let g (y: 'a) = y
+    (x, g 1)
+f "ok"
+`
+		p, root, err := parser.ParseSource([]byte(src), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		chk := NewChecker(p.Arena, nil)
+		ty, err := chk.Infer(root)
+		if err != nil {
+			t.Fatalf("infer error: %v", err)
+		}
+		if got := chk.Types.Format(ty); got != "(string * int)" {
+			t.Fatalf("expected (string * int), got %s", got)
+		}
+	})
+
+	t.Run("non_let_polymorphic_annotation_shares_var", func(t *testing.T) {
+		t.Parallel()
+		src := `((fn x -> x) : 'a -> 'a) 42`
+		p, root, err := parser.ParseSource([]byte(src), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		chk := NewChecker(p.Arena, nil)
+		ty, err := chk.Infer(root)
+		if err != nil || chk.Types.Format(ty) != "int" {
+			t.Fatalf("expected int, got (%s, %v)", chk.Types.Format(ty), err)
+		}
+
+		badSrc := `((fn x -> 1) : 'a -> 'a) "hi"`
+		p2, root2, err := parser.ParseSource([]byte(badSrc), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		chk2 := NewChecker(p2.Arena, nil)
+		if _, err := chk2.Infer(root2); err == nil {
+			t.Fatalf("expected type error for non-let ('a -> 'a) applied inconsistently")
+		}
+	})
+
+	t.Run("pattern_binding_small_and_overflow_duplicate_checks", func(t *testing.T) {
+		t.Parallel()
+		valid10 := `
+let sum10 t =
+    match t with
+    | (v1, v2, v3, v4, v5, v6, v7, v8, v9, v10) -> v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10
+sum10 (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+`
+		p, root, err := parser.ParseSource([]byte(valid10), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		chk := NewChecker(p.Arena, nil)
+		ty, err := chk.Infer(root)
+		if err != nil || chk.Types.Format(ty) != "int" {
+			t.Fatalf("expected int, got (%s, %v)", chk.Types.Format(ty), err)
+		}
+
+		dupSmall := `
+let bad p =
+    match p with
+    | (a, a) -> a
+`
+		p2, root2, err := parser.ParseSource([]byte(dupSmall), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		chk2 := NewChecker(p2.Arena, nil)
+		if _, err := chk2.Infer(root2); err == nil || !strings.Contains(err.Error(), "duplicate pattern variable") {
+			t.Fatalf("expected duplicate pattern variable error on small tuple, got: %v", err)
+		}
+
+		dupOverflow := `
+let bad10 t =
+    match t with
+    | (v1, v2, v3, v4, v5, v6, v7, v8, v9, v3) -> v1
+`
+		p3, root3, err := parser.ParseSource([]byte(dupOverflow), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		chk3 := NewChecker(p3.Arena, nil)
+		if _, err := chk3.Infer(root3); err == nil || !strings.Contains(err.Error(), "duplicate pattern variable") {
+			t.Fatalf("expected duplicate pattern variable error on >8-var tuple, got: %v", err)
+		}
+	})
+
+	t.Run("error_paths_preserve_diagnostics_without_defers", func(t *testing.T) {
+		t.Parallel()
+		errCases := []string{
+			"let f x = (1 + \"a\")\nf 1",
+			"for x in 42 do ()",
+			"seq { yield 1; yield \"bad\" }",
+		}
+		for _, src := range errCases {
+			p, root, err := parser.ParseSource([]byte(src), nil)
+			if err != nil {
+				t.Fatalf("parse error for %q: %v", src, err)
+			}
+			chk := NewChecker(p.Arena, nil)
+			chk.Source = []byte(src)
+			if _, err := chk.Infer(root); err == nil {
+				t.Fatalf("expected error for %q", src)
+			} else if !strings.Contains(err.Error(), "--> line ") {
+				t.Fatalf("expected formatted caret diagnostic for %q, got: %v", src, err)
+			}
+		}
+	})
+}
+
+func TestM2F06QualOpenIndex(t *testing.T) {
+	t.Parallel()
+
+	t.Run("no_open_skips_index_build", func(t *testing.T) {
+		t.Parallel()
+		p, root, err := parser.ParseSource([]byte("let x = 1 + 2\nx"), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		chk := NewChecker(p.Arena, nil)
+		if _, err := chk.Infer(root); err != nil {
+			t.Fatalf("infer error: %v", err)
+		}
+		if chk.qualMembersBuilt {
+			t.Fatalf("expected qualMembersBuilt == false when no open is executed")
+		}
+	})
+
+	t.Run("open_multiple_stdlib_modules_and_incremental_globals", func(t *testing.T) {
+		t.Parallel()
+		src := `
+open List
+open String
+open Math
+let xs = map (fn x -> x + 1) [1; 2; 3]
+let n = length "hello"
+let r = sqrt 4.0
+(xs, n, r)
+`
+		p, root, err := parser.ParseSource([]byte(src), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		chk := NewChecker(p.Arena, nil)
+		ty, err := chk.Infer(root)
+		if err != nil {
+			t.Fatalf("infer error: %v", err)
+		}
+		if got := chk.Types.Format(ty); got != "(int list * int * float)" {
+			t.Fatalf("expected (int list * int * float), got %s", got)
+		}
+		if !chk.qualMembersBuilt {
+			t.Fatalf("expected qualMembersBuilt == true after open")
+		}
+
+		// Register dynamic qualified globals AFTER index is built, including a nested 2-dot name.
+		chk.defineGlobal(p.Arena.Strings.InternString("DynMod.val1"), Binding{Scheme: TypeScheme{Body: TypeInt}})
+		chk.defineGlobal(p.Arena.Strings.InternString("DynMod.Sub.hidden"), Binding{Scheme: TypeScheme{Body: TypeString}})
+
+		_, root2, err := parser.ParseSource([]byte("open DynMod\nval1"), p.Arena)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		ty2, err := chk.Infer(root2)
+		if err != nil || chk.Types.Format(ty2) != "int" {
+			t.Fatalf("expected incremental DynMod.val1 -> int, got (%s, %v)", chk.Types.Format(ty2), err)
+		}
+		if _, ok := chk.lookup(p.Arena.Strings.InternString("Sub.hidden")); ok {
+			t.Fatalf("multi-dot qualified symbol DynMod.Sub.hidden must not be bound by open DynMod")
+		}
+	})
+
+	t.Run("system_and_unknown_open_behavior_preserved", func(t *testing.T) {
+		t.Parallel()
+		p, root, err := parser.ParseSource([]byte("open System.Text\n1"), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		chk := NewChecker(p.Arena, nil)
+		if _, err := chk.Infer(root); err != nil {
+			t.Fatalf("expected open System.Text to succeed, got: %v", err)
+		}
+
+		p2, root2, err := parser.ParseSource([]byte("open NoSuchModule\n1"), nil)
+		if err != nil {
+			t.Fatalf("parse error: %v", err)
+		}
+		chk2 := NewChecker(p2.Arena, nil)
+		if _, err := chk2.Infer(root2); err == nil || !strings.Contains(err.Error(), "unknown module \"NoSuchModule\"") {
+			t.Fatalf("expected unknown module error, got: %v", err)
+		}
+	})
+}
+
+func BenchmarkM2F05M2F06(b *testing.B) {
+	b.Run("M2F05_BindPattern_SmallArms", func(b *testing.B) {
+		src := `
+let f (o: (int * string) option) =
+    match o with
+    | Some (a, b) -> a
+    | None -> 0
+`
+		p, root, err := parser.ParseSource([]byte(src), nil)
+		if err != nil {
+			b.Fatal(err)
+		}
+		chk := NewChecker(p.Arena, nil)
+		if _, err := chk.Infer(root); err != nil {
+			b.Fatal(err)
+		}
+		// Locate the two arm pattern nodes.
+		matchID := ast.NoNode
+		for i := 1; i < len(p.Arena.Nodes); i++ {
+			if p.Arena.Nodes[i].Kind == ast.KindMatch {
+				matchID = ast.NodeID(i)
+				break
+			}
+		}
+		armsBlock := p.Arena.Get(ast.NodeID(p.Arena.Get(matchID).Right))
+		arms := p.Arena.ExtraSlice(armsBlock.Left, armsBlock.Right)
+		pat0 := ast.NodeID(p.Arena.Get(ast.NodeID(arms[0])).Left)
+		pat1 := ast.NodeID(p.Arena.Get(ast.NodeID(arms[1])).Left)
+		scrutTy := chk.NodeTypes[ast.NodeID(p.Arena.Get(matchID).Left)]
+		baseNodes := len(chk.Types.Nodes)
+		baseExtra := len(chk.Types.Extra)
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			chk.pushScope()
+			if err := chk.bindPattern(pat0, scrutTy); err != nil {
+				b.Fatal(err)
+			}
+			chk.popScope()
+			chk.pushScope()
+			if err := chk.bindPattern(pat1, scrutTy); err != nil {
+				b.Fatal(err)
+			}
+			chk.popScope()
+			chk.Types.Nodes = chk.Types.Nodes[:baseNodes]
+			chk.Types.Extra = chk.Types.Extra[:baseExtra]
+		}
+	})
+
+	b.Run("M2F05_ResolveMonoTypeAST", func(b *testing.B) {
+		src := `let f (x: int) (y: string) (z: bool) : float = 1.0`
+		p, root, err := parser.ParseSource([]byte(src), nil)
+		if err != nil {
+			b.Fatal(err)
+		}
+		chk := NewChecker(p.Arena, nil)
+		if _, err := chk.Infer(root); err != nil {
+			b.Fatal(err)
+		}
+		var typeIDs []ast.NodeID
+		for i := 1; i < len(p.Arena.Nodes); i++ {
+			if p.Arena.Nodes[i].Kind == ast.KindTypeIdent {
+				typeIDs = append(typeIDs, ast.NodeID(i))
+			}
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			for _, tid := range typeIDs {
+				if _, err := chk.resolveTypeAST(tid); err != nil {
+					b.Fatal(err)
+				}
+			}
+		}
+	})
+
+	b.Run("M2F06_Open10StdlibModules", func(b *testing.B) {
+		src := `
+open List
+open Array
+open Seq
+open String
+open Option
+open Result
+open Map
+open Set
+open Math
+open File
+1
+`
+		p, root, err := parser.ParseSource([]byte(src), nil)
+		if err != nil {
+			b.Fatal(err)
+		}
+		// Find all KindOpen nodes to benchmark repeated open resolution in steady state.
+		var openNodes []ast.NodeID
+		for i := 1; i < len(p.Arena.Nodes); i++ {
+			if p.Arena.Nodes[i].Kind == ast.KindOpen {
+				openNodes = append(openNodes, ast.NodeID(i))
+			}
+		}
+		chk := NewChecker(p.Arena, nil)
+		if _, err := chk.Infer(root); err != nil {
+			b.Fatal(err)
+		}
+
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			chk.pushScope()
+			for _, oid := range openNodes {
+				if _, err := chk.inferNode(oid); err != nil {
+					b.Fatal(err)
+				}
+			}
+			chk.popScope()
+		}
+	})
+}

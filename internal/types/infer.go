@@ -104,6 +104,56 @@ func (s *smallSubst) get(k TypeID) (TypeID, bool) {
 	return NoType, false
 }
 
+type qualMemberEntry struct {
+	memberSym token.StringID
+	fullSym   token.StringID
+}
+
+type patBindState struct {
+	small         [8]token.StringID
+	nSmall        int
+	overflow      map[token.StringID]struct{}
+	collect       map[token.StringID]TypeID
+	defineInScope bool
+}
+
+func (s *patBindState) bindVar(c *Checker, sym token.StringID, ty TypeID) error {
+	if sym == token.NoString || sym == c.symWild {
+		return nil
+	}
+	if s.collect != nil {
+		if _, dup := s.collect[sym]; dup {
+			return fmt.Errorf("duplicate pattern variable %q", c.AST.Strings.String(sym))
+		}
+		s.collect[sym] = ty
+	} else if s.overflow != nil {
+		if _, dup := s.overflow[sym]; dup {
+			return fmt.Errorf("duplicate pattern variable %q", c.AST.Strings.String(sym))
+		}
+		s.overflow[sym] = struct{}{}
+	} else {
+		for i := 0; i < s.nSmall; i++ {
+			if s.small[i] == sym {
+				return fmt.Errorf("duplicate pattern variable %q", c.AST.Strings.String(sym))
+			}
+		}
+		if s.nSmall < len(s.small) {
+			s.small[s.nSmall] = sym
+			s.nSmall++
+		} else {
+			s.overflow = make(map[token.StringID]struct{}, 16)
+			for i := 0; i < s.nSmall; i++ {
+				s.overflow[s.small[i]] = struct{}{}
+			}
+			s.overflow[sym] = struct{}{}
+		}
+	}
+	if s.defineInScope {
+		c.define(sym, TypeScheme{Body: ty}, false)
+	}
+	return nil
+}
+
 // Checker holds the typing environment, AST-to-TypeID table, and module state.
 // NodeTypes is a flat slice indexed directly by ast.NodeID for O(1) type lookup.
 type Checker struct {
@@ -115,6 +165,8 @@ type Checker struct {
 	scopeMarks                 []int
 	localActive                []int32
 	qualPrefixes               map[token.StringID]bool
+	qualMembers                map[token.StringID][]qualMemberEntry
+	qualMembersBuilt           bool
 	Constructors               map[token.StringID]ConstructorInfo
 	ADTConstructors            map[TypeID][]token.StringID
 	Records                    map[token.StringID]RecordInfo
@@ -143,6 +195,7 @@ type Checker struct {
 	functorEnvTypes            map[token.StringID]TypeID
 	functorEnvAliases          map[token.StringID]TypeAliasInfo
 	activeTypeVars             map[token.StringID]TypeID
+	inLetTypeVarScope          bool
 	seqElemTy                  TypeID
 	symSome                    token.StringID
 	symNone                    token.StringID
@@ -969,10 +1022,10 @@ func (c *Checker) setExtensionMethod(typeKey, memName token.StringID, info ExtMe
 	c.ExtensionMethods[typeKey][memName] = info
 }
 
-func (c *Checker) buildMeasureFromAST(nodeID ast.NodeID, subst map[token.StringID]TypeID) (uint32, error) {
+func (c *Checker) buildMeasureFromAST(nodeID ast.NodeID, substPtr *map[token.StringID]TypeID) (uint32, error) {
 	varLookup := func(varName token.StringID) TypeID {
-		if subst != nil {
-			if tv, ok := subst[varName]; ok {
+		if substPtr != nil && *substPtr != nil {
+			if tv, ok := (*substPtr)[varName]; ok {
 				return tv
 			}
 		}
@@ -983,10 +1036,16 @@ func (c *Checker) buildMeasureFromAST(nodeID ast.NodeID, subst map[token.StringI
 		}
 		mv := c.Types.FreshMeasureVar()
 		c.Types.Nodes[mv].Name = varName
-		if subst != nil {
-			subst[varName] = mv
+		if substPtr != nil {
+			if *substPtr == nil {
+				*substPtr = make(map[token.StringID]TypeID, 4)
+			}
+			(*substPtr)[varName] = mv
 		}
-		if c.activeTypeVars != nil {
+		if c.inLetTypeVarScope {
+			if c.activeTypeVars == nil {
+				c.activeTypeVars = make(map[token.StringID]TypeID, 4)
+			}
 			c.activeTypeVars[varName] = mv
 		}
 		return mv
@@ -1059,11 +1118,37 @@ func (c *Checker) setConstructor(k token.StringID, info ConstructorInfo) {
 	}
 }
 
-func (c *Checker) maybeRecordQualPrefix(name token.StringID) {
+func (c *Checker) maybeRecordQualPrefix(name token.StringID, recordMember bool) {
 	b := c.AST.Strings.Bytes(name)
 	if dot := bytes.IndexByte(b, '.'); dot > 0 {
 		prefixID := c.AST.Strings.Intern(b[:dot])
 		c.qualPrefixes[prefixID] = true
+		if recordMember && c.qualMembersBuilt && dot+1 < len(b) && bytes.IndexByte(b[dot+1:], '.') < 0 {
+			memberID := c.AST.Strings.Intern(b[dot+1:])
+			c.qualMembers[prefixID] = append(c.qualMembers[prefixID], qualMemberEntry{
+				memberSym: memberID,
+				fullSym:   name,
+			})
+		}
+	}
+}
+
+func (c *Checker) ensureQualMembersIndex() {
+	if c.qualMembersBuilt {
+		return
+	}
+	c.qualMembersBuilt = true
+	c.qualMembers = make(map[token.StringID][]qualMemberEntry, len(c.qualPrefixes))
+	for symID := range c.Scopes[0] {
+		b := c.AST.Strings.Bytes(symID)
+		if dot := bytes.IndexByte(b, '.'); dot > 0 && dot+1 < len(b) && bytes.IndexByte(b[dot+1:], '.') < 0 {
+			prefixID := c.AST.Strings.Intern(b[:dot])
+			memberID := c.AST.Strings.Intern(b[dot+1:])
+			c.qualMembers[prefixID] = append(c.qualMembers[prefixID], qualMemberEntry{
+				memberSym: memberID,
+				fullSym:   symID,
+			})
+		}
 	}
 }
 
@@ -1108,7 +1193,8 @@ func (c *Checker) defineGlobal(name token.StringID, b Binding) {
 	if name == token.NoString {
 		return
 	}
-	c.maybeRecordQualPrefix(name)
+	_, existed := c.Scopes[0][name]
+	c.maybeRecordQualPrefix(name, !existed)
 	c.Scopes[0][name] = b
 }
 
@@ -1116,12 +1202,14 @@ func (c *Checker) define(name token.StringID, scheme TypeScheme, mutable bool) {
 	if name == token.NoString {
 		return
 	}
-	c.maybeRecordQualPrefix(name)
 	b := Binding{Scheme: scheme, Mutable: mutable}
 	if len(c.scopeMarks) == 0 {
+		_, existed := c.Scopes[0][name]
+		c.maybeRecordQualPrefix(name, !existed)
 		c.Scopes[0][name] = b
 		return
 	}
+	c.maybeRecordQualPrefix(name, false)
 	if int(name) >= len(c.localActive) {
 		newCap := int(name) + 64
 		if dbl := len(c.localActive) * 2; dbl > newCap {
@@ -1446,17 +1534,31 @@ func (c *Checker) recordNodeType(id ast.NodeID, ty TypeID) TypeID {
 	return ty
 }
 
-func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
+func (c *Checker) inferNode(id ast.NodeID) (TypeID, error) {
 	if id == ast.NoNode {
 		return TypeUnit, nil
 	}
-	defer func() {
-		if err != nil {
-			err = c.FormatDiagnostic(id, err)
-		}
-	}()
 	n := *c.AST.Get(id)
+	switch n.Kind {
+	case ast.KindInt:
+		return c.recordNodeType(id, TypeInt), nil
+	case ast.KindFloat:
+		return c.recordNodeType(id, TypeFloat), nil
+	case ast.KindString:
+		return c.recordNodeType(id, TypeString), nil
+	case ast.KindBool:
+		return c.recordNodeType(id, TypeBool), nil
+	case ast.KindUnit:
+		return c.recordNodeType(id, TypeUnit), nil
+	}
+	ty, err := c.inferNodeBody(id, n)
+	if err != nil {
+		return NoType, c.FormatDiagnostic(id, err)
+	}
+	return ty, nil
+}
 
+func (c *Checker) inferNodeBody(id ast.NodeID, n ast.Node) (TypeID, error) {
 	switch n.Kind {
 	case ast.KindProgram, ast.KindBlock:
 		children := c.AST.ExtraSlice(n.Left, n.Right)
@@ -1465,11 +1567,11 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 		}
 		if n.Kind == ast.KindBlock {
 			c.pushScope()
-			defer c.popScope()
 			if c.ActiveBuilder != token.NoString {
 				for _, ch := range children {
 					if c.AST.Get(ast.NodeID(ch)).Kind == ast.KindBindBang {
 						ty, err := c.inferCompStmts(c.ActiveBuilder, children)
+						c.popScope()
 						if err != nil {
 							return NoType, err
 						}
@@ -1477,6 +1579,17 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 					}
 				}
 			}
+			lastTy := TypeUnit
+			for _, ch := range children {
+				ty, err := c.inferNode(ast.NodeID(ch))
+				if err != nil {
+					c.popScope()
+					return NoType, err
+				}
+				lastTy = ty
+			}
+			c.popScope()
+			return c.recordNodeType(id, lastTy), nil
 		}
 		lastTy := TypeUnit
 		for _, ch := range children {
@@ -1488,12 +1601,6 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 		}
 		return c.recordNodeType(id, lastTy), nil
 
-	case ast.KindInt:
-		return c.recordNodeType(id, TypeInt), nil
-	case ast.KindFloat:
-		return c.recordNodeType(id, TypeFloat), nil
-	case ast.KindString:
-		return c.recordNodeType(id, TypeString), nil
 	case ast.KindInterpolatedString:
 		return c.inferInterpolatedString(id, n)
 	case ast.KindInterpHole:
@@ -1501,10 +1608,6 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 			return NoType, err
 		}
 		return c.recordNodeType(id, TypeString), nil
-	case ast.KindBool:
-		return c.recordNodeType(id, TypeBool), nil
-	case ast.KindUnit:
-		return c.recordNodeType(id, TypeUnit), nil
 
 	case ast.KindIdent:
 		name := token.StringID(n.Data)
@@ -1614,10 +1717,8 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 
 	case ast.KindLambda:
 		c.pushScope()
-		defer c.popScope()
 		prevSeqElem := c.seqElemTy
 		c.seqElemTy = NoType
-		defer func() { c.seqElemTy = prevSeqElem }()
 		paramNode := c.AST.Get(ast.NodeID(n.Left))
 		isOptional := paramNode.Op == uint16(token.TokenQMark)
 		paramTy := c.Types.FreshVar()
@@ -1627,6 +1728,8 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 		} else if paramNode.Kind == ast.KindTypeAnnot {
 			annotTy, err := c.resolveTypeAST(ast.NodeID(paramNode.Right))
 			if err != nil {
+				c.seqElemTy = prevSeqElem
+				c.popScope()
 				return NoType, err
 			}
 			if isOptional {
@@ -1641,6 +1744,8 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 			c.define(paramName, TypeScheme{Body: paramTy}, false)
 		}
 		bodyTy, err := c.inferNode(ast.NodeID(n.Right))
+		c.seqElemTy = prevSeqElem
+		c.popScope()
 		if err != nil {
 			return NoType, err
 		}
@@ -1808,19 +1913,20 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 		bodyID := ast.NodeID(n.Left)
 		prevBuilder := c.ActiveBuilder
 		c.ActiveBuilder = token.NoString
-		defer func() { c.ActiveBuilder = prevBuilder }()
 		if c.containsSeqYield(bodyID) {
 			elemTy := c.Types.FreshVar()
 			prevSeqElem := c.seqElemTy
 			c.seqElemTy = elemTy
 			_, err := c.inferNode(bodyID)
 			c.seqElemTy = prevSeqElem
+			c.ActiveBuilder = prevBuilder
 			if err != nil {
 				return NoType, err
 			}
 			return c.recordNodeType(id, c.Types.Add(TypeNode{Kind: TySeq, Left: uint32(elemTy)})), nil
 		}
 		bodyTy, err := c.inferNode(bodyID)
+		c.ActiveBuilder = prevBuilder
 		if err != nil {
 			return NoType, err
 		}
@@ -2153,9 +2259,9 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 
 	case ast.KindForIn:
 		c.pushScope()
-		defer c.popScope()
 		collTy, err := c.inferNode(ast.NodeID(n.Left))
 		if err != nil {
+			c.popScope()
 			return NoType, err
 		}
 		elemTy := c.Types.FreshVar()
@@ -2163,34 +2269,42 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 		switch c.Types.Nodes[rColl].Kind {
 		case TyList, TyArray, TySeq:
 			if err := c.Types.Unify(elemTy, TypeID(c.Types.Nodes[rColl].Left)); err != nil {
+				c.popScope()
 				return NoType, err
 			}
 		case TyString:
 			if err := c.Types.Unify(elemTy, TypeString); err != nil {
+				c.popScope()
 				return NoType, err
 			}
 		case TyVar:
 			listTy := c.Types.Add(TypeNode{Kind: TyList, Left: uint32(elemTy)})
 			if err := c.Types.Unify(rColl, listTy); err != nil {
+				c.popScope()
 				return NoType, err
 			}
 		default:
+			c.popScope()
 			return NoType, fmt.Errorf("type mismatch: cannot iterate over non-iterable type %s in for..in loop", c.Types.Format(rColl))
 		}
 		c.define(token.StringID(n.Data), TypeScheme{Body: c.Types.Find(elemTy)}, false)
-		if _, err := c.inferNode(ast.NodeID(n.Right)); err != nil {
+		_, err = c.inferNode(ast.NodeID(n.Right))
+		c.popScope()
+		if err != nil {
 			return NoType, err
 		}
 		return c.recordNodeType(id, TypeUnit), nil
 
 	case ast.KindForTo:
 		c.pushScope()
-		defer c.popScope()
 		if _, err := c.inferNode(ast.NodeID(n.Left)); err != nil {
+			c.popScope()
 			return NoType, err
 		}
 		c.define(token.StringID(n.Data), TypeScheme{Body: TypeInt}, false)
-		if _, err := c.inferNode(ast.NodeID(n.Right)); err != nil {
+		_, err := c.inferNode(ast.NodeID(n.Right))
+		c.popScope()
+		if err != nil {
 			return NoType, err
 		}
 		return c.recordNodeType(id, TypeUnit), nil
@@ -2265,10 +2379,6 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 		prevSeqElem := c.seqElemTy
 		c.ActiveBuilder = builderSym
 		c.seqElemTy = NoType
-		defer func() {
-			c.ActiveBuilder = prevBuilder
-			c.seqElemTy = prevSeqElem
-		}()
 
 		bodyID := ast.NodeID(n.Left)
 		bodyNode := *c.AST.Get(bodyID)
@@ -2282,6 +2392,8 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 		c.pushScope()
 		bodyTy, err := c.inferCompStmts(builderSym, stmts)
 		c.popScope()
+		c.ActiveBuilder = prevBuilder
+		c.seqElemTy = prevSeqElem
 		if err != nil {
 			return NoType, err
 		}
@@ -2460,7 +2572,6 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 			}
 		}
 		modName := token.StringID(n.Data)
-		modStr := c.AST.Strings.String(modName)
 		if modDef, ok := c.Functors.Modules[modName]; ok {
 			for sym, scheme := range modDef.Exports {
 				c.define(sym, scheme, modDef.ExportMutable[sym])
@@ -2474,34 +2585,18 @@ func (c *Checker) inferNode(id ast.NodeID) (ty TypeID, err error) {
 			return c.recordNodeType(id, TypeUnit), nil
 		}
 		if c.qualPrefixes[modName] {
-			prefix := modStr + "."
-			var toBind []struct {
-				sym     token.StringID
-				scheme  TypeScheme
-				mutable bool
-			}
-			for symID, b := range c.Scopes[0] {
-				full := c.AST.Strings.String(symID)
-				if strings.HasPrefix(full, prefix) {
-					member := strings.TrimPrefix(full, prefix)
-					if member != "" && !strings.Contains(member, ".") {
-						toBind = append(toBind, struct {
-							sym     token.StringID
-							scheme  TypeScheme
-							mutable bool
-						}{c.AST.Strings.InternString(member), b.Scheme, b.Mutable})
-					}
+			c.ensureQualMembersIndex()
+			for _, entry := range c.qualMembers[modName] {
+				if b, ok := c.Scopes[0][entry.fullSym]; ok {
+					c.define(entry.memberSym, b.Scheme, b.Mutable)
 				}
 			}
-			for _, item := range toBind {
-				c.define(item.sym, item.scheme, item.mutable)
-			}
 			return c.recordNodeType(id, TypeUnit), nil
 		}
-		if modName == c.CurrentNamespace || strings.HasPrefix(modStr, "System") {
+		if modName == c.CurrentNamespace || bytes.HasPrefix(c.AST.Strings.Bytes(modName), []byte("System")) {
 			return c.recordNodeType(id, TypeUnit), nil
 		}
-		return NoType, fmt.Errorf("unknown module %q in open declaration", modStr)
+		return NoType, fmt.Errorf("unknown module %q in open declaration", c.AST.Strings.String(modName))
 
 	case ast.KindTypeProvider:
 		return c.inferTypeProvider(id, n)
@@ -4211,7 +4306,9 @@ func (c *Checker) inferLet(id ast.NodeID, n ast.Node) (TypeID, error) {
 	}
 
 	prevTypeVars := c.activeTypeVars
-	c.activeTypeVars = make(map[token.StringID]TypeID, 4)
+	prevInLet := c.inLetTypeVarScope
+	c.activeTypeVars = nil
+	c.inLetTypeVarScope = true
 
 	var recVar TypeID
 	if isRec && name != token.NoString {
@@ -4221,6 +4318,7 @@ func (c *Checker) inferLet(id ast.NodeID, n ast.Node) (TypeID, error) {
 
 	rhsTy, err := c.inferNode(rhsID)
 	c.activeTypeVars = prevTypeVars
+	c.inLetTypeVarScope = prevInLet
 	if err != nil {
 		if canGeneralize {
 			c.Types.Level--
@@ -4506,43 +4604,58 @@ func (c *Checker) inferMatchArms(arms []uint32, scrutTy TypeID, resTy TypeID) er
 }
 
 func (c *Checker) bindPattern(patID ast.NodeID, targetTy TypeID) error {
-	bound := make(map[token.StringID]TypeID, 4)
-	return c.bindPatternCollect(patID, targetTy, bound, true)
-}
-
-func (c *Checker) bindPatternCollect(patID ast.NodeID, targetTy TypeID, bound map[token.StringID]TypeID, defineInScope bool) error {
 	if patID == ast.NoNode {
 		return nil
 	}
-	p := *c.AST.Get(patID)
-	bindVar := func(sym token.StringID, ty TypeID) error {
-		if sym == token.NoString || sym == c.symWild {
-			return nil
-		}
-		if _, dup := bound[sym]; dup {
-			return fmt.Errorf("duplicate pattern variable %q", c.AST.Strings.String(sym))
-		}
-		bound[sym] = ty
-		if defineInScope {
-			c.define(sym, TypeScheme{Body: ty}, false)
-		}
-		return nil
-	}
+	p := c.AST.Get(patID)
 	switch p.Kind {
 	case ast.KindPatWildcard:
 		return nil
 	case ast.KindPatVar:
-		return bindVar(token.StringID(p.Data), targetTy)
+		sym := token.StringID(p.Data)
+		if sym != token.NoString && sym != c.symWild {
+			c.define(sym, TypeScheme{Body: targetTy}, false)
+		}
+		return nil
+	case ast.KindPatConst:
+		if p.Left != 0 {
+			litTy, err := c.inferNode(ast.NodeID(p.Left))
+			if err != nil {
+				return err
+			}
+			return c.Types.Unify(targetTy, litTy)
+		}
+		return c.Types.Unify(targetTy, TypeUnit)
+	}
+	state := patBindState{defineInScope: true}
+	return c.bindPatternState(patID, targetTy, &state)
+}
+
+func (c *Checker) bindPatternCollect(patID ast.NodeID, targetTy TypeID, bound map[token.StringID]TypeID, defineInScope bool) error {
+	state := patBindState{collect: bound, defineInScope: defineInScope}
+	return c.bindPatternState(patID, targetTy, &state)
+}
+
+func (c *Checker) bindPatternState(patID ast.NodeID, targetTy TypeID, state *patBindState) error {
+	if patID == ast.NoNode {
+		return nil
+	}
+	p := *c.AST.Get(patID)
+	switch p.Kind {
+	case ast.KindPatWildcard:
+		return nil
+	case ast.KindPatVar:
+		return state.bindVar(c, token.StringID(p.Data), targetTy)
 	case ast.KindPatAs:
-		if err := c.bindPatternCollect(ast.NodeID(p.Left), targetTy, bound, defineInScope); err != nil {
+		if err := c.bindPatternState(ast.NodeID(p.Left), targetTy, state); err != nil {
 			return err
 		}
-		return bindVar(token.StringID(p.Data), targetTy)
+		return state.bindVar(c, token.StringID(p.Data), targetTy)
 	case ast.KindPatAnd:
-		if err := c.bindPatternCollect(ast.NodeID(p.Left), targetTy, bound, defineInScope); err != nil {
+		if err := c.bindPatternState(ast.NodeID(p.Left), targetTy, state); err != nil {
 			return err
 		}
-		return c.bindPatternCollect(ast.NodeID(p.Right), targetTy, bound, defineInScope)
+		return c.bindPatternState(ast.NodeID(p.Right), targetTy, state)
 	case ast.KindPatConst:
 		if p.Left != 0 {
 			litTy, err := c.inferNode(ast.NodeID(p.Left))
@@ -4558,7 +4671,7 @@ func (c *Checker) bindPatternCollect(patID ast.NodeID, targetTy TypeID, bound ma
 		for i, sub := range subs {
 			ev := c.Types.FreshVar()
 			elemTys[i] = ev
-			if err := c.bindPatternCollect(ast.NodeID(sub), ev, bound, defineInScope); err != nil {
+			if err := c.bindPatternState(ast.NodeID(sub), ev, state); err != nil {
 				return err
 			}
 		}
@@ -4571,10 +4684,10 @@ func (c *Checker) bindPatternCollect(patID ast.NodeID, targetTy TypeID, bound ma
 		if err := c.Types.Unify(targetTy, listTy); err != nil {
 			return err
 		}
-		if err := c.bindPatternCollect(ast.NodeID(p.Left), elemTy, bound, defineInScope); err != nil {
+		if err := c.bindPatternState(ast.NodeID(p.Left), elemTy, state); err != nil {
 			return err
 		}
-		return c.bindPatternCollect(ast.NodeID(p.Right), listTy, bound, defineInScope)
+		return c.bindPatternState(ast.NodeID(p.Right), listTy, state)
 	case ast.KindPatList:
 		elemTy := c.Types.FreshVar()
 		listTy := c.Types.Add(TypeNode{Kind: TyList, Left: uint32(elemTy)})
@@ -4583,7 +4696,7 @@ func (c *Checker) bindPatternCollect(patID ast.NodeID, targetTy TypeID, bound ma
 		}
 		subs := c.AST.ExtraSlice(p.Left, p.Right)
 		for _, sub := range subs {
-			if err := c.bindPatternCollect(ast.NodeID(sub), elemTy, bound, defineInScope); err != nil {
+			if err := c.bindPatternState(ast.NodeID(sub), elemTy, state); err != nil {
 				return err
 			}
 		}
@@ -4596,7 +4709,7 @@ func (c *Checker) bindPatternCollect(patID ast.NodeID, targetTy TypeID, bound ma
 		}
 		subs := c.AST.ExtraSlice(p.Left, p.Right)
 		for _, sub := range subs {
-			if err := c.bindPatternCollect(ast.NodeID(sub), elemTy, bound, defineInScope); err != nil {
+			if err := c.bindPatternState(ast.NodeID(sub), elemTy, state); err != nil {
 				return err
 			}
 		}
@@ -4642,7 +4755,7 @@ func (c *Checker) bindPatternCollect(patID ast.NodeID, targetTy TypeID, bound ma
 			} else {
 				return fmt.Errorf("record pattern cannot match non-record type %s", c.Types.Format(rootTy))
 			}
-			if err := c.bindPatternCollect(subPatID, fieldTy, bound, defineInScope); err != nil {
+			if err := c.bindPatternState(subPatID, fieldTy, state); err != nil {
 				return err
 			}
 		}
@@ -4664,7 +4777,7 @@ func (c *Checker) bindPatternCollect(patID ast.NodeID, targetTy TypeID, bound ma
 			if err := c.Types.Unify(targetTy, c.Types.Add(TypeNode{Kind: TyOption, Left: uint32(elemTy)})); err != nil {
 				return err
 			}
-			return c.bindPatternCollect(ast.NodeID(p.Left), elemTy, bound, defineInScope)
+			return c.bindPatternState(ast.NodeID(p.Left), elemTy, state)
 		}
 		if tagName == c.symOk {
 			if p.Left == 0 || p.Right != 0 {
@@ -4675,7 +4788,7 @@ func (c *Checker) bindPatternCollect(patID ast.NodeID, targetTy TypeID, bound ma
 			if err := c.Types.Unify(targetTy, c.Types.Add(TypeNode{Kind: TyResult, Left: uint32(okTy), Right: uint32(errTy)})); err != nil {
 				return err
 			}
-			return c.bindPatternCollect(ast.NodeID(p.Left), okTy, bound, defineInScope)
+			return c.bindPatternState(ast.NodeID(p.Left), okTy, state)
 		}
 		if tagName == c.symError {
 			if p.Left == 0 || p.Right != 0 {
@@ -4686,7 +4799,7 @@ func (c *Checker) bindPatternCollect(patID ast.NodeID, targetTy TypeID, bound ma
 			if err := c.Types.Unify(targetTy, c.Types.Add(TypeNode{Kind: TyResult, Left: uint32(okTy), Right: uint32(errTy)})); err != nil {
 				return err
 			}
-			return c.bindPatternCollect(ast.NodeID(p.Left), errTy, bound, defineInScope)
+			return c.bindPatternState(ast.NodeID(p.Left), errTy, state)
 		}
 		if _, isActive := c.ActivePats[tagName]; isActive {
 			paramArity := c.ActivePatParamArity[tagName]
@@ -4735,7 +4848,7 @@ func (c *Checker) bindPatternCollect(patID ast.NodeID, targetTy TypeID, bound ma
 					} else if payScheme, hasPay := c.ActivePatPayloads[tagName]; hasPay {
 						payTy = c.Instantiate(payScheme)
 					}
-					return c.bindPatternCollect(payPat, payTy, bound, defineInScope)
+					return c.bindPatternState(payPat, payTy, state)
 				}
 				return nil
 			}
@@ -4759,7 +4872,7 @@ func (c *Checker) bindPatternCollect(patID ast.NodeID, targetTy TypeID, bound ma
 				} else if hasIn {
 					payTy = c.Instantiate(inScheme)
 				}
-				return c.bindPatternCollect(ast.NodeID(p.Left), payTy, bound, defineInScope)
+				return c.bindPatternState(ast.NodeID(p.Left), payTy, state)
 			}
 			return nil
 		}
@@ -4780,7 +4893,7 @@ func (c *Checker) bindPatternCollect(patID ast.NodeID, targetTy TypeID, bound ma
 			if p.Left == 0 {
 				return fmt.Errorf("constructor %q requires a payload pattern", c.AST.Strings.String(tagName))
 			}
-			return c.bindPatternCollect(ast.NodeID(p.Left), payloadTy, bound, defineInScope)
+			return c.bindPatternState(ast.NodeID(p.Left), payloadTy, state)
 		}
 		return fmt.Errorf("unknown constructor %q in pattern", c.AST.Strings.String(tagName))
 	case ast.KindPatTypeTest:
@@ -4923,15 +5036,18 @@ func (c *Checker) expandAlias(alias TypeAliasInfo, argTypes []TypeID, visiting m
 }
 
 func (c *Checker) resolveTypeAST(nodeID ast.NodeID) (TypeID, error) {
-	subst := c.activeTypeVars
-	if subst == nil {
-		subst = make(map[token.StringID]TypeID, 4)
+	if c.inLetTypeVarScope {
+		return c.resolveTypeASTWithEnvPtr(nodeID, &c.activeTypeVars, nil, nil)
 	}
-	return c.resolveTypeASTWithEnv(nodeID, subst, nil, nil)
+	var subst map[token.StringID]TypeID
+	return c.resolveTypeASTWithEnvPtr(nodeID, &subst, nil, nil)
 }
 
 func (c *Checker) resolveTypeASTWithSubst(nodeID ast.NodeID, subst map[token.StringID]TypeID, visiting map[token.StringID]bool) (TypeID, error) {
-	return c.resolveTypeASTWithEnv(nodeID, subst, nil, visiting)
+	if subst != nil {
+		return c.resolveTypeASTWithEnvPtr(nodeID, &subst, nil, visiting)
+	}
+	return c.resolveTypeASTWithEnvPtr(nodeID, nil, nil, visiting)
 }
 
 func builtinTypeCtorArity(name string) (int, bool) {
@@ -4947,6 +5063,13 @@ func builtinTypeCtorArity(name string) (int, bool) {
 }
 
 func (c *Checker) resolveTypeASTWithEnv(nodeID ast.NodeID, subst map[token.StringID]TypeID, envAliases map[token.StringID]TypeAliasInfo, visiting map[token.StringID]bool) (TypeID, error) {
+	if subst != nil {
+		return c.resolveTypeASTWithEnvPtr(nodeID, &subst, envAliases, visiting)
+	}
+	return c.resolveTypeASTWithEnvPtr(nodeID, nil, envAliases, visiting)
+}
+
+func (c *Checker) resolveTypeASTWithEnvPtr(nodeID ast.NodeID, substPtr *map[token.StringID]TypeID, envAliases map[token.StringID]TypeAliasInfo, visiting map[token.StringID]bool) (TypeID, error) {
 	if nodeID == ast.NoNode {
 		return TypeUnit, nil
 	}
@@ -4954,8 +5077,8 @@ func (c *Checker) resolveTypeASTWithEnv(nodeID ast.NodeID, subst map[token.Strin
 	switch n.Kind {
 	case ast.KindTypeIdent:
 		name := token.StringID(n.Data)
-		if subst != nil {
-			if ty, ok := subst[name]; ok {
+		if substPtr != nil && *substPtr != nil {
+			if ty, ok := (*substPtr)[name]; ok {
 				return ty, nil
 			}
 		}
@@ -4975,8 +5098,9 @@ func (c *Checker) resolveTypeASTWithEnv(nodeID ast.NodeID, subst map[token.Strin
 				visiting = make(map[token.StringID]bool, 4)
 			}
 			visiting[name] = true
-			defer delete(visiting, name)
-			return c.expandAlias(alias, nil, visiting)
+			res, err := c.expandAlias(alias, nil, visiting)
+			delete(visiting, name)
+			return res, err
 		}
 		if recInfo, ok := c.Records[name]; ok && len(recInfo.TypeParams) > 0 {
 			return NoType, fmt.Errorf("type %q expects %d type argument(s), got 0", c.AST.Strings.String(name), len(recInfo.TypeParams))
@@ -4991,8 +5115,11 @@ func (c *Checker) resolveTypeASTWithEnv(nodeID ast.NodeID, subst map[token.Strin
 		s := c.AST.Strings.String(name)
 		if len(s) > 0 && s[0] == '\'' {
 			tv := c.Types.FreshVar()
-			if subst != nil {
-				subst[name] = tv
+			if substPtr != nil {
+				if *substPtr == nil {
+					*substPtr = make(map[token.StringID]TypeID, 4)
+				}
+				(*substPtr)[name] = tv
 			}
 			return tv, nil
 		}
@@ -5001,11 +5128,11 @@ func (c *Checker) resolveTypeASTWithEnv(nodeID ast.NodeID, subst map[token.Strin
 		}
 		return NoType, fmt.Errorf("unknown type %q", s)
 	case ast.KindTypeArrow:
-		l, err := c.resolveTypeASTWithEnv(ast.NodeID(n.Left), subst, envAliases, visiting)
+		l, err := c.resolveTypeASTWithEnvPtr(ast.NodeID(n.Left), substPtr, envAliases, visiting)
 		if err != nil {
 			return NoType, err
 		}
-		r, err := c.resolveTypeASTWithEnv(ast.NodeID(n.Right), subst, envAliases, visiting)
+		r, err := c.resolveTypeASTWithEnvPtr(ast.NodeID(n.Right), substPtr, envAliases, visiting)
 		if err != nil {
 			return NoType, err
 		}
@@ -5014,7 +5141,7 @@ func (c *Checker) resolveTypeASTWithEnv(nodeID ast.NodeID, subst map[token.Strin
 		children := c.AST.ExtraSlice(n.Left, n.Right)
 		elems := make([]TypeID, len(children))
 		for i, ch := range children {
-			el, err := c.resolveTypeASTWithEnv(ast.NodeID(ch), subst, envAliases, visiting)
+			el, err := c.resolveTypeASTWithEnvPtr(ast.NodeID(ch), substPtr, envAliases, visiting)
 			if err != nil {
 				return NoType, err
 			}
@@ -5046,7 +5173,7 @@ func (c *Checker) resolveTypeASTWithEnv(nodeID ast.NodeID, subst map[token.Strin
 			}
 			resolved := make([]TypeID, len(argNodes))
 			for i, an := range argNodes {
-				ty, err := c.resolveTypeASTWithEnv(an, subst, envAliases, visiting)
+				ty, err := c.resolveTypeASTWithEnvPtr(an, substPtr, envAliases, visiting)
 				if err != nil {
 					return nil, err
 				}
@@ -5072,8 +5199,9 @@ func (c *Checker) resolveTypeASTWithEnv(nodeID ast.NodeID, subst map[token.Strin
 				visiting = make(map[token.StringID]bool, 4)
 			}
 			visiting[baseSym] = true
-			defer delete(visiting, baseSym)
-			return c.expandAlias(alias, argTypes, visiting)
+			res, err := c.expandAlias(alias, argTypes, visiting)
+			delete(visiting, baseSym)
+			return res, err
 		}
 
 		switch baseName {
@@ -5137,8 +5265,8 @@ func (c *Checker) resolveTypeASTWithEnv(nodeID ast.NodeID, subst map[token.Strin
 			return c.instantiateRecord(recInfo, resolvedArgs), nil
 		}
 
-		if subst != nil {
-			if subTy, ok := subst[baseSym]; ok {
+		if substPtr != nil && *substPtr != nil {
+			if subTy, ok := (*substPtr)[baseSym]; ok {
 				subRoot := c.Types.Find(subTy)
 				subNode := c.Types.Nodes[subRoot]
 				if subNode.Kind == TyADT && (subNode.Right > 0 || subNode.Flags&TypeFlagRigid != 0) {
@@ -5163,7 +5291,7 @@ func (c *Checker) resolveTypeASTWithEnv(nodeID ast.NodeID, subst map[token.Strin
 			namedRoot := c.Types.Find(namedTy)
 			namedNode := c.Types.Nodes[namedRoot]
 			if (namedNode.Kind == TyFloat || namedNode.Kind == TyInt) && argNode != nil && argNode.Kind == ast.KindMeasureUnit {
-				mID, err := c.buildMeasureFromAST(ast.NodeID(n.Right), subst)
+				mID, err := c.buildMeasureFromAST(ast.NodeID(n.Right), substPtr)
 				if err != nil {
 					return NoType, err
 				}
