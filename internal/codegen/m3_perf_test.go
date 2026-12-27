@@ -252,3 +252,120 @@ func BenchmarkM3F02GuardedMatchCodegen(b *testing.B) {
 		})
 	}
 }
+
+func buildNestedLetNativeSource(n int) string {
+	var sb strings.Builder
+	sb.WriteString("let nestedCalc (x: int) =\n")
+	for i := 0; i < n; i++ {
+		if i == 0 {
+			fmt.Fprintf(&sb, "    let v0 = x + 1 in\n")
+		} else if i%4 == 0 {
+			fmt.Fprintf(&sb, "    let p%d = (v%d, v%d + 1) in\n", i, i-1, i-1)
+			fmt.Fprintf(&sb, "    let v%d = match p%d with | (a, b) -> a + b in\n", i, i)
+		} else {
+			fmt.Fprintf(&sb, "    let v%d = v%d + %d in\n", i, i-1, (i%7)+1)
+		}
+	}
+	fmt.Fprintf(&sb, "    v%d\n\nnestedCalc 10\n", n-1)
+	return sb.String()
+}
+
+func TestM3F03ScopedUndoTrailShadowingAndParity(t *testing.T) {
+	t.Parallel()
+
+	src := `
+// Deep shadowing across nested let, seqblock, loops, and list combinators
+let shadowTest (x: int) =
+    let a = x + 10
+    let inner1 =
+        let a = x * 2 in
+        let b = (a, a + 1) in
+        match b with | (b0, b1) -> b0 + b1
+    let inner2 =
+        let xs = [1; 2; 3; 4] in
+        let mapped = List.map (fn (a: int) -> a * 10) xs in
+        let filtered = List.filter (fn (a: int) -> a > 15) mapped in
+        List.fold (fn (acc: int) (a: int) -> acc + a) 0 filtered
+    let mutable loopSum = 0
+    for a = 1 to 5 do
+        loopSum <- loopSum + a
+    // Outer a must remain x + 10 after all inner shadow scopes unwind!
+    a + inner1 + inner2 + loopSum
+
+// Deep nested scalar + composite let chain inside native function
+let deepChain (x: int) =
+    let a0 = x + 1 in
+    let p0 = (a0, a0 + 2) in
+    let a1 = match p0 with | (x0, x1) -> x0 + x1 in
+    let a2 = a1 + 3 in
+    let p1 = (a2, a2 + 4) in
+    let a3 = match p1 with | (x0, x1) -> x0 + x1 in
+    let a4 =
+        let a3 = a3 * 10 in
+        a3 + 1
+    in
+    a3 + a4
+
+// Capture detection across inner lambda must still prevent unboxing mutated captured var
+let capturedMut (x: int) =
+    let mutable c = x
+    let inc = fn d ->
+        c <- c + d
+        c
+    inc 5
+
+printfn $"{shadowTest 3}:{deepChain 2}:{capturedMut 7}"
+`
+	prog := compileSourceForCodegenTest(t, src, false)
+	goSrcBytes, err := EmitGoSource(prog)
+	if err != nil {
+		t.Fatalf("EmitGoSource failed: %v", err)
+	}
+	goSrc := string(goSrcBytes)
+	if !strings.Contains(goSrc, "// Native unboxed Go function for shadowTest") {
+		t.Fatalf("expected shadowTest to compile as native aotFn")
+	}
+	if !strings.Contains(goSrc, "// Native unboxed Go function for deepChain") {
+		t.Fatalf("expected deepChain to compile as native aotFn")
+	}
+	if strings.Contains(goSrc, "// Native unboxed Go function for capturedMut") {
+		t.Fatalf("capturedMut captures mutable local c and must not be unboxed")
+	}
+
+	tmpDir := t.TempDir()
+	srcPath := filepath.Join(tmpDir, "undo_scope.fml")
+	binPath := filepath.Join(tmpDir, "undo_scope_bin")
+	if err := os.WriteFile(srcPath, []byte(src), 0600); err != nil {
+		t.Fatalf("write source failed: %v", err)
+	}
+	if err := BuildBinary(srcPath, binPath); err != nil {
+		t.Fatalf("BuildBinary failed: %v", err)
+	}
+	out, err := exec.Command(binPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("binary failed: %v\noutput: %s", err, string(out))
+	}
+	// shadowTest 3: a=13, inner1=6+7=13, inner2=20+30+40=90, loopSum=15 -> 13+13+90+15 = 131
+	// deepChain 2: a0=3, p0=(3,5), a1=8, a2=11, p1=(11,15), a3=26, a4=261 -> 26+261 = 287
+	// capturedMut 7: 12
+	if got := strings.TrimSpace(string(out)); got != "131:287:12" {
+		t.Fatalf("expected 131:287:12, got %q", got)
+	}
+}
+
+func BenchmarkM3F03ResolveAndAnalyzeNestedLets(b *testing.B) {
+	for _, n := range []int{32, 128, 256} {
+		b.Run(fmt.Sprintf("Lets=%d", n), func(b *testing.B) {
+			// Unoptimized preserves all nested IRLet nodes to stress lexical resolution + native emission.
+			prog := compileSourceForCodegenTest(b, buildNestedLetNativeSource(n), false)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				info := analyzeAOTScalars(prog)
+				if len(info.nativeFns) == 0 {
+					b.Fatalf("expected native fn")
+				}
+			}
+		})
+	}
+}
