@@ -6,7 +6,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"fml/internal/ir"
 	"fml/internal/parser"
@@ -533,4 +535,294 @@ func BenchmarkM3F04AnalyzeAOTScalarsCompositeChurn(b *testing.B) {
 			b.Fatalf("expected native fn")
 		}
 	}
+}
+
+func TestM3F06FastEmitOptionsAndDisassembleParity(t *testing.T) {
+	t.Parallel()
+
+	src := `
+type Pair = { A: int; B: string }
+let mk (x: int) =
+    let p = { A = x + 1; B = "hello\nworld" }
+    p.A + String.length p.B
+
+printfn (mk 40)
+`
+	prog := compileSourceForCodegenTest(t, src, false)
+
+	// Verify Disassemble produces exact canonical line format
+	dis := Disassemble(prog)
+	lines := strings.Split(strings.TrimSuffix(dis, "\n"), "\n")
+	if len(lines) != len(prog.Instrs) {
+		t.Fatalf("expected %d disassembly lines, got %d", len(prog.Instrs), len(lines))
+	}
+	foundRoot := false
+	for _, ln := range lines {
+		if strings.HasPrefix(ln, "*") {
+			foundRoot = true
+		}
+		if !strings.Contains(ln, "sub=") || !strings.Contains(ln, "flags=0x") || !strings.Contains(ln, "data=") {
+			t.Fatalf("malformed disassembly line: %q", ln)
+		}
+	}
+	if !foundRoot {
+		t.Fatalf("expected root marker '*' in Disassemble output")
+	}
+
+	// Default EmitGoSource includes disassembly comments & formatting
+	defaultSrc, err := EmitGoSource(prog)
+	if err != nil {
+		t.Fatalf("EmitGoSource failed: %v", err)
+	}
+	if !strings.Contains(string(defaultSrc), "// Lowered 10-Opcode IR Disassembly:") {
+		t.Fatalf("expected default EmitGoSource to include disassembly comments")
+	}
+
+	// Fast build options omit disassembly comments & skip go/format.Source while remaining valid Go
+	fastSrc, err := EmitGoSourceWithOptions(prog, AOTOptions{SkipDisassembly: true, SkipFormat: true})
+	if err != nil {
+		t.Fatalf("EmitGoSourceWithOptions(fast) failed: %v", err)
+	}
+	if strings.Contains(string(fastSrc), "// Lowered 10-Opcode IR Disassembly:") {
+		t.Fatalf("expected SkipDisassembly=true to omit disassembly comments")
+	}
+	if len(fastSrc) >= len(defaultSrc) {
+		t.Fatalf("expected fast Go source (%d B) to be smaller than default (%d B)", len(fastSrc), len(defaultSrc))
+	}
+
+	// BuildBinary (which uses SkipDisassembly+SkipFormat) must compile & run cleanly
+	tmpDir := t.TempDir()
+	srcPath := filepath.Join(tmpDir, "fast_emit.fml")
+	binPath := filepath.Join(tmpDir, "fast_emit_bin")
+	if err := os.WriteFile(srcPath, []byte(src), 0600); err != nil {
+		t.Fatalf("write source failed: %v", err)
+	}
+	if err := BuildBinary(srcPath, binPath); err != nil {
+		t.Fatalf("BuildBinary failed: %v", err)
+	}
+	out, err := exec.Command(binPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("binary failed: %v\noutput: %s", err, string(out))
+	}
+	// 40 + 1 + len("hello\nworld") = 41 + 11 = 52
+	if got := strings.TrimSpace(string(out)); got != "52" {
+		t.Fatalf("expected 52, got %q", got)
+	}
+}
+
+func TestM3F07CompileCacheStatFastPathConcurrencyAndEviction(t *testing.T) {
+	// Not parallel because it manipulates process-wide DefaultCache.
+	InvalidateCache()
+
+	dir := t.TempDir()
+	past := time.Now().Add(-2 * time.Second)
+	depPath := filepath.Join(dir, "helper.fml")
+	if err := os.WriteFile(depPath, []byte("let helper x = x + 1\n"), 0600); err != nil {
+		t.Fatalf("write dep failed: %v", err)
+	}
+	mainPath := filepath.Join(dir, "main.fml")
+	if err := os.WriteFile(mainPath, []byte("10 + 20\n"), 0600); err != nil {
+		t.Fatalf("write main failed: %v", err)
+	}
+	_ = os.Chtimes(depPath, past, past)
+	_ = os.Chtimes(mainPath, past, past)
+	_ = os.Chtimes(dir, past, past)
+
+	// 1. Warmup + stat-based fast-path hit
+	p1, err := CompileFile(mainPath)
+	if err != nil {
+		t.Fatalf("initial CompileFile failed: %v", err)
+	}
+	if CacheHits(mainPath) != 0 {
+		t.Fatalf("expected 0 hits on warmup, got %d", CacheHits(mainPath))
+	}
+	if int64(p1.Instrs[p1.Root].Data) != 30 {
+		t.Fatalf("expected ConstInt(30), got %+v", p1.Instrs[p1.Root])
+	}
+
+	// Verify stamps are settled (non-racy) and validateCacheEntryStamps succeeds
+	absMain, _ := filepath.Abs(mainPath)
+	DefaultCache.mu.RLock()
+	entry := DefaultCache.entries[absMain]
+	DefaultCache.mu.RUnlock()
+	if entry == nil || !validateCacheEntryStamps(entry) {
+		t.Fatalf("expected settled cache entry to pass stat-only validation")
+	}
+
+	// 2. Concurrent RLock cache hits + clone isolation (verifies zero races under -race)
+	const workers = 12
+	const iters = 15
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := 0; w < workers; w++ {
+		go func(wID int) {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				p, err := CompileFile(mainPath)
+				if err != nil {
+					t.Errorf("concurrent CompileFile failed: %v", err)
+					return
+				}
+				if int64(p.Instrs[p.Root].Data) != 30 {
+					t.Errorf("expected 30, got %+v", p.Instrs[p.Root])
+					return
+				}
+				// Mutate returned clone to prove complete isolation from cached Program
+				p.Instrs[p.Root].Data = uint64(999 + wID)
+				p.Strings.InternString(fmt.Sprintf("worker_mut_%d_%d", wID, i))
+			}
+		}(w)
+	}
+	wg.Wait()
+	if got := CacheHits(mainPath); got != workers*iters {
+		t.Fatalf("expected %d concurrent cache hits, got %d", workers*iters, got)
+	}
+
+	// 3. Same-size edit with updated mtime must invalidate stat fast path
+	if err := os.WriteFile(mainPath, []byte("20 + 22\n"), 0600); err != nil {
+		t.Fatalf("rewrite main failed: %v", err)
+	}
+	p2, err := CompileFile(mainPath)
+	if err != nil {
+		t.Fatalf("recompile after edit failed: %v", err)
+	}
+	if CacheHits(mainPath) != 0 {
+		t.Fatalf("expected hit counter reset to 0 after edit, got %d", CacheHits(mainPath))
+	}
+	if int64(p2.Instrs[p2.Root].Data) != 42 {
+		t.Fatalf("expected ConstInt(42), got %+v", p2.Instrs[p2.Root])
+	}
+
+	// 4. Racy same-millisecond overwrite with identical byte length must STILL invalidate!
+	if err := os.WriteFile(mainPath, []byte("30 + 33\n"), 0600); err != nil {
+		t.Fatalf("racy rewrite failed: %v", err)
+	}
+	p3, err := CompileFile(mainPath)
+	if err != nil {
+		t.Fatalf("recompile after racy overwrite failed: %v", err)
+	}
+	if int64(p3.Instrs[p3.Root].Data) != 63 {
+		t.Fatalf("racy same-length overwrite was not invalidated: expected 63, got %+v", p3.Instrs[p3.Root])
+	}
+
+	// 5. Adding a new tracked file in dir must invalidate settled stat cache
+	_ = os.Chtimes(mainPath, past, past)
+	_ = os.Chtimes(dir, past, past)
+	if _, err := CompileFile(mainPath); err != nil {
+		t.Fatalf("CompileFile failed: %v", err)
+	}
+	if _, err := CompileFile(mainPath); err != nil {
+		t.Fatalf("second CompileFile failed: %v", err)
+	}
+	newDep := filepath.Join(dir, "extra.fml")
+	if err := os.WriteFile(newDep, []byte("let z = 1\n"), 0600); err != nil {
+		t.Fatalf("write newDep failed: %v", err)
+	}
+	if _, err := CompileFile(mainPath); err != nil {
+		t.Fatalf("CompileFile after dir change failed: %v", err)
+	}
+	if CacheHits(mainPath) != 0 {
+		t.Fatalf("expected adding a new .fml file in workspace dir to invalidate cache, got hits=%d", CacheHits(mainPath))
+	}
+
+	// 6. Bounded cache eviction keeps len(DefaultCache.entries) <= maxCompileCacheEntries
+	InvalidateCache()
+	evictDir := t.TempDir()
+	for i := 0; i < maxCompileCacheEntries+8; i++ {
+		fp := filepath.Join(evictDir, fmt.Sprintf("u_%03d.fml", i))
+		if err := os.WriteFile(fp, []byte(fmt.Sprintf("%d + 1\n", i)), 0600); err != nil {
+			t.Fatalf("write evict file failed: %v", err)
+		}
+		if _, err := CompileFile(fp); err != nil {
+			t.Fatalf("CompileFile(%d) failed: %v", i, err)
+		}
+	}
+	DefaultCache.mu.RLock()
+	cacheLen := len(DefaultCache.entries)
+	DefaultCache.mu.RUnlock()
+	if cacheLen > maxCompileCacheEntries {
+		t.Fatalf("expected cache bounded to <= %d entries, got %d", maxCompileCacheEntries, cacheLen)
+	}
+	InvalidateCache()
+}
+
+func BenchmarkM3F06Disassemble(b *testing.B) {
+	prog := compileSourceForCodegenTest(b, buildCompositeChurnSource(24), false)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		s := Disassemble(prog)
+		if len(s) == 0 {
+			b.Fatalf("empty disassembly")
+		}
+	}
+}
+
+func BenchmarkM3F06EmitGoSourceBuildFast(b *testing.B) {
+	prog := compileSourceForCodegenTest(b, buildCompositeChurnSource(12), false)
+	b.Run("Default", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := EmitGoSource(prog); err != nil {
+				b.Fatalf("EmitGoSource failed: %v", err)
+			}
+		}
+	})
+	b.Run("BuildFast_SkipDisasmAndFormat", func(b *testing.B) {
+		opts := AOTOptions{SkipDisassembly: true, SkipFormat: true}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := EmitGoSourceWithOptions(prog, opts); err != nil {
+				b.Fatalf("EmitGoSourceWithOptions failed: %v", err)
+			}
+		}
+	})
+}
+
+func BenchmarkM3F07CompileFileCacheHit(b *testing.B) {
+	InvalidateCache()
+	dir := b.TempDir()
+	past := time.Now().Add(-5 * time.Second)
+	for i := 0; i < 30; i++ {
+		p := filepath.Join(dir, fmt.Sprintf("mod_%02d.fml", i))
+		content := fmt.Sprintf("let f%d (x: int) = x + %d\n%s\n", i, i, strings.Repeat("// padding line for realistic file size\n", 10))
+		if err := os.WriteFile(p, []byte(content), 0600); err != nil {
+			b.Fatalf("write dep failed: %v", err)
+		}
+		_ = os.Chtimes(p, past, past)
+	}
+	mainPath := filepath.Join(dir, "main.fml")
+	if err := os.WriteFile(mainPath, []byte("let rec fib n = if n <= 1 then n else fib (n - 1) + fib (n - 2)\nfib 10\n"), 0600); err != nil {
+		b.Fatalf("write main failed: %v", err)
+	}
+	_ = os.Chtimes(mainPath, past, past)
+	_ = os.Chtimes(dir, past, past)
+
+	if _, err := CompileFile(mainPath); err != nil {
+		b.Fatalf("warmup CompileFile failed: %v", err)
+	}
+
+	b.Run("Sequential", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			if _, err := CompileFile(mainPath); err != nil {
+				b.Fatalf("CompileFile failed: %v", err)
+			}
+		}
+	})
+
+	b.Run("Parallel", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				if _, err := CompileFile(mainPath); err != nil {
+					b.Errorf("CompileFile failed: %v", err)
+				}
+			}
+		})
+	})
 }

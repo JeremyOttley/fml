@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"fml/internal/ir"
@@ -37,15 +38,45 @@ var WarningWriter io.Writer = os.Stderr
 // executables (which may also be overridden at runtime via --max-steps and
 // --timeout flags).
 type AOTOptions struct {
-	MaxSteps      int64
-	Timeout       time.Duration
-	WarningWriter io.Writer
+	MaxSteps        int64
+	Timeout         time.Duration
+	WarningWriter   io.Writer
+	SkipDisassembly bool // Omit IR disassembly comments in generated Go source
+	SkipFormat      bool // Skip go/format.Source formatting pass
+}
+
+const (
+	maxCompileCacheEntries = 128
+	racyMtimeWindow        = 20 * time.Millisecond
+)
+
+type fileStatStamp struct {
+	path    string
+	size    int64
+	modTime time.Time
+	racy    bool
+	hash    [32]byte
+}
+
+type dirStatStamp struct {
+	path    string
+	modTime time.Time
+	racy    bool
+}
+
+type cacheStampSnapshot struct {
+	fileStamps       []fileStatStamp
+	dirStamps        []dirStatStamp
+	missingManifests []string
+	hasRacy          bool
 }
 
 type cacheEntry struct {
-	digest [32]byte
-	prog   *ir.Program
-	hits   uint64
+	digest   [32]byte
+	prog     *ir.Program
+	hits     atomic.Uint64
+	lastUsed atomic.Uint64
+	stamps   atomic.Pointer[cacheStampSnapshot]
 }
 
 // CompileCache provides a thread-safe incremental query cache for compiled FML units.
@@ -54,6 +85,7 @@ type cacheEntry struct {
 type CompileCache struct {
 	mu      sync.RWMutex
 	entries map[string]*cacheEntry
+	seq     atomic.Uint64
 }
 
 // DefaultCache is the process-wide incremental compilation query cache.
@@ -75,9 +107,10 @@ func CacheHits(srcPath string) uint64 {
 		abs = srcPath
 	}
 	DefaultCache.mu.RLock()
-	defer DefaultCache.mu.RUnlock()
-	if e, ok := DefaultCache.entries[abs]; ok {
-		return e.hits
+	e := DefaultCache.entries[abs]
+	DefaultCache.mu.RUnlock()
+	if e != nil {
+		return e.hits.Load()
 	}
 	return 0
 }
@@ -96,23 +129,101 @@ func isDigestTrackedFile(name string) bool {
 }
 
 func computeCompilationDigest(srcPath string) ([32]byte, error) {
+	sum, _, err := computeCompilationDigestWithStamps(srcPath)
+	return sum, err
+}
+
+func computeCompilationDigestWithStamps(srcPath string) ([32]byte, *cacheStampSnapshot, error) {
+	cachedAt := time.Now()
 	h := sha256.New()
+	srcInfo, err := os.Stat(srcPath)
+	if err != nil {
+		return [32]byte{}, nil, err
+	}
 	src, err := os.ReadFile(srcPath)
 	if err != nil {
-		return [32]byte{}, err
+		return [32]byte{}, nil, err
 	}
 	h.Write(src)
 	h.Write([]byte{0})
+
+	hasRacy := false
+	seenDirStamps := make(map[string]bool, 16)
+	var dirStamps []dirStatStamp
+	addDirStamp := func(dirPath string, modTime time.Time) {
+		clean := filepath.Clean(dirPath)
+		if seenDirStamps[clean] {
+			return
+		}
+		seenDirStamps[clean] = true
+		racy := cachedAt.Sub(modTime) < racyMtimeWindow
+		if racy {
+			hasRacy = true
+		}
+		dirStamps = append(dirStamps, dirStatStamp{
+			path:    clean,
+			modTime: modTime,
+			racy:    racy,
+		})
+	}
+
+	seenFileStamps := make(map[string]bool, 32)
+	var fileStamps []fileStatStamp
+	addFileStamp := func(fp string, size int64, modTime time.Time, content []byte) {
+		clean := filepath.Clean(fp)
+		if seenFileStamps[clean] {
+			return
+		}
+		seenFileStamps[clean] = true
+		racy := cachedAt.Sub(modTime) < racyMtimeWindow
+		if racy {
+			hasRacy = true
+		}
+		st := fileStatStamp{
+			path:    clean,
+			size:    size,
+			modTime: modTime,
+			racy:    racy,
+		}
+		if st.racy {
+			st.hash = sha256.Sum256(content)
+		}
+		fileStamps = append(fileStamps, st)
+	}
+	addFileStamp(srcPath, srcInfo.Size(), srcInfo.ModTime(), src)
+
 	baseDir := filepath.Dir(srcPath)
+	// Track absent ancestor fml.toml paths probed by project.Discover so creating a
+	// new fml.toml in any parent directory invalidates the stat fast path without
+	// being perturbed by unrelated mtime churn in shared ancestors like /tmp.
+	var missingManifests []string
+	curDir := baseDir
+	for {
+		manifestPath := filepath.Join(curDir, project.ManifestFilename)
+		if _, sErr := os.Stat(manifestPath); sErr == nil {
+			break
+		} else if os.IsNotExist(sErr) {
+			missingManifests = append(missingManifests, manifestPath)
+		}
+		parent := filepath.Dir(curDir)
+		if parent == curDir {
+			break
+		}
+		curDir = parent
+	}
+
 	roots := []string{baseDir}
 	if manifest, mErr := project.Discover(srcPath); mErr == nil && manifest != nil {
 		if paths, pErr := manifest.ResolvePaths(); pErr == nil && paths != nil {
 			for _, mPath := range paths.Manifests {
-				if b, rErr := os.ReadFile(mPath); rErr == nil {
-					h.Write([]byte(mPath))
-					h.Write([]byte{0})
-					h.Write(b)
-					h.Write([]byte{0})
+				if fi, sErr := os.Stat(mPath); sErr == nil {
+					if b, rErr := os.ReadFile(mPath); rErr == nil {
+						h.Write([]byte(mPath))
+						h.Write([]byte{0})
+						h.Write(b)
+						h.Write([]byte{0})
+						addFileStamp(mPath, fi.Size(), fi.ModTime(), b)
+					}
 				}
 			}
 			for _, td := range paths.TrackedDirs {
@@ -141,7 +252,13 @@ func computeCompilationDigest(srcPath string) ([32]byte, error) {
 				return nil
 			}
 			rel, err := filepath.Rel(rootDir, path)
-			if err != nil || rel == "." {
+			if err != nil {
+				return nil
+			}
+			if rel == "." {
+				if fi, iErr := d.Info(); iErr == nil {
+					addDirStamp(path, fi.ModTime())
+				}
 				return nil
 			}
 			if d.Type()&os.ModeSymlink != 0 {
@@ -155,6 +272,9 @@ func computeCompilationDigest(srcPath string) ([32]byte, error) {
 				}
 				if strings.Count(relSlash, "/")+1 > maxDigestWalkDepth {
 					return filepath.SkipDir
+				}
+				if fi, iErr := d.Info(); iErr == nil {
+					addDirStamp(path, fi.ModTime())
 				}
 				return nil
 			}
@@ -178,20 +298,74 @@ func computeCompilationDigest(srcPath string) ([32]byte, error) {
 	for _, fp := range absFiles {
 		h.Write([]byte(fp))
 		h.Write([]byte{0})
+		fi, sErr := os.Stat(fp)
 		if b, err := os.ReadFile(fp); err == nil {
 			h.Write(b)
+			if sErr == nil {
+				addFileStamp(fp, fi.Size(), fi.ModTime(), b)
+			}
 		}
 		h.Write([]byte{0})
 	}
 	var sum [32]byte
 	copy(sum[:], h.Sum(nil))
-	return sum, nil
+	snap := &cacheStampSnapshot{
+		fileStamps:       fileStamps,
+		dirStamps:        dirStamps,
+		missingManifests: missingManifests,
+		hasRacy:          hasRacy,
+	}
+	return sum, snap, nil
+}
+
+func validateCacheEntryStamps(entry *cacheEntry) bool {
+	if entry == nil {
+		return false
+	}
+	snap := entry.stamps.Load()
+	if snap == nil || len(snap.fileStamps) == 0 {
+		return false
+	}
+	for _, mp := range snap.missingManifests {
+		if _, err := os.Stat(mp); !os.IsNotExist(err) {
+			return false
+		}
+	}
+	for i := range snap.dirStamps {
+		ds := &snap.dirStamps[i]
+		if ds.racy {
+			return false
+		}
+		fi, err := os.Stat(ds.path)
+		if err != nil || !fi.IsDir() || !fi.ModTime().Equal(ds.modTime) {
+			return false
+		}
+	}
+	for i := range snap.fileStamps {
+		fs := &snap.fileStamps[i]
+		fi, err := os.Stat(fs.path)
+		if err != nil || fi.IsDir() || fi.Size() != fs.size || !fi.ModTime().Equal(fs.modTime) {
+			return false
+		}
+		if fs.racy {
+			b, rErr := os.ReadFile(fs.path)
+			if rErr != nil || sha256.Sum256(b) != fs.hash {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func cloneProgram(src *ir.Program) *ir.Program {
-	stringsCopy := token.NewStringTable(4096, src.Strings.Len()+64)
-	for id := 1; id <= src.Strings.Len(); id++ {
-		stringsCopy.InternString(src.Strings.String(token.StringID(id)))
+	nSyms := src.Strings.Len()
+	byteCap := nSyms * 12
+	if byteCap < 4096 {
+		byteCap = 4096
+	}
+	stringsCopy := token.NewStringTable(byteCap, nSyms+64)
+	for id := 1; id <= nSyms; id++ {
+		stringsCopy.Intern(src.Strings.Bytes(token.StringID(id)))
 	}
 	instrs := make([]ir.IRInstr, len(src.Instrs))
 	copy(instrs, src.Instrs)
@@ -224,32 +398,85 @@ var irKindNames = [...]string{
 	ir.IRStore:  "IRStore",
 }
 
-// Disassemble renders a human-readable disassembly of a lowered 10-opcode ir.Program.
-func Disassemble(prog *ir.Program) string {
-	var buf bytes.Buffer
+const hexLowerDigits = "0123456789abcdef"
+
+func appendQuotedBytes(dst, src []byte) []byte {
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		if c < 0x20 || c >= 0x7f || c == '"' || c == '\\' {
+			return strconv.AppendQuote(dst, string(src))
+		}
+	}
+	dst = append(dst, '"')
+	dst = append(dst, src...)
+	dst = append(dst, '"')
+	return dst
+}
+
+func disassembleTo(buf *bytes.Buffer, prog *ir.Program, linePrefix string) {
+	if prog == nil || len(prog.Instrs) == 0 {
+		return
+	}
+	buf.Grow(len(prog.Instrs) * (72 + len(linePrefix)))
+	var lineBuf [256]byte
 	for i, ins := range prog.Instrs {
+		b := lineBuf[:0]
+		if linePrefix != "" {
+			b = append(b, linePrefix...)
+		}
+		if ir.InstrID(i) == prog.Root {
+			b = append(b, '*')
+		} else {
+			b = append(b, ' ')
+		}
+		b = append(b, '[')
+		if i < 10 {
+			b = append(b, '0', '0')
+		} else if i < 100 {
+			b = append(b, '0')
+		}
+		b = strconv.AppendInt(b, int64(i), 10)
+		b = append(b, "] "...)
 		kindStr := "UNKNOWN"
 		if int(ins.Kind) < len(irKindNames) {
 			kindStr = irKindNames[ins.Kind]
 		}
-		var sym string
+		b = append(b, kindStr...)
+		for pad := len(kindStr); pad < 8; pad++ {
+			b = append(b, ' ')
+		}
+		b = append(b, " sub="...)
+		b = strconv.AppendUint(b, uint64(ins.SubOp), 10)
+		b = append(b, " flags=0x"...)
+		b = append(b, hexLowerDigits[ins.Flags>>4], hexLowerDigits[ins.Flags&0x0f])
+		b = append(b, " arg0="...)
+		b = strconv.AppendUint(b, uint64(ins.Arg0), 10)
+		b = append(b, " arg1="...)
+		b = strconv.AppendUint(b, uint64(ins.Arg1), 10)
+		b = append(b, " aux="...)
+		b = strconv.AppendUint(b, uint64(ins.Aux), 10)
+		b = append(b, " data="...)
+		b = strconv.AppendUint(b, ins.Data, 10)
+		b = append(b, ' ')
 		if (ins.Kind == ir.IRLet || ins.Kind == ir.IRVar || ins.Kind == ir.IRFn ||
 			(ins.Kind == ir.IRAlloc && ins.SubOp == ir.AllocADT) ||
 			(ins.Kind == ir.IRLoad && ins.SubOp == ir.LoadRecordField) ||
 			(ins.Kind == ir.IRStore && ins.SubOp != ir.StoreArrayElem)) && ins.Data != 0 {
-			sym = prog.Strings.String(token.StringID(ins.Data))
+			b = append(b, prog.Strings.Bytes(token.StringID(ins.Data))...)
 		} else if ins.Kind == ir.IRConst && ins.SubOp == ir.ConstString {
-			sym = fmt.Sprintf("%q", prog.Strings.String(token.StringID(ins.Data)))
+			b = appendQuotedBytes(b, prog.Strings.Bytes(token.StringID(ins.Data)))
 		} else if ins.Kind == ir.IRConst && ins.SubOp == ir.ConstInt {
-			sym = fmt.Sprintf("%d", int64(ins.Data))
+			b = strconv.AppendInt(b, int64(ins.Data), 10)
 		}
-		marker := " "
-		if ir.InstrID(i) == prog.Root {
-			marker = "*"
-		}
-		fmt.Fprintf(&buf, "%s[%03d] %-8s sub=%d flags=0x%02x arg0=%d arg1=%d aux=%d data=%d %s\n",
-			marker, i, kindStr, ins.SubOp, ins.Flags, ins.Arg0, ins.Arg1, ins.Aux, ins.Data, sym)
+		b = append(b, '\n')
+		buf.Write(b)
 	}
+}
+
+// Disassemble renders a human-readable disassembly of a lowered 10-opcode ir.Program.
+func Disassemble(prog *ir.Program) string {
+	var buf bytes.Buffer
+	disassembleTo(&buf, prog, "")
 	return buf.String()
 }
 
@@ -261,18 +488,32 @@ func CompileFile(srcPath string) (*ir.Program, error) {
 	if err != nil {
 		absPath = srcPath
 	}
-	digest, hasDigest := [32]byte{}, false
-	if d, dErr := computeCompilationDigest(absPath); dErr == nil {
-		digest = d
-		hasDigest = true
-		DefaultCache.mu.Lock()
-		if entry, ok := DefaultCache.entries[absPath]; ok && entry.digest == digest {
-			entry.hits++
-			cached := cloneProgram(entry.prog)
-			DefaultCache.mu.Unlock()
-			return cached, nil
+
+	// Fast path: stat-validate cached entry under RLock (releasing lock before
+	// os.Stat checks and cloneProgram so concurrent readers never serialize).
+	DefaultCache.mu.RLock()
+	existing := DefaultCache.entries[absPath]
+	DefaultCache.mu.RUnlock()
+	if existing != nil && validateCacheEntryStamps(existing) {
+		existing.hits.Add(1)
+		existing.lastUsed.Store(DefaultCache.seq.Add(1))
+		return cloneProgram(existing.prog), nil
+	}
+
+	digest, snap, dErr := computeCompilationDigestWithStamps(absPath)
+	hasDigest := dErr == nil
+	if hasDigest {
+		DefaultCache.mu.RLock()
+		entry := DefaultCache.entries[absPath]
+		DefaultCache.mu.RUnlock()
+		if entry != nil && entry.digest == digest {
+			entry.hits.Add(1)
+			entry.lastUsed.Store(DefaultCache.seq.Add(1))
+			if curSnap := entry.stamps.Load(); (curSnap == nil || curSnap.hasRacy) && snap != nil && !snap.hasRacy {
+				entry.stamps.Store(snap)
+			}
+			return cloneProgram(entry.prog), nil
 		}
-		DefaultCache.mu.Unlock()
 	}
 
 	p, root, err := parser.ParseFile(srcPath, nil)
@@ -293,11 +534,27 @@ func CompileFile(srcPath string) (*ir.Program, error) {
 	ir.Optimize(prog)
 
 	if hasDigest {
-		DefaultCache.mu.Lock()
-		DefaultCache.entries[absPath] = &cacheEntry{
+		newEntry := &cacheEntry{
 			digest: digest,
 			prog:   cloneProgram(prog),
 		}
+		newEntry.stamps.Store(snap)
+		newEntry.lastUsed.Store(DefaultCache.seq.Add(1))
+		DefaultCache.mu.Lock()
+		if _, exists := DefaultCache.entries[absPath]; !exists && len(DefaultCache.entries) >= maxCompileCacheEntries {
+			var evictKey string
+			var oldest uint64 = ^uint64(0)
+			for k, e := range DefaultCache.entries {
+				if lu := e.lastUsed.Load(); lu < oldest {
+					oldest = lu
+					evictKey = k
+				}
+			}
+			if evictKey != "" {
+				delete(DefaultCache.entries, evictKey)
+			}
+		}
+		DefaultCache.entries[absPath] = newEntry
 		DefaultCache.mu.Unlock()
 	}
 	return prog, nil
@@ -336,16 +593,12 @@ func EmitGoSourceWithOptions(prog *ir.Program, opts AOTOptions) ([]byte, error) 
 	buf.WriteString("var _ = strings.TrimSpace\n")
 	buf.WriteString("var _ = utf8.RuneCountInString\n\n")
 
-	// Emit human-readable disassembly comments
-	buf.WriteString("// Lowered 10-Opcode IR Disassembly:\n")
-	for _, line := range bytes.Split([]byte(Disassemble(prog)), []byte("\n")) {
-		if len(line) > 0 {
-			buf.WriteString("// ")
-			buf.Write(line)
-			buf.WriteByte('\n')
-		}
+	// Emit human-readable disassembly comments unless skipped (e.g., temp go build).
+	if !opts.SkipDisassembly {
+		buf.WriteString("// Lowered 10-Opcode IR Disassembly:\n")
+		disassembleTo(&buf, prog, "// ")
+		buf.WriteByte('\n')
 	}
-	buf.WriteByte('\n')
 
 	// Emit direct compiled Go instruction evaluator `evalAOT` with TCO jump loop
 	// and unboxed scalar specialization (`int64`, `float64`, `bool`).
@@ -384,9 +637,12 @@ func EmitGoSourceWithOptions(prog *ir.Program, opts AOTOptions) ([]byte, error) 
 
 	buf.WriteString("func buildProgram() *ir.Program {\n")
 	buf.WriteString("\tstrings := token.NewStringTable(4096, 512)\n")
+	var internLineBuf [160]byte
 	for id := 1; id <= prog.Strings.Len(); id++ {
-		s := prog.Strings.String(token.StringID(id))
-		fmt.Fprintf(&buf, "\tstrings.InternString(%q)\n", s)
+		b := append(internLineBuf[:0], "\tstrings.InternString("...)
+		b = appendQuotedBytes(b, prog.Strings.Bytes(token.StringID(id)))
+		b = append(b, ")\n"...)
+		buf.Write(b)
 	}
 	buf.WriteString("\treturn &ir.Program{\n")
 	buf.WriteString("\t\tStrings: strings,\n")
@@ -454,6 +710,9 @@ func EmitGoSourceWithOptions(prog *ir.Program, opts AOTOptions) ([]byte, error) 
 	buf.WriteString("\t}\n")
 	buf.WriteString("}\n")
 
+	if opts.SkipFormat {
+		return buf.Bytes(), nil
+	}
 	formatted, err := format.Source(buf.Bytes())
 	if err != nil {
 		return buf.Bytes(), nil
@@ -5661,7 +5920,10 @@ func BuildBinaryWithOptions(srcPath, outBinPath string, opts AOTOptions) error {
 			fmt.Fprintln(warnOut, w)
 		}
 	}
-	goSrc, err := EmitGoSourceWithOptions(prog, opts)
+	emitOpts := opts
+	emitOpts.SkipDisassembly = true
+	emitOpts.SkipFormat = true
+	goSrc, err := EmitGoSourceWithOptions(prog, emitOpts)
 	if err != nil {
 		return err
 	}
