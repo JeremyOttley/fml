@@ -1,6 +1,9 @@
 package stdlib
 
 import (
+	"hash/fnv"
+	"math"
+	"strings"
 	"sync"
 	"testing"
 	"unicode/utf8"
@@ -889,5 +892,296 @@ func BenchmarkM5F10ListZip(b *testing.B) {
 		if _, err := listZip.Fn(vm, callArgs); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+func TestM5F13InlineFNVHashParityAndZeroAlloc(t *testing.T) {
+	// Verify bit-for-bit parity with standard hash/fnv.New64a on composite values.
+	refHash := func(v runtime.Value) uint64 {
+		h := fnv.New64a()
+		var walk func(v runtime.Value, depth int)
+		walk = func(v runtime.Value, depth int) {
+			v = runtime.Deref(v)
+			if depth > 16 {
+				_, _ = h.Write([]byte{'D'})
+				return
+			}
+			var b [8]byte
+			putU64 := func(tag byte, u uint64) {
+				_, _ = h.Write([]byte{tag})
+				b[0] = byte(u)
+				b[1] = byte(u >> 8)
+				b[2] = byte(u >> 16)
+				b[3] = byte(u >> 24)
+				b[4] = byte(u >> 32)
+				b[5] = byte(u >> 40)
+				b[6] = byte(u >> 48)
+				b[7] = byte(u >> 56)
+				_, _ = h.Write(b[:])
+			}
+			switch tv := v.(type) {
+			case runtime.UnitVal:
+				_, _ = h.Write([]byte{'U'})
+			case runtime.BoolVal:
+				if tv.V {
+					_, _ = h.Write([]byte{'B', 1})
+				} else {
+					_, _ = h.Write([]byte{'B', 0})
+				}
+			case runtime.IntVal:
+				putU64('I', uint64(tv.V))
+			case runtime.FloatVal:
+				f := tv.V
+				if f == 0 {
+					f = 0
+				}
+				putU64('F', math.Float64bits(f))
+			case runtime.StringVal:
+				putU64('S', uint64(len(tv.V)))
+				_, _ = h.Write([]byte(tv.V))
+			case runtime.TupleVal:
+				putU64('T', uint64(len(tv.Elems)))
+				for _, e := range tv.Elems {
+					walk(e, depth+1)
+				}
+			case *runtime.ListVal:
+				_, _ = h.Write([]byte{'L'})
+				for curr := tv; curr != nil && !curr.Empty; curr = curr.Tail {
+					walk(curr.Head, depth+1)
+				}
+				_, _ = h.Write([]byte{0})
+			case runtime.ADTVal:
+				putU64('A', uint64(len(tv.TagName)))
+				_, _ = h.Write([]byte(tv.TagName))
+				if tv.Payload != nil {
+					walk(tv.Payload, depth+1)
+				}
+			default:
+				s := v.String()
+				putU64('X', uint64(len(s)))
+				_, _ = h.Write([]byte(s))
+			}
+		}
+		walk(v, 0)
+		return h.Sum64()
+	}
+
+	var deep runtime.Value = runtime.IntVal{V: 1}
+	for i := 0; i < 20; i++ {
+		deep = runtime.TupleVal{Elems: []runtime.Value{deep}}
+	}
+
+	composite := runtime.TupleVal{Elems: []runtime.Value{
+		runtime.StringVal{V: "composite-key"},
+		runtime.IntVal{V: -42},
+		runtime.FloatVal{V: math.Copysign(0, -1)},
+		runtime.BoolVal{V: true},
+		runtime.Unit,
+		runtime.SliceToList([]runtime.Value{runtime.StringVal{V: "a"}, runtime.StringVal{V: "b"}}),
+		runtime.ADTVal{TagName: "Some", Payload: runtime.StringVal{V: "inner"}},
+	}}
+
+	samples := []runtime.Value{
+		runtime.Unit,
+		runtime.BoolVal{V: true},
+		runtime.BoolVal{V: false},
+		runtime.IntVal{V: 123456789},
+		runtime.FloatVal{V: 0.0},
+		runtime.FloatVal{V: math.Copysign(0, -1)},
+		runtime.FloatVal{V: 3.14159},
+		runtime.StringVal{V: "hello world"},
+		composite,
+		deep,
+	}
+	for i, s := range samples {
+		got := hashRuntimeVal(s)
+		want := refHash(s)
+		if got != want {
+			t.Fatalf("sample[%d] hash mismatch: got %x want %x", i, got, want)
+		}
+	}
+
+	// Verify -0.0 and +0.0 produce identical hashes.
+	if hashRuntimeVal(runtime.FloatVal{V: 0.0}) != hashRuntimeVal(runtime.FloatVal{V: math.Copysign(0, -1)}) {
+		t.Fatalf("expected +0.0 and -0.0 to hash identically")
+	}
+
+	// Verify zero heap allocations when hashing composite keys.
+	var keyVal runtime.Value = composite
+	allocs := testing.AllocsPerRun(100, func() {
+		_ = hashRuntimeVal(keyVal)
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs for hashRuntimeVal(composite), got %v", allocs)
+	}
+}
+
+func TestM5F14SubstringAndLinesParity(t *testing.T) {
+	refSub := func(s string, startI64, lengthI64 int64) string {
+		if startI64 < 0 {
+			startI64 = 0
+		}
+		if lengthI64 <= 0 {
+			return ""
+		}
+		runes := []rune(s)
+		n := int64(len(runes))
+		if startI64 >= n {
+			return ""
+		}
+		if lengthI64 > n-startI64 {
+			lengthI64 = n - startI64
+		}
+		return string(runes[int(startI64) : int(startI64)+int(lengthI64)])
+	}
+
+	subCases := []struct {
+		s          string
+		start, len int64
+	}{
+		{"", 0, 5},
+		{"abcdef", 0, 3},
+		{"abcdef", 2, 3},
+		{"abcdef", -5, 2},
+		{"abcdef", 2, 0},
+		{"abcdef", 2, -1},
+		{"abcdef", 6, 2},
+		{"abcdef", 10, 5},
+		{"abcdef", 1, math.MaxInt64},
+		{"héllo 🌍日本語!", 0, 1},
+		{"héllo 🌍日本語!", 1, 6},
+		{"héllo 🌍日本語!", 6, 4},
+		{"héllo 🌍日本語!", 7, 100},
+		{"héllo 🌍日本語!", 11, 5},
+		{"a\xffb\xfe日本語", 0, 5},
+		{"a\xffb\xfe日本語", 1, 3},
+	}
+	for _, tc := range subCases {
+		got := substringRunes(tc.s, tc.start, tc.len)
+		want := refSub(tc.s, tc.start, tc.len)
+		if got != want {
+			t.Fatalf("substringRunes(%q, %d, %d) = %q, want %q", tc.s, tc.start, tc.len, got, want)
+		}
+	}
+
+	// Verify 0 allocs for ASCII and valid UTF-8 substringRunes.
+	asciiStr := strings.Repeat("abcdefghij", 1000)
+	if allocs := testing.AllocsPerRun(100, func() {
+		_ = substringRunes(asciiStr, 100, 20)
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocs for ASCII substringRunes, got %v", allocs)
+	}
+	utf8Str := strings.Repeat("héllo🌍日本語", 200)
+	if allocs := testing.AllocsPerRun(100, func() {
+		_ = substringRunes(utf8Str, 10, 15)
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocs for valid UTF-8 substringRunes, got %v", allocs)
+	}
+
+	// Verify String.lines (trimTrailingNewline=false) parity.
+	refStringLines := func(raw string) []string {
+		s := strings.ReplaceAll(raw, "\r\n", "\n")
+		if s == "" {
+			return nil
+		}
+		return strings.Split(s, "\n")
+	}
+	// Verify File.readLines (trimTrailingNewline=true) parity.
+	refFileLines := func(raw string) []string {
+		s := strings.ReplaceAll(raw, "\r\n", "\n")
+		s = strings.TrimSuffix(s, "\n")
+		if s == "" {
+			return nil
+		}
+		return strings.Split(s, "\n")
+	}
+
+	lineInputs := []string{
+		"",
+		"abc",
+		"a\nb",
+		"a\r\nb\nc",
+		"a\n",
+		"a\r\n",
+		"\n",
+		"\r\n",
+		"a\n\n",
+		"a\r\n\r\n",
+		"a\rb",
+		"a\r",
+		"a\r\r\nb",
+		"a\r\r\nb\n",
+		"a\r\r\n",
+	}
+	listToStrings := func(lv *runtime.ListVal) []string {
+		var out []string
+		for curr := lv; curr != nil && !curr.Empty; curr = curr.Tail {
+			out = append(out, curr.Head.(runtime.StringVal).V)
+		}
+		return out
+	}
+	equalStrings := func(a, b []string) bool {
+		if len(a) != len(b) {
+			return false
+		}
+		for i := range a {
+			if a[i] != b[i] {
+				return false
+			}
+		}
+		return true
+	}
+
+	for _, in := range lineInputs {
+		gotStr := listToStrings(splitLinesToList(in, false))
+		wantStr := refStringLines(in)
+		if !equalStrings(gotStr, wantStr) {
+			t.Fatalf("splitLinesToList(%q, false) = %q, want %q", in, gotStr, wantStr)
+		}
+		gotFile := listToStrings(splitLinesToList(in, true))
+		wantFile := refFileLines(in)
+		if !equalStrings(gotFile, wantFile) {
+			t.Fatalf("splitLinesToList(%q, true) = %q, want %q", in, gotFile, wantFile)
+		}
+	}
+}
+
+func BenchmarkM5F13HashCompositeKey(b *testing.B) {
+	var key runtime.Value = runtime.TupleVal{Elems: []runtime.Value{
+		runtime.StringVal{V: "user-session-key"},
+		runtime.IntVal{V: 42},
+		runtime.ADTVal{TagName: "Some", Payload: runtime.StringVal{V: "active"}},
+	}}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = hashRuntimeVal(key)
+	}
+}
+
+func BenchmarkM5F14StringSubstringASCII(b *testing.B) {
+	s := strings.Repeat("abcdefghij", 1000) // 10 KB
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = substringRunes(s, 100, 20)
+	}
+}
+
+func BenchmarkM5F14StringSubstringUTF8(b *testing.B) {
+	s := strings.Repeat("héllo🌍日本語", 200)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = substringRunes(s, 20, 15)
+	}
+}
+
+func BenchmarkM5F14StringLines(b *testing.B) {
+	var sb strings.Builder
+	for i := 0; i < 500; i++ {
+		sb.WriteString("line-content-payload\r\n")
+	}
+	raw := sb.String()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = splitLinesToList(raw, false)
 	}
 }

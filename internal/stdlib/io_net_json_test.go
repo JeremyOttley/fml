@@ -1370,3 +1370,109 @@ func BenchmarkM5F08JSONDecodeLegacyGoAny(b *testing.B) {
 		_ = goJSONToFMLValue(st, goVal)
 	}
 }
+
+func TestM5F12CsvDecodeHeaderInterningAndEdgeCases(t *testing.T) {
+	t.Parallel()
+	prog := ir.NewProgram(8, token.NewStringTable(64, 32))
+	vm := runtime.NewVM(prog)
+	RegisterIONetJSON(vm)
+	csvDecode := vm.Globals[prog.Strings.InternString("Csv.decode")].(*runtime.BuiltinVal)
+	fileReadLines := vm.Globals[prog.Strings.InternString("File.readLines")].(*runtime.BuiltinVal)
+
+	// 1. Empty and header-only CSV return EmptyList.
+	for _, emptyCSV := range []string{"", "   \n", "a,b,c\n"} {
+		res, err := csvDecode.Fn(vm, []runtime.Value{runtime.StringVal{V: emptyCSV}})
+		if err != nil {
+			t.Fatalf("Csv.decode(%q) failed: %v", emptyCSV, err)
+		}
+		if lv, ok := res.(*runtime.ListVal); !ok || !lv.Empty {
+			t.Fatalf("Csv.decode(%q) expected EmptyList, got %v", emptyCSV, res)
+		}
+	}
+
+	// 2. Whitespace-padded headers & multiple rows.
+	res, err := csvDecode.Fn(vm, []runtime.Value{runtime.StringVal{V: "  id , name , active \n 1 , alpha , true \n 2 , beta , false \n"}})
+	if err != nil {
+		t.Fatalf("Csv.decode failed: %v", err)
+	}
+	rows := runtime.ListToSlice(res)
+	if len(rows) != 2 {
+		t.Fatalf("expected 2 rows, got %d", len(rows))
+	}
+	r0 := rows[0].(*runtime.RecordVal)
+	idVal, ok := r0.GetField(prog.Strings.InternString("id"), "id")
+	if !ok || !runtime.ValuesEqual(idVal, runtime.IntVal{V: 1}) {
+		t.Fatalf("row0.id = (%v, %v), want 1", idVal, ok)
+	}
+
+	// 3. Duplicate headers: last column wins (matching PutFieldInit semantics).
+	dupRes, err := csvDecode.Fn(vm, []runtime.Value{runtime.StringVal{V: "h,x,h\n1,2,3\n"}})
+	if err != nil {
+		t.Fatalf("Csv.decode duplicate headers failed: %v", err)
+	}
+	dupRows := runtime.ListToSlice(dupRes)
+	if len(dupRows) != 1 {
+		t.Fatalf("expected 1 row, got %d", len(dupRows))
+	}
+	hVal, ok := dupRows[0].(*runtime.RecordVal).GetField(prog.Strings.InternString("h"), "h")
+	if !ok || !runtime.ValuesEqual(hVal, runtime.IntVal{V: 3}) {
+		t.Fatalf("duplicate header h = (%v, %v), want 3", hVal, ok)
+	}
+
+	// 4. File.readLines end-to-end with CRLF and trailing newline.
+	tmpPath := filepath.Join(t.TempDir(), "lines.txt")
+	if err := os.WriteFile(tmpPath, []byte("first\r\nsecond\nthird\r\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linesVal, err := fileReadLines.Fn(vm, []runtime.Value{runtime.StringVal{V: tmpPath}})
+	if err != nil {
+		t.Fatalf("File.readLines failed: %v", err)
+	}
+	linesSlice := runtime.ListToSlice(linesVal)
+	if len(linesSlice) != 3 || linesSlice[0].String() != "first" || linesSlice[1].String() != "second" || linesSlice[2].String() != "third" {
+		t.Fatalf("File.readLines = %v, want [first second third]", linesSlice)
+	}
+}
+
+func BenchmarkM5F12CsvDecode(b *testing.B) {
+	prog := ir.NewProgram(8, token.NewStringTable(64, 32))
+	vm := runtime.NewVM(prog)
+	RegisterIONetJSON(vm)
+	csvDecode := vm.Globals[prog.Strings.InternString("Csv.decode")].(*runtime.BuiltinVal)
+
+	var sb strings.Builder
+	sb.WriteString("id,name,score,active,region,tag\n")
+	for i := 0; i < 500; i++ {
+		sb.WriteString(fmt.Sprintf("%d,item-%d,%.2f,%t,us-east,v1\n", i, i, float64(i)*0.5, i%2 == 0))
+	}
+	args := []runtime.Value{runtime.StringVal{V: sb.String()}}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := csvDecode.Fn(vm, args); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkM5F14FileReadLines(b *testing.B) {
+	prog := ir.NewProgram(8, token.NewStringTable(64, 32))
+	vm := runtime.NewVM(prog)
+	RegisterIONetJSON(vm)
+	fileReadLines := vm.Globals[prog.Strings.InternString("File.readLines")].(*runtime.BuiltinVal)
+
+	var sb strings.Builder
+	for i := 0; i < 500; i++ {
+		sb.WriteString("sample-file-line-payload\r\n")
+	}
+	path := filepath.Join(b.TempDir(), "bench_lines.txt")
+	if err := os.WriteFile(path, []byte(sb.String()), 0o600); err != nil {
+		b.Fatal(err)
+	}
+	args := []runtime.Value{runtime.StringVal{V: path}}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := fileReadLines.Fn(vm, args); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

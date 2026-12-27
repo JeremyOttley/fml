@@ -486,17 +486,7 @@ func RegisterIONetJSON(vm *runtime.VM) {
 			if err != nil {
 				return nil, fmt.Errorf("File.readLines: %w", err)
 			}
-			text := strings.ReplaceAll(string(data), "\r\n", "\n")
-			text = strings.TrimSuffix(text, "\n")
-			if text == "" {
-				return runtime.EmptyList, nil
-			}
-			parts := strings.Split(text, "\n")
-			elems := make([]runtime.Value, len(parts))
-			for i, line := range parts {
-				elems[i] = runtime.StringVal{V: line}
-			}
-			return runtime.SliceToList(elems), nil
+			return splitLinesToList(string(data), true), nil
 		},
 	}
 
@@ -933,26 +923,54 @@ func RegisterIONetJSON(vm *runtime.VM) {
 			if err != nil {
 				return nil, fmt.Errorf("Csv.decode: %w", err)
 			}
-			if len(records) == 0 {
+			if len(records) <= 1 {
 				return runtime.EmptyList, nil
 			}
 			headers := records[0]
-			var rows []runtime.Value
+			nCols := len(headers)
+			headerNames := make([]string, nCols)
+			headerIDs := make([]token.StringID, nCols)
+			hasDupHeader := false
+			for i, h := range headers {
+				name := strings.TrimSpace(h)
+				fid := v.Prog.Strings.InternString(name)
+				headerNames[i] = name
+				headerIDs[i] = fid
+				if !hasDupHeader {
+					for j := 0; j < i; j++ {
+						if headerIDs[j] == fid {
+							hasDupHeader = true
+							break
+						}
+					}
+				}
+			}
+			var sentinel runtime.ListVal
+			tail := &sentinel
 			for _, row := range records[1:] {
-				rec := runtime.NewRecordVal(len(headers), true)
-				for i, h := range headers {
-					colName := strings.TrimSpace(h)
+				rec := runtime.NewRecordVal(nCols, true)
+				for i := 0; i < nCols; i++ {
 					var cellStr string
 					if i < len(row) {
 						cellStr = strings.TrimSpace(row[i])
 					}
 					val := parseScalarCell(cellStr)
-					fid := v.Prog.Strings.InternString(colName)
-					rec.PutFieldInit(fid, colName, val)
+					if hasDupHeader {
+						rec.PutFieldInit(headerIDs[i], headerNames[i], val)
+					} else {
+						rec.Fields = append(rec.Fields, runtime.RecordField{
+							ID:   headerIDs[i],
+							Name: headerNames[i],
+							Val:  val,
+						})
+					}
 				}
-				rows = append(rows, rec)
+				node := &runtime.ListVal{Head: rec}
+				tail.Tail = node
+				tail = node
 			}
-			return runtime.SliceToList(rows), nil
+			tail.Tail = runtime.EmptyList
+			return sentinel.Tail, nil
 		},
 	}
 	defineModuleRecord(vm, "Csv", map[string]runtime.Value{

@@ -7,7 +7,6 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
-	"hash/fnv"
 	"math"
 	"os"
 	"regexp"
@@ -50,74 +49,92 @@ func newValueKeyIndex(hint int) *valueKeyIndex {
 	return &valueKeyIndex{keys: make([]runtime.Value, 0, hint)}
 }
 
-func hashRuntimeVal(v runtime.Value) uint64 {
-	h := fnv.New64a()
-	hashRuntimeValInto(h, v, 0)
-	return h.Sum64()
+const (
+	fnvOffset64 uint64 = 14695981039346656037
+	fnvPrime64  uint64 = 1099511628211
+)
+
+func fnvAddByte(h uint64, b byte) uint64 {
+	h ^= uint64(b)
+	h *= fnvPrime64
+	return h
 }
 
-func hashRuntimeValInto(h interface{ Write([]byte) (int, error) }, v runtime.Value, depth int) {
+func fnvAddU64(h uint64, tag byte, u uint64) uint64 {
+	h = fnvAddByte(h, tag)
+	h = fnvAddByte(h, byte(u))
+	h = fnvAddByte(h, byte(u>>8))
+	h = fnvAddByte(h, byte(u>>16))
+	h = fnvAddByte(h, byte(u>>24))
+	h = fnvAddByte(h, byte(u>>32))
+	h = fnvAddByte(h, byte(u>>40))
+	h = fnvAddByte(h, byte(u>>48))
+	h = fnvAddByte(h, byte(u>>56))
+	return h
+}
+
+func fnvAddString(h uint64, s string) uint64 {
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= fnvPrime64
+	}
+	return h
+}
+
+func hashRuntimeVal(v runtime.Value) uint64 {
+	return hashRuntimeValInto(fnvOffset64, v, 0)
+}
+
+func hashRuntimeValInto(h uint64, v runtime.Value, depth int) uint64 {
 	v = runtime.Deref(v)
 	if depth > 16 {
-		_, _ = h.Write([]byte{'D'})
-		return
-	}
-	var b [8]byte
-	putU64 := func(tag byte, u uint64) {
-		_, _ = h.Write([]byte{tag})
-		b[0] = byte(u)
-		b[1] = byte(u >> 8)
-		b[2] = byte(u >> 16)
-		b[3] = byte(u >> 24)
-		b[4] = byte(u >> 32)
-		b[5] = byte(u >> 40)
-		b[6] = byte(u >> 48)
-		b[7] = byte(u >> 56)
-		_, _ = h.Write(b[:])
+		return fnvAddByte(h, 'D')
 	}
 	switch tv := v.(type) {
 	case runtime.UnitVal:
-		_, _ = h.Write([]byte{'U'})
+		return fnvAddByte(h, 'U')
 	case runtime.BoolVal:
+		h = fnvAddByte(h, 'B')
 		if tv.V {
-			_, _ = h.Write([]byte{'B', 1})
-		} else {
-			_, _ = h.Write([]byte{'B', 0})
+			return fnvAddByte(h, 1)
 		}
+		return fnvAddByte(h, 0)
 	case runtime.IntVal:
-		putU64('I', uint64(tv.V))
+		return fnvAddU64(h, 'I', uint64(tv.V))
 	case runtime.FloatVal:
 		f := tv.V
 		if f == 0 {
 			f = 0
 		}
-		putU64('F', math.Float64bits(f))
+		return fnvAddU64(h, 'F', math.Float64bits(f))
 	case runtime.StringVal:
-		putU64('S', uint64(len(tv.V)))
-		_, _ = h.Write([]byte(tv.V))
+		h = fnvAddU64(h, 'S', uint64(len(tv.V)))
+		return fnvAddString(h, tv.V)
 	case runtime.TupleVal:
-		putU64('T', uint64(len(tv.Elems)))
+		h = fnvAddU64(h, 'T', uint64(len(tv.Elems)))
 		for _, e := range tv.Elems {
-			hashRuntimeValInto(h, e, depth+1)
+			h = hashRuntimeValInto(h, e, depth+1)
 		}
+		return h
 	case *runtime.ListVal:
-		_, _ = h.Write([]byte{'L'})
+		h = fnvAddByte(h, 'L')
 		curr := tv
 		for curr != nil && !curr.Empty {
-			hashRuntimeValInto(h, curr.Head, depth+1)
+			h = hashRuntimeValInto(h, curr.Head, depth+1)
 			curr = curr.Tail
 		}
-		_, _ = h.Write([]byte{0})
+		return fnvAddByte(h, 0)
 	case runtime.ADTVal:
-		putU64('A', uint64(len(tv.TagName)))
-		_, _ = h.Write([]byte(tv.TagName))
+		h = fnvAddU64(h, 'A', uint64(len(tv.TagName)))
+		h = fnvAddString(h, tv.TagName)
 		if tv.Payload != nil {
-			hashRuntimeValInto(h, tv.Payload, depth+1)
+			h = hashRuntimeValInto(h, tv.Payload, depth+1)
 		}
+		return h
 	default:
 		s := v.String()
-		putU64('X', uint64(len(s)))
-		_, _ = h.Write([]byte(s))
+		h = fnvAddU64(h, 'X', uint64(len(s)))
+		return fnvAddString(h, s)
 	}
 }
 
@@ -1266,6 +1283,82 @@ func registerArrayModule(vm *runtime.VM) {
 	})
 }
 
+func substringRunes(s string, startI64, lengthI64 int64) string {
+	if startI64 < 0 {
+		startI64 = 0
+	}
+	if lengthI64 <= 0 || len(s) == 0 || startI64 >= int64(len(s)) {
+		return ""
+	}
+	i := 0
+	var rIdx int64
+	for rIdx < startI64 && i < len(s) {
+		if s[i] < utf8.RuneSelf {
+			i++
+		} else {
+			_, sz := utf8.DecodeRuneInString(s[i:])
+			i += sz
+		}
+		rIdx++
+	}
+	if i >= len(s) {
+		return ""
+	}
+	startByte := i
+	rem := lengthI64
+	hasInvalidUTF8 := false
+	for rem > 0 && i < len(s) {
+		if s[i] < utf8.RuneSelf {
+			i++
+		} else {
+			r, sz := utf8.DecodeRuneInString(s[i:])
+			if r == utf8.RuneError && sz == 1 {
+				hasInvalidUTF8 = true
+			}
+			i += sz
+		}
+		rem--
+	}
+	sub := s[startByte:i]
+	if hasInvalidUTF8 {
+		return string([]rune(sub))
+	}
+	return sub
+}
+
+func splitLinesToList(s string, trimTrailingNewline bool) *runtime.ListVal {
+	if trimTrailingNewline && len(s) > 0 && s[len(s)-1] == '\n' {
+		s = s[:len(s)-1]
+		if len(s) > 0 && s[len(s)-1] == '\r' {
+			s = s[:len(s)-1]
+		}
+	}
+	if len(s) == 0 {
+		return runtime.EmptyList
+	}
+	var sentinel runtime.ListVal
+	tail := &sentinel
+	for {
+		nl := strings.IndexByte(s, '\n')
+		if nl < 0 {
+			node := &runtime.ListVal{Head: runtime.StringVal{V: s}}
+			tail.Tail = node
+			tail = node
+			break
+		}
+		line := s[:nl]
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
+		node := &runtime.ListVal{Head: runtime.StringVal{V: line}}
+		tail.Tail = node
+		tail = node
+		s = s[nl+1:]
+	}
+	tail.Tail = runtime.EmptyList
+	return sentinel.Tail
+}
+
 func registerStringModule(vm *runtime.VM) {
 	strLength := &runtime.BuiltinVal{
 		Name:  "String.length",
@@ -1449,23 +1542,7 @@ func registerStringModule(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			if startI64 < 0 {
-				startI64 = 0
-			}
-			if lengthI64 <= 0 {
-				return runtime.StringVal{V: ""}, nil
-			}
-			runes := []rune(s)
-			n := int64(len(runes))
-			if startI64 >= n {
-				return runtime.StringVal{V: ""}, nil
-			}
-			if lengthI64 > n-startI64 {
-				lengthI64 = n - startI64
-			}
-			start := int(startI64)
-			end := start + int(lengthI64)
-			return runtime.StringVal{V: string(runes[start:end])}, nil
+			return runtime.StringVal{V: substringRunes(s, startI64, lengthI64)}, nil
 		},
 	}
 	strIsEmpty := &runtime.BuiltinVal{
@@ -1589,16 +1666,7 @@ func registerStringModule(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			s := strings.ReplaceAll(raw, "\r\n", "\n")
-			if s == "" {
-				return runtime.EmptyList, nil
-			}
-			parts := strings.Split(s, "\n")
-			vals := make([]runtime.Value, len(parts))
-			for i, p := range parts {
-				vals[i] = runtime.StringVal{V: p}
-			}
-			return runtime.SliceToList(vals), nil
+			return splitLinesToList(raw, false), nil
 		},
 	}
 	strRev := &runtime.BuiltinVal{
