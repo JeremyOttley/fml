@@ -271,6 +271,9 @@ func analyzeDocumentText(uri, text string, version int) *lspDocAnalysis {
 	entry.checker = chk
 	entry.inferErr = inferErr
 	entry.warnings = chk.Warnings
+	if p != nil && p.Arena != nil && p.Arena.Strings != nil {
+		p.Arena.Strings.SetConcurrent(true)
+	}
 	return entry
 }
 

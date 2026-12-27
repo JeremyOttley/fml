@@ -157,6 +157,7 @@ func (vm *VM) RefreshProgram() {
 		return
 	}
 	if prog.Strings != nil {
+		prog.Strings.SetConcurrent(true)
 		vm.failureTag = prog.Strings.InternString("Failure")
 	} else {
 		vm.failureTag = token.NoString
@@ -201,6 +202,9 @@ func (vm *VM) Bytecode() *BCProgram {
 // CloneForWorker creates a goroutine-local worker VM sharing immutable program
 // metadata and shallow-copied Globals.
 func (vm *VM) CloneForWorker() *VM {
+	if vm.Prog != nil && vm.Prog.Strings != nil {
+		vm.Prog.Strings.SetConcurrent(true)
+	}
 	child := &VM{
 		Prog:          vm.Prog,
 		Globals:       make(map[token.StringID]Value, len(vm.Globals)),
