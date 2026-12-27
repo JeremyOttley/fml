@@ -11,11 +11,14 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"fml/internal/runtime"
 	"fml/internal/token"
@@ -512,15 +515,11 @@ func RegisterIONetJSON(vm *runtime.VM) {
 		Name:  "Json.encode",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			goVal, err := fmlValueToGoJSON(runtime.Deref(args[0]))
+			raw, err := encodeFMLJSON(runtime.Deref(args[0]))
 			if err != nil {
 				return nil, fmt.Errorf("Json.encode: %w", err)
 			}
-			raw, err := json.Marshal(goVal)
-			if err != nil {
-				return nil, fmt.Errorf("Json.encode: %w", err)
-			}
-			return runtime.StringVal{V: string(raw)}, nil
+			return runtime.StringVal{V: raw}, nil
 		},
 	}
 
@@ -535,11 +534,11 @@ func RegisterIONetJSON(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			raw, err := decodeJSONStrict(str)
+			val, err := decodeFMLJSONStrict(v.Prog.Strings, str)
 			if err != nil {
 				return nil, fmt.Errorf("Json.decode: %w", err)
 			}
-			return goJSONToFMLValue(v.Prog.Strings, raw), nil
+			return val, nil
 		},
 	}
 
@@ -551,7 +550,7 @@ func RegisterIONetJSON(vm *runtime.VM) {
 			if !ok {
 				return nil, fmt.Errorf("Json.tryDecode expects string")
 			}
-			raw, err := decodeJSONStrict(sv.V)
+			val, err := decodeFMLJSONStrict(v.Prog.Strings, sv.V)
 			if err != nil {
 				return runtime.ADTVal{
 					Tag:     errTag,
@@ -562,7 +561,7 @@ func RegisterIONetJSON(vm *runtime.VM) {
 			return runtime.ADTVal{
 				Tag:     okTag,
 				TagName: "Ok",
-				Payload: goJSONToFMLValue(v.Prog.Strings, raw),
+				Payload: val,
 			}, nil
 		},
 	}
@@ -1172,4 +1171,839 @@ func goJSONToFMLValue(strings *token.StringTable, raw any) runtime.Value {
 	default:
 		return runtime.StringVal{V: fmt.Sprintf("%v", v)}
 	}
+}
+
+const maxJSONNestingDepth = 10000
+
+const hexDigits = "0123456789abcdef"
+
+var jsonEncodeBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 0, 256)
+		return &b
+	},
+}
+
+type jsonEncodeState struct {
+	buf       []byte
+	activeBuf [16]any
+	active    []any
+	activeSet map[any]struct{}
+	depth     int
+}
+
+func (e *jsonEncodeState) pushContainer(ptr any) bool {
+	if e.activeSet != nil {
+		if _, dup := e.activeSet[ptr]; dup {
+			return false
+		}
+		e.activeSet[ptr] = struct{}{}
+		return true
+	}
+	for _, a := range e.active {
+		if a == ptr {
+			return false
+		}
+	}
+	if len(e.active) < len(e.activeBuf) {
+		e.active = append(e.active, ptr)
+		return true
+	}
+	e.activeSet = make(map[any]struct{}, len(e.active)+8)
+	for _, a := range e.active {
+		e.activeSet[a] = struct{}{}
+	}
+	e.activeSet[ptr] = struct{}{}
+	return true
+}
+
+func (e *jsonEncodeState) popContainer(ptr any) {
+	if e.activeSet != nil {
+		delete(e.activeSet, ptr)
+		return
+	}
+	if n := len(e.active); n > 0 && e.active[n-1] == ptr {
+		e.active[n-1] = nil
+		e.active = e.active[:n-1]
+		return
+	}
+	for i := len(e.active) - 1; i >= 0; i-- {
+		if e.active[i] == ptr {
+			copy(e.active[i:], e.active[i+1:])
+			e.active[len(e.active)-1] = nil
+			e.active = e.active[:len(e.active)-1]
+			return
+		}
+	}
+}
+
+// encodeFMLJSON encodes an FML runtime.Value directly to JSON bytes via a
+// pooled buffer, avoiding intermediate Go any / []any / map[string]any trees.
+func encodeFMLJSON(v runtime.Value) (string, error) {
+	bp := jsonEncodeBufPool.Get().(*[]byte)
+	st := jsonEncodeState{
+		buf: (*bp)[:0],
+	}
+	st.active = st.activeBuf[:0]
+	err := st.encodeValue(v)
+	var out string
+	if err == nil {
+		out = string(st.buf)
+	}
+	if cap(st.buf) <= 64*1024 {
+		*bp = st.buf[:0]
+		jsonEncodeBufPool.Put(bp)
+	}
+	return out, err
+}
+
+func (e *jsonEncodeState) appendJSONString(s string) {
+	e.buf = append(e.buf, '"')
+	start := 0
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			if b >= 0x20 && b != '\\' && b != '"' && b != '<' && b != '>' && b != '&' {
+				i++
+				continue
+			}
+			if start < i {
+				e.buf = append(e.buf, s[start:i]...)
+			}
+			switch b {
+			case '\\', '"':
+				e.buf = append(e.buf, '\\', b)
+			case '\b':
+				e.buf = append(e.buf, '\\', 'b')
+			case '\f':
+				e.buf = append(e.buf, '\\', 'f')
+			case '\n':
+				e.buf = append(e.buf, '\\', 'n')
+			case '\r':
+				e.buf = append(e.buf, '\\', 'r')
+			case '\t':
+				e.buf = append(e.buf, '\\', 't')
+			default:
+				e.buf = append(e.buf, '\\', 'u', '0', '0', hexDigits[b>>4], hexDigits[b&0xF])
+			}
+			i++
+			start = i
+			continue
+		}
+		c, size := utf8.DecodeRuneInString(s[i:])
+		if c == utf8.RuneError && size == 1 {
+			if start < i {
+				e.buf = append(e.buf, s[start:i]...)
+			}
+			e.buf = append(e.buf, "\ufffd"...)
+			i += size
+			start = i
+			continue
+		}
+		if c == '\u2028' || c == '\u2029' {
+			if start < i {
+				e.buf = append(e.buf, s[start:i]...)
+			}
+			e.buf = append(e.buf, '\\', 'u', '2', '0', '2', hexDigits[c&0xF])
+			i += size
+			start = i
+			continue
+		}
+		i += size
+	}
+	if start < len(s) {
+		e.buf = append(e.buf, s[start:]...)
+	}
+	e.buf = append(e.buf, '"')
+}
+
+func (e *jsonEncodeState) appendJSONFloat(f float64) error {
+	if math.IsInf(f, 0) || math.IsNaN(f) {
+		return fmt.Errorf("json: unsupported value: %v", f)
+	}
+	abs := math.Abs(f)
+	fmtByte := byte('f')
+	if abs != 0 && (abs < 1e-6 || abs >= 1e21) {
+		fmtByte = 'e'
+	}
+	e.buf = strconv.AppendFloat(e.buf, f, fmtByte, -1, 64)
+	if fmtByte == 'e' {
+		// Match encoding/json exponent formatting: e-07 -> e-7.
+		n := len(e.buf)
+		if n >= 4 && e.buf[n-4] == 'e' && e.buf[n-3] == '-' && e.buf[n-2] == '0' {
+			e.buf[n-2] = e.buf[n-1]
+			e.buf = e.buf[:n-1]
+		}
+	}
+	return nil
+}
+
+type jsonKV struct {
+	key string
+	val runtime.Value
+}
+
+func sortJSONKVs(kvs []jsonKV) {
+	if len(kvs) <= 16 {
+		// Insertion sort (stable) avoids interface/closure overhead for typical records.
+		for i := 1; i < len(kvs); i++ {
+			cur := kvs[i]
+			j := i - 1
+			for j >= 0 && kvs[j].key > cur.key {
+				kvs[j+1] = kvs[j]
+				j--
+			}
+			kvs[j+1] = cur
+		}
+		return
+	}
+	slices.SortStableFunc(kvs, func(a, b jsonKV) int {
+		if a.key < b.key {
+			return -1
+		}
+		if a.key > b.key {
+			return 1
+		}
+		return 0
+	})
+}
+
+func (e *jsonEncodeState) encodeSortedObject(kvs []jsonKV) error {
+	sortJSONKVs(kvs)
+	e.buf = append(e.buf, '{')
+	first := true
+	for i := 0; i < len(kvs); i++ {
+		// If duplicate keys exist, keep the last occurrence (matching map semantics).
+		if i+1 < len(kvs) && kvs[i].key == kvs[i+1].key {
+			continue
+		}
+		if !first {
+			e.buf = append(e.buf, ',')
+		}
+		first = false
+		e.appendJSONString(kvs[i].key)
+		e.buf = append(e.buf, ':')
+		if err := e.encodeValue(kvs[i].val); err != nil {
+			return err
+		}
+	}
+	e.buf = append(e.buf, '}')
+	return nil
+}
+
+func (e *jsonEncodeState) encodeValue(v runtime.Value) error {
+	v = runtime.Deref(v)
+	switch tv := v.(type) {
+	case runtime.UnitVal:
+		e.buf = append(e.buf, "null"...)
+		return nil
+	case runtime.BoolVal:
+		if tv.V {
+			e.buf = append(e.buf, "true"...)
+		} else {
+			e.buf = append(e.buf, "false"...)
+		}
+		return nil
+	case runtime.IntVal:
+		e.buf = strconv.AppendInt(e.buf, tv.V, 10)
+		return nil
+	case runtime.FloatVal:
+		return e.appendJSONFloat(tv.V)
+	case runtime.StringVal:
+		e.appendJSONString(tv.V)
+		return nil
+	case runtime.TupleVal:
+		if e.depth >= maxJSONNestingDepth {
+			return fmt.Errorf("exceeded max JSON nesting depth")
+		}
+		e.depth++
+		defer func() { e.depth-- }()
+		e.buf = append(e.buf, '[')
+		for i, elem := range tv.Elems {
+			if i > 0 {
+				e.buf = append(e.buf, ',')
+			}
+			if err := e.encodeValue(elem); err != nil {
+				return err
+			}
+		}
+		e.buf = append(e.buf, ']')
+		return nil
+	case *runtime.ArrayVal:
+		if e.depth >= maxJSONNestingDepth {
+			return fmt.Errorf("exceeded max JSON nesting depth")
+		}
+		if !e.pushContainer(tv) {
+			return fmt.Errorf("cyclic reference detected in Array")
+		}
+		e.depth++
+		defer func() {
+			e.depth--
+			e.popContainer(tv)
+		}()
+		n := tv.Len()
+		e.buf = append(e.buf, '[')
+		for i := 0; i < n; i++ {
+			if i > 0 {
+				e.buf = append(e.buf, ',')
+			}
+			elem, _ := tv.Get(i)
+			if err := e.encodeValue(elem); err != nil {
+				return err
+			}
+		}
+		e.buf = append(e.buf, ']')
+		return nil
+	case *runtime.ListVal:
+		if tv == nil || tv.Empty {
+			e.buf = append(e.buf, '[', ']')
+			return nil
+		}
+		if e.depth >= maxJSONNestingDepth {
+			return fmt.Errorf("exceeded max JSON nesting depth")
+		}
+		if !e.pushContainer(tv) {
+			return fmt.Errorf("cyclic reference detected in List")
+		}
+		e.depth++
+		defer func() {
+			e.depth--
+			e.popContainer(tv)
+		}()
+		e.buf = append(e.buf, '[')
+		slow := tv
+		step := 0
+		curr := tv
+		first := true
+		for curr != nil && !curr.Empty {
+			if step > 0 {
+				if curr == slow {
+					return fmt.Errorf("cyclic reference detected in List")
+				}
+				if step&1 == 0 {
+					slow = slow.Tail
+				}
+				if !e.pushContainer(curr) {
+					return fmt.Errorf("cyclic reference detected in List")
+				}
+			}
+			if !first {
+				e.buf = append(e.buf, ',')
+			}
+			first = false
+			err := e.encodeValue(curr.Head)
+			if step > 0 {
+				e.popContainer(curr)
+			}
+			if err != nil {
+				return err
+			}
+			curr = curr.Tail
+			step++
+		}
+		e.buf = append(e.buf, ']')
+		return nil
+	case *runtime.RecordVal:
+		if e.depth >= maxJSONNestingDepth {
+			return fmt.Errorf("exceeded max JSON nesting depth")
+		}
+		if !e.pushContainer(tv) {
+			return fmt.Errorf("cyclic reference detected in Record")
+		}
+		e.depth++
+		defer func() {
+			e.depth--
+			e.popContainer(tv)
+		}()
+		if tv.Immutable {
+			n := len(tv.Fields)
+			if n == 0 {
+				e.buf = append(e.buf, '{', '}')
+				return nil
+			}
+			var stackKVs [16]jsonKV
+			var kvs []jsonKV
+			if n <= len(stackKVs) {
+				kvs = stackKVs[:n]
+			} else {
+				kvs = make([]jsonKV, n)
+			}
+			for i, f := range tv.Fields {
+				kvs[i] = jsonKV{key: f.Name, val: f.Val}
+			}
+			return e.encodeSortedObject(kvs)
+		}
+		snap := tv.SnapshotByName()
+		if len(snap) == 0 {
+			e.buf = append(e.buf, '{', '}')
+			return nil
+		}
+		var stackKVs [16]jsonKV
+		var kvs []jsonKV
+		if len(snap) <= len(stackKVs) {
+			kvs = stackKVs[:0]
+		} else {
+			kvs = make([]jsonKV, 0, len(snap))
+		}
+		for k, fv := range snap {
+			kvs = append(kvs, jsonKV{key: k, val: fv})
+		}
+		return e.encodeSortedObject(kvs)
+	case *runtime.DictVal:
+		if e.depth >= maxJSONNestingDepth {
+			return fmt.Errorf("exceeded max JSON nesting depth")
+		}
+		if !e.pushContainer(tv) {
+			return fmt.Errorf("cyclic reference detected in Dict")
+		}
+		e.depth++
+		defer func() {
+			e.depth--
+			e.popContainer(tv)
+		}()
+		entries := tv.Entries()
+		if len(entries) == 0 {
+			e.buf = append(e.buf, '{', '}')
+			return nil
+		}
+		var stackKVs [16]jsonKV
+		var kvs []jsonKV
+		if len(entries) <= len(stackKVs) {
+			kvs = stackKVs[:len(entries)]
+		} else {
+			kvs = make([]jsonKV, len(entries))
+		}
+		for i, ent := range entries {
+			kvs[i] = jsonKV{key: ent.Key.String(), val: ent.Val}
+		}
+		return e.encodeSortedObject(kvs)
+	case runtime.ADTVal:
+		return fmt.Errorf("unsupported type ADT (%s) for JSON encoding", tv.TagName)
+	case *runtime.NativeVal:
+		return fmt.Errorf("unsupported type %s for JSON encoding", tv.Kind)
+	case *runtime.ClosureVal, *runtime.BuiltinVal:
+		return fmt.Errorf("unsupported type function for JSON encoding")
+	default:
+		return fmt.Errorf("unsupported type %T for JSON encoding", tv)
+	}
+}
+
+type fmlJSONParser struct {
+	s     string
+	pos   int
+	st    *token.StringTable
+	depth int
+}
+
+// decodeFMLJSONStrict parses strict RFC 8259 JSON directly into FML runtime.Value
+// structures without intermediate Go any / []any / map[string]any / json.Number trees.
+func decodeFMLJSONStrict(st *token.StringTable, str string) (runtime.Value, error) {
+	p := fmlJSONParser{s: str, st: st}
+	p.skipWS()
+	if p.pos >= len(p.s) {
+		return nil, fmt.Errorf("unexpected end of JSON input")
+	}
+	val, err := p.parseValue()
+	if err != nil {
+		return nil, err
+	}
+	p.skipWS()
+	if p.pos < len(p.s) {
+		return nil, fmt.Errorf("unexpected trailing JSON token at offset %d", p.pos)
+	}
+	return val, nil
+}
+
+func (p *fmlJSONParser) skipWS() {
+	s := p.s
+	i := p.pos
+	for i < len(s) {
+		switch s[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			p.pos = i
+			return
+		}
+	}
+	p.pos = i
+}
+
+func (p *fmlJSONParser) parseValue() (runtime.Value, error) {
+	if p.pos >= len(p.s) {
+		return nil, fmt.Errorf("unexpected end of JSON input")
+	}
+	switch p.s[p.pos] {
+	case '{':
+		return p.parseObject()
+	case '[':
+		return p.parseArray()
+	case '"':
+		str, err := p.parseString()
+		if err != nil {
+			return nil, err
+		}
+		return runtime.StringVal{V: str}, nil
+	case 't':
+		if p.pos+4 <= len(p.s) && p.s[p.pos:p.pos+4] == "true" {
+			p.pos += 4
+			return runtime.BoolVal{V: true}, nil
+		}
+		return nil, fmt.Errorf("invalid JSON literal at offset %d", p.pos)
+	case 'f':
+		if p.pos+5 <= len(p.s) && p.s[p.pos:p.pos+5] == "false" {
+			p.pos += 5
+			return runtime.BoolVal{V: false}, nil
+		}
+		return nil, fmt.Errorf("invalid JSON literal at offset %d", p.pos)
+	case 'n':
+		if p.pos+4 <= len(p.s) && p.s[p.pos:p.pos+4] == "null" {
+			p.pos += 4
+			return runtime.Unit, nil
+		}
+		return nil, fmt.Errorf("invalid JSON literal at offset %d", p.pos)
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		return p.parseNumber()
+	default:
+		return nil, fmt.Errorf("invalid JSON character %q at offset %d", p.s[p.pos], p.pos)
+	}
+}
+
+func (p *fmlJSONParser) parseObject() (runtime.Value, error) {
+	if p.depth >= maxJSONNestingDepth {
+		return nil, fmt.Errorf("exceeded max JSON nesting depth")
+	}
+	p.depth++
+	defer func() { p.depth-- }()
+
+	p.pos++ // skip '{'
+	p.skipWS()
+	if p.pos >= len(p.s) {
+		return nil, fmt.Errorf("unexpected end of JSON object")
+	}
+	if p.s[p.pos] == '}' {
+		p.pos++
+		return runtime.NewRecordVal(0, true), nil
+	}
+
+	rec := runtime.NewRecordVal(4, true)
+	var seen map[token.StringID]int
+	for {
+		if p.pos >= len(p.s) || p.s[p.pos] != '"' {
+			return nil, fmt.Errorf("expected JSON object key string at offset %d", p.pos)
+		}
+		key, err := p.parseString()
+		if err != nil {
+			return nil, err
+		}
+		p.skipWS()
+		if p.pos >= len(p.s) || p.s[p.pos] != ':' {
+			return nil, fmt.Errorf("expected ':' after JSON object key at offset %d", p.pos)
+		}
+		p.pos++
+		p.skipWS()
+		val, err := p.parseValue()
+		if err != nil {
+			return nil, err
+		}
+		fid := p.st.InternString(key)
+		if seen != nil {
+			if idx, ok := seen[fid]; ok {
+				rec.Fields[idx].Val = val
+			} else {
+				seen[fid] = len(rec.Fields)
+				rec.Fields = append(rec.Fields, runtime.RecordField{ID: fid, Name: key, Val: val})
+			}
+		} else {
+			rec.PutFieldInit(fid, key, val)
+			if len(rec.Fields) == 16 {
+				seen = make(map[token.StringID]int, 32)
+				for idx, f := range rec.Fields {
+					seen[f.ID] = idx
+				}
+			}
+		}
+		p.skipWS()
+		if p.pos >= len(p.s) {
+			return nil, fmt.Errorf("unexpected end of JSON object")
+		}
+		ch := p.s[p.pos]
+		if ch == '}' {
+			p.pos++
+			return rec, nil
+		}
+		if ch != ',' {
+			return nil, fmt.Errorf("expected ',' or '}' in JSON object at offset %d", p.pos)
+		}
+		p.pos++
+		p.skipWS()
+	}
+}
+
+func (p *fmlJSONParser) parseArray() (runtime.Value, error) {
+	if p.depth >= maxJSONNestingDepth {
+		return nil, fmt.Errorf("exceeded max JSON nesting depth")
+	}
+	p.depth++
+	defer func() { p.depth-- }()
+
+	p.pos++ // skip '['
+	p.skipWS()
+	if p.pos >= len(p.s) {
+		return nil, fmt.Errorf("unexpected end of JSON array")
+	}
+	if p.s[p.pos] == ']' {
+		p.pos++
+		return runtime.EmptyList, nil
+	}
+
+	var sentinel runtime.ListVal
+	tail := &sentinel
+	for {
+		elem, err := p.parseValue()
+		if err != nil {
+			return nil, err
+		}
+		node := &runtime.ListVal{Head: elem}
+		tail.Tail = node
+		tail = node
+		p.skipWS()
+		if p.pos >= len(p.s) {
+			return nil, fmt.Errorf("unexpected end of JSON array")
+		}
+		ch := p.s[p.pos]
+		if ch == ']' {
+			p.pos++
+			tail.Tail = runtime.EmptyList
+			return sentinel.Tail, nil
+		}
+		if ch != ',' {
+			return nil, fmt.Errorf("expected ',' or ']' in JSON array at offset %d", p.pos)
+		}
+		p.pos++
+		p.skipWS()
+	}
+}
+
+func parseHex4(s string, pos int) (rune, bool) {
+	if pos+4 > len(s) {
+		return 0, false
+	}
+	var r rune
+	for i := 0; i < 4; i++ {
+		c := s[pos+i]
+		var d rune
+		switch {
+		case c >= '0' && c <= '9':
+			d = rune(c - '0')
+		case c >= 'a' && c <= 'f':
+			d = rune(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			d = rune(c-'A') + 10
+		default:
+			return 0, false
+		}
+		r = (r << 4) | d
+	}
+	return r, true
+}
+
+func (p *fmlJSONParser) parseString() (string, error) {
+	s := p.s
+	p.pos++ // skip opening '"'
+	start := p.pos
+	i := start
+
+	// Fast path: zero-copy slice when no escapes and valid UTF-8.
+	for i < len(s) {
+		c := s[i]
+		if c == '"' {
+			p.pos = i + 1
+			return s[start:i], nil
+		}
+		if c == '\\' {
+			return p.parseStringSlow(start, i)
+		}
+		if c < 0x20 {
+			return "", fmt.Errorf("invalid control character 0x%02x in JSON string at offset %d", c, i)
+		}
+		if c >= utf8.RuneSelf {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if r == utf8.RuneError && size == 1 {
+				return p.parseStringSlow(start, i)
+			}
+			i += size
+			continue
+		}
+		i++
+	}
+	return "", fmt.Errorf("unterminated JSON string")
+}
+
+func (p *fmlJSONParser) parseStringSlow(start, i int) (string, error) {
+	s := p.s
+	var stackBuf [64]byte
+	buf := append(stackBuf[:0], s[start:i]...)
+
+	for i < len(s) {
+		c := s[i]
+		if c == '"' {
+			p.pos = i + 1
+			return string(buf), nil
+		}
+		if c < 0x20 {
+			return "", fmt.Errorf("invalid control character 0x%02x in JSON string at offset %d", c, i)
+		}
+		if c == '\\' {
+			i++
+			if i >= len(s) {
+				return "", fmt.Errorf("unterminated escape sequence in JSON string")
+			}
+			switch s[i] {
+			case '"', '\\', '/':
+				buf = append(buf, s[i])
+				i++
+			case 'b':
+				buf = append(buf, '\b')
+				i++
+			case 'f':
+				buf = append(buf, '\f')
+				i++
+			case 'n':
+				buf = append(buf, '\n')
+				i++
+			case 'r':
+				buf = append(buf, '\r')
+				i++
+			case 't':
+				buf = append(buf, '\t')
+				i++
+			case 'u':
+				i++
+				r1, ok := parseHex4(s, i)
+				if !ok {
+					return "", fmt.Errorf("invalid \\uXXXX escape at offset %d", i)
+				}
+				i += 4
+				if utf16.IsSurrogate(r1) {
+					if i+6 <= len(s) && s[i] == '\\' && s[i+1] == 'u' {
+						if r2, ok2 := parseHex4(s, i+2); ok2 {
+							dec := utf16.DecodeRune(r1, r2)
+							if dec != unicodeReplacementChar {
+								buf = utf8.AppendRune(buf, dec)
+								i += 6
+								continue
+							}
+						}
+					}
+					buf = utf8.AppendRune(buf, utf8.RuneError)
+					continue
+				}
+				buf = utf8.AppendRune(buf, r1)
+			default:
+				return "", fmt.Errorf("invalid escape character %q in JSON string at offset %d", s[i], i)
+			}
+			continue
+		}
+		if c >= utf8.RuneSelf {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if r == utf8.RuneError && size == 1 {
+				buf = utf8.AppendRune(buf, utf8.RuneError)
+				i++
+				continue
+			}
+			buf = append(buf, s[i:i+size]...)
+			i += size
+			continue
+		}
+		buf = append(buf, c)
+		i++
+	}
+	return "", fmt.Errorf("unterminated JSON string")
+}
+
+const unicodeReplacementChar = '\uFFFD'
+
+func (p *fmlJSONParser) parseNumber() (runtime.Value, error) {
+	s := p.s
+	start := p.pos
+	i := start
+	neg := false
+	if s[i] == '-' {
+		neg = true
+		i++
+		if i >= len(s) {
+			return nil, fmt.Errorf("invalid JSON number at offset %d", start)
+		}
+	}
+	digitsStart := i
+	if s[i] == '0' {
+		i++
+		if i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			return nil, fmt.Errorf("leading zero in JSON number at offset %d", start)
+		}
+	} else if s[i] >= '1' && s[i] <= '9' {
+		i++
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+	} else {
+		return nil, fmt.Errorf("invalid JSON number at offset %d", start)
+	}
+	digitsEnd := i
+
+	isFloat := false
+	if i < len(s) && s[i] == '.' {
+		isFloat = true
+		i++
+		fracStart := i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		if i == fracStart {
+			return nil, fmt.Errorf("invalid fraction in JSON number at offset %d", start)
+		}
+	}
+	if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+		isFloat = true
+		i++
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			i++
+		}
+		expStart := i
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		if i == expStart {
+			return nil, fmt.Errorf("invalid exponent in JSON number at offset %d", start)
+		}
+	}
+
+	p.pos = i
+	if !isFloat {
+		if digitsEnd-digitsStart <= 18 {
+			var n int64
+			for j := digitsStart; j < digitsEnd; j++ {
+				n = n*10 + int64(s[j]-'0')
+			}
+			if neg {
+				n = -n
+			}
+			return runtime.IntVal{V: n}, nil
+		}
+		numStr := s[start:i]
+		if iv, err := strconv.ParseInt(numStr, 10, 64); err == nil {
+			return runtime.IntVal{V: iv}, nil
+		}
+		if fv, err := strconv.ParseFloat(numStr, 64); err == nil {
+			return runtime.FloatVal{V: fv}, nil
+		}
+		return runtime.StringVal{V: numStr}, nil
+	}
+
+	numStr := s[start:i]
+	if fv, err := strconv.ParseFloat(numStr, 64); err == nil {
+		return runtime.FloatVal{V: fv}, nil
+	}
+	return runtime.StringVal{V: numStr}, nil
 }

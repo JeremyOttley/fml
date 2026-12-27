@@ -1089,3 +1089,284 @@ func BenchmarkM5F07CloneVMPerRequest(b *testing.B) {
 		_ = cloneVMForAsync(base)
 	}
 }
+
+func makeM5F08SampleFMLPayload(st *token.StringTable) runtime.Value {
+	items := make([]runtime.Value, 12)
+	for i := 0; i < 12; i++ {
+		rec := runtime.NewRecordVal(5, true)
+		rec.Fields = append(rec.Fields,
+			runtime.RecordField{ID: st.InternString("id"), Name: "id", Val: runtime.IntVal{V: int64(i + 1)}},
+			runtime.RecordField{ID: st.InternString("name"), Name: "name", Val: runtime.StringVal{V: fmt.Sprintf("item-%d", i)}},
+			runtime.RecordField{ID: st.InternString("score"), Name: "score", Val: runtime.FloatVal{V: float64(i)*1.25 + 0.5}},
+			runtime.RecordField{ID: st.InternString("active"), Name: "active", Val: runtime.BoolVal{V: i%2 == 0}},
+			runtime.RecordField{ID: st.InternString("tags"), Name: "tags", Val: runtime.SliceToList([]runtime.Value{
+				runtime.StringVal{V: "alpha"},
+				runtime.StringVal{V: "beta"},
+				runtime.IntVal{V: int64(i * 10)},
+			})},
+		)
+		items[i] = rec
+	}
+	root := runtime.NewRecordVal(4, true)
+	root.Fields = append(root.Fields,
+		runtime.RecordField{ID: st.InternString("version"), Name: "version", Val: runtime.IntVal{V: 2}},
+		runtime.RecordField{ID: st.InternString("ok"), Name: "ok", Val: runtime.BoolVal{V: true}},
+		runtime.RecordField{ID: st.InternString("service"), Name: "service", Val: runtime.StringVal{V: "fml-stdlib"}},
+		runtime.RecordField{ID: st.InternString("items"), Name: "items", Val: runtime.SliceToList(items)},
+	)
+	return root
+}
+
+func TestM5F08DirectJSONEncodeDecodeParity(t *testing.T) {
+	t.Parallel()
+
+	t.Run("EncodeByteParityWithLegacyMarshal", func(t *testing.T) {
+		st := token.NewStringTable(64, 32)
+		mutRec := runtime.NewRecordVal(2, false)
+		mutRec.PutFieldInit(st.InternString("z"), "z", runtime.IntVal{V: 1})
+		mutRec.PutFieldInit(st.InternString("a"), "a", runtime.StringVal{V: "mut"})
+
+		bigRec := runtime.NewRecordVal(20, true)
+		for i := 19; i >= 0; i-- {
+			name := fmt.Sprintf("k%02d", i)
+			bigRec.Fields = append(bigRec.Fields, runtime.RecordField{
+				ID:   st.InternString(name),
+				Name: name,
+				Val:  runtime.IntVal{V: int64(i)},
+			})
+		}
+
+		dict := runtime.NewDictVal(4)
+		dict.Set(runtime.StringVal{V: "b"}, runtime.IntVal{V: 2})
+		dict.Set(runtime.StringVal{V: "a"}, runtime.StringVal{V: "one"})
+
+		sharedArr := &runtime.ArrayVal{Elems: []runtime.Value{runtime.IntVal{V: 7}}}
+
+		cases := []struct {
+			name string
+			val  runtime.Value
+		}{
+			{"unit", runtime.Unit},
+			{"bool_true", runtime.BoolVal{V: true}},
+			{"bool_false", runtime.BoolVal{V: false}},
+			{"int_zero", runtime.IntVal{V: 0}},
+			{"int_min", runtime.IntVal{V: math.MinInt64}},
+			{"int_max", runtime.IntVal{V: math.MaxInt64}},
+			{"float_std", runtime.FloatVal{V: 3.25}},
+			{"float_small_exp", runtime.FloatVal{V: 1e-7}},
+			{"float_big_exp", runtime.FloatVal{V: 1e22}},
+			{"string_ascii", runtime.StringVal{V: "hello world"}},
+			{"string_escapes_html_utf8", runtime.StringVal{V: "a\"b\\c\nd\re\tf<g>&h\x00\x08\x1f\u2028\u2029🌍\xff"}},
+			{"empty_list", runtime.EmptyList},
+			{"empty_array", &runtime.ArrayVal{}},
+			{"empty_record", runtime.NewRecordVal(0, true)},
+			{"empty_dict", runtime.NewDictVal(0)},
+			{"tuple", runtime.TupleVal{Elems: []runtime.Value{runtime.IntVal{V: 1}, runtime.StringVal{V: "x"}, runtime.Unit}}},
+			{"shared_dag", runtime.TupleVal{Elems: []runtime.Value{sharedArr, sharedArr}}},
+			{"mutable_record", mutRec},
+			{"large_record_20", bigRec},
+			{"dict", dict},
+			{"nested_payload", makeM5F08SampleFMLPayload(st)},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := encodeFMLJSON(tc.val)
+				if err != nil {
+					t.Fatalf("encodeFMLJSON failed: %v", err)
+				}
+				legacyGo, err := fmlValueToGoJSON(tc.val)
+				if err != nil {
+					t.Fatalf("legacy fmlValueToGoJSON failed: %v", err)
+				}
+				wantBytes, err := json.Marshal(legacyGo)
+				if err != nil {
+					t.Fatalf("legacy json.Marshal failed: %v", err)
+				}
+				if got != string(wantBytes) {
+					t.Fatalf("mismatch:\n got: %s\nwant: %s", got, string(wantBytes))
+				}
+			})
+		}
+	})
+
+	t.Run("EncodeErrorsAndCycleDetection", func(t *testing.T) {
+		st := token.NewStringTable(32, 16)
+		// Non-finite floats
+		for _, f := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+			if _, err := encodeFMLJSON(runtime.FloatVal{V: f}); err == nil {
+				t.Fatalf("expected error encoding float %v", f)
+			}
+		}
+		// Cyclic list (tail cycle)
+		n1 := &runtime.ListVal{Head: runtime.IntVal{V: 1}}
+		n2 := &runtime.ListVal{Head: runtime.IntVal{V: 2}, Tail: n1}
+		n1.Tail = n2
+		if _, err := encodeFMLJSON(n1); err == nil || !strings.Contains(strings.ToLower(err.Error()), "cycl") {
+			t.Fatalf("expected cyclic List error, got %v", err)
+		}
+		// Cyclic list via Head
+		nHead := &runtime.ListVal{Tail: runtime.EmptyList}
+		nHead.Head = nHead
+		if _, err := encodeFMLJSON(nHead); err == nil || !strings.Contains(strings.ToLower(err.Error()), "cycl") {
+			t.Fatalf("expected cyclic List Head error, got %v", err)
+		}
+		// Cyclic record
+		rec := runtime.NewRecordVal(1, false)
+		rec.PutFieldInit(st.InternString("self"), "self", rec)
+		if _, err := encodeFMLJSON(rec); err == nil || !strings.Contains(strings.ToLower(err.Error()), "cycl") {
+			t.Fatalf("expected cyclic Record error, got %v", err)
+		}
+		// Unsupported types
+		if _, err := encodeFMLJSON(runtime.ADTVal{TagName: "Foo"}); err == nil {
+			t.Fatalf("expected error encoding ADT")
+		}
+		if _, err := encodeFMLJSON(&runtime.NativeVal{Kind: "Map"}); err == nil {
+			t.Fatalf("expected error encoding NativeVal")
+		}
+		if _, err := encodeFMLJSON(&runtime.BuiltinVal{Name: "id"}); err == nil {
+			t.Fatalf("expected error encoding BuiltinVal")
+		}
+	})
+
+	t.Run("DecodeParityWithLegacyDecoder", func(t *testing.T) {
+		validInputs := []string{
+			`null`,
+			`true`,
+			`false`,
+			`0`,
+			`-0`,
+			`42`,
+			`-123456789012345678`,
+			`9223372036854775807`,
+			`-9223372036854775808`,
+			`9223372036854775808`,
+			`999999999999999999999999999999`,
+			`1.5`,
+			`-0.001`,
+			`1e5`,
+			`1E-3`,
+			`1e309`,
+			`""`,
+			`"simple"`,
+			`"escaped \" \\ \/ \b \f \n \r \t \u0041 \uD83D\uDE00 \uD800 \uD800\u0041"`,
+			"\"bad-utf8-\xff-end\"",
+			`[]`,
+			`[1, 2.5, "three", true, false, null, [10, 20]]`,
+			`{}`,
+			`{"a": 1, "b": "two", "a": 3}`,
+			`{"k0":0,"k1":1,"k2":2,"k3":3,"k4":4,"k5":5,"k6":6,"k7":7,"k8":8,"k9":9,"k10":10,"k11":11,"k12":12,"k13":13,"k14":14,"k15":15,"k16":16,"k17":17,"k0":99}`,
+			" \n\t\r {\"nested\": [{\"x\": 1}, {\"y\": true}]} \r\n ",
+		}
+
+		for i, input := range validInputs {
+			st1 := token.NewStringTable(64, 32)
+			st2 := token.NewStringTable(64, 32)
+			got, err := decodeFMLJSONStrict(st1, input)
+			if err != nil {
+				t.Fatalf("valid[%d] %q: decodeFMLJSONStrict failed: %v", i, input, err)
+			}
+			legacyRaw, err := decodeJSONStrict(input)
+			if err != nil {
+				t.Fatalf("valid[%d] %q: legacy decodeJSONStrict failed: %v", i, input, err)
+			}
+			want := goJSONToFMLValue(st2, legacyRaw)
+			if !runtime.ValuesEqual(got, want) {
+				t.Fatalf("valid[%d] %q mismatch:\n got: %#v\nwant: %#v", i, input, got, want)
+			}
+		}
+
+		invalidInputs := []string{
+			``,
+			`   `,
+			`true false`,
+			`123 trailing`,
+			`{"a":1}{"b":2}`,
+			`01`,
+			`-01`,
+			`-`,
+			`.5`,
+			`1.`,
+			`1.e5`,
+			`1e`,
+			`1e+`,
+			`[1,]`,
+			`{"a":1,}`,
+			`{1:2}`,
+			`{"a" 1}`,
+			`{"a":}`,
+			`[1 2]`,
+			`"unterminated`,
+			"\"ctrl\x01char\"",
+			`"\x41"`,
+			`"\u123"`,
+			`"\u123g"`,
+			`tru`,
+			`fals`,
+			`nul`,
+			`+1`,
+		}
+		st := token.NewStringTable(32, 16)
+		for _, bad := range invalidInputs {
+			if _, err := decodeFMLJSONStrict(st, bad); err == nil {
+				t.Fatalf("expected error for malformed JSON %q", bad)
+			}
+		}
+	})
+}
+
+func BenchmarkM5F08JSONEncodeDirect(b *testing.B) {
+	st := token.NewStringTable(64, 32)
+	val := makeM5F08SampleFMLPayload(st)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := encodeFMLJSON(val); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkM5F08JSONEncodeLegacyGoAny(b *testing.B) {
+	st := token.NewStringTable(64, 32)
+	val := makeM5F08SampleFMLPayload(st)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		gv, err := fmlValueToGoJSON(val)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := json.Marshal(gv); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkM5F08JSONDecodeDirect(b *testing.B) {
+	st := token.NewStringTable(64, 32)
+	raw, err := encodeFMLJSON(makeM5F08SampleFMLPayload(st))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := decodeFMLJSONStrict(st, raw); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkM5F08JSONDecodeLegacyGoAny(b *testing.B) {
+	st := token.NewStringTable(64, 32)
+	raw, err := encodeFMLJSON(makeM5F08SampleFMLPayload(st))
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		goVal, err := decodeJSONStrict(raw)
+		if err != nil {
+			b.Fatal(err)
+		}
+		_ = goJSONToFMLValue(st, goVal)
+	}
+}
