@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"fml/internal/runtime"
+	"fml/internal/token"
 )
 
 type chanSelectKind uint8
@@ -70,6 +71,118 @@ func safeReflectSelect(cases []reflect.SelectCase) (chosen int, recv reflect.Val
 	}()
 	chosen, recv, recvOK = reflect.Select(cases)
 	return chosen, recv, recvOK, nil
+}
+
+func invokeSelectRecv(
+	execVM *runtime.VM,
+	sc *chanSelectCase,
+	val runtime.Value,
+	ok bool,
+	someTag, noneTag token.StringID,
+) (runtime.Value, error) {
+	if sc.kind == selectCaseRecv {
+		if !ok {
+			return nil, fmt.Errorf("Chan.select: %w", runtime.ErrChanClosed)
+		}
+		if val == nil {
+			val = runtime.Unit
+		}
+		return execVM.Apply(sc.handler, val)
+	}
+	if !ok {
+		return execVM.Apply(sc.handler, runtime.ADTVal{Tag: noneTag, TagName: "None"})
+	}
+	if val == nil {
+		val = runtime.Unit
+	}
+	return execVM.Apply(sc.handler, runtime.ADTVal{Tag: someTag, TagName: "Some", Payload: val})
+}
+
+func selectSendSingleFast(
+	execVM *runtime.VM,
+	sendCase *chanSelectCase,
+	timeoutCase *chanSelectCase,
+	tImmCh <-chan struct{},
+	tTimerCh <-chan time.Time,
+	defCase *chanSelectCase,
+	ctxDone <-chan struct{},
+) (runtime.Value, error) {
+	closedCh, ok := sendCase.ch.BeginSend()
+	if !ok {
+		if defCase != nil {
+			return execVM.Apply(defCase.handler, runtime.Unit)
+		}
+		if timeoutCase != nil {
+			select {
+			case <-tImmCh:
+				return execVM.Apply(timeoutCase.handler, runtime.Unit)
+			case <-tTimerCh:
+				return execVM.Apply(timeoutCase.handler, runtime.Unit)
+			case <-ctxDone:
+				return nil, runtime.ErrExecutionCancelled
+			}
+		}
+		return nil, fmt.Errorf("Chan.select: %w", runtime.ErrChanClosed)
+	}
+
+	var outcome int // 0=sent, 1=timeout, 2=default, 3=ctx, 4=closed
+	if defCase != nil {
+		select {
+		case sendCase.ch.Ch <- sendCase.sendVal:
+			outcome = 0
+		case <-closedCh:
+			outcome = 4
+		case <-tImmCh:
+			outcome = 1
+		case <-tTimerCh:
+			outcome = 1
+		case <-ctxDone:
+			outcome = 3
+		default:
+			outcome = 2
+		}
+	} else {
+		select {
+		case sendCase.ch.Ch <- sendCase.sendVal:
+			outcome = 0
+		case <-closedCh:
+			outcome = 4
+		case <-tImmCh:
+			outcome = 1
+		case <-tTimerCh:
+			outcome = 1
+		case <-ctxDone:
+			outcome = 3
+		}
+	}
+	sendCase.ch.EndSend()
+
+	switch outcome {
+	case 0:
+		return execVM.Apply(sendCase.handler, runtime.Unit)
+	case 1:
+		return execVM.Apply(timeoutCase.handler, runtime.Unit)
+	case 2:
+		return execVM.Apply(defCase.handler, runtime.Unit)
+	case 3:
+		return nil, runtime.ErrExecutionCancelled
+	default:
+		// Send channel closed concurrently; fall back to remaining default/timeout or error.
+		if defCase != nil {
+			return execVM.Apply(defCase.handler, runtime.Unit)
+		}
+		if timeoutCase != nil {
+			select {
+			case <-tImmCh:
+				return execVM.Apply(timeoutCase.handler, runtime.Unit)
+			case <-tTimerCh:
+				return execVM.Apply(timeoutCase.handler, runtime.Unit)
+			case <-ctxDone:
+				return nil, runtime.ErrExecutionCancelled
+			}
+		}
+		return nil, fmt.Errorf("Chan.select: %w", runtime.ErrChanClosed)
+	}
 }
 
 // RegisterChannels binds first-class CSP channels and `reflect.Select` multiplexing
@@ -307,54 +420,169 @@ func RegisterChannels(vm *runtime.VM) {
 		Name:  "Chan.select",
 		Arity: 1,
 		Fn: func(execVM *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			rawCases, err := listToSlice(args[0])
-			if err != nil {
-				return nil, fmt.Errorf("Chan.select: %w", err)
+			lv, ok := runtime.Deref(args[0]).(*runtime.ListVal)
+			if !ok {
+				return nil, fmt.Errorf("Chan.select: expected List, got %v", args[0])
 			}
-			if len(rawCases) == 0 {
+			if lv == nil || lv.Empty {
 				return nil, fmt.Errorf("Chan.select: case list cannot be empty")
 			}
 
-			cases := make([]*chanSelectCase, len(rawCases))
-			timeoutChs := make([]<-chan time.Time, len(rawCases))
-			var timers []*time.Timer
+			var casesBuf [8]*chanSelectCase
+			cases := casesBuf[:0]
+			var timeoutChsBuf [8]<-chan time.Time
+			var timeoutChs []<-chan time.Time
+			var timersBuf [4]*time.Timer
+			timers := timersBuf[:0]
 			defer func() {
 				for _, t := range timers {
 					t.Stop()
 				}
 			}()
 
-			hasDefault := false
-			for i, rc := range rawCases {
-				sc, err := unwrapSelectCase(rc)
+			var (
+				recvCount    int
+				sendCount    int
+				timeoutCount int
+				r0, r1       *chanSelectCase
+				s0           *chanSelectCase
+				tCase        *chanSelectCase
+				defCase      *chanSelectCase
+				tImmCh       <-chan struct{}
+				tTimerCh     <-chan time.Time
+			)
+
+			for curr := lv; curr != nil && !curr.Empty; curr = curr.Tail {
+				sc, err := unwrapSelectCase(runtime.Deref(curr.Head))
 				if err != nil {
 					return nil, err
 				}
-				cases[i] = sc
+				idx := len(cases)
+				cases = append(cases, sc)
 				switch sc.kind {
+				case selectCaseRecv, selectCaseRecvOpt:
+					if recvCount == 0 {
+						r0 = sc
+					} else if recvCount == 1 {
+						r1 = sc
+					}
+					recvCount++
+				case selectCaseSend:
+					if sendCount == 0 {
+						s0 = sc
+					}
+					sendCount++
 				case selectCaseTimeout:
+					var tc <-chan time.Time
 					if sc.timeoutMs > 0 {
 						tm := time.NewTimer(clampMillisToDuration(sc.timeoutMs))
 						timers = append(timers, tm)
-						timeoutChs[i] = tm.C
+						tc = tm.C
 					}
+					if timeoutCount == 0 {
+						tCase = sc
+						if sc.timeoutMs <= 0 {
+							tImmCh = closedSignalCh
+						} else {
+							tTimerCh = tc
+						}
+					}
+					if timeoutChs == nil {
+						if idx < len(timeoutChsBuf) {
+							timeoutChs = timeoutChsBuf[:idx+1]
+						} else {
+							timeoutChs = make([]<-chan time.Time, idx+1)
+						}
+					} else if idx >= len(timeoutChs) {
+						for len(timeoutChs) <= idx {
+							timeoutChs = append(timeoutChs, nil)
+						}
+					}
+					timeoutChs[idx] = tc
+					timeoutCount++
 				case selectCaseDefault:
-					if hasDefault {
+					if defCase != nil {
 						return nil, fmt.Errorf("Chan.select: multiple onDefault cases are not allowed")
 					}
-					hasDefault = true
+					defCase = sc
 				}
 			}
 
+			ctxDone := vmCtxDone(execVM)
+
+			// Fast path 1: <=2 receives + optional timeout + optional default (zero reflect.Select).
+			if sendCount == 0 && recvCount <= 2 && timeoutCount <= 1 {
+				var ch0, ch1 <-chan runtime.Value
+				if r0 != nil {
+					ch0 = r0.ch.Ch
+				}
+				if r1 != nil {
+					ch1 = r1.ch.Ch
+				}
+				if defCase != nil {
+					select {
+					case val, ok := <-ch0:
+						return invokeSelectRecv(execVM, r0, val, ok, someTag, noneTag)
+					case val, ok := <-ch1:
+						return invokeSelectRecv(execVM, r1, val, ok, someTag, noneTag)
+					case <-tImmCh:
+						return execVM.Apply(tCase.handler, runtime.Unit)
+					case <-tTimerCh:
+						return execVM.Apply(tCase.handler, runtime.Unit)
+					case <-ctxDone:
+						return nil, runtime.ErrExecutionCancelled
+					default:
+						return execVM.Apply(defCase.handler, runtime.Unit)
+					}
+				}
+				select {
+				case val, ok := <-ch0:
+					return invokeSelectRecv(execVM, r0, val, ok, someTag, noneTag)
+				case val, ok := <-ch1:
+					return invokeSelectRecv(execVM, r1, val, ok, someTag, noneTag)
+				case <-tImmCh:
+					return execVM.Apply(tCase.handler, runtime.Unit)
+				case <-tTimerCh:
+					return execVM.Apply(tCase.handler, runtime.Unit)
+				case <-ctxDone:
+					return nil, runtime.ErrExecutionCancelled
+				}
+			}
+
+			// Fast path 2: 1 send + optional timeout + optional default (zero reflect.Select).
+			if sendCount == 1 && recvCount == 0 && timeoutCount <= 1 {
+				return selectSendSingleFast(execVM, s0, tCase, tImmCh, tTimerCh, defCase, ctxDone)
+			}
+
+			// General fallback: hoist reflect.Select buffers outside the retry loop.
+			var rCasesBuf [8]reflect.SelectCase
+			var caseMapBuf [8]int
+			var lockedChansBuf [4]*runtime.ChanVal
+			var lockedClosedBuf [4]<-chan struct{}
+			rCases := rCasesBuf[:0]
+			caseMap := caseMapBuf[:0]
+			lockedSendChans := lockedChansBuf[:0]
+			lockedClosedChs := lockedClosedBuf[:0]
+			var lockedMap map[*runtime.ChanVal]<-chan struct{}
+			if sendCount > len(lockedChansBuf) {
+				lockedMap = make(map[*runtime.ChanVal]<-chan struct{}, sendCount)
+			}
+
 			for {
+				rCases = rCases[:0]
+				caseMap = caseMap[:0]
+				lockedSendChans = lockedSendChans[:0]
+				lockedClosedChs = lockedClosedChs[:0]
+				if lockedMap != nil {
+					clear(lockedMap)
+				}
+
 				chosen, recv, recvOK, retry, err := func() (int, reflect.Value, bool, bool, error) {
-					rCases := make([]reflect.SelectCase, 0, len(cases)+2)
-					caseMap := make([]int, 0, len(cases))
-					var lockedSendChans []*runtime.ChanVal
-					lockedSet := make(map[*runtime.ChanVal]<-chan struct{})
 					defer func() {
-						for _, ch := range lockedSendChans {
+						for i, ch := range lockedSendChans {
 							ch.EndSend()
+							lockedSendChans[i] = nil
+							lockedClosedChs[i] = nil
 						}
 					}()
 
@@ -368,14 +596,28 @@ func RegisterChannels(vm *runtime.VM) {
 							})
 							caseMap = append(caseMap, i)
 						case selectCaseSend:
-							if _, already := lockedSet[sc.ch]; !already {
+							alreadyLocked := false
+							if lockedMap != nil {
+								_, alreadyLocked = lockedMap[sc.ch]
+							} else {
+								for _, lch := range lockedSendChans {
+									if lch == sc.ch {
+										alreadyLocked = true
+										break
+									}
+								}
+							}
+							if !alreadyLocked {
 								closedCh, ok := sc.ch.BeginSend()
 								if !ok {
 									hasClosedSend = true
 									continue
 								}
-								lockedSet[sc.ch] = closedCh
 								lockedSendChans = append(lockedSendChans, sc.ch)
+								lockedClosedChs = append(lockedClosedChs, closedCh)
+								if lockedMap != nil {
+									lockedMap[sc.ch] = closedCh
+								}
 							}
 							rCases = append(rCases, reflect.SelectCase{
 								Dir:  reflect.SelectSend,
@@ -390,9 +632,13 @@ func RegisterChannels(vm *runtime.VM) {
 									Chan: reflect.ValueOf(closedSignalCh),
 								})
 							} else {
+								var tc <-chan time.Time
+								if i < len(timeoutChs) {
+									tc = timeoutChs[i]
+								}
 								rCases = append(rCases, reflect.SelectCase{
 									Dir:  reflect.SelectRecv,
-									Chan: reflect.ValueOf(timeoutChs[i]),
+									Chan: reflect.ValueOf(tc),
 								})
 							}
 							caseMap = append(caseMap, i)
@@ -412,20 +658,20 @@ func RegisterChannels(vm *runtime.VM) {
 					}
 
 					closedStart := len(rCases)
-					for _, ch := range lockedSendChans {
+					for _, closedCh := range lockedClosedChs {
 						rCases = append(rCases, reflect.SelectCase{
 							Dir:  reflect.SelectRecv,
-							Chan: reflect.ValueOf(lockedSet[ch]),
+							Chan: reflect.ValueOf(closedCh),
 						})
 					}
 					closedEnd := len(rCases)
 
 					ctxIdx := -1
-					if execVM.Ctx != nil {
+					if ctxDone != nil {
 						ctxIdx = len(rCases)
 						rCases = append(rCases, reflect.SelectCase{
 							Dir:  reflect.SelectRecv,
-							Chan: reflect.ValueOf(execVM.Ctx.Done()),
+							Chan: reflect.ValueOf(ctxDone),
 						})
 					}
 
@@ -451,24 +697,9 @@ func RegisterChannels(vm *runtime.VM) {
 
 				sc := cases[chosen]
 				switch sc.kind {
-				case selectCaseRecv:
-					if !recvOK {
-						return nil, fmt.Errorf("Chan.select: %w", runtime.ErrChanClosed)
-					}
+				case selectCaseRecv, selectCaseRecvOpt:
 					val, _ := recv.Interface().(runtime.Value)
-					if val == nil {
-						val = runtime.Unit
-					}
-					return execVM.Apply(sc.handler, val)
-				case selectCaseRecvOpt:
-					if !recvOK {
-						return execVM.Apply(sc.handler, runtime.ADTVal{Tag: noneTag, TagName: "None"})
-					}
-					val, _ := recv.Interface().(runtime.Value)
-					if val == nil {
-						val = runtime.Unit
-					}
-					return execVM.Apply(sc.handler, runtime.ADTVal{Tag: someTag, TagName: "Some", Payload: val})
+					return invokeSelectRecv(execVM, sc, val, recvOK, someTag, noneTag)
 				default:
 					return execVM.Apply(sc.handler, runtime.Unit)
 				}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -436,4 +437,105 @@ func TestMailboxContextCancellation(t *testing.T) {
 			t.Fatalf("deadlock: Post did not honor vm.Ctx cancellation")
 		}
 	})
+}
+
+func TestM5F11MailboxPooledReplySafety(t *testing.T) {
+	t.Parallel()
+	vm := newMinimalStdlibVM()
+	RegisterMailbox(vm)
+	mbStart := vm.Globals[vm.Prog.Strings.InternString("Mailbox.Start")].(*runtime.BuiltinVal)
+	mbRecv := vm.Globals[vm.Prog.Strings.InternString("Mailbox.Receive")].(*runtime.BuiltinVal)
+	mbPostReply := vm.Globals[vm.Prog.Strings.InternString("Mailbox.PostAndAsyncReply")].(*runtime.BuiltinVal)
+
+	// Actor that echoes msg*10 and deliberately double-replies on EVERY request to
+	// verify pooled reply channels can never be corrupted by duplicate reply calls.
+	bodyFn := &runtime.BuiltinVal{
+		Name:  "double_reply_echo",
+		Arity: 1,
+		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			for {
+				reqVal, err := mbRecv.Fn(v, []runtime.Value{args[0]})
+				if err != nil {
+					return runtime.Unit, nil
+				}
+				tup := reqVal.(runtime.TupleVal)
+				msg := tup.Elems[0].(runtime.IntVal).V
+				replyFn := tup.Elems[1]
+				if _, err := v.Apply(replyFn, runtime.IntVal{V: msg * 10}); err != nil {
+					return nil, err
+				}
+				// Second reply must be a permanent no-op even after caller recycles replyCh.
+				_, _ = v.Apply(replyFn, runtime.IntVal{V: -999999})
+			}
+		},
+	}
+
+	actorVal, err := mbStart.Fn(vm, []runtime.Value{bodyFn})
+	if err != nil {
+		t.Fatalf("Mailbox.Start failed: %v", err)
+	}
+	defer runtime.DisposeValue(actorVal)
+
+	// 8 concurrent callers performing 100 RPCs each (800 total RPCs).
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			wVM := vm.CloneForWorker()
+			for i := 1; i <= 100; i++ {
+				in := int64(id*1000 + i)
+				got, err := mbPostReply.Fn(wVM, []runtime.Value{actorVal, runtime.IntVal{V: in}})
+				if err != nil {
+					t.Errorf("goroutine %d rpc %d failed: %v", id, i, err)
+					return
+				}
+				if iv, ok := got.(runtime.IntVal); !ok || iv.V != in*10 {
+					t.Errorf("goroutine %d rpc %d cross-talk/corruption: got %v want %d", id, i, got, in*10)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func BenchmarkM5F11MailboxPostAndAsyncReply(b *testing.B) {
+	vm := newMinimalStdlibVM()
+	RegisterMailbox(vm)
+	mbStart := vm.Globals[vm.Prog.Strings.InternString("Mailbox.Start")].(*runtime.BuiltinVal)
+	mbRecv := vm.Globals[vm.Prog.Strings.InternString("Mailbox.Receive")].(*runtime.BuiltinVal)
+	mbPostReply := vm.Globals[vm.Prog.Strings.InternString("Mailbox.PostAndAsyncReply")].(*runtime.BuiltinVal)
+
+	bodyFn := &runtime.BuiltinVal{
+		Name:  "bench_echo",
+		Arity: 1,
+		Fn: func(v *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			recvArgs := []runtime.Value{args[0]}
+			for {
+				reqVal, err := mbRecv.Fn(v, recvArgs)
+				if err != nil {
+					return runtime.Unit, nil
+				}
+				tup := reqVal.(runtime.TupleVal)
+				if _, err := v.Apply(tup.Elems[1], tup.Elems[0]); err != nil {
+					return nil, err
+				}
+			}
+		},
+	}
+
+	actorVal, err := mbStart.Fn(vm, []runtime.Value{bodyFn})
+	if err != nil {
+		b.Fatalf("Mailbox.Start failed: %v", err)
+	}
+	defer runtime.DisposeValue(actorVal)
+
+	callArgs := []runtime.Value{actorVal, runtime.IntVal{V: 7}}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := mbPostReply.Fn(vm, callArgs); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

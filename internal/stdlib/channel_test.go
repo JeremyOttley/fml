@@ -1,13 +1,16 @@
 package stdlib
 
 import (
+	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
 	"fml/internal/ir"
 	"fml/internal/parser"
 	"fml/internal/runtime"
+	"fml/internal/token"
 	"fml/internal/types"
 )
 
@@ -276,5 +279,213 @@ else
 	res := runWithAllStdlib(t, src)
 	if iv, ok := res.(runtime.IntVal); !ok || iv.V != 1300 {
 		t.Fatalf("expected 1300 from concurrent producer-worker-select stress test, got %v", res)
+	}
+}
+
+func TestM5F11ChannelSelectFastPathsAndFallback(t *testing.T) {
+	t.Parallel()
+
+	t.Run("FastPathsRecvSendTimeoutDefaultClosedAndFallback", func(t *testing.T) {
+		src := `
+let c1 = Chan.create 2
+let c2 = Chan.create 2
+let c3 = Chan.create 2
+let closedCh = Chan.create 1
+Chan.close closedCh
+
+// 1. 1-recv + default (empty -> default, then ready -> recv)
+let rDef = Chan.select [Chan.onReceive c1 (fn x -> x); Chan.onDefault (fn () -> -1)]
+Chan.send c1 10
+let rHit = Chan.select [Chan.onReceive c1 (fn x -> x); Chan.onDefault (fn () -> -1)]
+
+// 2. 2-recv + 0ms timeout (immediate timeout when both empty)
+let rImmTo = Chan.select [Chan.onReceive c1 (fn x -> x); Chan.onReceive c2 (fn x -> x); Chan.onTimeout 0 (fn () -> 77)]
+
+// 3. 1-send + default (ready -> sent, full -> default, closed -> default)
+let sReady = Chan.select [Chan.onSend c2 20 (fn () -> 1); Chan.onDefault (fn () -> 0)]
+Chan.send c2 21 // c2 now full (cap 2)
+let sFull = Chan.select [Chan.onSend c2 22 (fn () -> 1); Chan.onDefault (fn () -> 2)]
+let sClosedDef = Chan.select [Chan.onSend closedCh 99 (fn () -> 1); Chan.onDefault (fn () -> 3)]
+let sClosedTo = Chan.select [Chan.onSend closedCh 99 (fn () -> 1); Chan.onTimeout 0 (fn () -> 4)]
+let sClosedErr =
+    try
+        Chan.select [Chan.onSend closedCh 99 (fn () -> 1)]
+    with
+    | Failure _ -> 5
+
+// 4. 3-recv fallback path (>2 receives -> hoisted reflect.Select)
+Chan.send c3 30
+let fbRecv = Chan.select [
+    Chan.onReceive c1 (fn x -> x);
+    Chan.onReceive c2 (fn x -> x);
+    Chan.onReceive c3 (fn x -> x)
+]
+// Drain remaining two from c2 (or c3)
+let fbRecv2 = Chan.select [
+    Chan.onReceive c1 (fn x -> x);
+    Chan.onReceive c2 (fn x -> x);
+    Chan.onReceive c3 (fn x -> x)
+]
+let fbRecv3 = Chan.select [
+    Chan.onReceive c1 (fn x -> x);
+    Chan.onReceive c2 (fn x -> x);
+    Chan.onReceive c3 (fn x -> x)
+]
+
+// 5. Mixed send + recv fallback path
+let mixedRes = Chan.select [
+    Chan.onSend c1 55 (fn () -> 100);
+    Chan.onReceive c3 (fn _ -> 0)
+]
+let mixedGot = Chan.receive c1
+
+// 6. Closed onReceive in fast path returns error
+let rClosedErr =
+    try
+        Chan.select [Chan.onReceive closedCh (fn x -> x)]
+    with
+    | Failure _ -> 6
+
+(rDef, rHit, rImmTo, sReady, sFull, sClosedDef, sClosedTo, sClosedErr, fbRecv + fbRecv2 + fbRecv3, mixedRes, mixedGot, rClosedErr)
+`
+		res := runWithAllStdlib(t, src)
+		want := "(-1, 10, 77, 1, 2, 3, 4, 5, 71, 100, 55, 6)"
+		if res.String() != want {
+			t.Fatalf("got %s, want %s", res.String(), want)
+		}
+	})
+
+	t.Run("ConcurrentCloseDuringSingleSendFastPath", func(t *testing.T) {
+		prog := ir.NewProgram(8, token.NewStringTable(128, 32))
+		vm := runtime.NewVM(prog)
+		RegisterAll(vm)
+		chanSelect := vm.Globals[prog.Strings.InternString("Chan.select")].(*runtime.BuiltinVal)
+		chanOnSend := vm.Globals[prog.Strings.InternString("Chan.onSend")].(*runtime.BuiltinVal)
+		chanOnTimeout := vm.Globals[prog.Strings.InternString("Chan.onTimeout")].(*runtime.BuiltinVal)
+
+		ch := runtime.NewChanVal(0) // unbuffered, send will block until close
+		okFn := &runtime.BuiltinVal{Name: "ok", Arity: 1, Fn: func(_ *runtime.VM, _ []runtime.Value) (runtime.Value, error) {
+			return runtime.StringVal{V: "sent"}, nil
+		}}
+		toFn := &runtime.BuiltinVal{Name: "to", Arity: 1, Fn: func(_ *runtime.VM, _ []runtime.Value) (runtime.Value, error) {
+			return runtime.StringVal{V: "timeout"}, nil
+		}}
+		sc1, _ := chanOnSend.Fn(vm, []runtime.Value{ch, runtime.IntVal{V: 1}, okFn})
+		sc2, _ := chanOnTimeout.Fn(vm, []runtime.Value{runtime.IntVal{V: 20}, toFn})
+		cases := runtime.SliceToList([]runtime.Value{sc1, sc2})
+
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			time.Sleep(5 * time.Millisecond)
+			ch.Close()
+		}()
+		res, err := chanSelect.Fn(vm, []runtime.Value{cases})
+		wg.Wait()
+		if err != nil || res.String() != "timeout" {
+			t.Fatalf("expected timeout after concurrent send close, got (%v, %v)", res, err)
+		}
+	})
+
+	t.Run("SendFastPathCtxCancel", func(t *testing.T) {
+		prog := ir.NewProgram(8, token.NewStringTable(128, 32))
+		vm := runtime.NewVM(prog)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		vm.SetContext(ctx)
+		RegisterAll(vm)
+		chanSelect := vm.Globals[prog.Strings.InternString("Chan.select")].(*runtime.BuiltinVal)
+		chanOnSend := vm.Globals[prog.Strings.InternString("Chan.onSend")].(*runtime.BuiltinVal)
+
+		ch := runtime.NewChanVal(0)
+		okFn := &runtime.BuiltinVal{Name: "ok", Arity: 1, Fn: func(_ *runtime.VM, _ []runtime.Value) (runtime.Value, error) {
+			return runtime.Unit, nil
+		}}
+		sc, _ := chanOnSend.Fn(vm, []runtime.Value{ch, runtime.IntVal{V: 1}, okFn})
+		if _, err := chanSelect.Fn(vm, []runtime.Value{runtime.SliceToList([]runtime.Value{sc})}); !errors.Is(err, runtime.ErrExecutionCancelled) {
+			t.Fatalf("expected ErrExecutionCancelled, got %v", err)
+		}
+	})
+}
+
+func BenchmarkM5F11ChanSelectRecvDefault(b *testing.B) {
+	prog := ir.NewProgram(8, token.NewStringTable(128, 32))
+	vm := runtime.NewVM(prog)
+	RegisterAll(vm)
+	chanSelect := vm.Globals[prog.Strings.InternString("Chan.select")].(*runtime.BuiltinVal)
+	chanOnRecv := vm.Globals[prog.Strings.InternString("Chan.onReceive")].(*runtime.BuiltinVal)
+	chanOnDef := vm.Globals[prog.Strings.InternString("Chan.onDefault")].(*runtime.BuiltinVal)
+
+	ch := runtime.NewChanVal(1)
+	idFn := &runtime.BuiltinVal{Name: "id", Arity: 1, Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) { return args[0], nil }}
+	defFn := &runtime.BuiltinVal{Name: "def", Arity: 1, Fn: func(_ *runtime.VM, _ []runtime.Value) (runtime.Value, error) { return runtime.IntVal{V: 0}, nil }}
+	sc1, _ := chanOnRecv.Fn(vm, []runtime.Value{ch, idFn})
+	sc2, _ := chanOnDef.Fn(vm, []runtime.Value{defFn})
+	caseList := runtime.SliceToList([]runtime.Value{sc1, sc2})
+	callArgs := []runtime.Value{caseList}
+	var payload runtime.Value = runtime.IntVal{V: 42}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ch.Ch <- payload
+		if _, err := chanSelect.Fn(vm, callArgs); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkM5F11ChanSelectTwoRecvDefault(b *testing.B) {
+	prog := ir.NewProgram(8, token.NewStringTable(128, 32))
+	vm := runtime.NewVM(prog)
+	RegisterAll(vm)
+	chanSelect := vm.Globals[prog.Strings.InternString("Chan.select")].(*runtime.BuiltinVal)
+	chanOnRecv := vm.Globals[prog.Strings.InternString("Chan.onReceive")].(*runtime.BuiltinVal)
+	chanOnDef := vm.Globals[prog.Strings.InternString("Chan.onDefault")].(*runtime.BuiltinVal)
+
+	ch1 := runtime.NewChanVal(1)
+	ch2 := runtime.NewChanVal(1)
+	idFn := &runtime.BuiltinVal{Name: "id", Arity: 1, Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) { return args[0], nil }}
+	defFn := &runtime.BuiltinVal{Name: "def", Arity: 1, Fn: func(_ *runtime.VM, _ []runtime.Value) (runtime.Value, error) { return runtime.IntVal{V: 0}, nil }}
+	sc1, _ := chanOnRecv.Fn(vm, []runtime.Value{ch1, idFn})
+	sc2, _ := chanOnRecv.Fn(vm, []runtime.Value{ch2, idFn})
+	sc3, _ := chanOnDef.Fn(vm, []runtime.Value{defFn})
+	caseList := runtime.SliceToList([]runtime.Value{sc1, sc2, sc3})
+	callArgs := []runtime.Value{caseList}
+	var payload runtime.Value = runtime.IntVal{V: 42}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ch1.Ch <- payload
+		if _, err := chanSelect.Fn(vm, callArgs); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkM5F11ChanSelectThreeRecvFallback(b *testing.B) {
+	prog := ir.NewProgram(8, token.NewStringTable(128, 32))
+	vm := runtime.NewVM(prog)
+	RegisterAll(vm)
+	chanSelect := vm.Globals[prog.Strings.InternString("Chan.select")].(*runtime.BuiltinVal)
+	chanOnRecv := vm.Globals[prog.Strings.InternString("Chan.onReceive")].(*runtime.BuiltinVal)
+
+	ch1 := runtime.NewChanVal(1)
+	ch2 := runtime.NewChanVal(1)
+	ch3 := runtime.NewChanVal(1)
+	idFn := &runtime.BuiltinVal{Name: "id", Arity: 1, Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) { return args[0], nil }}
+	sc1, _ := chanOnRecv.Fn(vm, []runtime.Value{ch1, idFn})
+	sc2, _ := chanOnRecv.Fn(vm, []runtime.Value{ch2, idFn})
+	sc3, _ := chanOnRecv.Fn(vm, []runtime.Value{ch3, idFn})
+	caseList := runtime.SliceToList([]runtime.Value{sc1, sc2, sc3})
+	callArgs := []runtime.Value{caseList}
+	var payload runtime.Value = runtime.IntVal{V: 42}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ch1.Ch <- payload
+		if _, err := chanSelect.Fn(vm, callArgs); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

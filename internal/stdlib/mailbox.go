@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"fml/internal/runtime"
 )
@@ -20,6 +21,35 @@ var envelopePool = sync.Pool{
 	New: func() any {
 		return &mailboxEnvelope{}
 	},
+}
+
+// replyChanPool recycles single-slot reply channels. A channel is ONLY returned
+// to this pool after its single reply has been consumed (or if the envelope was
+// never sent to the actor), guaranteeing it is empty and unreferenced by any
+// replyToken.
+var replyChanPool = sync.Pool{
+	New: func() any {
+		return make(chan runtime.Value, 1)
+	},
+}
+
+// mailboxReplyToken packs the per-RPC reply state (atomic once guard, channel,
+// BuiltinVal, and 2-tuple backing array) into a single compact struct so
+// double-reply calls remain permanently idempotent even after ch is recycled.
+type mailboxReplyToken struct {
+	replied atomic.Bool
+	ch      chan runtime.Value
+	fn      runtime.BuiltinVal
+	pair    [2]runtime.Value
+}
+
+func (t *mailboxReplyToken) reply(_ *runtime.VM, rArgs []runtime.Value) (runtime.Value, error) {
+	if t.replied.CompareAndSwap(false, true) {
+		ch := t.ch
+		t.ch = nil
+		ch <- runtime.Deref(rArgs[0])
+	}
+	return runtime.Unit, nil
 }
 
 // MailboxActor implements an F# MailboxProcessor actor on a Go goroutine and a
@@ -195,18 +225,15 @@ func RegisterMailbox(vm *runtime.VM) {
 				env.replyCh = nil
 				envelopePool.Put(env)
 				if replyCh != nil {
-					var replyOnce sync.Once
-					replyFn := &runtime.BuiltinVal{
+					tok := &mailboxReplyToken{ch: replyCh}
+					tok.fn = runtime.BuiltinVal{
 						Name:  "ReplyChannel.Reply",
 						Arity: 1,
-						Fn: func(_ *runtime.VM, rArgs []runtime.Value) (runtime.Value, error) {
-							replyOnce.Do(func() {
-								replyCh <- runtime.Deref(rArgs[0])
-							})
-							return runtime.Unit, nil
-						},
+						Fn:    tok.reply,
 					}
-					return runtime.TupleVal{Elems: []runtime.Value{msg, replyFn}}, nil
+					tok.pair[0] = msg
+					tok.pair[1] = &tok.fn
+					return runtime.TupleVal{Elems: tok.pair[:]}, nil
 				}
 				return msg, nil
 			case <-actor.stopCh:
@@ -234,7 +261,7 @@ func RegisterMailbox(vm *runtime.VM) {
 			default:
 			}
 			msgVal := runtime.Deref(args[1])
-			replyCh := make(chan runtime.Value, 1)
+			replyCh := replyChanPool.Get().(chan runtime.Value)
 			env := envelopePool.Get().(*mailboxEnvelope)
 			env.msg = msgVal
 			env.replyCh = replyCh
@@ -244,20 +271,24 @@ func RegisterMailbox(vm *runtime.VM) {
 				env.msg = nil
 				env.replyCh = nil
 				envelopePool.Put(env)
+				replyChanPool.Put(replyCh)
 				return nil, actor.stoppedErr("Mailbox.PostAndAsyncReply")
 			case <-ctxDone:
 				env.msg = nil
 				env.replyCh = nil
 				envelopePool.Put(env)
+				replyChanPool.Put(replyCh)
 				return nil, fmt.Errorf("Mailbox.PostAndAsyncReply: %w", runtime.ErrExecutionCancelled)
 			}
 			select {
 			case reply := <-replyCh:
+				replyChanPool.Put(replyCh)
 				return reply, nil
 			case <-actor.stopCh:
 				// The actor may have replied immediately before returning and closing stopCh.
 				select {
 				case reply := <-replyCh:
+					replyChanPool.Put(replyCh)
 					return reply, nil
 				default:
 				}
