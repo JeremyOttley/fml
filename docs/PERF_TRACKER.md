@@ -8,12 +8,12 @@ Canonical progress tracker and cross-session handoff document for the 53 grounde
 
 - **Base Commit**: `277f7a5` (`chore(ci,fmt): gofmt wp12 IR test and run multi_file_project test & CLI args in CI`)
 - **Current Wave**: Wave 1 (finishing `M3`; `M2`, `M5-LSP` & `M5-Stdlib` DONE) + Wave 2 (`M1+M5-CLI`, `M4` paused until Wave 1 done)
-- **Completed Count**: `29/53` (Done: 29 | In Progress: 4 | Pending: 20)
-  - By Priority: `P0`: 9/9 (ALL P0 DONE), `P1`: 11/25, `P2`: 8/15, `P3`: 1/4
-  - By Milestone: `M1`: 0/5, `M2`: 9/9 (DONE), `M3`: 3/10, `M4`: 0/11, `M5`: 17/18 (`M5-LSP`: 7/7 DONE, `M5-Stdlib`: 10/10 DONE, `M5-CLI`: 0/1)
+- **Completed Count**: `31/53` (Done: 31 | In Progress: 4 | Pending: 18)
+  - By Priority: `P0`: 9/9 (ALL P0 DONE), `P1`: 13/25, `P2`: 8/15, `P3`: 1/4
+  - By Milestone: `M1`: 0/5, `M2`: 9/9 (DONE), `M3`: 5/10, `M4`: 0/11, `M5`: 17/18 (`M5-LSP`: 7/7 DONE, `M5-Stdlib`: 10/10 DONE, `M5-CLI`: 0/1)
 - **Next Up**:
-  - Active: `M3-F04` + `M3-F05` (`codegen-eng`). `M2`, `M5-LSP`, and `M5-Stdlib` complete!
-  - Remaining batches: `M3-F06..F10` (completes Wave 1), then Wave 2 (`M4-F01..F11`, `M1-F01..F05` + `M5-F18`).
+  - Active: `M3-F06` + `M3-F07` (`codegen-eng`). `M2`, `M5-LSP`, and `M5-Stdlib` complete!
+  - Remaining batches: `M3-F08..F10` (completes Wave 1), then Wave 2 (`M4-F01..F11`, `M1-F01..F05` + `M5-F18`).
   - Wave 2 (queued after Wave 1): `M1` (`frontend-eng`: `M1-F01..F05`) + `M5-F18` (`cmd/fml/main.go`), `M4` (`runtime-eng`: `M4-F01..F11`).
 - **Active Risks / Notes**:
   - Zero external dependencies (`go.mod` must remain stdlib-only).
@@ -34,7 +34,7 @@ Canonical progress tracker and cross-session handoff document for the 53 grounde
 | Wave | Stream / Owner | Scope (Packages / Files) | Findings | Count | Status |
 |---|---|---|---|---|---|
 | Wave 1 | M2 (`types-eng`) | `internal/types/` | `M2-F01`..`M2-F09` | 9 | `done` (9/9) |
-| Wave 1 | M3 (`codegen-eng`) | `internal/ir/`, `internal/codegen/` | `M3-F01`..`M3-F10` | 10 | `in_progress` (3/10) |
+| Wave 1 | M3 (`codegen-eng`) | `internal/ir/`, `internal/codegen/` | `M3-F01`..`M3-F10` | 10 | `in_progress` (5/10) |
 | Wave 1 | M5-LSP (`lsp-eng`) | `internal/repl/`, `internal/project/` | `M5-F01`..`M5-F03`, `M5-F05`, `M5-F15`..`M5-F17` | 7 | `done` (7/7) |
 | Wave 1 | M5-Stdlib (`stdlib-eng`) | `internal/stdlib/` | `M5-F04`, `M5-F06`..`M5-F14` | 10 | `done` (10/10) |
 | Wave 2 | M1 + M5-CLI (`frontend-eng`) | `internal/token/`, `internal/lexer/`, `internal/ast/`, `internal/parser/`, `cmd/fml/` | `M1-F01`..`M1-F05`, `M5-F18` | 6 | `in_progress` (0/6) |
@@ -63,10 +63,10 @@ Canonical progress tracker and cross-session handoff document for the 53 grounde
 | `M3-F01` | M3 | `P0` | `internal/ir/optimize.go` | `done` | `70e16f2` | `TestEliminateDeadBindingsLinearAndInvariants`, `BenchmarkEliminateDeadBindings{SeqBlock,LetChain}` |
 | `M3-F02` | M3 | `P0` | `internal/codegen/codegen.go` | `done` | `a40b8aa` | `TestM3F02DAGSharedSwitchMemoizationAndDeadCases`, `BenchmarkM3F02GuardedMatchCodegen` |
 | `M3-F03` | M3 | `P0` | `internal/codegen/codegen.go` | `done` | `10cab32` | `TestM3F03ScopedUndoTrailShadowingAndParity`, `BenchmarkM3F03ResolveAndAnalyzeNestedLets` |
-| `M3-F04` | M3 | `P1` | `internal/codegen/codegen.go` | `in_progress` | — | — |
-| `M3-F05` | M3 | `P1` | `internal/ir/optimize.go`, `internal/codegen/codegen.go` | `in_progress` | — | — |
-| `M3-F06` | M3 | `P1` | `internal/codegen/codegen.go` | `pending` | — | — |
-| `M3-F07` | M3 | `P1` | `internal/codegen/codegen.go` | `pending` | — | — |
+| `M3-F04` | M3 | `P1` | `internal/codegen/codegen.go` | `done` | `f8369c7` | `TestM3F04AndM3F05CandidateWorklistAndDeadStoreRecovery`, `BenchmarkM3F04AnalyzeAOTScalars{CandidateChain,CompositeChurn}` |
+| `M3-F05` | M3 | `P1` | `internal/ir/optimize.go`, `internal/codegen/codegen.go` | `done` | `f8369c7` | `TestM3F05CompactionAndDeadMutatedFieldRecovery`, `TestComputeMutatedFieldsPreservesPriorTurnsAfterAppendProgram`, `BenchmarkOptimizeM3F05` |
+| `M3-F06` | M3 | `P1` | `internal/codegen/codegen.go` | `in_progress` | — | — |
+| `M3-F07` | M3 | `P1` | `internal/codegen/codegen.go` | `in_progress` | — | — |
 | `M3-F08` | M3 | `P1` | `internal/ir/optimize.go`, `internal/ir/ir.go` | `pending` | — | — |
 | `M3-F09` | M3 | `P2` | `internal/ir/lower.go`, `internal/ir/match_compile.go` | `pending` | — | — |
 | `M3-F10` | M3 | `P2` | `internal/codegen/codegen.go` | `pending` | — | — |
