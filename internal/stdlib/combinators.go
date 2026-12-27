@@ -527,23 +527,28 @@ func registerListModule(vm *runtime.VM) {
 		Name:  "List.zip",
 		Arity: 2,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			xs, err := listToSlice(args[0])
-			if err != nil {
-				return nil, err
+			lv1, ok1 := runtime.Deref(args[0]).(*runtime.ListVal)
+			if !ok1 {
+				return nil, fmt.Errorf("expected List, got %v", args[0])
 			}
-			ys, err := listToSlice(args[1])
-			if err != nil {
-				return nil, err
+			lv2, ok2 := runtime.Deref(args[1]).(*runtime.ListVal)
+			if !ok2 {
+				return nil, fmt.Errorf("expected List, got %v", args[1])
 			}
-			n := len(xs)
-			if len(ys) < n {
-				n = len(ys)
+			var sentinel runtime.ListVal
+			tail := &sentinel
+			c1, c2 := lv1, lv2
+			for c1 != nil && !c1.Empty && c2 != nil && !c2.Empty {
+				node := &runtime.ListVal{
+					Head: runtime.TupleVal{Elems: []runtime.Value{runtime.Deref(c1.Head), runtime.Deref(c2.Head)}},
+				}
+				tail.Tail = node
+				tail = node
+				c1 = c1.Tail
+				c2 = c2.Tail
 			}
-			out := make([]runtime.Value, n)
-			for i := 0; i < n; i++ {
-				out[i] = runtime.TupleVal{Elems: []runtime.Value{xs[i], ys[i]}}
-			}
-			return runtime.SliceToList(out), nil
+			tail.Tail = runtime.EmptyList
+			return sentinel.Tail, nil
 		},
 	}
 	listPartition := &runtime.BuiltinVal{
@@ -551,25 +556,33 @@ func registerListModule(vm *runtime.VM) {
 		Arity: 2,
 		Fn: func(vm *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			pred := runtime.Deref(args[0])
-			items, err := listToSlice(args[1])
-			if err != nil {
-				return nil, err
+			lv, ok := runtime.Deref(args[1]).(*runtime.ListVal)
+			if !ok {
+				return nil, fmt.Errorf("expected List, got %v", args[1])
 			}
-			var trues, falses []runtime.Value
-			for _, elem := range items {
+			var trueSent, falseSent runtime.ListVal
+			trueTail := &trueSent
+			falseTail := &falseSent
+			for curr := lv; curr != nil && !curr.Empty; curr = curr.Tail {
+				elem := runtime.Deref(curr.Head)
 				res, err := vm.Apply(pred, elem)
 				if err != nil {
 					return nil, err
 				}
+				node := &runtime.ListVal{Head: elem}
 				if bv, ok := runtime.Deref(res).(runtime.BoolVal); ok && bv.V {
-					trues = append(trues, elem)
+					trueTail.Tail = node
+					trueTail = node
 				} else {
-					falses = append(falses, elem)
+					falseTail.Tail = node
+					falseTail = node
 				}
 			}
+			trueTail.Tail = runtime.EmptyList
+			falseTail.Tail = runtime.EmptyList
 			return runtime.TupleVal{Elems: []runtime.Value{
-				runtime.SliceToList(trues),
-				runtime.SliceToList(falses),
+				trueSent.Tail,
+				falseSent.Tail,
 			}}, nil
 		},
 	}
@@ -578,21 +591,25 @@ func registerListModule(vm *runtime.VM) {
 		Arity: 2,
 		Fn: func(vm *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			chooser := runtime.Deref(args[0])
-			items, err := listToSlice(args[1])
-			if err != nil {
-				return nil, err
+			lv, ok := runtime.Deref(args[1]).(*runtime.ListVal)
+			if !ok {
+				return nil, fmt.Errorf("expected List, got %v", args[1])
 			}
-			var kept []runtime.Value
-			for _, elem := range items {
-				res, err := vm.Apply(chooser, elem)
+			var sentinel runtime.ListVal
+			tail := &sentinel
+			for curr := lv; curr != nil && !curr.Empty; curr = curr.Tail {
+				res, err := vm.Apply(chooser, runtime.Deref(curr.Head))
 				if err != nil {
 					return nil, err
 				}
 				if adt, ok := runtime.Deref(res).(runtime.ADTVal); ok && adt.TagName == "Some" {
-					kept = append(kept, runtime.Deref(adt.Payload))
+					node := &runtime.ListVal{Head: runtime.Deref(adt.Payload)}
+					tail.Tail = node
+					tail = node
 				}
 			}
-			return runtime.SliceToList(kept), nil
+			tail.Tail = runtime.EmptyList
+			return sentinel.Tail, nil
 		},
 	}
 	listCollect := &runtime.BuiltinVal{
@@ -600,23 +617,29 @@ func registerListModule(vm *runtime.VM) {
 		Arity: 2,
 		Fn: func(vm *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			mapper := runtime.Deref(args[0])
-			items, err := listToSlice(args[1])
-			if err != nil {
-				return nil, err
+			lv, ok := runtime.Deref(args[1]).(*runtime.ListVal)
+			if !ok {
+				return nil, fmt.Errorf("expected List, got %v", args[1])
 			}
-			var flat []runtime.Value
-			for _, elem := range items {
-				subListVal, err := vm.Apply(mapper, elem)
+			var sentinel runtime.ListVal
+			tail := &sentinel
+			for curr := lv; curr != nil && !curr.Empty; curr = curr.Tail {
+				subListVal, err := vm.Apply(mapper, runtime.Deref(curr.Head))
 				if err != nil {
 					return nil, err
 				}
-				subItems, err := listToSlice(subListVal)
-				if err != nil {
-					return nil, err
+				subLV, ok := runtime.Deref(subListVal).(*runtime.ListVal)
+				if !ok {
+					return nil, fmt.Errorf("expected List, got %v", subListVal)
 				}
-				flat = append(flat, subItems...)
+				for sub := subLV; sub != nil && !sub.Empty; sub = sub.Tail {
+					node := &runtime.ListVal{Head: runtime.Deref(sub.Head)}
+					tail.Tail = node
+					tail = node
+				}
 			}
-			return runtime.SliceToList(flat), nil
+			tail.Tail = runtime.EmptyList
+			return sentinel.Tail, nil
 		},
 	}
 	listInit := &runtime.BuiltinVal{
@@ -632,33 +655,45 @@ func registerListModule(vm *runtime.VM) {
 			if count <= 0 {
 				return runtime.EmptyList, nil
 			}
-			out := make([]runtime.Value, count)
+			var sentinel runtime.ListVal
+			tail := &sentinel
 			for i := 0; i < count; i++ {
 				v, err := vm.Apply(fn, runtime.IntVal{V: int64(i)})
 				if err != nil {
 					return nil, err
 				}
-				out[i] = runtime.Deref(v)
+				node := &runtime.ListVal{Head: runtime.Deref(v)}
+				tail.Tail = node
+				tail = node
 			}
-			return runtime.SliceToList(out), nil
+			tail.Tail = runtime.EmptyList
+			return sentinel.Tail, nil
 		},
 	}
 	listDistinct := &runtime.BuiltinVal{
 		Name:  "List.distinct",
 		Arity: 1,
 		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
-			items, err := listToSlice(args[0])
-			if err != nil {
-				return nil, err
+			lv, ok := runtime.Deref(args[0]).(*runtime.ListVal)
+			if !ok {
+				return nil, fmt.Errorf("expected List, got %v", args[0])
 			}
-			idx := newValueKeyIndex(len(items))
-			uniq := make([]runtime.Value, 0, len(items))
-			for _, elem := range items {
+			if lv == nil || lv.Empty {
+				return runtime.EmptyList, nil
+			}
+			idx := newValueKeyIndex(8)
+			var sentinel runtime.ListVal
+			tail := &sentinel
+			for curr := lv; curr != nil && !curr.Empty; curr = curr.Tail {
+				elem := runtime.Deref(curr.Head)
 				if _, existed := idx.lookupOrInsert(elem); !existed {
-					uniq = append(uniq, elem)
+					node := &runtime.ListVal{Head: elem}
+					tail.Tail = node
+					tail = node
 				}
 			}
-			return runtime.SliceToList(uniq), nil
+			tail.Tail = runtime.EmptyList
+			return sentinel.Tail, nil
 		},
 	}
 	listDistinctBy := &runtime.BuiltinVal{
@@ -666,23 +701,31 @@ func registerListModule(vm *runtime.VM) {
 		Arity: 2,
 		Fn: func(vm *runtime.VM, args []runtime.Value) (runtime.Value, error) {
 			proj := runtime.Deref(args[0])
-			items, err := listToSlice(args[1])
-			if err != nil {
-				return nil, err
+			lv, ok := runtime.Deref(args[1]).(*runtime.ListVal)
+			if !ok {
+				return nil, fmt.Errorf("expected List, got %v", args[1])
 			}
-			idx := newValueKeyIndex(len(items))
-			uniq := make([]runtime.Value, 0, len(items))
-			for _, elem := range items {
+			if lv == nil || lv.Empty {
+				return runtime.EmptyList, nil
+			}
+			idx := newValueKeyIndex(8)
+			var sentinel runtime.ListVal
+			tail := &sentinel
+			for curr := lv; curr != nil && !curr.Empty; curr = curr.Tail {
+				elem := runtime.Deref(curr.Head)
 				kv, err := vm.Apply(proj, elem)
 				if err != nil {
 					return nil, err
 				}
 				key := runtime.Deref(kv)
 				if _, existed := idx.lookupOrInsert(key); !existed {
-					uniq = append(uniq, elem)
+					node := &runtime.ListVal{Head: elem}
+					tail.Tail = node
+					tail = node
 				}
 			}
-			return runtime.SliceToList(uniq), nil
+			tail.Tail = runtime.EmptyList
+			return sentinel.Tail, nil
 		},
 	}
 	listGroupBy := &runtime.BuiltinVal{
@@ -728,19 +771,29 @@ func registerListModule(vm *runtime.VM) {
 			if size <= 0 {
 				return nil, fmt.Errorf("List.chunkBySize: size must be positive, got %d", size)
 			}
-			items, err := listToSlice(args[1])
-			if err != nil {
-				return nil, err
+			lv, ok := runtime.Deref(args[1]).(*runtime.ListVal)
+			if !ok {
+				return nil, fmt.Errorf("expected List, got %v", args[1])
 			}
-			var chunks []runtime.Value
-			for i := 0; i < len(items); i += size {
-				end := i + size
-				if end > len(items) {
-					end = len(items)
+			var outerSent runtime.ListVal
+			outerTail := &outerSent
+			curr := lv
+			for curr != nil && !curr.Empty {
+				var chunkSent runtime.ListVal
+				chunkTail := &chunkSent
+				for k := 0; k < size && curr != nil && !curr.Empty; k++ {
+					node := &runtime.ListVal{Head: runtime.Deref(curr.Head)}
+					chunkTail.Tail = node
+					chunkTail = node
+					curr = curr.Tail
 				}
-				chunks = append(chunks, runtime.SliceToList(items[i:end]))
+				chunkTail.Tail = runtime.EmptyList
+				outerNode := &runtime.ListVal{Head: chunkSent.Tail}
+				outerTail.Tail = outerNode
+				outerTail = outerNode
 			}
-			return runtime.SliceToList(chunks), nil
+			outerTail.Tail = runtime.EmptyList
+			return outerSent.Tail, nil
 		},
 	}
 	listWindowed := &runtime.BuiltinVal{
@@ -862,9 +915,10 @@ func registerArrayModule(vm *runtime.VM) {
 			if !ok {
 				return nil, fmt.Errorf("Array.map: expected Array, got %v", args[1])
 			}
-			elems := av.Snapshot()
-			out := make([]runtime.Value, len(elems))
-			for i, elem := range elems {
+			n := av.Len()
+			out := make([]runtime.Value, n)
+			for i := 0; i < n; i++ {
+				elem, _ := av.Get(i)
 				v, err := vm.Apply(fn, runtime.Deref(elem))
 				if err != nil {
 					return nil, err
@@ -883,8 +937,10 @@ func registerArrayModule(vm *runtime.VM) {
 			if !ok {
 				return nil, fmt.Errorf("Array.filter: expected Array, got %v", args[1])
 			}
+			n := av.Len()
 			var kept []runtime.Value
-			for _, elem := range av.Snapshot() {
+			for i := 0; i < n; i++ {
+				elem, _ := av.Get(i)
 				v := runtime.Deref(elem)
 				res, err := vm.Apply(pred, v)
 				if err != nil {
@@ -907,7 +963,9 @@ func registerArrayModule(vm *runtime.VM) {
 			if !ok {
 				return nil, fmt.Errorf("Array.fold: expected Array, got %v", args[2])
 			}
-			for _, elem := range av.Snapshot() {
+			n := av.Len()
+			for i := 0; i < n; i++ {
+				elem, _ := av.Get(i)
 				var err error
 				state, err = vm.Apply2(folder, state, runtime.Deref(elem))
 				if err != nil {
@@ -936,7 +994,12 @@ func registerArrayModule(vm *runtime.VM) {
 			if !ok {
 				return nil, fmt.Errorf("Array.toList: expected Array, got %v", args[0])
 			}
-			return runtime.SliceToList(av.Snapshot()), nil
+			res := runtime.EmptyList
+			for i := av.Len() - 1; i >= 0; i-- {
+				elem, _ := av.Get(i)
+				res = &runtime.ListVal{Head: elem, Tail: res}
+			}
+			return res, nil
 		},
 	}
 	arrInit := &runtime.BuiltinVal{
@@ -972,7 +1035,9 @@ func registerArrayModule(vm *runtime.VM) {
 			if !ok {
 				return nil, fmt.Errorf("Array.find: expected Array, got %v", args[1])
 			}
-			for _, elem := range av.Snapshot() {
+			n := av.Len()
+			for i := 0; i < n; i++ {
+				elem, _ := av.Get(i)
 				v := runtime.Deref(elem)
 				res, err := vm.Apply(pred, v)
 				if err != nil {
@@ -994,7 +1059,9 @@ func registerArrayModule(vm *runtime.VM) {
 			if !ok {
 				return nil, fmt.Errorf("Array.tryFind: expected Array, got %v", args[1])
 			}
-			for _, elem := range av.Snapshot() {
+			n := av.Len()
+			for i := 0; i < n; i++ {
+				elem, _ := av.Get(i)
 				v := runtime.Deref(elem)
 				res, err := vm.Apply(pred, v)
 				if err != nil {
@@ -1016,7 +1083,9 @@ func registerArrayModule(vm *runtime.VM) {
 			if !ok {
 				return nil, fmt.Errorf("Array.exists: expected Array, got %v", args[1])
 			}
-			for _, elem := range av.Snapshot() {
+			n := av.Len()
+			for i := 0; i < n; i++ {
+				elem, _ := av.Get(i)
 				res, err := vm.Apply(pred, runtime.Deref(elem))
 				if err != nil {
 					return nil, err
@@ -1037,7 +1106,9 @@ func registerArrayModule(vm *runtime.VM) {
 			if !ok {
 				return nil, fmt.Errorf("Array.forall: expected Array, got %v", args[1])
 			}
-			for _, elem := range av.Snapshot() {
+			n := av.Len()
+			for i := 0; i < n; i++ {
+				elem, _ := av.Get(i)
 				res, err := vm.Apply(pred, runtime.Deref(elem))
 				if err != nil {
 					return nil, err
@@ -1057,9 +1128,8 @@ func registerArrayModule(vm *runtime.VM) {
 			if !ok {
 				return nil, fmt.Errorf("Array.sort: expected Array, got %v", args[0])
 			}
-			elems := av.Snapshot()
-			sorted := make([]runtime.Value, len(elems))
-			for i, elem := range elems {
+			sorted := av.Snapshot()
+			for i, elem := range sorted {
 				sorted[i] = runtime.Deref(elem)
 			}
 			sort.SliceStable(sorted, func(i, j int) bool {
@@ -1108,11 +1178,11 @@ func registerArrayModule(vm *runtime.VM) {
 			if !ok {
 				return nil, fmt.Errorf("Array.rev: expected Array, got %v", args[0])
 			}
-			elems := av.Snapshot()
-			n := len(elems)
+			n := av.Len()
 			out := make([]runtime.Value, n)
 			for i := 0; i < n; i++ {
-				out[i] = runtime.Deref(elems[n-1-i])
+				elem, _ := av.Get(n - 1 - i)
+				out[i] = runtime.Deref(elem)
 			}
 			return &runtime.ArrayVal{Elems: out}, nil
 		},
@@ -1126,14 +1196,16 @@ func registerArrayModule(vm *runtime.VM) {
 			if !ok1 || !ok2 {
 				return nil, fmt.Errorf("Array.append: expected two Arrays")
 			}
-			e1 := av1.Snapshot()
-			e2 := av2.Snapshot()
-			out := make([]runtime.Value, 0, len(e1)+len(e2))
-			for _, elem := range e1 {
-				out = append(out, runtime.Deref(elem))
+			n1 := av1.Len()
+			n2 := av2.Len()
+			out := make([]runtime.Value, n1+n2)
+			for i := 0; i < n1; i++ {
+				elem, _ := av1.Get(i)
+				out[i] = runtime.Deref(elem)
 			}
-			for _, elem := range e2 {
-				out = append(out, runtime.Deref(elem))
+			for i := 0; i < n2; i++ {
+				elem, _ := av2.Get(i)
+				out[n1+i] = runtime.Deref(elem)
 			}
 			return &runtime.ArrayVal{Elems: out}, nil
 		},
@@ -1146,7 +1218,6 @@ func registerArrayModule(vm *runtime.VM) {
 			if !ok {
 				return nil, fmt.Errorf("Array.sub: expected Array, got %v", args[0])
 			}
-			elems := av.Snapshot()
 			startI64, err := expectInt("Array.sub", args[1])
 			if err != nil {
 				return nil, err
@@ -1155,14 +1226,19 @@ func registerArrayModule(vm *runtime.VM) {
 			if err != nil {
 				return nil, err
 			}
-			if startI64 < 0 || countI64 < 0 || startI64 > int64(len(elems)) || countI64 > int64(len(elems))-startI64 {
-				return nil, fmt.Errorf("Array.sub: range [%d, +%d) out of bounds [0, %d)", startI64, countI64, len(elems))
+			n := av.Len()
+			if startI64 < 0 || countI64 < 0 || startI64 > int64(n) || countI64 > int64(n)-startI64 {
+				return nil, fmt.Errorf("Array.sub: range [%d, +%d) out of bounds [0, %d)", startI64, countI64, n)
 			}
 			start := int(startI64)
 			count := int(countI64)
+			if count == 0 {
+				return &runtime.ArrayVal{}, nil
+			}
 			out := make([]runtime.Value, count)
 			for i := 0; i < count; i++ {
-				out[i] = runtime.Deref(elems[start+i])
+				elem, _ := av.Get(start + i)
+				out[i] = runtime.Deref(elem)
 			}
 			return &runtime.ArrayVal{Elems: out}, nil
 		},

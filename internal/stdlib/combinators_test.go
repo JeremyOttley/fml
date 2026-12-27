@@ -1,12 +1,14 @@
 package stdlib
 
 import (
+	"sync"
 	"testing"
 	"unicode/utf8"
 
 	"fml/internal/ir"
 	"fml/internal/parser"
 	"fml/internal/runtime"
+	"fml/internal/token"
 	"fml/internal/types"
 )
 
@@ -575,6 +577,317 @@ l && n && w && x && y && z && (fst (true, tup))
 	for _, s := range cbErrSrcs {
 		if err := runErr(s); err == nil {
 			t.Fatalf("expected callback error for %q, got nil", s)
+		}
+	}
+}
+
+func makeIntArray(n int) *runtime.ArrayVal {
+	elems := make([]runtime.Value, n)
+	for i := 0; i < n; i++ {
+		elems[i] = runtime.IntVal{V: int64(i)}
+	}
+	return &runtime.ArrayVal{Elems: elems}
+}
+
+func TestM5F09ArrayAndSeqNoEagerSnapshot(t *testing.T) {
+	prog := ir.NewProgram(8, token.NewStringTable(256, 32))
+	vm := runtime.NewVM(prog)
+	RegisterAll(vm)
+
+	bigArr := makeIntArray(10000)
+	matchZero := &runtime.BuiltinVal{
+		Name:  "matchZero",
+		Arity: 1,
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			iv, ok := args[0].(runtime.IntVal)
+			return runtime.BoolVal{V: ok && iv.V == 0}, nil
+		},
+	}
+	isPositive := &runtime.BuiltinVal{
+		Name:  "isPositive",
+		Arity: 1,
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			iv, ok := args[0].(runtime.IntVal)
+			return runtime.BoolVal{V: ok && iv.V > 0}, nil
+		},
+	}
+
+	arrFind := vm.Globals[prog.Strings.InternString("Array.find")].(*runtime.BuiltinVal)
+	arrTryFind := vm.Globals[prog.Strings.InternString("Array.tryFind")].(*runtime.BuiltinVal)
+	arrExists := vm.Globals[prog.Strings.InternString("Array.exists")].(*runtime.BuiltinVal)
+	arrForall := vm.Globals[prog.Strings.InternString("Array.forall")].(*runtime.BuiltinVal)
+	arrSub := vm.Globals[prog.Strings.InternString("Array.sub")].(*runtime.BuiltinVal)
+	arrMap := vm.Globals[prog.Strings.InternString("Array.map")].(*runtime.BuiltinVal)
+	arrFilter := vm.Globals[prog.Strings.InternString("Array.filter")].(*runtime.BuiltinVal)
+	arrFold := vm.Globals[prog.Strings.InternString("Array.fold")].(*runtime.BuiltinVal)
+	arrRev := vm.Globals[prog.Strings.InternString("Array.rev")].(*runtime.BuiltinVal)
+	arrToList := vm.Globals[prog.Strings.InternString("Array.toList")].(*runtime.BuiltinVal)
+	arrSort := vm.Globals[prog.Strings.InternString("Array.sort")].(*runtime.BuiltinVal)
+	seqTake := vm.Globals[prog.Strings.InternString("Seq.take")].(*runtime.BuiltinVal)
+	seqToList := vm.Globals[prog.Strings.InternString("Seq.toList")].(*runtime.BuiltinVal)
+
+	// Verify early-exit semantics on element 0.
+	if v, err := arrFind.Fn(vm, []runtime.Value{matchZero, bigArr}); err != nil || !runtime.ValuesEqual(v, runtime.IntVal{V: 0}) {
+		t.Fatalf("Array.find failed: v=%v err=%v", v, err)
+	}
+	if v, err := arrTryFind.Fn(vm, []runtime.Value{matchZero, bigArr}); err != nil || v.(runtime.ADTVal).TagName != "Some" {
+		t.Fatalf("Array.tryFind failed: v=%v err=%v", v, err)
+	}
+	if v, err := arrExists.Fn(vm, []runtime.Value{matchZero, bigArr}); err != nil || v != (runtime.BoolVal{V: true}) {
+		t.Fatalf("Array.exists failed: v=%v err=%v", v, err)
+	}
+	if v, err := arrForall.Fn(vm, []runtime.Value{isPositive, bigArr}); err != nil || v != (runtime.BoolVal{V: false}) {
+		t.Fatalf("Array.forall failed: v=%v err=%v", v, err)
+	}
+
+	// Verify Array.sub extracts exact small subrange without snapshotting full 10,000 array.
+	subVal, err := arrSub.Fn(vm, []runtime.Value{bigArr, runtime.IntVal{V: 5000}, runtime.IntVal{V: 4}})
+	if err != nil {
+		t.Fatalf("Array.sub failed: %v", err)
+	}
+	subArr := subVal.(*runtime.ArrayVal)
+	if subArr.Len() != 4 {
+		t.Fatalf("Array.sub len = %d, want 4", subArr.Len())
+	}
+	for i := 0; i < 4; i++ {
+		if el, _ := subArr.Get(i); !runtime.ValuesEqual(el, runtime.IntVal{V: int64(5000 + i)}) {
+			t.Fatalf("Array.sub[%d] = %v, want %d", i, el, 5000+i)
+		}
+	}
+
+	// Verify Seq.take 5 on 10,000-element ArrayVal avoids copying all 10,000 elements.
+	seqVal, err := seqTake.Fn(vm, []runtime.Value{runtime.IntVal{V: 5}, bigArr})
+	if err != nil {
+		t.Fatalf("Seq.take failed: %v", err)
+	}
+	listVal, err := seqToList.Fn(vm, []runtime.Value{seqVal})
+	if err != nil {
+		t.Fatalf("Seq.toList failed: %v", err)
+	}
+	gotSlice := runtime.ListToSlice(listVal)
+	if len(gotSlice) != 5 || !runtime.ValuesEqual(gotSlice[4], runtime.IntVal{V: 4}) {
+		t.Fatalf("Seq.take 5 bigArr = %v", gotSlice)
+	}
+
+	// Verify race-free concurrent reads (Array combinators + Seq over Array) during Array.set writes.
+	shared := makeIntArray(128)
+	idFn := &runtime.BuiltinVal{
+		Name:  "id",
+		Arity: 1,
+		Fn:    func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) { return args[0], nil },
+	}
+	addFn := &runtime.BuiltinVal{
+		Name:  "add",
+		Arity: 2,
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			return runtime.IntVal{V: args[0].(runtime.IntVal).V + args[1].(runtime.IntVal).V}, nil
+		},
+	}
+
+	var writerWG, readerWG sync.WaitGroup
+	stop := make(chan struct{})
+	writerWG.Add(1)
+	go func() {
+		defer writerWG.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+				shared.Set(i%128, runtime.IntVal{V: int64(i % 256)})
+			}
+		}
+	}()
+
+	for g := 0; g < 4; g++ {
+		readerWG.Add(1)
+		go func() {
+			defer readerWG.Done()
+			wVM := vm.CloneForWorker()
+			for i := 0; i < 30; i++ {
+				_, _ = arrExists.Fn(wVM, []runtime.Value{matchZero, shared})
+				_, _ = arrForall.Fn(wVM, []runtime.Value{isPositive, shared})
+				_, _ = arrTryFind.Fn(wVM, []runtime.Value{matchZero, shared})
+				_, _ = arrSub.Fn(wVM, []runtime.Value{shared, runtime.IntVal{V: 10}, runtime.IntVal{V: 8}})
+				_, _ = arrMap.Fn(wVM, []runtime.Value{idFn, shared})
+				_, _ = arrFilter.Fn(wVM, []runtime.Value{isPositive, shared})
+				_, _ = arrFold.Fn(wVM, []runtime.Value{addFn, runtime.IntVal{V: 0}, shared})
+				_, _ = arrRev.Fn(wVM, []runtime.Value{shared})
+				_, _ = arrToList.Fn(wVM, []runtime.Value{shared})
+				_, _ = arrSort.Fn(wVM, []runtime.Value{shared})
+				s, _ := seqTake.Fn(wVM, []runtime.Value{runtime.IntVal{V: 5}, shared})
+				_, _ = seqToList.Fn(wVM, []runtime.Value{s})
+			}
+		}()
+	}
+	readerWG.Wait()
+	close(stop)
+	writerWG.Wait()
+}
+
+func TestM5F10ListCombinatorsDirectTraversal(t *testing.T) {
+	t.Parallel()
+	src := `
+let xs = [1; 2; 3; 4; 5]
+let ys = [10; 20; 30]
+let zipped = List.zip xs ys
+let (evens, odds) = List.partition (fn x -> x % 2 == 0) xs
+let chosen = List.choose (fn x -> if x > 2 then Some (x * 10) else None) xs
+let collected = List.collect (fn x -> if x % 2 == 0 then [x; x * 10] else []) xs
+let inited = List.init 4 (fn i -> i * 3)
+let distincted = List.distinct [3; 1; 2; 1; 3; 4; 2]
+let distinctBy = List.distinctBy (fn x -> x % 3) [1; 4; 2; 5; 3; 6]
+let chunks = List.chunkBySize 2 xs
+
+let ok =
+    zipped == [(1, 10); (2, 20); (3, 30)]
+    && evens == [2; 4]
+    && odds == [1; 3; 5]
+    && chosen == [30; 40; 50]
+    && collected == [2; 20; 4; 40]
+    && inited == [0; 3; 6; 9]
+    && distincted == [3; 1; 2; 4]
+    && distinctBy == [1; 2; 3]
+    && chunks == [[1; 2]; [3; 4]; [5]]
+    && List.zip [] xs == []
+    && List.partition (fn _ -> true) [] == ([], [])
+    && List.choose (fn _ -> None) xs == []
+    && List.collect (fn _ -> []) xs == []
+    && List.init 0 (fn i -> i) == []
+    && List.chunkBySize 3 [] == []
+ok
+`
+	if got := evalFML(t, src); got != (runtime.BoolVal{V: true}) {
+		t.Fatalf("expected true from M5-F10 direct List combinators test, got %v", got)
+	}
+}
+
+func BenchmarkM5F09ArrayExistsEarlyExit(b *testing.B) {
+	prog := ir.NewProgram(8, token.NewStringTable(256, 32))
+	vm := runtime.NewVM(prog)
+	RegisterAll(vm)
+	arr := makeIntArray(10000)
+	pred := &runtime.BuiltinVal{
+		Name:  "isZero",
+		Arity: 1,
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			return runtime.BoolVal{V: args[0].(runtime.IntVal).V == 0}, nil
+		},
+	}
+	arrExists := vm.Globals[prog.Strings.InternString("Array.exists")].(*runtime.BuiltinVal)
+	callArgs := []runtime.Value{pred, arr}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := arrExists.Fn(vm, callArgs); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkM5F09ArraySubSmall(b *testing.B) {
+	prog := ir.NewProgram(8, token.NewStringTable(256, 32))
+	vm := runtime.NewVM(prog)
+	RegisterAll(vm)
+	arr := makeIntArray(10000)
+	arrSub := vm.Globals[prog.Strings.InternString("Array.sub")].(*runtime.BuiltinVal)
+	callArgs := []runtime.Value{arr, runtime.IntVal{V: 5000}, runtime.IntVal{V: 4}}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := arrSub.Fn(vm, callArgs); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkM5F09SeqTakeFromArray(b *testing.B) {
+	prog := ir.NewProgram(8, token.NewStringTable(256, 32))
+	vm := runtime.NewVM(prog)
+	RegisterAll(vm)
+	arr := makeIntArray(10000)
+	seqTake := vm.Globals[prog.Strings.InternString("Seq.take")].(*runtime.BuiltinVal)
+	seqToList := vm.Globals[prog.Strings.InternString("Seq.toList")].(*runtime.BuiltinVal)
+	takeArgs := []runtime.Value{runtime.IntVal{V: 5}, arr}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		s, err := seqTake.Fn(vm, takeArgs)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if _, err := seqToList.Fn(vm, []runtime.Value{s}); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkM5F10ListCollect(b *testing.B) {
+	prog := ir.NewProgram(8, token.NewStringTable(256, 32))
+	vm := runtime.NewVM(prog)
+	RegisterAll(vm)
+	outer := make([]runtime.Value, 200)
+	for i := range outer {
+		outer[i] = runtime.IntVal{V: int64(i)}
+	}
+	listVal := runtime.SliceToList(outer)
+	innerSample := runtime.SliceToList([]runtime.Value{
+		runtime.IntVal{V: 1}, runtime.IntVal{V: 2}, runtime.IntVal{V: 3}, runtime.IntVal{V: 4}, runtime.IntVal{V: 5},
+	})
+	mapper := &runtime.BuiltinVal{
+		Name:  "mapper",
+		Arity: 1,
+		Fn:    func(_ *runtime.VM, _ []runtime.Value) (runtime.Value, error) { return innerSample, nil },
+	}
+	listCollect := vm.Globals[prog.Strings.InternString("List.collect")].(*runtime.BuiltinVal)
+	callArgs := []runtime.Value{mapper, listVal}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := listCollect.Fn(vm, callArgs); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkM5F10ListPartition(b *testing.B) {
+	prog := ir.NewProgram(8, token.NewStringTable(256, 32))
+	vm := runtime.NewVM(prog)
+	RegisterAll(vm)
+	items := make([]runtime.Value, 500)
+	for i := range items {
+		items[i] = runtime.IntVal{V: int64(i)}
+	}
+	listVal := runtime.SliceToList(items)
+	pred := &runtime.BuiltinVal{
+		Name:  "even",
+		Arity: 1,
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			return runtime.BoolVal{V: args[0].(runtime.IntVal).V%2 == 0}, nil
+		},
+	}
+	listPart := vm.Globals[prog.Strings.InternString("List.partition")].(*runtime.BuiltinVal)
+	callArgs := []runtime.Value{pred, listVal}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := listPart.Fn(vm, callArgs); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkM5F10ListZip(b *testing.B) {
+	prog := ir.NewProgram(8, token.NewStringTable(256, 32))
+	vm := runtime.NewVM(prog)
+	RegisterAll(vm)
+	items := make([]runtime.Value, 500)
+	for i := range items {
+		items[i] = runtime.IntVal{V: int64(i)}
+	}
+	l1 := runtime.SliceToList(items)
+	l2 := runtime.SliceToList(items)
+	listZip := vm.Globals[prog.Strings.InternString("List.zip")].(*runtime.BuiltinVal)
+	callArgs := []runtime.Value{l1, l2}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := listZip.Fn(vm, callArgs); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

@@ -57,14 +57,17 @@ func unwrapSeq(v runtime.Value) (SeqIter, error) {
 		}, nil
 	}
 	if av, ok := v.(*runtime.ArrayVal); ok {
-		elems := av.Snapshot()
+		n := av.Len()
 		return func(_ *runtime.VM) SeqStep {
 			idx := 0
 			return func(_ *runtime.VM) (runtime.Value, bool, error) {
-				if idx >= len(elems) {
+				if idx >= n {
 					return nil, false, nil
 				}
-				val := elems[idx]
+				val, ok := av.Get(idx)
+				if !ok {
+					return nil, false, nil
+				}
 				idx++
 				return val, true, nil
 			}
@@ -395,7 +398,8 @@ func RegisterSeq(vm *runtime.VM) {
 				return nil, err
 			}
 			next := srcIter(execVM)
-			var items []runtime.Value
+			var sentinel runtime.ListVal
+			tail := &sentinel
 			for {
 				if err := checkSeqCtx(execVM); err != nil {
 					return nil, err
@@ -407,9 +411,12 @@ func RegisterSeq(vm *runtime.VM) {
 				if !ok {
 					break
 				}
-				items = append(items, runtime.Deref(elem))
+				node := &runtime.ListVal{Head: runtime.Deref(elem)}
+				tail.Tail = node
+				tail = node
 			}
-			return runtime.SliceToList(items), nil
+			tail.Tail = runtime.EmptyList
+			return sentinel.Tail, nil
 		},
 	}
 
