@@ -826,3 +826,133 @@ func BenchmarkM3F07CompileFileCacheHit(b *testing.B) {
 		})
 	})
 }
+
+func TestM3F10BatchedBoxedLoopAndEvalAOTLimits(t *testing.T) {
+	t.Parallel()
+
+	src := `
+let mutable total = 0
+for i = 1 to 100 do
+    total <- total + i
+for x in [10; 20; 30] do
+    total <- total + x
+for y in [| 1; 2; 3 |] do
+    total <- total + y
+total
+`
+	prog := compileSourceForCodegenTest(t, src, true)
+	goSrcBytes, err := EmitGoSource(prog)
+	if err != nil {
+		t.Fatalf("EmitGoSource failed: %v", err)
+	}
+	goSrc := string(goSrcBytes)
+	if !strings.Contains(goSrc, "if aotMaxSteps > 0 || aotCtx != nil {") {
+		t.Fatalf("expected guarded limit check in evalAOTInner / boxed loops")
+	}
+	if !strings.Contains(goSrc, "vm.CheckLimitsBatch(aotBatchMask + 1)") {
+		t.Fatalf("expected batched vm.CheckLimitsBatch(aotBatchMask + 1) in boxed loops")
+	}
+
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "loops.fml")
+	binPath := filepath.Join(dir, "loops_bin")
+	if err := os.WriteFile(srcPath, []byte(src), 0600); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+	if err := BuildBinary(srcPath, binPath); err != nil {
+		t.Fatalf("BuildBinary failed: %v", err)
+	}
+
+	// 1. Normal execution (limits disabled): 5050 + 60 + 6 = 5116
+	out, err := exec.Command(binPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("normal run failed: %v\n%s", err, string(out))
+	}
+	if got := strings.TrimSpace(string(out)); got != "5116" {
+		t.Fatalf("expected 5116, got %q", got)
+	}
+
+	// 2. Small --max-steps (< 64 -> aotBatchMask == 0): must abort with step limit exceeded
+	out, err = exec.Command(binPath, "--max-steps", "20").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected --max-steps 20 to fail, succeeded with %q", string(out))
+	}
+	if !strings.Contains(string(out), "step limit") {
+		t.Fatalf("expected step limit error for --max-steps 20, got: %s", string(out))
+	}
+
+	// 3. Medium --max-steps (>= 64 -> batched): must abort with step limit exceeded
+	out, err = exec.Command(binPath, "--max-steps", "150").CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected --max-steps 150 to fail, succeeded with %q", string(out))
+	}
+	if !strings.Contains(string(out), "step limit") {
+		t.Fatalf("expected step limit error for --max-steps 150, got: %s", string(out))
+	}
+
+	// 4. Generous --max-steps: must succeed with exact output
+	out, err = exec.Command(binPath, "--max-steps", "50000").CombinedOutput()
+	if err != nil {
+		t.Fatalf("expected --max-steps 50000 to succeed: %v\n%s", err, string(out))
+	}
+	if got := strings.TrimSpace(string(out)); got != "5116" {
+		t.Fatalf("expected 5116 with --max-steps 50000, got %q", got)
+	}
+
+	// 5. Timeout cancellation on a long boxed loop must abort promptly
+	longSrc := `
+let mutable acc = 0
+for i = 1 to 100000000 do
+    acc <- acc + i
+acc
+`
+	longSrcPath := filepath.Join(dir, "long_loop.fml")
+	longBinPath := filepath.Join(dir, "long_loop_bin")
+	if err := os.WriteFile(longSrcPath, []byte(longSrc), 0600); err != nil {
+		t.Fatalf("write long loop failed: %v", err)
+	}
+	if err := BuildBinary(longSrcPath, longBinPath); err != nil {
+		t.Fatalf("BuildBinary long loop failed: %v", err)
+	}
+	start := time.Now()
+	out, err = exec.Command(longBinPath, "--timeout", "50ms").CombinedOutput()
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatalf("expected --timeout 50ms to abort long boxed loop, succeeded with %q", string(out))
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("timeout took too long to abort boxed loop: %v", elapsed)
+	}
+	if !strings.Contains(strings.ToLower(string(out)), "cancel") && !strings.Contains(strings.ToLower(string(out)), "deadline") {
+		t.Fatalf("expected cancellation/deadline error, got: %s", string(out))
+	}
+}
+
+func BenchmarkM3F10BoxedAOTLoopExecution(b *testing.B) {
+	// Top-level mutable loop runs in evalAOTInner's boxed PrimForTo path.
+	src := `
+let mutable acc = 0
+for i = 1 to 200000 do
+    acc <- acc + i
+acc
+`
+	dir := b.TempDir()
+	srcPath := filepath.Join(dir, "loop.fml")
+	binPath := filepath.Join(dir, "loop_bin")
+	if err := os.WriteFile(srcPath, []byte(src), 0600); err != nil {
+		b.Fatalf("write failed: %v", err)
+	}
+	if err := BuildBinary(srcPath, binPath); err != nil {
+		b.Fatalf("BuildBinary failed: %v", err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out, err := exec.Command(binPath).CombinedOutput()
+		if err != nil {
+			b.Fatalf("run failed: %v\n%s", err, string(out))
+		}
+		if strings.TrimSpace(string(out)) != "20000100000" {
+			b.Fatalf("unexpected output: %q", string(out))
+		}
+	}
+}

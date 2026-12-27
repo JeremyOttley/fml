@@ -1262,3 +1262,118 @@ f 5
 		Optimize(work)
 	}
 }
+
+func TestM3F08InlineUndoTrailAndReachableUsesParity(t *testing.T) {
+	t.Parallel()
+	src := `
+let helper a b =
+    let t = a + b
+    let res =
+        match a with
+        | 0 ->
+            let t = b * 10
+            t + 1
+        | _ ->
+            let f = fn t -> t + 2
+            f t + t
+    res
+let xs = [1; 2; 3; 4; 5; 6]
+let folded =
+    xs
+    |> List.filter (fn x -> x % 2 == 0)
+    |> List.map (fn x -> x * 3)
+    |> List.fold (fn acc x -> acc + x) 0
+let test_root = helper 0 5 + helper 3 4
+test_root + folded
+`
+	p, root, err := parser.ParseSource([]byte(src), nil)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	chk := types.NewChecker(p.Arena, nil)
+	if _, err := chk.Infer(root); err != nil {
+		t.Fatalf("infer failed: %v", err)
+	}
+	prog := Lower(p.Arena, chk.Types, root)
+	Optimize(prog)
+	if err := Verify(prog); err != nil {
+		t.Fatalf("IR verify failed after M3-F08 Optimize: %v", err)
+	}
+	// Verify test_root was kept live by computeLiveSymbolUsesAndReachableReuse
+	uses, reachable := computeLiveSymbolUsesAndReachable(prog)
+	testRootSym := prog.Strings.InternString("test_root")
+	if uses[testRootSym] == 0 {
+		t.Fatalf("expected test_root symbol to remain counted as live")
+	}
+	liveCount := 0
+	for _, r := range reachable {
+		if r {
+			liveCount++
+		}
+	}
+	if liveCount == 0 {
+		t.Fatalf("expected reachable instructions after Optimize")
+	}
+}
+
+func BenchmarkM3F08OptimizeInlineAndReachability(b *testing.B) {
+	var sb strings.Builder
+	sb.WriteString(`
+let add3 a b c =
+    let s = a + b
+    let t = s + c
+    t
+let classify x =
+    match x with
+    | 0 -> 10
+    | 1 -> 20
+    | n ->
+        let k = n * 2
+        let f = fn y -> y + k
+        f n
+let xs = [1; 2; 3; 4; 5; 6; 7; 8]
+let ys =
+    xs
+    |> List.filter (fn x -> x % 2 == 0)
+    |> List.map (fn x -> x * 3)
+    |> List.map (fn x -> x + 1)
+`)
+	for i := 0; i < 24; i++ {
+		fmt.Fprintf(&sb, "let v%d = add3 (classify %d) (List.length ys) %d\n", i, i%4, i)
+	}
+	sb.WriteString("v0")
+	for i := 1; i < 24; i++ {
+		fmt.Fprintf(&sb, " + v%d", i)
+	}
+	sb.WriteString("\n")
+
+	p, root, err := parser.ParseSource([]byte(sb.String()), nil)
+	if err != nil {
+		b.Fatalf("parse failed: %v", err)
+	}
+	chk := types.NewChecker(p.Arena, nil)
+	if _, err := chk.Infer(root); err != nil {
+		b.Fatalf("infer failed: %v", err)
+	}
+	tmpl := Lower(p.Arena, chk.Types, root)
+	cloneStrings := func(src *token.StringTable) *token.StringTable {
+		dst := token.NewStringTable(src.Len()*12+64, src.Len()+64)
+		for id := 1; id <= src.Len(); id++ {
+			dst.Intern(src.Bytes(token.StringID(id)))
+		}
+		return dst
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		b.StopTimer()
+		work := &Program{
+			Instrs:  append([]IRInstr(nil), tmpl.Instrs...),
+			Extra:   append([]uint32(nil), tmpl.Extra...),
+			Strings: cloneStrings(tmpl.Strings),
+			Root:    tmpl.Root,
+		}
+		b.StartTimer()
+		Optimize(work)
+	}
+}

@@ -672,3 +672,176 @@ let pc = PlainClass 3
 		t.Fatalf("expected QInt for multi-stmt non-let quote block")
 	}
 }
+
+func TestM3F09LowerCompStmtsFieldAccessAndLazyMatch(t *testing.T) {
+	t.Parallel()
+
+	t.Run("long_comp_expr_preserves_order_and_verifies", func(t *testing.T) {
+		t.Parallel()
+		var sb strings.Builder
+		sb.WriteString("let res = option {\n")
+		sb.WriteString("    let! x0 = Some 1\n")
+		for i := 1; i < 64; i++ {
+			fmt.Fprintf(&sb, "    let! x%d = Some (x%d + 1)\n", i, i-1)
+		}
+		sb.WriteString("    if x63 > 0 then\n        return x63\n    else\n        return 0\n}\nres\n")
+		prog := lowerChecked(t, sb.String(), "")
+		if err := Verify(prog); err != nil {
+			t.Fatalf("Verify failed for 64-bind computation expression: %v", err)
+		}
+		// Count Bind method loads: 64 let! binds
+		bindLoads := 0
+		for _, ins := range prog.Instrs {
+			if ins.Kind == IRLoad && ins.SubOp == LoadRecordField && ins.Aux != 0 &&
+				prog.Strings.String(token.StringID(ins.Aux)) == "option.Bind" {
+				bindLoads++
+			}
+		}
+		if bindLoads < 64 {
+			t.Fatalf("expected at least 64 option.Bind loads, got %d", bindLoads)
+		}
+	})
+
+	t.Run("local_record_field_access_skips_unused_qual_interning", func(t *testing.T) {
+		t.Parallel()
+		src := `
+type Pt = { X: int; Y: int }
+type Box(v: int) =
+    static member Create x = x + 1
+    member this.Get () = v
+let sumPt (p: Pt) = p.X + p.Y
+let localRec = { X = 10; Y = 20 }
+let fromOpt =
+    match Some localRec with
+    | Some u -> u.X + u.Y
+    | None -> 0
+let b = Box 5
+localRec.X + localRec.Y + sumPt localRec + fromOpt + List.length [1; 2] + Box.Create 3 + b.Get ()
+`
+		prog := lowerChecked(t, src, "")
+		if err := Verify(prog); err != nil {
+			t.Fatalf("Verify failed: %v", err)
+		}
+		// Local record/class variables must NOT pollute StringTable with unused "var.Field" names.
+		for _, unwanted := range []string{"localRec.X", "localRec.Y", "p.X", "p.Y", "u.X", "u.Y", "b.Get"} {
+			if _, exists := prog.Strings.Lookup([]byte(unwanted)); exists {
+				t.Fatalf("unexpected unused qualified string %q interned for local variable", unwanted)
+			}
+		}
+		// Stdlib module and static class member accesses MUST retain Aux qualified symbols.
+		foundListLen := false
+		foundBoxCreate := false
+		for _, ins := range prog.Instrs {
+			if ins.Kind == IRLoad && ins.SubOp == LoadRecordField && ins.Aux != 0 {
+				q := prog.Strings.String(token.StringID(ins.Aux))
+				if q == "List.length" {
+					foundListLen = true
+				}
+				if q == "Box.Create" {
+					foundBoxCreate = true
+				}
+			}
+		}
+		if !foundListLen || !foundBoxCreate {
+			t.Fatalf("expected Aux qualified loads for List.length (%v) and Box.Create (%v)", foundListLen, foundBoxCreate)
+		}
+	})
+
+	t.Run("lazy_match_tagBuckets_and_partialCache", func(t *testing.T) {
+		t.Parallel()
+		src := `
+let (|Even|_|) n = if n % 2 == 0 then Some (n / 2) else None
+let f x =
+    let a = match (x, x + 1) with | (0, y) -> y | (u, v) -> u + v
+    let b = match x with | Even k -> k | _ -> x
+    let c = match Some x with | Some n -> n | None -> 0
+    a + b + c
+f 4
+`
+		prog := lowerChecked(t, src, "")
+		if err := Verify(prog); err != nil {
+			t.Fatalf("Verify failed for lazy match compilation: %v", err)
+		}
+	})
+}
+
+func BenchmarkM3F09LowerCompExprAndRecords(b *testing.B) {
+	b.Run("CompExprLetBang/M=128", func(b *testing.B) {
+		var sb strings.Builder
+		sb.WriteString("let res = option {\n")
+		sb.WriteString("    let! x0 = Some 1\n")
+		for i := 1; i < 128; i++ {
+			fmt.Fprintf(&sb, "    let! x%d = Some (x%d + 1)\n", i, i-1)
+		}
+		sb.WriteString("    return x127\n}\nres\n")
+		src := []byte(sb.String())
+		p, root, err := parser.ParseSource(src, nil)
+		if err != nil {
+			b.Fatalf("parse failed: %v", err)
+		}
+		chk := types.NewChecker(p.Arena, nil)
+		if _, err := chk.Infer(root); err != nil {
+			b.Fatalf("infer failed: %v", err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			b.StopTimer()
+			st := token.NewStringTable(p.Arena.Strings.Len()*12+64, p.Arena.Strings.Len()+64)
+			for id := 1; id <= p.Arena.Strings.Len(); id++ {
+				st.Intern(p.Arena.Strings.Bytes(token.StringID(id)))
+			}
+			arenaCopy := *p.Arena
+			arenaCopy.Strings = st
+			b.StartTimer()
+			prog := Lower(&arenaCopy, chk.Types, root)
+			if prog.Root == NoInstr {
+				b.Fatalf("empty root")
+			}
+		}
+	})
+
+	b.Run("RecordFieldAccessAndMatch", func(b *testing.B) {
+		var sb strings.Builder
+		sb.WriteString("type Pt = { X: int; Y: int; Z: int }\n")
+		sb.WriteString("let sumPt (p: Pt) =\n")
+		sb.WriteString("    match (p.X, p.Y) with\n")
+		sb.WriteString("    | (0, y) -> y + p.Z\n")
+		sb.WriteString("    | (x, 0) -> x + p.Z\n")
+		sb.WriteString("    | (x, y) -> x + y + p.X + p.Y + p.Z\n")
+		for i := 0; i < 40; i++ {
+			fmt.Fprintf(&sb, "let r%d = { X = %d; Y = %d; Z = %d }\n", i, i, i+1, i+2)
+			fmt.Fprintf(&sb, "let s%d = r%d.X + r%d.Y + r%d.Z + sumPt r%d\n", i, i, i, i, i)
+		}
+		sb.WriteString("s0")
+		for i := 1; i < 40; i++ {
+			fmt.Fprintf(&sb, " + s%d", i)
+		}
+		sb.WriteString("\n")
+		src := []byte(sb.String())
+		p, root, err := parser.ParseSource(src, nil)
+		if err != nil {
+			b.Fatalf("parse failed: %v", err)
+		}
+		chk := types.NewChecker(p.Arena, nil)
+		if _, err := chk.Infer(root); err != nil {
+			b.Fatalf("infer failed: %v", err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			b.StopTimer()
+			st := token.NewStringTable(p.Arena.Strings.Len()*12+64, p.Arena.Strings.Len()+64)
+			for id := 1; id <= p.Arena.Strings.Len(); id++ {
+				st.Intern(p.Arena.Strings.Bytes(token.StringID(id)))
+			}
+			arenaCopy := *p.Arena
+			arenaCopy.Strings = st
+			b.StartTimer()
+			prog := Lower(&arenaCopy, chk.Types, root)
+			if prog.Root == NoInstr {
+				b.Fatalf("empty root")
+			}
+		}
+	})
+}

@@ -124,7 +124,7 @@ func (l *Lowerer) buildDecisionTreeWithFallback(arms []uint32, scrutVar, dispatc
 	// Group consecutive tag-compatible arms (including guarded and nested-pattern arms)
 	// into per-tag buckets up to the first catch-all or incompatible arm.
 	var tagOrder []uint32
-	tagBuckets := make(map[uint32][]uint32)
+	var tagBuckets map[uint32][]uint32
 	isADTSwitch := false
 	isListSwitch := false
 	idx := 0
@@ -148,6 +148,9 @@ func (l *Lowerer) buildDecisionTreeWithFallback(arms []uint32, scrutVar, dispatc
 		if len(tagOrder) == 0 {
 			isADTSwitch = adtMode
 			isListSwitch = listMode
+		}
+		if tagBuckets == nil {
+			tagBuckets = make(map[uint32][]uint32, 4)
 		}
 		if _, exists := tagBuckets[tag]; !exists {
 			tagOrder = append(tagOrder, tag)
@@ -222,8 +225,8 @@ func (l *Lowerer) compileTagBucket(bucket []uint32, idx int, isADT, isList bool,
 		return cachedFB
 	}
 
-	partialCache := make(map[ast.NodeID]InstrID)
-	condInstr := l.emitInnerPatternCondition(patID, isADT, isList, scrutVar, dispatchVal, partialCache)
+	var partialCache map[ast.NodeID]InstrID
+	condInstr := l.emitInnerPatternCondition(patID, isADT, isList, scrutVar, dispatchVal, &partialCache)
 
 	var bodyWithGuard InstrID
 	if arm.Data != 0 {
@@ -300,9 +303,9 @@ func (l *Lowerer) compileRemainingArmWithFallback(arms []uint32, idx int, scrutV
 		return cachedFB
 	}
 
-	partialCache := make(map[ast.NodeID]InstrID)
+	var partialCache map[ast.NodeID]InstrID
 	var preBindings []InstrID
-	condInstr := l.emitPatternConditionWithCache(patID, dispatchVal, &preBindings, partialCache, true)
+	condInstr := l.emitPatternConditionWithCache(patID, dispatchVal, &preBindings, &partialCache, true)
 
 	var bodyWithGuard InstrID
 	if arm.Data != 0 {
@@ -440,7 +443,7 @@ func (l *Lowerer) extractOuterSwitchTag(pat ast.Node) (tag uint32, isADT bool, i
 
 // emitInnerPatternCondition emits only the sub-pattern checks remaining after the
 // outer switch tag/IsEmpty dispatch has already succeeded.
-func (l *Lowerer) emitInnerPatternCondition(patID ast.NodeID, isADT, isList bool, scrutVar, dispatchVal InstrID, partialCache map[ast.NodeID]InstrID) InstrID {
+func (l *Lowerer) emitInnerPatternCondition(patID ast.NodeID, isADT, isList bool, scrutVar, dispatchVal InstrID, partialCache *map[ast.NodeID]InstrID) InstrID {
 	for patID != ast.NoNode && l.AST.Get(patID).Kind == ast.KindPatAs {
 		patID = ast.NodeID(l.AST.Get(patID).Left)
 	}
@@ -508,7 +511,7 @@ func (l *Lowerer) emitPatternCondition(patID ast.NodeID, scrutVar InstrID) Instr
 	return l.emitPatternConditionWithCache(patID, scrutVar, nil, nil, false)
 }
 
-func (l *Lowerer) emitPatternConditionWithCache(patID ast.NodeID, scrutVar InstrID, preBindings *[]InstrID, partialCache map[ast.NodeID]InstrID, allowPreBind bool) InstrID {
+func (l *Lowerer) emitPatternConditionWithCache(patID ast.NodeID, scrutVar InstrID, preBindings *[]InstrID, partialCache *map[ast.NodeID]InstrID, allowPreBind bool) InstrID {
 	if patID == ast.NoNode {
 		return NoInstr
 	}
@@ -604,7 +607,10 @@ func (l *Lowerer) emitPatternConditionWithCache(patID ast.NodeID, scrutVar Instr
 			})
 			apVar := l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(apSym)})
 			if partialCache != nil {
-				partialCache[patID] = apVar
+				if *partialCache == nil {
+					*partialCache = make(map[ast.NodeID]InstrID, 2)
+				}
+				(*partialCache)[patID] = apVar
 			}
 			tagLoad := l.Prog.Emit(IRInstr{Kind: IRLoad, SubOp: LoadADTTag, Arg0: uint32(apVar)})
 			someTag := l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: uint64(l.AST.Strings.InternString("Some"))})
@@ -639,7 +645,10 @@ func (l *Lowerer) emitPatternConditionWithCache(patID ast.NodeID, scrutVar Instr
 			})
 			apVar := l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(apSym)})
 			if partialCache != nil {
-				partialCache[patID] = apVar
+				if *partialCache == nil {
+					*partialCache = make(map[ast.NodeID]InstrID, 2)
+				}
+				(*partialCache)[patID] = apVar
 			}
 			tagLoad := l.Prog.Emit(IRInstr{Kind: IRLoad, SubOp: LoadADTTag, Arg0: uint32(apVar)})
 			expectedTag := l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: pat.Data})
@@ -782,7 +791,7 @@ func (l *Lowerer) emitPatternConditionWithCache(patID ast.NodeID, scrutVar Instr
 // emitListPatternCondition checks a fixed-length list pattern `[p0; p1; ...; p_{L-1}]`
 // in O(L) tail operations by binding each intermediate tail_i into an IRLet temp inside
 // the short-circuiting switch chain.
-func (l *Lowerer) emitListPatternCondition(pat ast.Node, scrutVar InstrID, partialCache map[ast.NodeID]InstrID, firstNonEmptyKnown bool) InstrID {
+func (l *Lowerer) emitListPatternCondition(pat ast.Node, scrutVar InstrID, partialCache *map[ast.NodeID]InstrID, firstNonEmptyKnown bool) InstrID {
 	subs := l.AST.ExtraSlice(pat.Left, pat.Right)
 	if len(subs) == 0 {
 		one := l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: 1})

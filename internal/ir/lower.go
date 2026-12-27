@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"fml/internal/ast"
@@ -11,9 +12,14 @@ import (
 	"fml/internal/types"
 )
 
+const (
+	symFlagInt      uint8 = 1 << 0
+	symFlagLocalVal uint8 = 1 << 1
+)
+
 type intSymUndo struct {
 	sym  token.StringID
-	prev bool
+	prev uint8
 }
 
 // Lowerer translates a typed ast.Arena into a flat 10-opcode ir.Program.
@@ -30,7 +36,8 @@ type Lowerer struct {
 	ModuleExports       map[token.StringID][]token.StringID
 	FunctorExports      map[token.StringID][]token.StringID
 	Signatures          map[token.StringID]map[token.StringID]bool
-	intSyms             map[token.StringID]bool
+	symFlags            map[token.StringID]uint8
+	staticClassSyms     map[token.StringID]bool
 	intTrail            []intSymUndo
 	BaseDir             string
 	tempCounter         int
@@ -67,7 +74,7 @@ func LowerFrom(astArena *ast.Arena, typeArena *types.TypeArena, root ast.NodeID,
 		ModuleExports:       make(map[token.StringID][]token.StringID),
 		FunctorExports:      make(map[token.StringID][]token.StringID),
 		Signatures:          make(map[token.StringID]map[token.StringID]bool),
-		intSyms:             make(map[token.StringID]bool),
+		symFlags:            make(map[token.StringID]uint8),
 		BaseDir:             baseDir,
 	}
 	l.registerBuiltinDUs()
@@ -110,35 +117,69 @@ func (l *Lowerer) registerBuiltinDUs() {
 
 func (l *Lowerer) freshTemp(prefix string) token.StringID {
 	l.tempCounter++
-	return l.AST.Strings.InternString(fmt.Sprintf("__%s_%d", prefix, l.tempCounter))
+	var stackBuf [64]byte
+	b := append(stackBuf[:0], '_', '_')
+	b = append(b, prefix...)
+	b = append(b, '_')
+	b = strconv.AppendInt(b, int64(l.tempCounter), 10)
+	return l.AST.Strings.Intern(b)
+}
+
+func (l *Lowerer) internQual(recvSym, fieldSym token.StringID) token.StringID {
+	var stackBuf [128]byte
+	b := append(stackBuf[:0], l.AST.Strings.Bytes(recvSym)...)
+	b = append(b, '.')
+	b = append(b, l.AST.Strings.Bytes(fieldSym)...)
+	return l.AST.Strings.Intern(b)
+}
+
+func (l *Lowerer) internQualStr(recvSym token.StringID, field string) token.StringID {
+	var stackBuf [128]byte
+	b := append(stackBuf[:0], l.AST.Strings.Bytes(recvSym)...)
+	b = append(b, '.')
+	b = append(b, field...)
+	return l.AST.Strings.Intern(b)
 }
 
 func (l *Lowerer) pushIntSym(sym token.StringID, isInt bool) {
 	if sym == token.NoString {
 		return
 	}
-	prev := l.intSyms[sym]
-	if prev == isInt {
+	if l.symFlags == nil {
+		l.symFlags = make(map[token.StringID]uint8)
+	}
+	next := symFlagLocalVal
+	if isInt {
+		next |= symFlagInt
+	}
+	prev := l.symFlags[sym]
+	if prev == next {
 		return
 	}
 	l.intTrail = append(l.intTrail, intSymUndo{sym: sym, prev: prev})
-	if isInt {
-		l.intSyms[sym] = true
-	} else {
-		delete(l.intSyms, sym)
-	}
+	l.symFlags[sym] = next
 }
 
 func (l *Lowerer) unwindIntSyms(mark int) {
 	for i := len(l.intTrail) - 1; i >= mark; i-- {
 		u := l.intTrail[i]
-		if u.prev {
-			l.intSyms[u.sym] = true
+		if u.prev != 0 {
+			l.symFlags[u.sym] = u.prev
 		} else {
-			delete(l.intSyms, u.sym)
+			delete(l.symFlags, u.sym)
 		}
 	}
 	l.intTrail = l.intTrail[:mark]
+}
+
+func (l *Lowerer) isLocalNonStaticVar(sym token.StringID) bool {
+	if sym == token.NoString || l.symFlags == nil {
+		return false
+	}
+	if l.symFlags[sym]&symFlagLocalVal == 0 {
+		return false
+	}
+	return l.staticClassSyms == nil || !l.staticClassSyms[sym]
 }
 
 func (l *Lowerer) isIntTypeAST(tyID ast.NodeID) bool {
@@ -172,7 +213,7 @@ func (l *Lowerer) isKnownIntInstr(id InstrID) bool {
 		return true
 	}
 	if ins.Kind == IRVar {
-		return l.intSyms[token.StringID(ins.Data)]
+		return l.symFlags[token.StringID(ins.Data)]&symFlagInt != 0
 	}
 	return false
 }
@@ -515,17 +556,19 @@ func (l *Lowerer) lowerNode(id ast.NodeID, tailPos bool) InstrID {
 		}
 		recvID := l.lowerNode(ast.NodeID(n.Left), false)
 		// Also support qualified identifier lookup `Module.member` if receiver is IRVar
+		// and not known to be a local non-static variable (e.g. local record/class value).
 		if l.Prog.Instrs[recvID].Kind == IRVar {
-			modName := l.AST.Strings.String(token.StringID(l.Prog.Instrs[recvID].Data))
-			fieldName := l.AST.Strings.String(token.StringID(n.Data))
-			qualSym := l.AST.Strings.InternString(modName + "." + fieldName)
-			return l.Prog.Emit(IRInstr{
-				Kind:  IRLoad,
-				SubOp: LoadRecordField,
-				Arg0:  uint32(recvID),
-				Aux:   uint32(qualSym),
-				Data:  n.Data,
-			})
+			recvSym := token.StringID(l.Prog.Instrs[recvID].Data)
+			if !l.isLocalNonStaticVar(recvSym) {
+				qualSym := l.internQual(recvSym, token.StringID(n.Data))
+				return l.Prog.Emit(IRInstr{
+					Kind:  IRLoad,
+					SubOp: LoadRecordField,
+					Arg0:  uint32(recvID),
+					Aux:   uint32(qualSym),
+					Data:  n.Data,
+				})
+			}
 		}
 		return l.Prog.Emit(IRInstr{
 			Kind:  IRLoad,
@@ -1059,15 +1102,15 @@ func (l *Lowerer) lowerCompExpr(n ast.Node, tailPos bool) InstrID {
 	}
 	bodyNode := *l.AST.Get(ast.NodeID(n.Left))
 	var stmts []uint32
+	var singleBuf [1]uint32
 	if bodyNode.Kind == ast.KindBlock {
-		orig := l.AST.ExtraSlice(bodyNode.Left, bodyNode.Right)
-		stmts = make([]uint32, len(orig))
-		copy(stmts, orig)
+		stmts = l.AST.ExtraSlice(bodyNode.Left, bodyNode.Right)
 	} else {
-		stmts = []uint32{n.Left}
+		singleBuf[0] = n.Left
+		stmts = singleBuf[:]
 	}
-	builderName := l.AST.Strings.String(builderSym)
-	if builderName == "async" || builderName == "task" {
+	builderBytes := l.AST.Strings.Bytes(builderSym)
+	if string(builderBytes) == "async" || string(builderBytes) == "task" {
 		bodyInstr := l.lowerCompStmts(builderSym, stmts, true)
 		thunkSym := l.freshTemp("async_delay")
 		thunkFn := l.Prog.Emit(IRInstr{
@@ -1100,12 +1143,11 @@ func (l *Lowerer) lowerCompBranch(builderSym token.StringID, nodeID ast.NodeID, 
 	}
 	bn := *l.AST.Get(nodeID)
 	if bn.Kind == ast.KindBlock {
-		orig := l.AST.ExtraSlice(bn.Left, bn.Right)
-		stmts := make([]uint32, len(orig))
-		copy(stmts, orig)
-		return l.lowerCompStmts(builderSym, stmts, tailPos)
+		return l.lowerCompStmts(builderSym, l.AST.ExtraSlice(bn.Left, bn.Right), tailPos)
 	}
-	return l.lowerCompStmts(builderSym, []uint32{uint32(nodeID)}, tailPos)
+	var singleBuf [1]uint32
+	singleBuf[0] = uint32(nodeID)
+	return l.lowerCompStmts(builderSym, singleBuf[:], tailPos)
 }
 
 func (l *Lowerer) lowerCompStmts(builderSym token.StringID, stmts []uint32, tailPos bool) InstrID {
@@ -1119,22 +1161,48 @@ func (l *Lowerer) lowerCompStmts(builderSym token.StringID, stmts []uint32, tail
 			Arg1:  uint32(unitArg),
 		})
 	}
+	// Reverse stmts onto a stack-backed worklist so KindBlock flattening and
+	// KindBindBang continuations push to the top in O(1) instead of O(M^2) copies.
+	var workBuf [16]uint32
+	var work []uint32
+	if len(stmts) <= len(workBuf) {
+		work = workBuf[:len(stmts)]
+	} else {
+		work = make([]uint32, len(stmts))
+	}
+	for i := range stmts {
+		work[len(stmts)-1-i] = stmts[i]
+	}
+	return l.lowerCompWork(builderSym, work, tailPos)
+}
 
-	firstID := ast.NodeID(stmts[0])
+func (l *Lowerer) lowerCompWork(builderSym token.StringID, work []uint32, tailPos bool) InstrID {
+	if len(work) == 0 {
+		zeroFn := l.emitBuilderMethod(builderSym, "Zero")
+		unitArg := l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstUnit})
+		return l.Prog.Emit(IRInstr{
+			Kind:  IRApp,
+			Flags: tailFlags(tailPos),
+			Arg0:  uint32(zeroFn),
+			Arg1:  uint32(unitArg),
+		})
+	}
+
+	firstID := ast.NodeID(work[len(work)-1])
 	first := *l.AST.Get(firstID)
-	rest := stmts[1:]
+	rest := work[:len(work)-1]
 
 	switch first.Kind {
 	case ast.KindBlock:
 		orig := l.AST.ExtraSlice(first.Left, first.Right)
-		merged := make([]uint32, 0, len(orig)+len(rest))
-		merged = append(merged, orig...)
-		merged = append(merged, rest...)
-		return l.lowerCompStmts(builderSym, merged, tailPos)
+		for i := len(orig) - 1; i >= 0; i-- {
+			rest = append(rest, orig[i])
+		}
+		return l.lowerCompWork(builderSym, rest, tailPos)
 
 	case ast.KindBindBang:
 		if first.Right != 0 {
-			rest = append([]uint32{first.Right}, rest...)
+			rest = append(rest, first.Right)
 		}
 		rhsID := l.lowerNode(ast.NodeID(first.Left), false)
 		paramSym := token.StringID(first.Data)
@@ -1142,7 +1210,7 @@ func (l *Lowerer) lowerCompStmts(builderSym token.StringID, stmts []uint32, tail
 			paramSym = l.freshTemp("do_bang")
 		}
 		isUse := first.Flags&ast.FlagUse != 0
-		contBody := l.lowerCompStmts(builderSym, rest, !isUse)
+		contBody := l.lowerCompWork(builderSym, rest, !isUse)
 		fnParam := paramSym
 		if isUse {
 			rawParam := l.freshTemp("use_bang")
@@ -1202,7 +1270,7 @@ func (l *Lowerer) lowerCompStmts(builderSym token.StringID, stmts []uint32, tail
 		if len(rest) == 0 {
 			return firstCE
 		}
-		restCE := l.lowerCompStmts(builderSym, rest, false)
+		restCE := l.lowerCompWork(builderSym, rest, false)
 		combFn := l.emitBuilderMethod(builderSym, "Combine")
 		app1 := l.Prog.Emit(IRInstr{
 			Kind: IRApp,
@@ -1244,7 +1312,7 @@ func (l *Lowerer) lowerCompStmts(builderSym token.StringID, stmts []uint32, tail
 		if len(rest) == 0 {
 			return ifInstr
 		}
-		return l.bindCompSequence(builderSym, ifInstr, rest, tailPos)
+		return l.bindCompSequenceWork(builderSym, ifInstr, rest, tailPos)
 
 	case ast.KindMatch:
 		prevBuilder := l.activeCompBuilder
@@ -1254,7 +1322,7 @@ func (l *Lowerer) lowerCompStmts(builderSym token.StringID, stmts []uint32, tail
 		if len(rest) == 0 {
 			return matchInstr
 		}
-		return l.bindCompSequence(builderSym, matchInstr, rest, tailPos)
+		return l.bindCompSequenceWork(builderSym, matchInstr, rest, tailPos)
 
 	case ast.KindTryWith:
 		bodyCE := l.lowerCompBranch(builderSym, ast.NodeID(first.Left), false)
@@ -1286,7 +1354,7 @@ func (l *Lowerer) lowerCompStmts(builderSym token.StringID, stmts []uint32, tail
 		if len(rest) == 0 {
 			return tryInstr
 		}
-		return l.bindCompSequence(builderSym, tryInstr, rest, tailPos)
+		return l.bindCompSequenceWork(builderSym, tryInstr, rest, tailPos)
 
 	case ast.KindTryFinally:
 		bodyCE := l.lowerCompBranch(builderSym, ast.NodeID(first.Left), false)
@@ -1300,7 +1368,7 @@ func (l *Lowerer) lowerCompStmts(builderSym token.StringID, stmts []uint32, tail
 		if len(rest) == 0 {
 			return tryInstr
 		}
-		return l.bindCompSequence(builderSym, tryInstr, rest, tailPos)
+		return l.bindCompSequenceWork(builderSym, tryInstr, rest, tailPos)
 
 	case ast.KindLet, ast.KindLetMutable, ast.KindLetRec, ast.KindUse:
 		prevBuilder := l.activeCompBuilder
@@ -1311,7 +1379,7 @@ func (l *Lowerer) lowerCompStmts(builderSym token.StringID, stmts []uint32, tail
 			return letInstr
 		}
 		isUse := l.isStatementUse(first)
-		restInstr := l.lowerCompStmts(builderSym, rest, tailPos && !isUse)
+		restInstr := l.lowerCompWork(builderSym, rest, tailPos && !isUse)
 		restInstr = l.wrapUseDispose(first, letInstr, restInstr)
 		start, count := l.Prog.AddExtra([]InstrID{letInstr, restInstr})
 		return l.Prog.Emit(IRInstr{
@@ -1326,7 +1394,7 @@ func (l *Lowerer) lowerCompStmts(builderSym token.StringID, stmts []uint32, tail
 		if len(rest) == 0 {
 			return firstInstr
 		}
-		restInstr := l.lowerCompStmts(builderSym, rest, tailPos)
+		restInstr := l.lowerCompWork(builderSym, rest, tailPos)
 		start, count := l.Prog.AddExtra([]InstrID{firstInstr, restInstr})
 		return l.Prog.Emit(IRInstr{
 			Kind:  IRPrim,
@@ -1337,9 +1405,9 @@ func (l *Lowerer) lowerCompStmts(builderSym token.StringID, stmts []uint32, tail
 	}
 }
 
-func (l *Lowerer) bindCompSequence(builderSym token.StringID, firstCE InstrID, rest []uint32, tailPos bool) InstrID {
+func (l *Lowerer) bindCompSequenceWork(builderSym token.StringID, firstCE InstrID, rest []uint32, tailPos bool) InstrID {
 	paramSym := l.freshTemp("ce_seq")
-	contBody := l.lowerCompStmts(builderSym, rest, true)
+	contBody := l.lowerCompWork(builderSym, rest, true)
 	contFn := l.Prog.Emit(IRInstr{
 		Kind: IRFn,
 		Arg0: uint32(contBody),
@@ -1362,9 +1430,8 @@ func (l *Lowerer) bindCompSequence(builderSym token.StringID, firstCE InstrID, r
 
 func (l *Lowerer) emitBuilderMethod(builderSym token.StringID, method string) InstrID {
 	recvID := l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(builderSym)})
-	bName := l.AST.Strings.String(builderSym)
 	fieldSym := l.AST.Strings.InternString(method)
-	qualSym := l.AST.Strings.InternString(bName + "." + method)
+	qualSym := l.internQualStr(builderSym, method)
 	return l.Prog.Emit(IRInstr{
 		Kind:  IRLoad,
 		SubOp: LoadRecordField,
@@ -1878,12 +1945,15 @@ func (l *Lowerer) lowerClass(n ast.Node) InstrID {
 	var staticLets []InstrID
 	if n.Right != 0 {
 		block := l.AST.Get(ast.NodeID(n.Right))
-		classStr := l.AST.Strings.String(className)
 		for _, mID := range l.AST.ExtraSlice(block.Left, block.Right) {
 			mn := *l.AST.Get(ast.NodeID(mID))
 			if mn.Kind == ast.KindMember && mn.Flags&ast.FlagStatic != 0 && mn.Flags&ast.FlagAbstract == 0 {
+				if l.staticClassSyms == nil {
+					l.staticClassSyms = make(map[token.StringID]bool, 4)
+				}
+				l.staticClassSyms[className] = true
 				mVal := l.lowerNode(ast.NodeID(mn.Left), false)
-				qualSym := l.AST.Strings.InternString(classStr + "." + l.AST.Strings.String(token.StringID(mn.Data)))
+				qualSym := l.internQual(className, token.StringID(mn.Data))
 				staticLets = append(staticLets, l.Prog.Emit(IRInstr{
 					Kind: IRLet,
 					Arg0: uint32(mVal),
@@ -2307,8 +2377,8 @@ func (l *Lowerer) lowerLet(n ast.Node, tailPos bool) InstrID {
 				}
 			}
 		}
-		partialCache := make(map[ast.NodeID]InstrID)
-		if condInstr := l.emitPatternConditionWithCache(patID, dispatchVar, &seq, partialCache, true); condInstr != NoInstr {
+		var partialCache map[ast.NodeID]InstrID
+		if condInstr := l.emitPatternConditionWithCache(patID, dispatchVar, &seq, &partialCache, true); condInstr != NoInstr {
 			okConst := l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstUnit})
 			failMsg := l.formatLetMatchFailure(patID, n.TokenIdx)
 			failStr := l.Prog.Emit(IRInstr{
