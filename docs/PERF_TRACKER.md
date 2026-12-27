@@ -8,12 +8,12 @@ Canonical progress tracker and cross-session handoff document for the 53 grounde
 
 - **Base Commit**: `277f7a5` (`chore(ci,fmt): gofmt wp12 IR test and run multi_file_project test & CLI args in CI`)
 - **Current Wave**: Wave 1 (`M2`, `M3`, `M5-LSP`, `M5-Stdlib`)
-- **Completed Count**: `9/53` (Done: 9 | In Progress: 7 | Pending: 37)
-  - By Priority: `P0`: 7/9, `P1`: 2/25, `P2`: 0/15, `P3`: 0/4
-  - By Milestone: `M1`: 0/5, `M2`: 4/9, `M3`: 1/10, `M4`: 0/11, `M5`: 4/18 (`M5-LSP`: 3/7, `M5-Stdlib`: 1/10, `M5-CLI`: 0/1)
+- **Completed Count**: `11/53` (Done: 11 | In Progress: 6 | Pending: 36)
+  - By Priority: `P0`: 7/9, `P1`: 4/25, `P2`: 0/15, `P3`: 0/4
+  - By Milestone: `M1`: 0/5, `M2`: 4/9, `M3`: 1/10, `M4`: 0/11, `M5`: 6/18 (`M5-LSP`: 3/7, `M5-Stdlib`: 3/10, `M5-CLI`: 0/1)
 - **Next Up**:
-  - Wave 1 active: `M2-F05` + `M2-F06` (`types-eng`), `M3-F02` (`codegen-eng`), `M5-F05` + `M5-F15` (`lsp-eng`), `M5-F06` + `M5-F07` (`stdlib-eng`).
-  - Wave 1 remaining batches: `M2-F07..F09`, `M3-F03..F10`, `M5-F08..F14`, `M5-F16..F17`.
+  - Wave 1 active: `M2-F05` + `M2-F06` (`types-eng`), `M3-F02` (`codegen-eng`), `M5-F05` + `M5-F15` (verified, cherry-picking) & `M5-F16` + `M5-F17` (`lsp-eng`), `M5-F08` (`stdlib-eng`).
+  - Wave 1 remaining batches: `M2-F07..F09`, `M3-F03..F10`, `M5-F09..F14`.
   - Wave 2 (queued after Wave 1): `M1` (`frontend-eng`: `M1-F01..F05`) + `M5-F18` (`cmd/fml/main.go`), `M4` (`runtime-eng`: `M4-F01..F11`).
 - **Active Risks / Notes**:
   - Zero external dependencies (`go.mod` must remain stdlib-only).
@@ -36,7 +36,7 @@ Canonical progress tracker and cross-session handoff document for the 53 grounde
 | Wave 1 | M2 (`types-eng`) | `internal/types/` | `M2-F01`..`M2-F09` | 9 | `in_progress` (4/9) |
 | Wave 1 | M3 (`codegen-eng`) | `internal/ir/`, `internal/codegen/` | `M3-F01`..`M3-F10` | 10 | `in_progress` (1/10) |
 | Wave 1 | M5-LSP (`lsp-eng`) | `internal/repl/`, `internal/project/` | `M5-F01`..`M5-F03`, `M5-F05`, `M5-F15`..`M5-F17` | 7 | `in_progress` (3/7) |
-| Wave 1 | M5-Stdlib (`stdlib-eng`) | `internal/stdlib/` | `M5-F04`, `M5-F06`..`M5-F14` | 10 | `in_progress` (1/10) |
+| Wave 1 | M5-Stdlib (`stdlib-eng`) | `internal/stdlib/` | `M5-F04`, `M5-F06`..`M5-F14` | 10 | `in_progress` (3/10) |
 | Wave 2 | M1 + M5-CLI (`frontend-eng`) | `internal/token/`, `internal/lexer/`, `internal/ast/`, `internal/parser/`, `cmd/fml/` | `M1-F01`..`M1-F05`, `M5-F18` | 6 | `pending` (0/6) |
 | Wave 2 | M4 (`runtime-eng`) | `internal/runtime/` | `M4-F01`..`M4-F11` | 11 | `pending` (0/11) |
 
@@ -86,9 +86,9 @@ Canonical progress tracker and cross-session handoff document for the 53 grounde
 | `M5-F03` | M5-LSP | `P0` | `internal/repl/lsp_scope.go`, `internal/repl/lsp_ide.go`, `internal/project/manifest.go` | `done` | `7bd4626` | `TestM5F03_*`, `BenchmarkResolve{PathsDiamond,ModuleFile}`, `BenchmarkLSP{FindModuleDocAnalysis,CompleteOpenModules,WorkspaceSymbols}Cached` |
 | `M5-F04` | M5-Stdlib | `P0` | `internal/stdlib/collections.go` | `done` | `ad1fcf1` | `TestM5F04{AVLSortedConstructionAndSetAlgebra,ShortCircuitAndEvaluationOrder}`, `BenchmarkM5F04*` |
 | `M5-F05` | M5-LSP | `P1` | `internal/repl/lsp_ide.go` | `in_progress` | — | — |
-| `M5-F06` | M5-Stdlib | `P1` | `internal/stdlib/comp_quote.go` | `in_progress` | — | — |
-| `M5-F07` | M5-Stdlib | `P1` | `internal/stdlib/io_net_json.go`, `internal/stdlib/async.go` | `in_progress` | — | — |
-| `M5-F08` | M5-Stdlib | `P1` | `internal/stdlib/io_net_json.go` | `pending` | — | — |
+| `M5-F06` | M5-Stdlib | `P1` | `internal/stdlib/comp_quote.go` | `done` | `0598d26` | `TestM5F06QuotePersistentEnvIsolationAndShadowing`, `BenchmarkM5F06QuoteEval{NestedLet,ClosureCalls}` |
+| `M5-F07` | M5-Stdlib | `P1` | `internal/stdlib/io_net_json.go`, `internal/stdlib/async.go` | `done` | `0598d26` | `TestM5F07HTTPWorkerPoolIsolationAndConcurrency`, `BenchmarkM5F07{HandleHTTPRequestPooled,CloneVMPerRequest}` |
+| `M5-F08` | M5-Stdlib | `P1` | `internal/stdlib/io_net_json.go` | `in_progress` | — | — |
 | `M5-F09` | M5-Stdlib | `P1` | `internal/stdlib/combinators.go`, `internal/stdlib/seq.go` | `pending` | — | — |
 | `M5-F10` | M5-Stdlib | `P1` | `internal/stdlib/combinators.go` | `pending` | — | — |
 | `M5-F11` | M5-Stdlib | `P1` | `internal/stdlib/channel.go`, `internal/stdlib/mailbox.go` | `pending` | — | — |
