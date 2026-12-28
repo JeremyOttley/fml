@@ -103,8 +103,11 @@ func (vm *VM) SetTimeout(d time.Duration) context.CancelFunc {
 }
 
 // CheckLimits increments the step counter and enforces MaxSteps and Ctx bounds.
+// VM instances are goroutine-local (CloneForWorker creates per-goroutine VMs),
+// so non-atomic increment matches execProto without LOCK XADD overhead.
 func (vm *VM) CheckLimits() error {
-	steps := atomic.AddInt64(&vm.Steps, 1)
+	vm.Steps++
+	steps := vm.Steps
 	if vm.MaxSteps > 0 && steps > vm.MaxSteps {
 		return fmt.Errorf("%w (limit: %d)", ErrStepLimitExceeded, vm.MaxSteps)
 	}
@@ -165,33 +168,8 @@ func (vm *VM) RefreshProgram() {
 	} else {
 		vm.failureTag = token.NoString
 	}
-	vm.mutatedFields = prog.ComputeMutatedFields()
-	var maxFID token.StringID
-	for _, ins := range prog.Instrs {
-		if ins.Kind == ir.IRAlloc && ins.SubOp == ir.AllocRecord {
-			for i := uint32(0); i < ins.Arg1; i += 2 {
-				fID := token.StringID(prog.Extra[ins.Arg0+i])
-				if fID > maxFID {
-					maxFID = fID
-				}
-			}
-		}
-	}
-	if maxFID > 0 && prog.Strings != nil {
-		names := make([]string, maxFID+1)
-		for _, ins := range prog.Instrs {
-			if ins.Kind == ir.IRAlloc && ins.SubOp == ir.AllocRecord {
-				for i := uint32(0); i < ins.Arg1; i += 2 {
-					fID := token.StringID(prog.Extra[ins.Arg0+i])
-					if names[fID] == "" {
-						names[fID] = prog.Strings.String(fID)
-					}
-				}
-			}
-		}
-		vm.symNames = names
-	}
-	vm.bc = CompileBytecode(prog)
+	vm.mutatedFields, vm.symNames = collectProgramMeta(prog)
+	vm.bc = compileBytecodeWithMeta(prog, vm.mutatedFields, vm.symNames)
 	vm.bcProg = prog
 	vm.bcRoot = prog.Root
 	vm.bcInstrLen = len(prog.Instrs)
@@ -480,7 +458,7 @@ func (vm *VM) Apply(fnVal, argVal Value) (Value, error) {
 		if fn.Param != token.NoString {
 			callEnv.Bind(fn.Param, argVal)
 		}
-		return vm.Eval(fn.Body, callEnv)
+		return vm.evalInternal(fn.Body, callEnv, true)
 
 	case *BuiltinVal:
 		total := len(fn.Args) + 1
@@ -578,6 +556,10 @@ func (vm *VM) ApplyN(fnVal Value, args []Value) (Value, error) {
 
 // Eval evaluates instruction id in env using a tail-call-optimized loop.
 func (vm *VM) Eval(id ir.InstrID, env *Env) (Value, error) {
+	return vm.evalInternal(id, env, false)
+}
+
+func (vm *VM) evalInternal(id ir.InstrID, env *Env, ownedEnv bool) (Value, error) {
 tcoLoop:
 	for {
 		if id == ir.NoInstr || int(id) >= len(vm.Prog.Instrs) {
@@ -626,7 +608,10 @@ tcoLoop:
 			}
 			hasBody := ir.InstrID(ins.Arg1) != ir.NoInstr
 			if hasBody && !ir.LetExportsBinding(vm.Prog, ins) {
-				env = env.Clone()
+				if !ownedEnv || env == nil || env == vm.rootEnv || env.Escaped {
+					env = env.Clone()
+					ownedEnv = true
+				}
 			}
 			if ins.Flags&ir.IRFlagRec != 0 {
 				if clos, ok := val.(*ClosureVal); ok {
@@ -736,8 +721,10 @@ tcoLoop:
 						if env == vm.rootEnv {
 							env.CommitToGlobals(vm.Globals)
 							env = &Env{}
-						} else if env.Escaped {
+							ownedEnv = true
+						} else if env.Escaped || !ownedEnv {
 							env = &Env{}
+							ownedEnv = true
 						} else {
 							env.N = 0
 							env.Extra = env.Extra[:0]
@@ -773,8 +760,10 @@ tcoLoop:
 					if env == vm.rootEnv {
 						env.CommitToGlobals(vm.Globals)
 						env = &Env{}
-					} else if env.Escaped {
+						ownedEnv = true
+					} else if env.Escaped || !ownedEnv {
 						env = &Env{}
+						ownedEnv = true
 					} else {
 						env.N = 0
 						env.Extra = env.Extra[:0]

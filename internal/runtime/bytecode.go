@@ -202,7 +202,11 @@ func (vm *VM) handleBCErr(
 // top-level bindings to vm.Globals on normal completion.
 func (vm *VM) runBytecode() (Value, error) {
 	if vm.bc == nil || vm.bcProg != vm.Prog || vm.bcRoot != vm.Prog.Root || vm.bcInstrLen != len(vm.Prog.Instrs) {
-		vm.bc = CompileBytecode(vm.Prog)
+		if vm.bcProg == vm.Prog && vm.bcInstrLen == len(vm.Prog.Instrs) && vm.mutatedFields != nil {
+			vm.bc = compileBytecodeWithMeta(vm.Prog, vm.mutatedFields, vm.symNames)
+		} else {
+			vm.bc = CompileBytecode(vm.Prog)
+		}
 		vm.bcProg = vm.Prog
 		if vm.Prog != nil {
 			vm.bcRoot = vm.Prog.Root

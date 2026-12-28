@@ -308,8 +308,52 @@ type protoCompiler struct {
 	strIndex     map[string]uint32
 }
 
+// collectProgramMeta computes mutated record fields and record field name caches
+// in a single pass over prog.Instrs so RefreshProgram and CompileBytecode share them.
+func collectProgramMeta(prog *ir.Program) (map[token.StringID]bool, []string) {
+	if prog == nil {
+		return nil, nil
+	}
+	mutatedFields := prog.ComputeMutatedFields()
+	if prog.Strings == nil {
+		return mutatedFields, nil
+	}
+	var symNames []string
+	for _, ins := range prog.Instrs {
+		if ins.Kind == ir.IRAlloc && ins.SubOp == ir.AllocRecord {
+			for i := uint32(0); i < ins.Arg1; i += 2 {
+				fID := token.StringID(prog.Extra[ins.Arg0+i])
+				if fID == token.NoString {
+					continue
+				}
+				if int(fID) >= len(symNames) {
+					need := int(fID) + 1
+					if capHint := prog.Strings.Len() + 1; capHint > need {
+						need = capHint
+					}
+					ns := make([]string, need)
+					copy(ns, symNames)
+					symNames = ns
+				}
+				if symNames[fID] == "" {
+					symNames[fID] = prog.Strings.String(fID)
+				}
+			}
+		}
+	}
+	return mutatedFields, symNames
+}
+
 // CompileBytecode lowers a flat 10-opcode ir.Program into an immutable BCProgram.
 func CompileBytecode(prog *ir.Program) *BCProgram {
+	if prog == nil || prog.Root == ir.NoInstr || len(prog.Instrs) == 0 {
+		return nil
+	}
+	mutatedFields, symNames := collectProgramMeta(prog)
+	return compileBytecodeWithMeta(prog, mutatedFields, symNames)
+}
+
+func compileBytecodeWithMeta(prog *ir.Program, mutatedFields map[token.StringID]bool, symNames []string) *BCProgram {
 	if prog == nil || prog.Root == ir.NoInstr || len(prog.Instrs) == 0 {
 		return nil
 	}
@@ -319,32 +363,8 @@ func CompileBytecode(prog *ir.Program) *BCProgram {
 	c := &bcCompiler{
 		prog:          prog,
 		bc:            bc,
-		mutatedFields: prog.ComputeMutatedFields(),
-	}
-	if prog.Strings != nil {
-		var maxFID token.StringID
-		for _, ins := range prog.Instrs {
-			if ins.Kind == ir.IRAlloc && ins.SubOp == ir.AllocRecord {
-				for i := uint32(0); i < ins.Arg1; i += 2 {
-					if fID := token.StringID(prog.Extra[ins.Arg0+i]); fID > maxFID {
-						maxFID = fID
-					}
-				}
-			}
-		}
-		if maxFID > 0 {
-			c.symNames = make([]string, maxFID+1)
-			for _, ins := range prog.Instrs {
-				if ins.Kind == ir.IRAlloc && ins.SubOp == ir.AllocRecord {
-					for i := uint32(0); i < ins.Arg1; i += 2 {
-						fID := token.StringID(prog.Extra[ins.Arg0+i])
-						if c.symNames[fID] == "" {
-							c.symNames[fID] = prog.Strings.String(fID)
-						}
-					}
-				}
-			}
-		}
+		mutatedFields: mutatedFields,
+		symNames:      symNames,
 	}
 
 	entryProto := &BCProto{

@@ -1302,3 +1302,101 @@ func BenchmarkM4F08StringBuilderAppend(b *testing.B) {
 		_ = sb.ToString()
 	}
 }
+
+func TestM4F10TreeWalkEnvReuseAndShadowing(t *testing.T) {
+	// Nested let-chains, shadowing in non-tail operands, and escaped closure capture
+	// must all preserve exact lexical scoping in TreeWalk Eval.
+	src := `
+let f x =
+    let a = x + 1
+    let b = a + 2
+    let c = (let a = 100 in a + b) + a
+    let clos = fn y -> a + b + y
+    let a = 999
+    c + clos 5 + a
+f 10
+`
+	prog := compileSourceToIR(t, src)
+	gotBC, err := NewVM(prog).Run()
+	if err != nil {
+		t.Fatalf("BC Run failed: %v", err)
+	}
+	gotTW, err := NewVM(prog).RunTreeWalk()
+	if err != nil {
+		t.Fatalf("TW Run failed: %v", err)
+	}
+	// a=11, b=13, c=(100+13)+11=124, clos 5 = 11+13+5=29, shadow a=999 -> 124+29+999=1152
+	if !ValuesEqual(gotBC, IntVal{V: 1152}) || !ValuesEqual(gotTW, gotBC) {
+		t.Fatalf("parity mismatch: BC=%v TW=%v want=1152", gotBC, gotTW)
+	}
+}
+
+func TestM4F11SinglePassMetaAndRefreshProgramParity(t *testing.T) {
+	src := `
+type Pair = { mutable X: int; Y: int }
+let p = { X = 10; Y = 20 }
+p.X <- p.X + p.Y
+p.X
+`
+	prog := compileSourceToIR(t, src)
+	vm := NewVM(prog)
+	xSym := prog.Strings.InternString("X")
+	ySym := prog.Strings.InternString("Y")
+	if !vm.mutatedFields[xSym] || vm.mutatedFields[ySym] {
+		t.Fatalf("unexpected mutatedFields: X=%v Y=%v", vm.mutatedFields[xSym], vm.mutatedFields[ySym])
+	}
+	if int(xSym) >= len(vm.symNames) || vm.symNames[xSym] != "X" || vm.symNames[ySym] != "Y" {
+		t.Fatalf("symNames cache missing record fields")
+	}
+	got, err := vm.Run()
+	if err != nil || !ValuesEqual(got, IntVal{V: 30}) {
+		t.Fatalf("Run = (%v, %v), want 30", got, err)
+	}
+	// RefreshProgram re-runs single-pass metadata & compileBytecodeWithMeta cleanly.
+	vm.RefreshProgram()
+	got2, err := vm.Run()
+	if err != nil || !ValuesEqual(got2, IntVal{V: 30}) {
+		t.Fatalf("post-RefreshProgram Run = (%v, %v), want 30", got2, err)
+	}
+}
+
+func BenchmarkM4F10TreeWalkLetChain(b *testing.B) {
+	src := `
+let f n =
+    let a = n + 1
+    let b = a + 2
+    let c = b + 3
+    let d = c + 4
+    let e = d + 5
+    e
+let rec loop i acc =
+    if i <= 0 then acc
+    else loop (i - 1) (acc + f i)
+loop 100 0
+`
+	prog := compileSourceToIR(b, src)
+	vm := NewVM(prog)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := vm.RunTreeWalk(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkM4F11RefreshProgram(b *testing.B) {
+	src := `
+type Telemetry = { mutable Alt: int; Vel: int; Pitch: int; Yaw: int }
+let t = { Alt = 100; Vel = 20; Pitch = 5; Yaw = 1 }
+t.Alt <- t.Alt + t.Vel
+t.Alt + t.Pitch + t.Yaw
+`
+	prog := compileSourceToIR(b, src)
+	vm := NewVM(prog)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		vm.RefreshProgram()
+	}
+}
