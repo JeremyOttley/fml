@@ -10,7 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -862,11 +862,19 @@ func dictKeysEqual(a, b Value) bool {
 		}
 		for i := range fieldsA {
 			fa := &fieldsA[i]
+			if recordFieldKeyMatch(fa, &fieldsB[i]) {
+				if !dictKeysEqual(fa.Val, fieldsB[i].Val) {
+					return false
+				}
+				continue
+			}
 			matched := false
 			for j := range fieldsB {
+				if j == i {
+					continue
+				}
 				fb := &fieldsB[j]
-				if (fa.Name != "" && fb.Name != "" && fa.Name == fb.Name) ||
-					(fa.Name == "" && fb.Name == "" && fa.ID != token.NoString && fa.ID == fb.ID) {
+				if recordFieldKeyMatch(fa, fb) {
 					if !dictKeysEqual(fa.Val, fb.Val) {
 						return false
 					}
@@ -1201,9 +1209,10 @@ func (d *DictVal) String() string {
 // StringBuilderVal represents a mutable, thread-safe string builder backed by
 // Go's strings.Builder for O(N) string assembly without intermediate allocations.
 type StringBuilderVal struct {
-	Lock      sync.Mutex
-	Builder   strings.Builder
-	runeCount int
+	Lock         sync.Mutex
+	Builder      strings.Builder
+	runeCount    int
+	countedBytes int
 }
 
 // NewStringBuilderVal allocates a StringBuilderVal with an optional initial byte capacity.
@@ -1217,22 +1226,18 @@ func NewStringBuilderVal(capacity int) *StringBuilderVal {
 
 func (*StringBuilderVal) isValue() {}
 
-// Append appends s to the builder.
+// Append appends s to the builder without eager UTF-8 rune scanning.
 func (sb *StringBuilderVal) Append(s string) {
-	n := utf8.RuneCountInString(s)
 	sb.Lock.Lock()
 	sb.Builder.WriteString(s)
-	sb.runeCount += n
 	sb.Lock.Unlock()
 }
 
-// AppendLine appends s followed by a newline to the builder.
+// AppendLine appends s followed by a newline without eager UTF-8 rune scanning.
 func (sb *StringBuilderVal) AppendLine(s string) {
-	n := utf8.RuneCountInString(s) + 1
 	sb.Lock.Lock()
 	sb.Builder.WriteString(s)
 	sb.Builder.WriteByte('\n')
-	sb.runeCount += n
 	sb.Lock.Unlock()
 }
 
@@ -1241,6 +1246,7 @@ func (sb *StringBuilderVal) Clear() {
 	sb.Lock.Lock()
 	sb.Builder.Reset()
 	sb.runeCount = 0
+	sb.countedBytes = 0
 	sb.Lock.Unlock()
 }
 
@@ -1252,9 +1258,15 @@ func (sb *StringBuilderVal) Len() int {
 	return n
 }
 
-// RuneLen returns the current accumulated UTF-8 rune count in O(1).
+// RuneLen returns the current accumulated UTF-8 rune count, scanning only
+// uncounted tail bytes since the last RuneLen call (amortized O(1)).
 func (sb *StringBuilderVal) RuneLen() int {
 	sb.Lock.Lock()
+	curLen := sb.Builder.Len()
+	if sb.countedBytes < curLen {
+		sb.runeCount += utf8.RuneCountInString(sb.Builder.String()[sb.countedBytes:])
+		sb.countedBytes = curLen
+	}
 	n := sb.runeCount
 	sb.Lock.Unlock()
 	return n
@@ -1508,11 +1520,19 @@ func ValuesEqual(a, b Value) bool {
 		}
 		for i := range fieldsA {
 			fa := &fieldsA[i]
+			if recordFieldKeyMatch(fa, &fieldsB[i]) {
+				if !ValuesEqual(fa.Val, fieldsB[i].Val) {
+					return false
+				}
+				continue
+			}
 			matched := false
 			for j := range fieldsB {
+				if j == i {
+					continue
+				}
 				fb := &fieldsB[j]
-				if (fa.Name != "" && fb.Name != "" && fa.Name == fb.Name) ||
-					(fa.Name == "" && fb.Name == "" && fa.ID != token.NoString && fa.ID == fb.ID) {
+				if recordFieldKeyMatch(fa, fb) {
 					if !ValuesEqual(fa.Val, fb.Val) {
 						return false
 					}
@@ -1690,11 +1710,35 @@ func compareValuesImpl(a, b Value, totalOrder bool) (int, bool) {
 		}
 	case *RecordVal:
 		if vb, ok := b.(*RecordVal); ok {
+			if va == vb && totalOrder {
+				return 0, true
+			}
 			var bufA, bufB [8]RecordField
-			fa := append([]RecordField(nil), va.snapshotFields(&bufA)...)
-			fb := append([]RecordField(nil), vb.snapshotFields(&bufB)...)
-			sort.Slice(fa, func(i, j int) bool { return fa[i].Name < fa[j].Name })
-			sort.Slice(fb, func(i, j int) bool { return fb[i].Name < fb[j].Name })
+			fa := va.snapshotFields(&bufA)
+			fb := vb.snapshotFields(&bufB)
+			if !isRecordFieldsSortedByName(fa) {
+				if len(fa) <= len(bufA) {
+					// If va was immutable, fa aliases va.Fields; copy onto stack bufA before sorting.
+					if va.Immutable {
+						copy(bufA[:len(fa)], fa)
+						fa = bufA[:len(fa)]
+					}
+				} else if va.Immutable {
+					fa = append([]RecordField(nil), fa...)
+				}
+				slices.SortFunc(fa, compareRecordFieldByName)
+			}
+			if !isRecordFieldsSortedByName(fb) {
+				if len(fb) <= len(bufB) {
+					if vb.Immutable {
+						copy(bufB[:len(fb)], fb)
+						fb = bufB[:len(fb)]
+					}
+				} else if vb.Immutable {
+					fb = append([]RecordField(nil), fb...)
+				}
+				slices.SortFunc(fb, compareRecordFieldByName)
+			}
 			n := len(fa)
 			if len(fb) < n {
 				n = len(fb)
@@ -1718,6 +1762,24 @@ func compareValuesImpl(a, b Value, totalOrder bool) (int, bool) {
 		return 0, true
 	}
 	return strings.Compare(a.String(), b.String()), true
+}
+
+func recordFieldKeyMatch(fa, fb *RecordField) bool {
+	return (fa.Name != "" && fb.Name != "" && fa.Name == fb.Name) ||
+		(fa.Name == "" && fb.Name == "" && fa.ID != token.NoString && fa.ID == fb.ID)
+}
+
+func isRecordFieldsSortedByName(fields []RecordField) bool {
+	for i := 1; i < len(fields); i++ {
+		if fields[i-1].Name > fields[i].Name {
+			return false
+		}
+	}
+	return true
+}
+
+func compareRecordFieldByName(a, b RecordField) int {
+	return strings.Compare(a.Name, b.Name)
 }
 
 // Deref unwraps a RefCell or DisposableVal to its underlying Value.

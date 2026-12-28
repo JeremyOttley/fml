@@ -1180,3 +1180,125 @@ acc
 		}
 	}
 }
+
+func TestM4F07RecordCompareAndEqualFastPaths(t *testing.T) {
+	// Sorted immutable records compare with 0 allocs.
+	r1 := NewRecordVal(4, true)
+	r1.PutFieldInit(1, "A", IntVal{V: 1})
+	r1.PutFieldInit(2, "B", IntVal{V: 2})
+	r1.PutFieldInit(3, "C", IntVal{V: 3})
+
+	r2 := NewRecordVal(4, true)
+	r2.PutFieldInit(1, "A", IntVal{V: 1})
+	r2.PutFieldInit(2, "B", IntVal{V: 2})
+	r2.PutFieldInit(3, "C", IntVal{V: 4})
+
+	// Unsorted <=8 field records also sort on stack with 0 allocs and without mutating immutable Fields.
+	u1 := NewRecordVal(4, true)
+	u1.PutFieldInit(3, "C", IntVal{V: 3})
+	u1.PutFieldInit(1, "A", IntVal{V: 1})
+	u1.PutFieldInit(2, "B", IntVal{V: 2})
+
+	u2 := NewRecordVal(4, true)
+	u2.PutFieldInit(2, "B", IntVal{V: 2})
+	u2.PutFieldInit(3, "C", IntVal{V: 4})
+	u2.PutFieldInit(1, "A", IntVal{V: 1})
+
+	if c, ok := CompareValuesOrdered(r1, r2); !ok || c >= 0 {
+		t.Fatalf("expected r1 < r2, got (%d, %v)", c, ok)
+	}
+	if c, ok := CompareValuesOrdered(u1, u2); !ok || c >= 0 {
+		t.Fatalf("expected u1 < u2, got (%d, %v)", c, ok)
+	}
+	// Immutable u1 must preserve its original field order.
+	if u1.Fields[0].Name != "C" || u1.Fields[1].Name != "A" {
+		t.Fatalf("compareValuesImpl mutated immutable RecordVal fields order: %+v", u1.Fields)
+	}
+	if !ValuesEqual(r1, u1) || ValuesEqual(r1, r2) {
+		t.Fatalf("ValuesEqual record parity failed")
+	}
+	if !dictKeysEqual(r1, u1) || dictKeysEqual(r1, r2) {
+		t.Fatalf("dictKeysEqual record parity failed")
+	}
+
+	// Zero heap allocations for sorted and small unsorted record comparisons.
+	allocsSorted := testing.AllocsPerRun(100, func() {
+		_, _ = CompareValuesOrdered(r1, r2)
+	})
+	if allocsSorted != 0 {
+		t.Fatalf("expected 0 allocs/op on sorted record comparison, got %v", allocsSorted)
+	}
+	allocsUnsorted := testing.AllocsPerRun(100, func() {
+		_, _ = CompareValuesOrdered(u1, u2)
+	})
+	if allocsUnsorted != 0 {
+		t.Fatalf("expected 0 allocs/op on small unsorted record comparison, got %v", allocsUnsorted)
+	}
+}
+
+func TestM4F08LazyStringBuilderRuneLen(t *testing.T) {
+	sb := NewStringBuilderVal(64)
+	sb.Append("hello ")
+	sb.Append("世界")
+	if sb.Len() != len("hello 世界") {
+		t.Fatalf("Len() = %d, want %d", sb.Len(), len("hello 世界"))
+	}
+	if sb.RuneLen() != 8 {
+		t.Fatalf("RuneLen() = %d, want 8", sb.RuneLen())
+	}
+	sb.AppendLine("🚀")
+	if sb.RuneLen() != 10 {
+		t.Fatalf("after AppendLine, RuneLen() = %d, want 10", sb.RuneLen())
+	}
+	if sb.ToString() != "hello 世界🚀\n" {
+		t.Fatalf("ToString() = %q", sb.ToString())
+	}
+	sb.Clear()
+	if sb.Len() != 0 || sb.RuneLen() != 0 {
+		t.Fatalf("after Clear, Len=%d RuneLen=%d", sb.Len(), sb.RuneLen())
+	}
+	sb.Append("αβγ")
+	if sb.RuneLen() != 3 {
+		t.Fatalf("after Clear+Append, RuneLen=%d, want 3", sb.RuneLen())
+	}
+}
+
+func BenchmarkM4F07RecordCompareAndEqual(b *testing.B) {
+	r1 := NewRecordVal(4, true)
+	r1.PutFieldInit(1, "A", IntVal{V: 1})
+	r1.PutFieldInit(2, "B", IntVal{V: 2})
+	r1.PutFieldInit(3, "C", IntVal{V: 3})
+	r1.PutFieldInit(4, "D", IntVal{V: 4})
+	r2 := NewRecordVal(4, true)
+	r2.PutFieldInit(1, "A", IntVal{V: 1})
+	r2.PutFieldInit(2, "B", IntVal{V: 2})
+	r2.PutFieldInit(3, "C", IntVal{V: 3})
+	r2.PutFieldInit(4, "D", IntVal{V: 5})
+
+	b.Run("CompareOrdered", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_, _ = CompareValuesOrdered(r1, r2)
+		}
+	})
+	b.Run("ValuesEqual", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			_ = ValuesEqual(r1, r2)
+		}
+	})
+}
+
+func BenchmarkM4F08StringBuilderAppend(b *testing.B) {
+	sb := NewStringBuilderVal(4096)
+	chunk := "telemetry_packet_αβγ_0123456789"
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		sb.Clear()
+		for j := 0; j < 100; j++ {
+			sb.Append(chunk)
+		}
+		_ = sb.ToString()
+	}
+}
