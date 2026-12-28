@@ -1156,9 +1156,7 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 			b := stack[sp-1]
 			a := stack[sp-2]
 			sp--
-			s1 := listToSlice(bcDerefValue(a))
-			s2 := listToSlice(bcDerefValue(b))
-			stack[sp-1] = bcVal{kind: bcBoxed, obj: SliceToList(append(s1, s2...))}
+			stack[sp-1] = bcVal{kind: bcBoxed, obj: appendLists(bcDerefValue(a), bcDerefValue(b))}
 
 		case OpRange:
 			b := stack[sp-1]
@@ -1176,13 +1174,9 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 			n := len(specs)
 			base := sp - n
 			var sb strings.Builder
+			sb.Grow(n * 8)
 			for i := 0; i < n; i++ {
-				v := bcToValue(stack[base+i])
-				if specs[i] == "" {
-					sb.WriteString(Deref(v).String())
-				} else {
-					sb.WriteString(FormatInterpolatedValue(v, specs[i]))
-				}
+				appendFormattedBCVal(&sb, stack[base+i], specs[i])
 			}
 			sp = base
 			stack[sp] = bcVal{kind: bcBoxed, obj: StringVal{V: sb.String()}}

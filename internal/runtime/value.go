@@ -51,13 +51,13 @@ func (b BoolVal) String() string {
 type IntVal struct{ V int64 }
 
 func (IntVal) isValue()         {}
-func (i IntVal) String() string { return fmt.Sprintf("%d", i.V) }
+func (i IntVal) String() string { return strconv.FormatInt(i.V, 10) }
 
 // FloatVal represents a 64-bit IEEE-754 floating-point value.
 type FloatVal struct{ V float64 }
 
 func (FloatVal) isValue()         {}
-func (f FloatVal) String() string { return fmt.Sprintf("%g", f.V) }
+func (f FloatVal) String() string { return strconv.FormatFloat(f.V, 'g', -1, 64) }
 
 // StringVal represents an immutable UTF-8 string value.
 type StringVal struct{ V string }
@@ -70,11 +70,10 @@ type TupleVal struct{ Elems []Value }
 
 func (TupleVal) isValue() {}
 func (t TupleVal) String() string {
-	parts := make([]string, len(t.Elems))
-	for i, e := range t.Elems {
-		parts[i] = e.String()
-	}
-	return "(" + strings.Join(parts, ", ") + ")"
+	var sb strings.Builder
+	sb.Grow(len(t.Elems)*6 + 2)
+	appendTupleString(&sb, t)
+	return sb.String()
 }
 
 // ListVal represents an immutable singly-linked list node (`Head :: Tail` or empty `nil`).
@@ -89,13 +88,10 @@ func (l *ListVal) String() string {
 	if l == nil || l.Empty {
 		return "[]"
 	}
-	var parts []string
-	curr := l
-	for curr != nil && !curr.Empty {
-		parts = append(parts, curr.Head.String())
-		curr = curr.Tail
-	}
-	return "[" + strings.Join(parts, "; ") + "]"
+	var sb strings.Builder
+	sb.Grow(32)
+	appendListString(&sb, l)
+	return sb.String()
 }
 
 // EmptyList is the singleton empty ListVal `[]`.
@@ -151,11 +147,20 @@ func (a *ArrayVal) Snapshot() []Value {
 
 func (a *ArrayVal) String() string {
 	elems := a.Snapshot()
-	parts := make([]string, len(elems))
-	for i, e := range elems {
-		parts[i] = e.String()
+	if len(elems) == 0 {
+		return "[||]"
 	}
-	return "[|" + strings.Join(parts, "; ") + "|]"
+	var sb strings.Builder
+	sb.Grow(len(elems)*6 + 4)
+	sb.WriteString("[|")
+	for i, e := range elems {
+		if i > 0 {
+			sb.WriteString("; ")
+		}
+		appendValueString(&sb, e)
+	}
+	sb.WriteString("|]")
+	return sb.String()
 }
 
 // RecordField stores a single field slot inside a compact RecordVal.
@@ -360,7 +365,13 @@ func (a ADTVal) String() string {
 	if a.Payload == nil {
 		return a.TagName
 	}
-	return fmt.Sprintf("%s(%s)", a.TagName, a.Payload.String())
+	var sb strings.Builder
+	sb.Grow(len(a.TagName) + 16)
+	sb.WriteString(a.TagName)
+	sb.WriteByte('(')
+	appendValueString(&sb, a.Payload)
+	sb.WriteByte(')')
+	return sb.String()
 }
 
 // RefCell boxes a mutable variable (`let mutable`) so closures and loops mutate
@@ -662,14 +673,18 @@ type DictEntry struct {
 }
 
 // DictVal represents an O(1) amortized, thread-safe mutable hash dictionary (`Dict<'k, 'v>`).
-// Comparable scalar keys (IntVal, StringVal, BoolVal, FloatVal, UnitVal) use a
-// Go map directly. Compound keys (TupleVal, *ListVal, ADTVal, *RecordVal) use
-// structural FNV-1a bucketing with ValuesEqual to avoid Go map panics.
+// IntVal and StringVal keys dispatch directly to lazily-initialized typed Go maps
+// (`intData` / `strData`) without interface boxing or interhash/interequal overhead.
+// Other scalar keys (BoolVal, FloatVal, UnitVal) use Data, and compound keys
+// (TupleVal, *ListVal, ADTVal, *RecordVal) use structural FNV-1a bucketing.
 type DictVal struct {
 	Lock     sync.RWMutex
 	Data     map[any]Value
+	intData  map[int64]Value
+	strData  map[string]Value
 	fallback map[uint64][]DictEntry
 	fbCount  int
+	initCap  int
 }
 
 // NewDictVal allocates a DictVal with an optional initial capacity hint.
@@ -678,7 +693,7 @@ func NewDictVal(capacity int) *DictVal {
 		capacity = 0
 	}
 	return &DictVal{
-		Data: make(map[any]Value, capacity),
+		initCap: capacity,
 	}
 }
 
@@ -905,68 +920,129 @@ func hashValue(v Value) uint64 {
 func (d *DictVal) Set(k, v Value) {
 	k = Deref(k)
 	v = Deref(v)
-	d.Lock.Lock()
-	defer d.Lock.Unlock()
-	if isScalarHashKey(k) {
-		if d.Data == nil {
-			d.Data = make(map[any]Value)
+	switch kv := k.(type) {
+	case IntVal:
+		d.Lock.Lock()
+		if d.intData == nil {
+			d.intData = make(map[int64]Value, d.initCap)
 		}
-		d.Data[normalizeDictKey(k)] = v
+		d.intData[kv.V] = v
+		d.Lock.Unlock()
+		return
+	case StringVal:
+		d.Lock.Lock()
+		if d.strData == nil {
+			d.strData = make(map[string]Value, d.initCap)
+		}
+		d.strData[kv.V] = v
+		d.Lock.Unlock()
+		return
+	case BoolVal, FloatVal, UnitVal:
+		nk := normalizeDictKey(k)
+		d.Lock.Lock()
+		if d.Data == nil {
+			d.Data = make(map[any]Value, d.initCap)
+		}
+		d.Data[nk] = v
+		d.Lock.Unlock()
 		return
 	}
+	// Compute structural hash before acquiring write lock to minimize contention.
+	h := hashValue(k)
+	d.Lock.Lock()
 	if d.fallback == nil {
 		d.fallback = make(map[uint64][]DictEntry)
 	}
-	h := hashValue(k)
 	bucket := d.fallback[h]
 	for i := range bucket {
 		if dictKeysEqual(bucket[i].Key, k) {
 			bucket[i].Val = v
+			d.Lock.Unlock()
 			return
 		}
 	}
 	d.fallback[h] = append(bucket, DictEntry{Key: k, Val: v})
 	d.fbCount++
+	d.Lock.Unlock()
 }
 
 // Get finds key k under a read lock.
 func (d *DictVal) Get(k Value) (Value, bool) {
 	k = Deref(k)
-	d.Lock.RLock()
-	defer d.Lock.RUnlock()
-	if isScalarHashKey(k) {
-		v, ok := d.Data[normalizeDictKey(k)]
+	switch kv := k.(type) {
+	case IntVal:
+		d.Lock.RLock()
+		v, ok := d.intData[kv.V]
+		d.Lock.RUnlock()
+		return v, ok
+	case StringVal:
+		d.Lock.RLock()
+		v, ok := d.strData[kv.V]
+		d.Lock.RUnlock()
+		return v, ok
+	case BoolVal, FloatVal, UnitVal:
+		nk := normalizeDictKey(k)
+		d.Lock.RLock()
+		v, ok := d.Data[nk]
+		d.Lock.RUnlock()
 		return v, ok
 	}
+	h := hashValue(k)
+	d.Lock.RLock()
 	if d.fallback == nil {
+		d.Lock.RUnlock()
 		return nil, false
 	}
-	h := hashValue(k)
 	for _, entry := range d.fallback[h] {
 		if dictKeysEqual(entry.Key, k) {
-			return entry.Val, true
+			val := entry.Val
+			d.Lock.RUnlock()
+			return val, true
 		}
 	}
+	d.Lock.RUnlock()
 	return nil, false
 }
 
 // Remove deletes key k under a write lock, returning true if the key was present.
 func (d *DictVal) Remove(k Value) bool {
 	k = Deref(k)
-	d.Lock.Lock()
-	defer d.Lock.Unlock()
-	if isScalarHashKey(k) {
+	switch kv := k.(type) {
+	case IntVal:
+		d.Lock.Lock()
+		if _, ok := d.intData[kv.V]; !ok {
+			d.Lock.Unlock()
+			return false
+		}
+		delete(d.intData, kv.V)
+		d.Lock.Unlock()
+		return true
+	case StringVal:
+		d.Lock.Lock()
+		if _, ok := d.strData[kv.V]; !ok {
+			d.Lock.Unlock()
+			return false
+		}
+		delete(d.strData, kv.V)
+		d.Lock.Unlock()
+		return true
+	case BoolVal, FloatVal, UnitVal:
 		nk := normalizeDictKey(k)
+		d.Lock.Lock()
 		if _, ok := d.Data[nk]; !ok {
+			d.Lock.Unlock()
 			return false
 		}
 		delete(d.Data, nk)
+		d.Lock.Unlock()
 		return true
 	}
+	h := hashValue(k)
+	d.Lock.Lock()
 	if d.fallback == nil {
+		d.Lock.Unlock()
 		return false
 	}
-	h := hashValue(k)
 	bucket := d.fallback[h]
 	for i := range bucket {
 		if dictKeysEqual(bucket[i].Key, k) {
@@ -980,9 +1056,11 @@ func (d *DictVal) Remove(k Value) bool {
 				d.fallback[h] = bucket
 			}
 			d.fbCount--
+			d.Lock.Unlock()
 			return true
 		}
 	}
+	d.Lock.Unlock()
 	return false
 }
 
@@ -995,7 +1073,7 @@ func (d *DictVal) ContainsKey(k Value) bool {
 // Count returns the total number of entries in the dictionary.
 func (d *DictVal) Count() int {
 	d.Lock.RLock()
-	n := len(d.Data) + d.fbCount
+	n := len(d.intData) + len(d.strData) + len(d.Data) + d.fbCount
 	d.Lock.RUnlock()
 	return n
 }
@@ -1003,6 +1081,8 @@ func (d *DictVal) Count() int {
 // Clear removes all entries from the dictionary.
 func (d *DictVal) Clear() {
 	d.Lock.Lock()
+	clear(d.intData)
+	clear(d.strData)
 	clear(d.Data)
 	clear(d.fallback)
 	d.fbCount = 0
@@ -1012,7 +1092,13 @@ func (d *DictVal) Clear() {
 // Entries returns a race-free snapshot of all (key, value) pairs.
 func (d *DictVal) Entries() []DictEntry {
 	d.Lock.RLock()
-	out := make([]DictEntry, 0, len(d.Data)+d.fbCount)
+	out := make([]DictEntry, 0, len(d.intData)+len(d.strData)+len(d.Data)+d.fbCount)
+	for k, v := range d.intData {
+		out = append(out, DictEntry{Key: IntVal{V: k}, Val: v})
+	}
+	for k, v := range d.strData {
+		out = append(out, DictEntry{Key: StringVal{V: k}, Val: v})
+	}
 	for k, v := range d.Data {
 		if kv, ok := denormalizeDictKey(k); ok {
 			out = append(out, DictEntry{Key: kv, Val: v})
@@ -1028,7 +1114,13 @@ func (d *DictVal) Entries() []DictEntry {
 // Keys returns a race-free snapshot of all keys.
 func (d *DictVal) Keys() []Value {
 	d.Lock.RLock()
-	out := make([]Value, 0, len(d.Data)+d.fbCount)
+	out := make([]Value, 0, len(d.intData)+len(d.strData)+len(d.Data)+d.fbCount)
+	for k := range d.intData {
+		out = append(out, IntVal{V: k})
+	}
+	for k := range d.strData {
+		out = append(out, StringVal{V: k})
+	}
 	for k := range d.Data {
 		if kv, ok := denormalizeDictKey(k); ok {
 			out = append(out, kv)
@@ -1046,7 +1138,13 @@ func (d *DictVal) Keys() []Value {
 // Values returns a race-free snapshot of all values.
 func (d *DictVal) Values() []Value {
 	d.Lock.RLock()
-	out := make([]Value, 0, len(d.Data)+d.fbCount)
+	out := make([]Value, 0, len(d.intData)+len(d.strData)+len(d.Data)+d.fbCount)
+	for _, v := range d.intData {
+		out = append(out, v)
+	}
+	for _, v := range d.strData {
+		out = append(out, v)
+	}
 	for _, v := range d.Data {
 		out = append(out, v)
 	}
@@ -1671,58 +1769,130 @@ func ExtractExceptionValue(strings *token.StringTable, err error) Value {
 	return ExtractExceptionValueWithTag(tag, err)
 }
 
-// FormatInterpolatedValue formats an FML runtime Value using an optional
-// interpolation format specifier (e.g., `0.00`, `F2`, `.2f`, `0000`, `D4`, `x`, `X`, `P2`, or Go `%...`).
-func FormatInterpolatedValue(v Value, spec string) string {
-	v = Deref(v)
-	spec = strings.TrimSpace(spec)
-	if spec == "" {
-		return v.String()
+func appendTupleString(sb *strings.Builder, t TupleVal) {
+	sb.WriteByte('(')
+	for i, e := range t.Elems {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		appendValueString(sb, e)
 	}
+	sb.WriteByte(')')
+}
 
-	asFloat := func() (float64, bool) {
-		switch nv := v.(type) {
-		case FloatVal:
-			return nv.V, true
-		case IntVal:
-			return float64(nv.V), true
-		default:
-			return 0, false
-		}
+func appendListString(sb *strings.Builder, l *ListVal) {
+	if l == nil || l.Empty {
+		sb.WriteString("[]")
+		return
 	}
-	asInt := func() (int64, bool) {
-		switch nv := v.(type) {
-		case IntVal:
-			return nv.V, true
-		case FloatVal:
-			return int64(nv.V), true
-		default:
-			return 0, false
+	sb.WriteByte('[')
+	curr := l
+	first := true
+	for curr != nil && !curr.Empty {
+		if !first {
+			sb.WriteString("; ")
 		}
+		first = false
+		appendValueString(sb, curr.Head)
+		curr = curr.Tail
 	}
+	sb.WriteByte(']')
+}
 
-	// Raw Go printf verb
-	if spec[0] == '%' {
-		switch nv := v.(type) {
-		case IntVal:
-			return fmt.Sprintf(spec, nv.V)
-		case FloatVal:
-			return fmt.Sprintf(spec, nv.V)
-		case BoolVal:
-			return fmt.Sprintf(spec, nv.V)
-		case StringVal:
-			return fmt.Sprintf(spec, nv.V)
-		default:
-			return fmt.Sprintf(spec, v.String())
+func appendValueString(sb *strings.Builder, v Value) {
+	var buf [64]byte
+	switch tv := v.(type) {
+	case nil:
+		sb.WriteString("()")
+	case UnitVal:
+		sb.WriteString("()")
+	case BoolVal:
+		if tv.V {
+			sb.WriteString("true")
+		} else {
+			sb.WriteString("false")
 		}
+	case IntVal:
+		sb.Write(strconv.AppendInt(buf[:0], tv.V, 10))
+	case FloatVal:
+		sb.Write(strconv.AppendFloat(buf[:0], tv.V, 'g', -1, 64))
+	case StringVal:
+		sb.WriteString(tv.V)
+	case TupleVal:
+		appendTupleString(sb, tv)
+	case *ListVal:
+		appendListString(sb, tv)
+	case *ArrayVal:
+		elems := tv.Snapshot()
+		sb.WriteString("[|")
+		for i, e := range elems {
+			if i > 0 {
+				sb.WriteString("; ")
+			}
+			appendValueString(sb, e)
+		}
+		sb.WriteString("|]")
+	case ADTVal:
+		sb.WriteString(tv.TagName)
+		if tv.Payload != nil {
+			sb.WriteByte('(')
+			appendValueString(sb, tv.Payload)
+			sb.WriteByte(')')
+		}
+	default:
+		sb.WriteString(v.String())
+	}
+}
+
+func appendPaddedInt(sb *strings.Builder, iv int64, base int, width int, upper bool) {
+	var buf [64]byte
+	b := strconv.AppendInt(buf[:0], iv, base)
+	if upper {
+		for i := range b {
+			if b[i] >= 'a' && b[i] <= 'f' {
+				b[i] -= 'a' - 'A'
+			}
+		}
+	}
+	if width <= len(b) {
+		sb.Write(b)
+		return
+	}
+	pad := width - len(b)
+	if len(b) > 0 && b[0] == '-' {
+		sb.WriteByte('-')
+		for i := 0; i < pad; i++ {
+			sb.WriteByte('0')
+		}
+		sb.Write(b[1:])
+		return
+	}
+	for i := 0; i < pad; i++ {
+		sb.WriteByte('0')
+	}
+	sb.Write(b)
+}
+
+func appendFormattedNumeric(sb *strings.Builder, spec string, isInt bool, iv int64, fv float64) bool {
+	var buf [64]byte
+	asFloat := func() float64 {
+		if isInt {
+			return float64(iv)
+		}
+		return fv
+	}
+	asInt := func() int64 {
+		if isInt {
+			return iv
+		}
+		return int64(fv)
 	}
 
 	// Fixed decimal format: `0.0`, `0.00`, `0.000`, ...
 	if strings.HasPrefix(spec, "0.") && len(spec) >= 3 {
 		prec := len(spec) - 2
-		if f, ok := asFloat(); ok {
-			return fmt.Sprintf("%.*f", prec, f)
-		}
+		sb.Write(strconv.AppendFloat(buf[:0], asFloat(), 'f', prec, 64))
+		return true
 	}
 
 	// Zero-padded integer format: `00`, `0000`, ...
@@ -1735,18 +1905,16 @@ func FormatInterpolatedValue(v Value, spec string) string {
 			}
 		}
 		if allZeros {
-			if iv, ok := asInt(); ok {
-				return fmt.Sprintf("%0*d", len(spec), iv)
-			}
+			appendPaddedInt(sb, asInt(), 10, len(spec), false)
+			return true
 		}
 	}
 
 	// Precision float format: `.2f`, `.3F`
 	if len(spec) >= 3 && spec[0] == '.' && (spec[len(spec)-1] == 'f' || spec[len(spec)-1] == 'F') {
-		if prec, err := strconv.Atoi(spec[1 : len(spec)-1]); err == nil {
-			if f, ok := asFloat(); ok {
-				return fmt.Sprintf("%.*f", prec, f)
-			}
+		if prec, err := strconv.Atoi(spec[1 : len(spec)-1]); err == nil && prec >= 0 {
+			sb.Write(strconv.AppendFloat(buf[:0], asFloat(), 'f', prec, 64))
+			return true
 		}
 	}
 
@@ -1755,42 +1923,152 @@ func FormatInterpolatedValue(v Value, spec string) string {
 	prec := 2
 	hasPrec := false
 	if len(spec) > 1 {
-		if p, err := strconv.Atoi(spec[1:]); err == nil {
+		if p, err := strconv.Atoi(spec[1:]); err == nil && p >= 0 {
 			prec = p
 			hasPrec = true
 		}
 	}
 	switch lead {
 	case 'f', 'F', 'n', 'N':
-		if f, ok := asFloat(); ok {
-			return fmt.Sprintf("%.*f", prec, f)
-		}
+		sb.Write(strconv.AppendFloat(buf[:0], asFloat(), 'f', prec, 64))
+		return true
 	case 'p', 'P':
-		if f, ok := asFloat(); ok {
-			return fmt.Sprintf("%.*f%%", prec, f*100.0)
-		}
+		sb.Write(strconv.AppendFloat(buf[:0], asFloat()*100.0, 'f', prec, 64))
+		sb.WriteByte('%')
+		return true
 	case 'd', 'D':
-		if iv, ok := asInt(); ok {
-			if hasPrec {
-				return fmt.Sprintf("%0*d", prec, iv)
-			}
-			return fmt.Sprintf("%d", iv)
+		if hasPrec {
+			appendPaddedInt(sb, asInt(), 10, prec, false)
+		} else {
+			sb.Write(strconv.AppendInt(buf[:0], asInt(), 10))
 		}
+		return true
 	case 'x':
-		if iv, ok := asInt(); ok {
-			if hasPrec {
-				return fmt.Sprintf("%0*x", prec, iv)
-			}
-			return fmt.Sprintf("%x", iv)
+		if hasPrec {
+			appendPaddedInt(sb, asInt(), 16, prec, false)
+		} else {
+			sb.Write(strconv.AppendInt(buf[:0], asInt(), 16))
 		}
+		return true
 	case 'X':
-		if iv, ok := asInt(); ok {
-			if hasPrec {
-				return fmt.Sprintf("%0*X", prec, iv)
-			}
-			return fmt.Sprintf("%X", iv)
+		if hasPrec {
+			appendPaddedInt(sb, asInt(), 16, prec, true)
+		} else {
+			appendPaddedInt(sb, asInt(), 16, 0, true)
 		}
+		return true
+	}
+	return false
+}
+
+func appendFormattedValue(sb *strings.Builder, v Value, spec string) {
+	v = Deref(v)
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		appendValueString(sb, v)
+		return
 	}
 
-	return v.String()
+	// Raw Go printf verb
+	if spec[0] == '%' {
+		switch nv := v.(type) {
+		case IntVal:
+			fmt.Fprintf(sb, spec, nv.V)
+		case FloatVal:
+			fmt.Fprintf(sb, spec, nv.V)
+		case BoolVal:
+			fmt.Fprintf(sb, spec, nv.V)
+		case StringVal:
+			fmt.Fprintf(sb, spec, nv.V)
+		default:
+			fmt.Fprintf(sb, spec, v.String())
+		}
+		return
+	}
+
+	switch nv := v.(type) {
+	case IntVal:
+		if appendFormattedNumeric(sb, spec, true, nv.V, 0) {
+			return
+		}
+	case FloatVal:
+		if appendFormattedNumeric(sb, spec, false, 0, nv.V) {
+			return
+		}
+	}
+	appendValueString(sb, v)
+}
+
+func appendFormattedBCVal(sb *strings.Builder, bv bcVal, spec string) {
+	if bv.kind == bcBoxed {
+		appendFormattedValue(sb, bv.obj, spec)
+		return
+	}
+	spec = strings.TrimSpace(spec)
+	var buf [64]byte
+	if spec == "" {
+		switch bv.kind {
+		case bcInt:
+			sb.Write(strconv.AppendInt(buf[:0], bv.bits, 10))
+		case bcFloat:
+			sb.Write(strconv.AppendFloat(buf[:0], math.Float64frombits(uint64(bv.bits)), 'g', -1, 64))
+		case bcBool:
+			if bv.bits != 0 {
+				sb.WriteString("true")
+			} else {
+				sb.WriteString("false")
+			}
+		default:
+			sb.WriteString("()")
+		}
+		return
+	}
+	if spec[0] == '%' {
+		switch bv.kind {
+		case bcInt:
+			fmt.Fprintf(sb, spec, bv.bits)
+		case bcFloat:
+			fmt.Fprintf(sb, spec, math.Float64frombits(uint64(bv.bits)))
+		case bcBool:
+			fmt.Fprintf(sb, spec, bv.bits != 0)
+		default:
+			fmt.Fprintf(sb, spec, "()")
+		}
+		return
+	}
+	switch bv.kind {
+	case bcInt:
+		if appendFormattedNumeric(sb, spec, true, bv.bits, 0) {
+			return
+		}
+		sb.Write(strconv.AppendInt(buf[:0], bv.bits, 10))
+	case bcFloat:
+		f := math.Float64frombits(uint64(bv.bits))
+		if appendFormattedNumeric(sb, spec, false, 0, f) {
+			return
+		}
+		sb.Write(strconv.AppendFloat(buf[:0], f, 'g', -1, 64))
+	case bcBool:
+		if bv.bits != 0 {
+			sb.WriteString("true")
+		} else {
+			sb.WriteString("false")
+		}
+	default:
+		sb.WriteString("()")
+	}
+}
+
+// FormatInterpolatedValue formats an FML runtime Value using an optional
+// interpolation format specifier (e.g., `0.00`, `F2`, `.2f`, `0000`, `D4`, `x`, `X`, `P2`, or Go `%...`).
+func FormatInterpolatedValue(v Value, spec string) string {
+	v = Deref(v)
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		return v.String()
+	}
+	var sb strings.Builder
+	sb.Grow(16)
+	appendFormattedValue(&sb, v, spec)
+	return sb.String()
 }

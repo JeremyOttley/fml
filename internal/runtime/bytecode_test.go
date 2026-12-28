@@ -3,6 +3,8 @@ package runtime
 import (
 	"context"
 	"errors"
+	"fmt"
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -711,6 +713,210 @@ let mutable acc = 0
 for i = 1 to 200 do
     acc <- acc + id i
 acc
+`
+	prog := compileSourceToIR(b, src)
+	vm := NewVM(prog)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := vm.Run(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestM4F02DictTypedMapsAndMixedKeys(t *testing.T) {
+	d := NewDictVal(16)
+	d.Set(IntVal{V: 1}, StringVal{V: "one"})
+	d.Set(IntVal{V: 2}, StringVal{V: "two"})
+	d.Set(StringVal{V: "alpha"}, IntVal{V: 10})
+	d.Set(StringVal{V: "beta"}, IntVal{V: 20})
+	d.Set(FloatVal{V: -0.0}, StringVal{V: "negzero"})
+	d.Set(FloatVal{V: 0.0}, StringVal{V: "poszero"})
+	d.Set(FloatVal{V: math.NaN()}, StringVal{V: "nan"})
+	d.Set(BoolVal{V: true}, IntVal{V: 1})
+	d.Set(TupleVal{Elems: []Value{IntVal{V: 3}, StringVal{V: "k"}}}, IntVal{V: 33})
+
+	if d.Count() != 8 {
+		t.Fatalf("expected Count() == 8, got %d", d.Count())
+	}
+	if v, ok := d.Get(IntVal{V: 2}); !ok || !ValuesEqual(v, StringVal{V: "two"}) {
+		t.Fatalf("int get failed: (%v, %v)", v, ok)
+	}
+	if v, ok := d.Get(StringVal{V: "alpha"}); !ok || !ValuesEqual(v, IntVal{V: 10}) {
+		t.Fatalf("string get failed: (%v, %v)", v, ok)
+	}
+	if v, ok := d.Get(FloatVal{V: 0.0}); !ok || !ValuesEqual(v, StringVal{V: "poszero"}) {
+		t.Fatalf("zero float normalization failed: (%v, %v)", v, ok)
+	}
+	if v, ok := d.Get(FloatVal{V: math.NaN()}); !ok || !ValuesEqual(v, StringVal{V: "nan"}) {
+		t.Fatalf("NaN key get failed: (%v, %v)", v, ok)
+	}
+	if v, ok := d.Get(TupleVal{Elems: []Value{IntVal{V: 3}, StringVal{V: "k"}}}); !ok || !ValuesEqual(v, IntVal{V: 33}) {
+		t.Fatalf("tuple key get failed: (%v, %v)", v, ok)
+	}
+	if len(d.Entries()) != 8 || len(d.Keys()) != 8 || len(d.Values()) != 8 {
+		t.Fatalf("snapshot length mismatch: entries=%d keys=%d vals=%d", len(d.Entries()), len(d.Keys()), len(d.Values()))
+	}
+	if !d.Remove(IntVal{V: 1}) || d.Remove(IntVal{V: 1}) {
+		t.Fatalf("int remove semantics broken")
+	}
+	if !d.Remove(StringVal{V: "beta"}) || d.Remove(StringVal{V: "beta"}) {
+		t.Fatalf("string remove semantics broken")
+	}
+	if d.Count() != 6 {
+		t.Fatalf("expected Count() == 6 after removals, got %d", d.Count())
+	}
+	d.Clear()
+	if d.Count() != 0 {
+		t.Fatalf("expected Count() == 0 after Clear, got %d", d.Count())
+	}
+}
+
+func TestM4F03AppendTailSharingAndListToSlice(t *testing.T) {
+	// Build a long RHS list.
+	rhs := EmptyList
+	for i := 500; i >= 1; i-- {
+		rhs = &ListVal{Head: IntVal{V: int64(i)}, Tail: rhs}
+	}
+	// Empty LHS returns RHS directly with zero allocations.
+	resEmpty := appendLists(EmptyList, rhs)
+	if resEmpty != rhs {
+		t.Fatalf("expected [] @ rhs to return rhs directly")
+	}
+	// Short LHS (<= 16) shares rhs tail directly.
+	shortLHS := SliceToList([]Value{IntVal{V: -2}, IntVal{V: -1}})
+	resShort := appendLists(shortLHS, rhs)
+	if resShort.Head.(IntVal).V != -2 || resShort.Tail.Head.(IntVal).V != -1 || resShort.Tail.Tail != rhs {
+		t.Fatalf("short append did not share rhs tail")
+	}
+	// Long LHS (> 16) also shares rhs tail directly.
+	longItems := make([]Value, 25)
+	for i := range longItems {
+		longItems[i] = IntVal{V: int64(i)}
+	}
+	longLHS := SliceToList(longItems)
+	resLong := appendLists(longLHS, rhs)
+	curr := resLong
+	for i := 0; i < 25; i++ {
+		if curr.Head.(IntVal).V != int64(i) {
+			t.Fatalf("long append mismatch at %d", i)
+		}
+		curr = curr.Tail
+	}
+	if curr != rhs {
+		t.Fatalf("long append did not share rhs tail")
+	}
+	// Verify ListToSlice returns exact items.
+	sl := ListToSlice(longLHS)
+	if len(sl) != 25 || sl[24].(IntVal).V != 24 {
+		t.Fatalf("ListToSlice mismatch: len=%d", len(sl))
+	}
+}
+
+func TestM4F04FormatParityAndValueStringification(t *testing.T) {
+	cases := []struct {
+		val  Value
+		spec string
+		want string
+	}{
+		{IntVal{V: 42}, "", "42"},
+		{IntVal{V: 42}, "0000", "0042"},
+		{IntVal{V: -5}, "0000", "-005"},
+		{IntVal{V: 255}, "x", "ff"},
+		{IntVal{V: 255}, "x4", "00ff"},
+		{IntVal{V: 255}, "X4", "00FF"},
+		{IntVal{V: -15}, "X4", "-00F"},
+		{IntVal{V: 7}, "D3", "007"},
+		{IntVal{V: 7}, "d", "7"},
+		{FloatVal{V: 3.14159}, "0.00", "3.14"},
+		{FloatVal{V: 3.14159}, ".3f", "3.142"},
+		{FloatVal{V: 3.14159}, "F2", "3.14"},
+		{FloatVal{V: 0.256}, "P1", "25.6%"},
+		{IntVal{V: 12}, "%+05d", "+0012"},
+		{TupleVal{Elems: []Value{IntVal{V: 1}, StringVal{V: "a"}}}, "", "(1, a)"},
+		{SliceToList([]Value{IntVal{V: 1}, IntVal{V: 2}}), "", "[1; 2]"},
+		{&ArrayVal{Elems: []Value{IntVal{V: 3}, IntVal{V: 4}}}, "", "[|3; 4|]"},
+		{ADTVal{TagName: "Some", Payload: IntVal{V: 9}}, "", "Some(9)"},
+	}
+	for _, tc := range cases {
+		if got := FormatInterpolatedValue(tc.val, tc.spec); got != tc.want {
+			t.Errorf("FormatInterpolatedValue(%v, %q) = %q, want %q", tc.val, tc.spec, got, tc.want)
+		}
+	}
+
+	// Verify Bytecode OpSprintf vs TreeWalk PrimSprintf parity.
+	src := `
+let n = 42
+let f = 3.14159
+let b = true
+$"n={n:0000}, hex={n:X4}, f={f:0.00}, pct={0.5:P1}, b={b}"
+`
+	prog := compileSourceToIR(t, src)
+	vmBC := NewVM(prog)
+	gotBC, err := vmBC.Run()
+	if err != nil {
+		t.Fatalf("BC Run failed: %v", err)
+	}
+	vmTW := NewVM(prog)
+	gotTW, err := vmTW.RunTreeWalk()
+	if err != nil {
+		t.Fatalf("TW Run failed: %v", err)
+	}
+	wantStr := "n=0042, hex=002A, f=3.14, pct=50.0%, b=true"
+	if gotBC.String() != wantStr || gotTW.String() != wantStr {
+		t.Fatalf("interp mismatch: BC=%q TW=%q want=%q", gotBC.String(), gotTW.String(), wantStr)
+	}
+}
+
+func BenchmarkM4F02DictIntAndString(b *testing.B) {
+	b.Run("IntKeys", func(b *testing.B) {
+		d := NewDictVal(256)
+		for i := int64(0); i < 200; i++ {
+			d.Set(IntVal{V: i}, IntVal{V: i * 2})
+		}
+		k := Value(IntVal{V: 123})
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_, _ = d.Get(k)
+		}
+	})
+	b.Run("StringKeys", func(b *testing.B) {
+		d := NewDictVal(256)
+		keys := make([]Value, 200)
+		for i := 0; i < 200; i++ {
+			keys[i] = StringVal{V: fmt.Sprintf("key_%03d", i)}
+			d.Set(keys[i], IntVal{V: int64(i)})
+		}
+		k := keys[123]
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			_, _ = d.Get(k)
+		}
+	})
+}
+
+func BenchmarkM4F03AppendTailSharing(b *testing.B) {
+	rhs := EmptyList
+	for i := 1000; i >= 1; i-- {
+		rhs = &ListVal{Head: IntVal{V: int64(i)}, Tail: rhs}
+	}
+	lhs := SliceToList([]Value{IntVal{V: 0}})
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = appendLists(lhs, rhs)
+	}
+}
+
+func BenchmarkM4F04OpSprintfInterpolation(b *testing.B) {
+	src := `
+let mutable last = ""
+for i = 1 to 100 do
+    last <- $"item={i:0000} hex={i:X4} val={3.14159:0.00}"
+last
 `
 	prog := compileSourceToIR(b, src)
 	vm := NewVM(prog)

@@ -1034,6 +1034,7 @@ func (vm *VM) evalPrim(ins ir.IRInstr, env *Env) (Value, error) {
 
 	case ir.PrimSprintf:
 		var sb strings.Builder
+		sb.Grow(int(ins.Arg1/2) * 8)
 		for i := uint32(0); i+1 < ins.Arg1; i += 2 {
 			valID := ir.InstrID(vm.Prog.Extra[ins.Arg0+i])
 			specID := token.StringID(vm.Prog.Extra[ins.Arg0+i+1])
@@ -1042,9 +1043,9 @@ func (vm *VM) evalPrim(ins ir.IRInstr, env *Env) (Value, error) {
 				return nil, err
 			}
 			if specID == token.NoString {
-				sb.WriteString(Deref(v).String())
+				appendValueString(&sb, Deref(v))
 			} else {
-				sb.WriteString(FormatInterpolatedValue(v, vm.Prog.Strings.String(specID)))
+				appendFormattedValue(&sb, v, vm.Prog.Strings.String(specID))
 			}
 		}
 		return StringVal{V: sb.String()}, nil
@@ -1212,9 +1213,7 @@ func EvalBinaryPrim(subOp uint16, flags uint8, lhs, rhs Value) (Value, error) {
 		}
 		return &ListVal{Head: lhs, Tail: tail}, nil
 	case ir.PrimAppend:
-		s1 := listToSlice(lhs)
-		s2 := listToSlice(rhs)
-		return SliceToList(append(s1, s2...)), nil
+		return appendLists(lhs, rhs), nil
 	case ir.PrimRange:
 		startVal, okL := lhs.(IntVal)
 		endVal, okR := rhs.(IntVal)
@@ -1590,14 +1589,69 @@ func ListToSlice(v Value) []Value {
 	return listToSlice(v)
 }
 
+func appendLists(lhs, rhs Value) *ListVal {
+	if rList, ok := rhs.(*ListVal); ok || rhs == nil {
+		if rList == nil {
+			rList = EmptyList
+		}
+		if lList, okL := lhs.(*ListVal); okL {
+			if lList == nil || lList.Empty {
+				return rList
+			}
+			var stackBuf [16]Value
+			n := 0
+			curr := lList
+			for curr != nil && !curr.Empty && n < len(stackBuf) {
+				stackBuf[n] = curr.Head
+				n++
+				curr = curr.Tail
+			}
+			if curr == nil || curr.Empty {
+				res := rList
+				for i := n - 1; i >= 0; i-- {
+					res = &ListVal{Head: stackBuf[i], Tail: res}
+				}
+				return res
+			}
+			rem := 0
+			for scan := curr; scan != nil && !scan.Empty; scan = scan.Tail {
+				rem++
+			}
+			elems := make([]Value, n+rem)
+			copy(elems, stackBuf[:n])
+			idx := n
+			for curr != nil && !curr.Empty {
+				elems[idx] = curr.Head
+				idx++
+				curr = curr.Tail
+			}
+			res := rList
+			for i := len(elems) - 1; i >= 0; i-- {
+				res = &ListVal{Head: elems[i], Tail: res}
+			}
+			return res
+		}
+	}
+	s1 := listToSlice(lhs)
+	s2 := listToSlice(rhs)
+	return SliceToList(append(s1, s2...))
+}
+
 func listToSlice(v Value) []Value {
 	switch c := v.(type) {
 	case *ListVal:
-		var out []Value
-		curr := c
-		for curr != nil && !curr.Empty {
-			out = append(out, curr.Head)
-			curr = curr.Tail
+		if c == nil || c.Empty {
+			return nil
+		}
+		n := 0
+		for curr := c; curr != nil && !curr.Empty; curr = curr.Tail {
+			n++
+		}
+		out := make([]Value, n)
+		i := 0
+		for curr := c; curr != nil && !curr.Empty; curr = curr.Tail {
+			out[i] = curr.Head
+			i++
 		}
 		return out
 	case *ArrayVal:
