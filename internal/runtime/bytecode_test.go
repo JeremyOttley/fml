@@ -552,3 +552,173 @@ acc
 		})
 	}
 }
+
+func TestM4F01HoistedErrHandlingAndSmallClosureStack(t *testing.T) {
+	// Deep non-tail recursion exceeding initial [32]bcVal / [8]bcFrame buffers + try/finally unwinding.
+	src := `
+let rec deepSum n =
+    if n <= 0 then 0
+    else n + deepSum (n - 1)
+
+let mutable finCount = 0
+let caught =
+    try
+        try
+            let _ = deepSum 25
+            failwith "boom"
+        finally
+            finCount <- finCount + 1
+    with
+    | Failure msg -> if msg = "boom" then finCount * 1000 + deepSum 25 else -1
+
+let cb x = x * 2 + 1
+caught
+`
+	prog := compileSourceToIR(t, src)
+	vm := NewVM(prog)
+	val, err := vm.Run()
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	// 1*1000 + 25*26/2 = 1325
+	if iv, ok := val.(IntVal); !ok || iv.V != 1325 {
+		t.Fatalf("got %v, want 1325", val)
+	}
+	if vm.inExecProto != 0 {
+		t.Fatalf("expected vm.inExecProto == 0 after Run, got %d", vm.inExecProto)
+	}
+
+	// Verify closure invocation via Apply (execClosure) including uncaught error leaves inExecProto == 0.
+	cbVal := vm.Globals[prog.Strings.InternString("cb")]
+	out, err := vm.Apply(cbVal, IntVal{V: 20})
+	if err != nil || !ValuesEqual(out, IntVal{V: 41}) {
+		t.Fatalf("Apply(cb, 20) = (%v, %v), want (41, nil)", out, err)
+	}
+	if vm.inExecProto != 0 {
+		t.Fatalf("expected vm.inExecProto == 0 after Apply, got %d", vm.inExecProto)
+	}
+}
+
+func TestM4F06GlobalSlotsSyncShadowingAndArgStack(t *testing.T) {
+	// 1. Direct VM.Globals overwrite (same map len) must be observed by OpGetGlobal on Run and Apply.
+	src := `
+let runId x = id x
+runId 10
+`
+	prog := compileSourceToIR(t, src)
+	vm := NewVM(prog)
+	v1, err := vm.Run()
+	if err != nil || !ValuesEqual(v1, IntVal{V: 10}) {
+		t.Fatalf("first Run = (%v, %v), want 10", v1, err)
+	}
+	// Direct map overwrite without calling DefineGlobal (preserves len(vm.Globals)).
+	idSym := prog.Strings.InternString("id")
+	vm.Globals[idSym] = &BuiltinVal{
+		Name:  "id_custom",
+		Arity: 1,
+		Fn: func(_ *VM, args []Value) (Value, error) {
+			return IntVal{V: args[0].(IntVal).V + 89}, nil
+		},
+	}
+	v2, err := vm.Run()
+	if err != nil || !ValuesEqual(v2, IntVal{V: 99}) {
+		t.Fatalf("after direct vm.Globals overwrite, Run = (%v, %v), want 99", v2, err)
+	}
+	runId := vm.Globals[prog.Strings.InternString("runId")]
+	vm.Globals[idSym] = &BuiltinVal{
+		Name:  "id_custom2",
+		Arity: 1,
+		Fn: func(_ *VM, args []Value) (Value, error) {
+			return IntVal{V: args[0].(IntVal).V + 113}, nil
+		},
+	}
+	v3, err := vm.Apply(runId, IntVal{V: 10})
+	if err != nil || !ValuesEqual(v3, IntVal{V: 123}) {
+		t.Fatalf("after direct vm.Globals overwrite, Apply = (%v, %v), want 123", v3, err)
+	}
+
+	// 2. Re-entrant multi-arg BuiltinVal via argStack allocates 0 bytes in steady state.
+	var add2 *BuiltinVal
+	add2 = &BuiltinVal{
+		Name:  "add2",
+		Arity: 2,
+		Fn: func(_ *VM, args []Value) (Value, error) {
+			return IntVal{V: args[0].(IntVal).V + args[1].(IntVal).V}, nil
+		},
+	}
+	var outer *BuiltinVal
+	outer = &BuiltinVal{
+		Name:  "outer",
+		Arity: 2,
+		Fn: func(v *VM, args []Value) (Value, error) {
+			inner, err := v.Apply2(add2, args[0], args[1])
+			if err != nil {
+				return nil, err
+			}
+			return v.Apply2(add2, inner, IntVal{V: 1})
+		},
+	}
+	res, err := vm.Apply2(outer, IntVal{V: 3}, IntVal{V: 4})
+	if err != nil || !ValuesEqual(res, IntVal{V: 8}) {
+		t.Fatalf("re-entrant Apply2 = (%v, %v), want 8", res, err)
+	}
+	if len(vm.argStack) != 0 {
+		t.Fatalf("expected vm.argStack len 0 after return, got %d", len(vm.argStack))
+	}
+	// Steady-state saturated Apply2 must not heap-escape stackArgs.
+	a0, a1 := Value(IntVal{V: 5}), Value(IntVal{V: 7})
+	var sink Value
+	noAllocBuiltin := &BuiltinVal{
+		Name:  "first",
+		Arity: 2,
+		Fn: func(_ *VM, args []Value) (Value, error) {
+			return args[0], nil
+		},
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		var err error
+		sink, err = vm.Apply2(noAllocBuiltin, a0, a1)
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+	_ = sink
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs/op on steady-state Apply2 builtin call, got %v", allocs)
+	}
+}
+
+func BenchmarkM4F01ExecClosureCallback(b *testing.B) {
+	prog := compileSourceToIR(b, `let f x = x + 1`)
+	vm := NewVM(prog)
+	if _, err := vm.Run(); err != nil {
+		b.Fatal(err)
+	}
+	fn := vm.Globals[prog.Strings.InternString("f")]
+	arg := Value(IntVal{V: 41})
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := vm.Apply(fn, arg); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkM4F06GlobalLookupAndBuiltinCall(b *testing.B) {
+	src := `
+let mutable acc = 0
+for i = 1 to 200 do
+    acc <- acc + id i
+acc
+`
+	prog := compileSourceToIR(b, src)
+	vm := NewVM(prog)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := vm.Run(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

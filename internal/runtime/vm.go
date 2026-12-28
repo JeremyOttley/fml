@@ -57,6 +57,9 @@ type VM struct {
 	bcProg        *ir.Program
 	bcRoot        ir.InstrID
 	bcInstrLen    int
+	globalSlots   []Value
+	argStack      []Value
+	inExecProto   int
 }
 
 // SetStepLimit configures the maximum number of VM instruction steps permitted
@@ -222,10 +225,117 @@ func (vm *VM) CloneForWorker() *VM {
 		bcRoot:        vm.bcRoot,
 		bcInstrLen:    vm.bcInstrLen,
 	}
+	var maxGlobalID token.StringID
+	for k := range vm.Globals {
+		if k > maxGlobalID {
+			maxGlobalID = k
+		}
+	}
+	if maxGlobalID > 0 {
+		child.globalSlots = make([]Value, int(maxGlobalID)+1)
+	}
 	for k, v := range vm.Globals {
 		child.Globals[k] = v
+		if int(k) < len(child.globalSlots) {
+			child.globalSlots[k] = v
+		}
 	}
 	return child
+}
+
+func (vm *VM) setGlobalSlot(sym token.StringID, val Value) {
+	vm.Globals[sym] = val
+	idx := int(sym)
+	if idx >= len(vm.globalSlots) {
+		newCap := len(vm.globalSlots) * 2
+		if newCap <= idx {
+			newCap = idx + 64
+		}
+		ns := make([]Value, idx+1, newCap)
+		copy(ns, vm.globalSlots)
+		vm.globalSlots = ns
+	}
+	vm.globalSlots[idx] = val
+}
+
+func (vm *VM) syncGlobalSlots() {
+	var maxID token.StringID
+	for k := range vm.Globals {
+		if k > maxID {
+			maxID = k
+		}
+	}
+	need := int(maxID) + 1
+	if cap(vm.globalSlots) < need {
+		vm.globalSlots = make([]Value, need, need+64)
+	} else {
+		clear(vm.globalSlots)
+		vm.globalSlots = vm.globalSlots[:need]
+	}
+	for k, v := range vm.Globals {
+		vm.globalSlots[k] = v
+	}
+}
+
+func (vm *VM) growArgStack(need int) {
+	newCap := cap(vm.argStack) * 2
+	if newCap < need {
+		newCap = need + 16
+	}
+	ns := make([]Value, len(vm.argStack), newCap)
+	copy(ns, vm.argStack)
+	vm.argStack = ns
+}
+
+func (vm *VM) callBuiltin1(b *BuiltinVal, arg Value) (Value, error) {
+	base := len(vm.argStack)
+	need := base + b.Arity
+	if cap(vm.argStack) < need {
+		vm.growArgStack(need)
+	}
+	vm.argStack = vm.argStack[:need]
+	args := vm.argStack[base:need:need]
+	n := copy(args, b.Args)
+	args[n] = arg
+	res, err := b.Fn(vm, args)
+	clear(vm.argStack[base:need])
+	vm.argStack = vm.argStack[:base]
+	return res, err
+}
+
+func (vm *VM) callBuiltin2(b *BuiltinVal, arg1, arg2 Value) (Value, error) {
+	base := len(vm.argStack)
+	need := base + b.Arity
+	if cap(vm.argStack) < need {
+		vm.growArgStack(need)
+	}
+	vm.argStack = vm.argStack[:need]
+	args := vm.argStack[base:need:need]
+	n := copy(args, b.Args)
+	args[n] = arg1
+	args[n+1] = arg2
+	res, err := b.Fn(vm, args)
+	clear(vm.argStack[base:need])
+	vm.argStack = vm.argStack[:base]
+	return res, err
+}
+
+func (vm *VM) callBuiltinN(b *BuiltinVal, extra []Value) (Value, error) {
+	base := len(vm.argStack)
+	need := base + b.Arity
+	if cap(vm.argStack) < need {
+		vm.growArgStack(need)
+	}
+	vm.argStack = vm.argStack[:need]
+	args := vm.argStack[base:need:need]
+	n := copy(args, b.Args)
+	for i, a := range extra {
+		args[n+i] = DerefCell(a)
+	}
+	res, err := b.Fn(vm, args)
+	clear(vm.argStack[base:need])
+	vm.argStack = vm.argStack[:base]
+	return res, err
 }
 
 func (vm *VM) fieldName(fID token.StringID) string {
@@ -238,7 +348,7 @@ func (vm *VM) fieldName(fID token.StringID) string {
 // DefineGlobal binds a named value in the root global environment.
 func (vm *VM) DefineGlobal(name string, val Value) {
 	id := vm.Prog.Strings.InternString(name)
-	vm.Globals[id] = val
+	vm.setGlobalSlot(id, val)
 }
 
 // DefineBuiltin registers a curried native function in the root environment.
@@ -333,6 +443,7 @@ func (vm *VM) RunTreeWalk() (Value, error) {
 		return nil, err
 	}
 	env.CommitToGlobals(vm.Globals)
+	vm.syncGlobalSlots()
 	return Deref(val), nil
 }
 
@@ -374,16 +485,7 @@ func (vm *VM) Apply(fnVal, argVal Value) (Value, error) {
 	case *BuiltinVal:
 		total := len(fn.Args) + 1
 		if total == fn.Arity {
-			if total <= 4 {
-				var stackArgs [4]Value
-				copy(stackArgs[:], fn.Args)
-				stackArgs[len(fn.Args)] = argVal
-				return fn.Fn(vm, stackArgs[:total])
-			}
-			callArgs := make([]Value, total)
-			copy(callArgs, fn.Args)
-			callArgs[len(fn.Args)] = argVal
-			return fn.Fn(vm, callArgs)
+			return vm.callBuiltin1(fn, argVal)
 		}
 		nextArgs := make([]Value, total)
 		copy(nextArgs, fn.Args)
@@ -409,18 +511,7 @@ func (vm *VM) Apply2(fnVal, arg1, arg2 Value) (Value, error) {
 	if b, ok := fnVal.(*BuiltinVal); ok {
 		total := len(b.Args) + 2
 		if total == b.Arity {
-			if total <= 4 {
-				var stackArgs [4]Value
-				copy(stackArgs[:], b.Args)
-				stackArgs[len(b.Args)] = arg1
-				stackArgs[len(b.Args)+1] = arg2
-				return b.Fn(vm, stackArgs[:total])
-			}
-			callArgs := make([]Value, total)
-			copy(callArgs, b.Args)
-			callArgs[len(b.Args)] = arg1
-			callArgs[len(b.Args)+1] = arg2
-			return b.Fn(vm, callArgs)
+			return vm.callBuiltin2(b, arg1, arg2)
 		}
 		if total < b.Arity {
 			nextArgs := make([]Value, total)
@@ -452,20 +543,7 @@ func (vm *VM) ApplyN(fnVal Value, args []Value) (Value, error) {
 	if b, ok := fnVal.(*BuiltinVal); ok {
 		total := len(b.Args) + len(args)
 		if total == b.Arity {
-			if total <= 4 {
-				var stackArgs [4]Value
-				n := copy(stackArgs[:], b.Args)
-				for i, a := range args {
-					stackArgs[n+i] = DerefCell(a)
-				}
-				return b.Fn(vm, stackArgs[:total])
-			}
-			callArgs := make([]Value, total)
-			n := copy(callArgs, b.Args)
-			for i, a := range args {
-				callArgs[n+i] = DerefCell(a)
-			}
-			return b.Fn(vm, callArgs)
+			return vm.callBuiltinN(b, args)
 		}
 		if total < b.Arity {
 			nextArgs := make([]Value, total)
@@ -481,23 +559,7 @@ func (vm *VM) ApplyN(fnVal Value, args []Value) (Value, error) {
 			}, nil
 		}
 		need := b.Arity - len(b.Args)
-		var res Value
-		var err error
-		if b.Arity <= 4 {
-			var stackArgs [4]Value
-			n := copy(stackArgs[:], b.Args)
-			for i := 0; i < need; i++ {
-				stackArgs[n+i] = DerefCell(args[i])
-			}
-			res, err = b.Fn(vm, stackArgs[:b.Arity])
-		} else {
-			callArgs := make([]Value, b.Arity)
-			n := copy(callArgs, b.Args)
-			for i := 0; i < need; i++ {
-				callArgs[n+i] = DerefCell(args[i])
-			}
-			res, err = b.Fn(vm, callArgs)
-		}
+		res, err := vm.callBuiltinN(b, args[:need])
 		if err != nil {
 			return nil, err
 		}
