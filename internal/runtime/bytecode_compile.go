@@ -1,8 +1,10 @@
 package runtime
 
 import (
+	"cmp"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"fml/internal/ir"
@@ -220,14 +222,18 @@ type BCSwitchCase struct {
 
 // BCSwitchTable holds a compiled IRSwitch dispatch table.
 type BCSwitchTable struct {
-	Cases   []BCSwitchCase
-	Default uint32
+	Cases     []BCSwitchCase
+	Default   uint32
+	JumpTable []uint32 // dense O(1) dispatch table indexed by (tag - MinTag) when non-nil
+	MinTag    uint32
+	Sorted    bool
 }
 
 // BCRecordSpec holds pre-resolved field metadata for OpAllocRecord.
 type BCRecordSpec struct {
 	FieldIDs   []token.StringID
 	FieldNames []string
+	FieldIdx   map[token.StringID]int // shared immutable O(1) index for wide records (> 8 fields)
 	Immutable  bool
 	HasBase    bool
 }
@@ -263,6 +269,9 @@ type BCProto struct {
 	FastArity  int
 	FastProto  *BCProto
 	ParamSlots []uint16
+	// Singleton holds a pre-allocated immutable ClosureVal for closed zero-capture
+	// non-recursive lambdas (SelfSym == NoString), avoiding per-iteration OpClosure allocs.
+	Singleton *ClosureVal
 }
 
 // BCProgram holds all compiled bytecode prototypes for an ir.Program.
@@ -293,7 +302,6 @@ type protoCompiler struct {
 	capMap       map[token.StringID]uint16
 	forwardRecs  map[token.StringID]int
 	escapedSyms  map[token.StringID]bool
-	hasUnclosed  bool
 	nextSlot     uint16
 	handlerDepth int
 	constIndex   map[bcVal]uint32
@@ -370,14 +378,17 @@ func (pc *protoCompiler) scanEscaped(rootID ir.InstrID) {
 		ins := prog.Instrs[id]
 		switch ins.Kind {
 		case ir.IRFn:
-			if ins.Flags&ir.IRFlagClosed == 0 {
-				pc.hasUnclosed = true
-			}
 			for i := uint32(0); i < ins.Aux; i++ {
 				if pc.escapedSyms == nil {
 					pc.escapedSyms = make(map[token.StringID]bool, 8)
 				}
 				pc.escapedSyms[token.StringID(prog.Extra[ins.Arg1+i])] = true
+			}
+			if ins.Flags&ir.IRFlagClosed == 0 {
+				if pc.escapedSyms == nil {
+					pc.escapedSyms = make(map[token.StringID]bool, 8)
+				}
+				collectUnclosedBodyRefs(prog, ir.InstrID(ins.Arg0), token.StringID(ins.Data), token.NoString, pc.escapedSyms)
 			}
 			return
 		case ir.IRLet, ir.IRApp:
@@ -443,7 +454,106 @@ func (pc *protoCompiler) scanEscaped(rootID ir.InstrID) {
 }
 
 func (pc *protoCompiler) isEscaped(sym token.StringID) bool {
-	return pc.hasUnclosed || (pc.escapedSyms != nil && pc.escapedSyms[sym])
+	return pc.escapedSyms != nil && pc.escapedSyms[sym]
+}
+
+// collectUnclosedBodyRefs walks rootID (descending into nested unclosed IRFn
+// bodies and collecting explicit captures of nested closed IRFns) and adds all
+// referenced variable symbols (except skipParam/skipSelf) to out.
+func collectUnclosedBodyRefs(prog *ir.Program, rootID ir.InstrID, skipParam, skipSelf token.StringID, out map[token.StringID]bool) {
+	if rootID == ir.NoInstr || int(rootID) >= len(prog.Instrs) {
+		return
+	}
+	visited := make([]bool, len(prog.Instrs))
+	var walk func(id ir.InstrID)
+	walk = func(id ir.InstrID) {
+		if id == ir.NoInstr || int(id) >= len(prog.Instrs) || visited[id] {
+			return
+		}
+		visited[id] = true
+		ins := prog.Instrs[id]
+		switch ins.Kind {
+		case ir.IRVar:
+			sym := token.StringID(ins.Data)
+			if sym != token.NoString && sym != skipParam && sym != skipSelf {
+				out[sym] = true
+			}
+		case ir.IRFn:
+			for i := uint32(0); i < ins.Aux; i++ {
+				sym := token.StringID(prog.Extra[ins.Arg1+i])
+				if sym != token.NoString && sym != skipParam && sym != skipSelf {
+					out[sym] = true
+				}
+			}
+			if ins.Flags&ir.IRFlagClosed == 0 {
+				// Descend into nested unclosed IRFn so transitively captured mutable
+				// locals in outer scopes are still marked escaped / captured.
+				walk(ir.InstrID(ins.Arg0))
+			}
+		case ir.IRLet, ir.IRApp:
+			walk(ir.InstrID(ins.Arg0))
+			walk(ir.InstrID(ins.Arg1))
+		case ir.IRSwitch:
+			walk(ir.InstrID(ins.Arg0))
+			walk(ir.InstrID(ins.Aux))
+			count := uint32(ins.Data)
+			for i := uint32(0); i < count; i++ {
+				walk(ir.InstrID(prog.Extra[ins.Arg1+i*2+1]))
+			}
+		case ir.IRPrim:
+			switch ins.SubOp {
+			case ir.PrimSeqBlock:
+				for i := uint32(0); i < ins.Arg1; i++ {
+					walk(ir.InstrID(prog.Extra[ins.Arg0+i]))
+				}
+			case ir.PrimSprintf:
+				for i := uint32(0); i < ins.Arg1; i += 2 {
+					walk(ir.InstrID(prog.Extra[ins.Arg0+i]))
+				}
+			case ir.PrimNeg, ir.PrimNot, ir.PrimRaise, ir.PrimSeqGen:
+				walk(ir.InstrID(ins.Arg0))
+			default:
+				walk(ir.InstrID(ins.Arg0))
+				walk(ir.InstrID(ins.Arg1))
+			}
+		case ir.IRAlloc:
+			switch ins.SubOp {
+			case ir.AllocTuple, ir.AllocArray, ir.AllocList:
+				for i := uint32(0); i < ins.Arg1; i++ {
+					walk(ir.InstrID(prog.Extra[ins.Arg0+i]))
+				}
+			case ir.AllocRecord:
+				if ins.Flags != 0 {
+					walk(ir.InstrID(ins.Aux))
+				}
+				for i := uint32(0); i < ins.Arg1; i += 2 {
+					walk(ir.InstrID(prog.Extra[ins.Arg0+i+1]))
+				}
+			case ir.AllocADT:
+				walk(ir.InstrID(ins.Arg0))
+			}
+		case ir.IRLoad:
+			walk(ir.InstrID(ins.Arg0))
+			if ins.SubOp == ir.LoadADTPayload && ins.Arg1 != 0 && ir.InstrID(ins.Arg1) != ir.NoInstr {
+				walk(ir.InstrID(ins.Arg1))
+			}
+		case ir.IRStore:
+			if ins.SubOp == ir.StoreVar {
+				sym := token.StringID(ins.Data)
+				if sym != token.NoString && sym != skipParam && sym != skipSelf {
+					out[sym] = true
+				}
+				walk(ir.InstrID(ins.Arg1))
+			} else {
+				walk(ir.InstrID(ins.Arg0))
+				walk(ir.InstrID(ins.Arg1))
+				if ins.SubOp == ir.StoreArrayElem {
+					walk(ir.InstrID(ins.Aux))
+				}
+			}
+		}
+	}
+	walk(rootID)
 }
 
 func (c *bcCompiler) symName(id token.StringID) string {
@@ -863,14 +973,28 @@ func (pc *protoCompiler) compileFn(fnID ir.InstrID, selfSym token.StringID) {
 		}
 	}
 
+	if closed && len(childProto.Captures) == 0 && selfSym == token.NoString {
+		childProto.Singleton = &ClosureVal{
+			Param:  childProto.ParamSym,
+			Body:   childProto.BodyIR,
+			Closed: true,
+			Proto:  childProto,
+		}
+	}
+
 	pc.emit(BCInstr{Op: OpClosure, B: protoIdx})
 }
 
 func (pc *protoCompiler) collectUnclosedCaptures(bodyID ir.InstrID, paramSym, selfSym token.StringID) []token.StringID {
-	seen := make(map[token.StringID]bool)
+	refs := make(map[token.StringID]bool, 8)
+	collectUnclosedBodyRefs(pc.root.prog, bodyID, paramSym, selfSym, refs)
+	if len(refs) == 0 {
+		return nil
+	}
+	seen := make(map[token.StringID]bool, len(refs))
 	var out []token.StringID
 	add := func(sym token.StringID) {
-		if sym == token.NoString || sym == paramSym || sym == selfSym || seen[sym] {
+		if sym == token.NoString || sym == paramSym || sym == selfSym || seen[sym] || !refs[sym] {
 			return
 		}
 		seen[sym] = true
@@ -882,7 +1006,6 @@ func (pc *protoCompiler) collectUnclosedCaptures(bodyID ir.InstrID, paramSym, se
 	for _, spec := range pc.proto.Captures {
 		add(spec.Sym)
 	}
-	_ = bodyID
 	return out
 }
 
@@ -962,6 +1085,40 @@ func (pc *protoCompiler) compileSwitch(ins ir.IRInstr, tailPos bool) {
 	endPC := pc.currentPC()
 	for _, jIdx := range endJumps {
 		pc.proto.Code[jIdx].B = endPC
+	}
+
+	// Optimize large switches (> 4 cases) with sorted binary search or O(1) dense jump table.
+	tbl := &pc.proto.Switches[tableIdx]
+	if len(tbl.Cases) > 4 {
+		slices.SortStableFunc(tbl.Cases, func(a, b BCSwitchCase) int {
+			return cmp.Compare(a.Tag, b.Tag)
+		})
+		// Deduplicate preserving the first case in source order for any repeated tag.
+		uniq := tbl.Cases[:0]
+		for _, c := range tbl.Cases {
+			if len(uniq) > 0 && uniq[len(uniq)-1].Tag == c.Tag {
+				continue
+			}
+			uniq = append(uniq, c)
+		}
+		tbl.Cases = uniq
+		tbl.Sorted = true
+		if len(tbl.Cases) > 4 {
+			minTag := tbl.Cases[0].Tag
+			maxTag := tbl.Cases[len(tbl.Cases)-1].Tag
+			span := uint64(maxTag) - uint64(minTag)
+			if span <= uint64(len(tbl.Cases))*2 && span <= 4096 {
+				jt := make([]uint32, int(span)+1)
+				for i := range jt {
+					jt[i] = tbl.Default
+				}
+				for _, c := range tbl.Cases {
+					jt[c.Tag-minTag] = c.Target
+				}
+				tbl.MinTag = minTag
+				tbl.JumpTable = jt
+			}
+		}
 	}
 }
 
@@ -1237,6 +1394,15 @@ func (pc *protoCompiler) compileAlloc(ins ir.IRInstr) {
 			if hasMut && pc.root.mutatedFields[fID] {
 				spec.Immutable = false
 			}
+		}
+		if !hasBase && nFields > 8 {
+			idx := make(map[token.StringID]int, nFields)
+			for i, fID := range spec.FieldIDs {
+				if fID != token.NoString {
+					idx[fID] = i
+				}
+			}
+			spec.FieldIdx = idx
 		}
 		recIdx := uint32(len(pc.proto.Records))
 		pc.proto.Records = append(pc.proto.Records, spec)

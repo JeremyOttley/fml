@@ -178,7 +178,23 @@ type RecordVal struct {
 	mu        sync.RWMutex
 	Immutable bool
 	Fields    []RecordField
+	fieldIdx  map[token.StringID]int // optional immutable O(1) index for wide records (> 8 fields)
 	inline    [4]RecordField
+}
+
+// BuildFieldIndex builds an immutable StringID -> field slot index for wide
+// records prior to publication so GetFieldByID/GetField/SetField run in O(1).
+func (r *RecordVal) BuildFieldIndex() {
+	if len(r.Fields) <= 8 {
+		return
+	}
+	idx := make(map[token.StringID]int, len(r.Fields))
+	for i := range r.Fields {
+		if r.Fields[i].ID != token.NoString {
+			idx[r.Fields[i].ID] = i
+		}
+	}
+	r.fieldIdx = idx
 }
 
 // NewRecordVal constructs a compact RecordVal with inline storage for <= 4 fields.
@@ -247,6 +263,12 @@ func (r *RecordVal) GetFieldByID(fID token.StringID) (Value, bool) {
 		r.mu.RLock()
 		defer r.mu.RUnlock()
 	}
+	if r.fieldIdx != nil {
+		if idx, ok := r.fieldIdx[fID]; ok && idx < len(r.Fields) {
+			return r.Fields[idx].Val, true
+		}
+		return nil, false
+	}
 	for i := range r.Fields {
 		if r.Fields[i].ID == fID {
 			return r.Fields[i].Val, true
@@ -263,9 +285,15 @@ func (r *RecordVal) GetField(fID token.StringID, fName string) (Value, bool) {
 		defer r.mu.RUnlock()
 	}
 	if fID != token.NoString {
-		for i := range r.Fields {
-			if r.Fields[i].ID == fID {
-				return r.Fields[i].Val, true
+		if r.fieldIdx != nil {
+			if idx, ok := r.fieldIdx[fID]; ok && idx < len(r.Fields) {
+				return r.Fields[idx].Val, true
+			}
+		} else {
+			for i := range r.Fields {
+				if r.Fields[i].ID == fID {
+					return r.Fields[i].Val, true
+				}
 			}
 		}
 	}
@@ -288,6 +316,15 @@ func (r *RecordVal) SetField(fID token.StringID, fName string, v Value) bool {
 	v = Deref(v)
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if fID != token.NoString && r.fieldIdx != nil {
+		if idx, ok := r.fieldIdx[fID]; ok && idx < len(r.Fields) {
+			r.Fields[idx].Val = v
+			if r.Fields[idx].Name == "" {
+				r.Fields[idx].Name = fName
+			}
+			return true
+		}
+	}
 	for i := range r.Fields {
 		if (fID != token.NoString && r.Fields[i].ID == fID) || (fName != "" && r.Fields[i].Name == fName) {
 			r.Fields[i].Val = v

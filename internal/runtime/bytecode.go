@@ -319,6 +319,11 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 			sym := token.StringID(ins.B)
 			if bv.kind == bcBoxed {
 				if clos, ok := bv.obj.(*ClosureVal); ok {
+					if clos.Proto != nil && clos == clos.Proto.Singleton {
+						cloned := *clos
+						clos = &cloned
+						bv.obj = clos
+					}
 					clos.SelfSym = sym
 					for i := range clos.Captures {
 						if clos.Captures[i].Sym == sym && clos.Captures[i].Val == nil {
@@ -407,8 +412,13 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 			}
 
 		case OpClosure:
-			vm.Allocs++
 			cp := vm.bc.Protos[ins.B]
+			if cp.Singleton != nil {
+				stack[sp] = bcVal{kind: bcBoxed, obj: cp.Singleton}
+				sp++
+				continue
+			}
+			vm.Allocs++
 			var capVals []EnvBinding
 			if len(cp.Captures) > 0 {
 				capVals = make([]EnvBinding, len(cp.Captures))
@@ -811,10 +821,32 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 			tbl := &proto.Switches[ins.B]
 			target := tbl.Default
 			if ok {
-				for i := range tbl.Cases {
-					if tbl.Cases[i].Tag == tag {
-						target = tbl.Cases[i].Target
-						break
+				if tbl.JumpTable != nil {
+					if tag >= tbl.MinTag {
+						if off := tag - tbl.MinTag; int(off) < len(tbl.JumpTable) {
+							target = tbl.JumpTable[off]
+						}
+					}
+				} else if tbl.Sorted {
+					lo, hi := 0, len(tbl.Cases)
+					for lo < hi {
+						mid := int(uint(lo+hi) >> 1)
+						mt := tbl.Cases[mid].Tag
+						if mt < tag {
+							lo = mid + 1
+						} else if mt > tag {
+							hi = mid
+						} else {
+							target = tbl.Cases[mid].Target
+							break
+						}
+					}
+				} else {
+					for i := range tbl.Cases {
+						if tbl.Cases[i].Tag == tag {
+							target = tbl.Cases[i].Target
+							break
+						}
 					}
 				}
 			}
@@ -1239,6 +1271,9 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 				for i := 0; i < n; i++ {
 					rec.PutFieldInit(spec.FieldIDs[i], spec.FieldNames[i], bcToValue(bcDerefCell(stack[valBase+i])))
 				}
+				if len(rec.Fields) > 8 {
+					rec.BuildFieldIndex()
+				}
 				sp = valBase - 1
 			} else {
 				for i := 0; i < n; i++ {
@@ -1248,6 +1283,7 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 						Val:  bcToValue(bcDerefCell(stack[valBase+i])),
 					})
 				}
+				rec.fieldIdx = spec.FieldIdx
 				sp = valBase
 			}
 			rec.Immutable = immutable

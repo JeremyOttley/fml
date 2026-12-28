@@ -928,3 +928,255 @@ last
 		}
 	}
 }
+
+func TestM4F05UnclosedLambdaEscapesAndSingletonClosures(t *testing.T) {
+	// 1. Hand-constructed IR with nested unclosed IRFn capturing `capMut` while
+	// leaving unrelated `localMut` uncaptured and unboxed on the stack.
+	st := token.NewStringTable(512, 64)
+	prog := ir.NewProgram(64, st)
+	capMutSym := st.InternString("capMut")
+	localMutSym := st.InternString("localMut")
+	unusedSym := st.InternString("unused")
+	pOuter := st.InternString("pOuter")
+	pInner := st.InternString("pInner")
+	fnSym := st.InternString("fn")
+
+	// Inner unclosed fn: fun pInner -> (capMut <- capMut + pInner; capMut)
+	getCap := prog.Emit(ir.IRInstr{Kind: ir.IRVar, Data: uint64(capMutSym)})
+	getPInner := prog.Emit(ir.IRInstr{Kind: ir.IRVar, Data: uint64(pInner)})
+	addCap := prog.Emit(ir.IRInstr{Kind: ir.IRPrim, SubOp: ir.PrimAdd, Arg0: uint32(getCap), Arg1: uint32(getPInner)})
+	storeCap := prog.Emit(ir.IRInstr{Kind: ir.IRStore, SubOp: ir.StoreVar, Data: uint64(capMutSym), Arg1: uint32(addCap)})
+	getCapAfter := prog.Emit(ir.IRInstr{Kind: ir.IRVar, Data: uint64(capMutSym)})
+	innerBody := prog.Emit(ir.IRInstr{Kind: ir.IRLet, Arg0: uint32(storeCap), Arg1: uint32(getCapAfter)})
+	innerFn := prog.Emit(ir.IRInstr{Kind: ir.IRFn, Flags: 0, Data: uint64(pInner), Arg0: uint32(innerBody)}) // unclosed!
+
+	// Outer unclosed fn: fun pOuter -> innerFn
+	outerFn := prog.Emit(ir.IRInstr{Kind: ir.IRFn, Flags: 0, Data: uint64(pOuter), Arg0: uint32(innerFn)}) // unclosed!
+
+	// Body: localMut <- localMut + 5; let r = (fn 0) 7 in r + localMut
+	c0 := prog.Emit(ir.IRInstr{Kind: ir.IRConst, SubOp: ir.ConstInt, Data: 0})
+	c5 := prog.Emit(ir.IRInstr{Kind: ir.IRConst, SubOp: ir.ConstInt, Data: 5})
+	c7 := prog.Emit(ir.IRInstr{Kind: ir.IRConst, SubOp: ir.ConstInt, Data: 7})
+	c10 := prog.Emit(ir.IRInstr{Kind: ir.IRConst, SubOp: ir.ConstInt, Data: 10})
+	c99 := prog.Emit(ir.IRInstr{Kind: ir.IRConst, SubOp: ir.ConstInt, Data: 99})
+
+	getLocal := prog.Emit(ir.IRInstr{Kind: ir.IRVar, Data: uint64(localMutSym)})
+	addLocal := prog.Emit(ir.IRInstr{Kind: ir.IRPrim, SubOp: ir.PrimAdd, Arg0: uint32(getLocal), Arg1: uint32(c5)})
+	storeLocal := prog.Emit(ir.IRInstr{Kind: ir.IRStore, SubOp: ir.StoreVar, Data: uint64(localMutSym), Arg1: uint32(addLocal)})
+	getFn := prog.Emit(ir.IRInstr{Kind: ir.IRVar, Data: uint64(fnSym)})
+	app1 := prog.Emit(ir.IRInstr{Kind: ir.IRApp, Arg0: uint32(getFn), Arg1: uint32(c0)})
+	app2 := prog.Emit(ir.IRInstr{Kind: ir.IRApp, Arg0: uint32(app1), Arg1: uint32(c7)})
+	getLocal2 := prog.Emit(ir.IRInstr{Kind: ir.IRVar, Data: uint64(localMutSym)})
+	finalAdd := prog.Emit(ir.IRInstr{Kind: ir.IRPrim, SubOp: ir.PrimAdd, Arg0: uint32(app2), Arg1: uint32(getLocal2)})
+	afterStore := prog.Emit(ir.IRInstr{Kind: ir.IRLet, Arg0: uint32(storeLocal), Arg1: uint32(finalAdd)})
+
+	letFn := prog.Emit(ir.IRInstr{Kind: ir.IRLet, Data: uint64(fnSym), Arg0: uint32(outerFn), Arg1: uint32(afterStore)})
+	letUnused := prog.Emit(ir.IRInstr{Kind: ir.IRLet, Data: uint64(unusedSym), Arg0: uint32(c99), Arg1: uint32(letFn)})
+	letLocal := prog.Emit(ir.IRInstr{Kind: ir.IRLet, Flags: ir.IRFlagMutable, Data: uint64(localMutSym), Arg0: uint32(c10), Arg1: uint32(letUnused)})
+	prog.Root = prog.Emit(ir.IRInstr{Kind: ir.IRLet, Flags: ir.IRFlagMutable, Data: uint64(capMutSym), Arg0: uint32(c10), Arg1: uint32(letLocal)})
+
+	vm := NewVM(prog)
+	// Verify only 1 OpSetMutLocal (for capMut) was emitted; localMut stayed unboxed!
+	mutLocalCount := 0
+	for _, ins := range vm.bc.Protos[0].Code {
+		if ins.Op == OpSetMutLocal {
+			mutLocalCount++
+		}
+	}
+	if mutLocalCount != 1 {
+		t.Fatalf("expected exactly 1 OpSetMutLocal (capMut only, localMut unboxed), got %d", mutLocalCount)
+	}
+	// Verify outer unclosed proto captured ONLY capMut (not localMut or unused).
+	if len(vm.bc.Protos) < 2 || len(vm.bc.Protos[1].Captures) != 1 || vm.bc.Protos[1].Captures[0].Sym != capMutSym {
+		t.Fatalf("expected outer unclosed proto to capture only capMut, got %+v", vm.bc.Protos[1].Captures)
+	}
+	val, err := vm.Run()
+	if err != nil {
+		t.Fatalf("nested unclosed IRFn Run failed: %v", err)
+	}
+	// capMut: 10 + 7 = 17, localMut: 10 + 5 = 15 -> 32
+	if !ValuesEqual(val, IntVal{V: 32}) {
+		t.Fatalf("got %v, want 32", val)
+	}
+
+	// 2. Closed zero-capture non-recursive lambda uses Singleton with zero per-iteration OpClosure allocs.
+	src := `
+let mutable sum = 0
+for i = 1 to 50 do
+    let f = fn x -> x + 1
+    sum <- sum + f i
+sum
+`
+	prog2 := compileSourceToIR(t, src)
+	vm2 := NewVM(prog2)
+	hasSingleton := false
+	for _, p := range vm2.bc.Protos {
+		if p.Singleton != nil {
+			hasSingleton = true
+		}
+	}
+	if !hasSingleton {
+		t.Fatalf("expected closed zero-capture lambda to have pre-allocated Singleton")
+	}
+	v2, err := vm2.Run()
+	if err != nil || !ValuesEqual(v2, IntVal{V: 1325}) {
+		t.Fatalf("singleton closure loop = (%v, %v), want 1325", v2, err)
+	}
+	if vm2.Allocs != 0 {
+		t.Fatalf("expected 0 VM Allocs for singleton closure loop, got %d", vm2.Allocs)
+	}
+}
+
+func TestM4F09SwitchJumpTableBinarySearchAndWideRecord(t *testing.T) {
+	// 1. Dense switch (>4 consecutive int arms) -> O(1) JumpTable.
+	denseSrc := `
+let classify n =
+    match n with
+    | 0 -> 100
+    | 1 -> 101
+    | 2 -> 102
+    | 3 -> 103
+    | 4 -> 104
+    | 5 -> 105
+    | 6 -> 106
+    | 7 -> 107
+    | _ -> -1
+let mutable acc = 0
+for i = -1 to 9 do
+    acc <- acc + classify i
+acc
+`
+	denseProg := compileSourceToIR(t, denseSrc)
+	vmDense := NewVM(denseProg)
+	foundJumpTable := false
+	for _, p := range vmDense.bc.Protos {
+		for _, sw := range p.Switches {
+			if len(sw.JumpTable) > 0 {
+				foundJumpTable = true
+			}
+		}
+	}
+	if !foundJumpTable {
+		t.Fatalf("expected dense switch to compile to JumpTable")
+	}
+	gotBC, err := vmDense.Run()
+	if err != nil {
+		t.Fatalf("dense BC failed: %v", err)
+	}
+	gotTW, err := NewVM(denseProg).RunTreeWalk()
+	if err != nil || !ValuesEqual(gotBC, gotTW) {
+		t.Fatalf("dense parity mismatch: BC=%v TW=%v err=%v", gotBC, gotTW, err)
+	}
+
+	// 2. Sparse switch (>4 widely spaced int arms) -> Sorted binary search (no JumpTable).
+	sparseSrc := `
+let sparse n =
+    match n with
+    | 10 -> 1
+    | 1000 -> 2
+    | 50000 -> 3
+    | 900000 -> 4
+    | 1000000 -> 5
+    | 5000000 -> 6
+    | _ -> 0
+sparse 10 + sparse 50000 + sparse 5000000 + sparse 42
+`
+	sparseProg := compileSourceToIR(t, sparseSrc)
+	vmSparse := NewVM(sparseProg)
+	foundSorted := false
+	for _, p := range vmSparse.bc.Protos {
+		for _, sw := range p.Switches {
+			if sw.Sorted && len(sw.JumpTable) == 0 {
+				foundSorted = true
+			}
+		}
+	}
+	if !foundSorted {
+		t.Fatalf("expected sparse switch to compile to sorted binary search table")
+	}
+	sBC, err := vmSparse.Run()
+	if err != nil {
+		t.Fatalf("sparse BC failed: %v", err)
+	}
+	sTW, err := NewVM(sparseProg).RunTreeWalk()
+	if err != nil || !ValuesEqual(sBC, sTW) || !ValuesEqual(sBC, IntVal{V: 10}) {
+		t.Fatalf("sparse mismatch: BC=%v TW=%v want=10 err=%v", sBC, sTW, err)
+	}
+
+	// 3. Wide record (>8 fields) builds shared O(1) fieldIdx and supports record update.
+	wideSrc := `
+type Wide = { f0: int; f1: int; f2: int; f3: int; f4: int; f5: int; f6: int; f7: int; f8: int; f9: int; f10: int }
+let r = { f0 = 0; f1 = 1; f2 = 2; f3 = 3; f4 = 4; f5 = 5; f6 = 6; f7 = 7; f8 = 8; f9 = 9; f10 = 10 }
+let r2 = { r with f10 = 100 }
+r.f0 + r.f5 + r.f10 + r2.f10
+`
+	wideProg := compileSourceToIR(t, wideSrc)
+	vmWide := NewVM(wideProg)
+	foundFieldIdx := false
+	for _, p := range vmWide.bc.Protos {
+		for _, rec := range p.Records {
+			if len(rec.FieldIdx) > 8 {
+				foundFieldIdx = true
+			}
+		}
+	}
+	if !foundFieldIdx {
+		t.Fatalf("expected wide record BCRecordSpec to pre-build FieldIdx")
+	}
+	wBC, err := vmWide.Run()
+	if err != nil || !ValuesEqual(wBC, IntVal{V: 115}) {
+		t.Fatalf("wide record = (%v, %v), want 115", wBC, err)
+	}
+}
+
+func BenchmarkM4F05SingletonClosureInLoop(b *testing.B) {
+	src := `
+let mutable acc = 0
+for i = 1 to 200 do
+    let f = fn x -> x + 1
+    acc <- acc + f i
+acc
+`
+	prog := compileSourceToIR(b, src)
+	vm := NewVM(prog)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := vm.Run(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkM4F09SwitchAndWideRecord(b *testing.B) {
+	src := `
+type Wide = { f0: int; f1: int; f2: int; f3: int; f4: int; f5: int; f6: int; f7: int; f8: int; f9: int; f10: int }
+let r = { f0 = 0; f1 = 1; f2 = 2; f3 = 3; f4 = 4; f5 = 5; f6 = 6; f7 = 7; f8 = 8; f9 = 9; f10 = 10 }
+let classify n =
+    match n with
+    | 0 -> r.f0
+    | 1 -> r.f1
+    | 2 -> r.f2
+    | 3 -> r.f3
+    | 4 -> r.f4
+    | 5 -> r.f5
+    | 6 -> r.f6
+    | 7 -> r.f7
+    | 8 -> r.f8
+    | 9 -> r.f9
+    | _ -> r.f10
+let mutable acc = 0
+for i = 0 to 100 do
+    acc <- acc + classify (i % 11)
+acc
+`
+	prog := compileSourceToIR(b, src)
+	vm := NewVM(prog)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := vm.Run(); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
