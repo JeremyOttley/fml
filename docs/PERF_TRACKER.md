@@ -7,13 +7,12 @@ Canonical progress tracker and cross-session handoff document for the 53 grounde
 ## Cross-Session Handoff
 
 - **Base Commit**: `277f7a5` (`chore(ci,fmt): gofmt wp12 IR test and run multi_file_project test & CLI args in CI`)
-- **Current Wave**: Wave 1 **COMPLETE** (`36/36`: `M2`, `M3`, `M5-LSP`, `M5-Stdlib` all DONE); Wave 2 (`M1+M5-CLI`, `M4`) ready to start cleanly from `main` HEAD
-- **Completed Count**: `36/53` (Done: 36 | In Progress: 0 | Pending: 17)
-  - By Priority: `P0`: 9/9 (ALL P0 DONE), `P1`: 16/25, `P2`: 10/15, `P3`: 1/4
-  - By Milestone: `M1`: 0/5, `M2`: 9/9 (DONE), `M3`: 10/10 (DONE), `M4`: 0/11, `M5`: 17/18 (`M5-LSP`: 7/7 DONE, `M5-Stdlib`: 10/10 DONE, `M5-CLI`: 0/1)
+- **Current Wave**: Wave 1 **COMPLETE** (`36/36`) & Wave 2 **COMPLETE** (`17/17`) — **ALL 53/53 FINDINGS DONE** on `main`
+- **Completed Count**: `53/53` (Done: 53 | In Progress: 0 | Pending: 0)
+  - By Priority: `P0`: 9/9 (ALL P0 DONE), `P1`: 25/25 (ALL P1 DONE), `P2`: 15/15 (ALL P2 DONE), `P3`: 4/4 (ALL P3 DONE)
+  - By Milestone: `M1`: 5/5 (DONE), `M2`: 9/9 (DONE), `M3`: 10/10 (DONE), `M4`: 11/11 (DONE), `M5`: 18/18 (`M5-LSP`: 7/7 DONE, `M5-Stdlib`: 10/10 DONE, `M5-CLI`: 1/1 DONE)
 - **Next Up**:
-  - Wave 1 (`M2`, `M3`, `M5-LSP`, `M5-Stdlib`) is 100% landed and verified on `main` (`go test ./...` PASS across all 13 packages).
-  - Wave 2 remaining (17 findings, untouched and ready from `main` HEAD): `M1` + `M5-F18` (`frontend-eng`: `M1-F01..F05`, `M5-F18`) and `M4` (`runtime-eng`: `M4-F01..F11`).
+  - All 53 findings across Wave 1 (`M2`, `M3`, `M5-LSP`, `M5-Stdlib`) and Wave 2 (`M1`, `M5-CLI`, `M4`) are 100% landed and verified on `main` (`go vet ./...`, `go test -race ./...` PASS across all 13 packages; `go.mod` remains zero-dependency stdlib-only).
 - **Active Risks / Notes**:
   - Zero external dependencies (`go.mod` must remain stdlib-only).
   - Check `CHALLENGER_REPORT.md` caveats before implementing each batch (notably: `StringTable` concurrency guard under `CloneForWorker` for `M1-F02`; LSP cache invalidation on `didChange`/`didClose`/disk updates for `M5-F01..F03`/`F05`; concurrency safety for `Http.serve`, `Async`, `Channel`, `Mailbox`, and `Array` in `M5-Stdlib`).
@@ -36,8 +35,8 @@ Canonical progress tracker and cross-session handoff document for the 53 grounde
 | Wave 1 | M3 (`codegen-eng`) | `internal/ir/`, `internal/codegen/` | `M3-F01`..`M3-F10` | 10 | `done` (10/10) |
 | Wave 1 | M5-LSP (`lsp-eng`) | `internal/repl/`, `internal/project/` | `M5-F01`..`M5-F03`, `M5-F05`, `M5-F15`..`M5-F17` | 7 | `done` (7/7) |
 | Wave 1 | M5-Stdlib (`stdlib-eng`) | `internal/stdlib/` | `M5-F04`, `M5-F06`..`M5-F14` | 10 | `done` (10/10) |
-| Wave 2 | M1 + M5-CLI (`frontend-eng`) | `internal/token/`, `internal/lexer/`, `internal/ast/`, `internal/parser/`, `cmd/fml/` | `M1-F01`..`M1-F05`, `M5-F18` | 6 | `pending` (0/6) |
-| Wave 2 | M4 (`runtime-eng`) | `internal/runtime/` | `M4-F01`..`M4-F11` | 11 | `pending` (0/11) |
+| Wave 2 | M1 + M5-CLI (`frontend-eng`) | `internal/token/`, `internal/lexer/`, `internal/ast/`, `internal/parser/`, `cmd/fml/` | `M1-F01`..`M1-F05`, `M5-F18` | 6 | `done` (6/6) |
+| Wave 2 | M4 (`runtime-eng`) | `internal/runtime/` | `M4-F01`..`M4-F11` | 11 | `done` (11/11) |
 
 ---
 
@@ -45,11 +44,11 @@ Canonical progress tracker and cross-session handoff document for the 53 grounde
 
 | ID | Milestone | Priority | Package/Files | Status | Commit SHA | New Tests/Benchmarks |
 |---|---|---|---|---|---|---|
-| `M1-F01` | M1 | `P1` | `internal/parser/control_module.go`, `internal/parser/parser.go` | `pending` | — | — |
-| `M1-F02` | M1 | `P1` | `internal/token/intern.go` | `pending` | — | — |
-| `M1-F03` | M1 | `P1` | `internal/ast/ast.go`, `internal/parser/parser.go`, `internal/parser/control_module.go` | `pending` | — | — |
-| `M1-F04` | M1 | `P2` | `internal/parser/parser.go` | `pending` | — | — |
-| `M1-F05` | M1 | `P3` | `internal/parser/parser.go` | `pending` | — | — |
+| `M1-F01` | M1 | `P1` | `internal/parser/control_module.go`, `internal/parser/parser.go` | `done` | `5f195da` | `TestM1F01OpenResolutionCacheAndAliasReuse`, `BenchmarkM1F01ParseOpenRepeatedAndMultiFile` |
+| `M1-F02` | M1 | `P1` | `internal/token/intern.go` | `done` | `da9663c` | `TestM1F02LocalModeSlabsAndConcurrentTransition`, `BenchmarkInternLocalExisting`, `BenchmarkStringZeroAllocM1F02`, `BenchmarkInternMissM1F02` |
+| `M1-F03` | M1 | `P1` | `internal/ast/ast.go`, `internal/parser/parser.go`, `internal/parser/control_module.go` | `done` | `5f195da` | `TestM1F03AddOwnedSourceZeroCopy`, `TestM1F03OwnedTokensAndSubTokBufReuse` |
+| `M1-F04` | M1 | `P2` | `internal/parser/parser.go` | `done` | `7a60100` | `TestM1F04ParseWithPathsSkipsManifestDiscovery`, `BenchmarkM1F04ParseWithPaths` |
+| `M1-F05` | M1 | `P3` | `internal/parser/parser.go` | `done` | `7a60100` | `TestM1F05ParseIntTokNonDecimalZeroAlloc` |
 | `M2-F01` | M2 | `P0` | `internal/types/exhaustive.go` | `done` | `3f7518e` | `TestExhaustiveFlatADTAndAtomicFastPaths`, `BenchmarkCheckExhaustiveM2F01` |
 | `M2-F02` | M2 | `P0` | `internal/types/infer.go` | `done` | `2521c06` | `TestApplySubstDAGMemoization`, `BenchmarkApplySubstM2F02` |
 | `M2-F03` | M2 | `P1` | `internal/types/infer.go`, `internal/types/unify.go`, `internal/types/arena.go` | `done` | `c2420a1` | `TestTypeFlagHasRowAndUnifyFastPaths`, `BenchmarkUnifyM2F03M2F04` |
@@ -69,17 +68,17 @@ Canonical progress tracker and cross-session handoff document for the 53 grounde
 | `M3-F08` | M3 | `P1` | `internal/ir/optimize.go`, `internal/ir/ir.go` | `done` | `8270ab2` | `TestM3F08InlineUndoTrailAndReachableUsesParity`, `BenchmarkM3F08OptimizeInlineAndReachability` |
 | `M3-F09` | M3 | `P2` | `internal/ir/lower.go`, `internal/ir/match_compile.go` | `done` | `8270ab2` | `TestM3F09LowerCompStmtsFieldAccessAndLazyMatch`, `BenchmarkM3F09LowerCompExprAndRecords` |
 | `M3-F10` | M3 | `P2` | `internal/codegen/codegen.go` | `done` | `8270ab2` | `TestM3F10BatchedBoxedLoopAndEvalAOTLimits`, `BenchmarkM3F10BoxedAOTLoopExecution` |
-| `M4-F01` | M4 | `P1` | `internal/runtime/bytecode.go`, `internal/runtime/bytecode_compile.go` | `pending` | — | — |
-| `M4-F02` | M4 | `P1` | `internal/runtime/value.go` | `pending` | — | — |
-| `M4-F03` | M4 | `P1` | `internal/runtime/bytecode.go`, `internal/runtime/vm.go` | `pending` | — | — |
-| `M4-F04` | M4 | `P1` | `internal/runtime/value.go`, `internal/runtime/bytecode.go`, `internal/runtime/vm.go` | `pending` | — | — |
-| `M4-F05` | M4 | `P1` | `internal/runtime/bytecode_compile.go`, `internal/runtime/bytecode.go` | `pending` | — | — |
-| `M4-F06` | M4 | `P1` | `internal/runtime/bytecode.go`, `internal/runtime/vm.go` | `pending` | — | — |
-| `M4-F07` | M4 | `P2` | `internal/runtime/value.go` | `pending` | — | — |
-| `M4-F08` | M4 | `P2` | `internal/runtime/value.go` | `pending` | — | — |
-| `M4-F09` | M4 | `P2` | `internal/runtime/bytecode.go`, `internal/runtime/bytecode_compile.go`, `internal/runtime/vm.go`, `internal/runtime/value.go` | `pending` | — | — |
-| `M4-F10` | M4 | `P2` | `internal/runtime/vm.go`, `internal/runtime/value.go` | `pending` | — | — |
-| `M4-F11` | M4 | `P3` | `internal/runtime/vm.go`, `internal/runtime/bytecode_compile.go` | `pending` | — | — |
+| `M4-F01` | M4 | `P1` | `internal/runtime/bytecode.go`, `internal/runtime/bytecode_compile.go` | `done` | `4bafed0` | `TestM4F01HoistedErrHandlingAndSmallClosureStack`, `BenchmarkM4F01ExecClosureCallback` |
+| `M4-F02` | M4 | `P1` | `internal/runtime/value.go` | `done` | `fdadd44` | `TestM4F02DictTypedMapsAndMixedKeys`, `BenchmarkM4F02DictIntAndString` |
+| `M4-F03` | M4 | `P1` | `internal/runtime/bytecode.go`, `internal/runtime/vm.go` | `done` | `fdadd44` | `TestM4F03AppendTailSharingAndListToSlice`, `BenchmarkM4F03AppendTailSharing` |
+| `M4-F04` | M4 | `P1` | `internal/runtime/value.go`, `internal/runtime/bytecode.go`, `internal/runtime/vm.go` | `done` | `fdadd44` | `TestM4F04FormatParityAndValueStringification`, `BenchmarkM4F04OpSprintfInterpolation` |
+| `M4-F05` | M4 | `P1` | `internal/runtime/bytecode_compile.go`, `internal/runtime/bytecode.go` | `done` | `a5c4d7a` | `TestM4F05UnclosedLambdaEscapesAndSingletonClosures`, `BenchmarkM4F05SingletonClosureInLoop` |
+| `M4-F06` | M4 | `P1` | `internal/runtime/bytecode.go`, `internal/runtime/vm.go` | `done` | `4bafed0` | `TestM4F06GlobalSlotsSyncShadowingAndArgStack`, `BenchmarkM4F06GlobalLookupAndBuiltinCall` |
+| `M4-F07` | M4 | `P2` | `internal/runtime/value.go` | `done` | `3dd006e` | `TestM4F07RecordCompareAndEqualFastPaths`, `BenchmarkM4F07RecordCompareAndEqual` |
+| `M4-F08` | M4 | `P2` | `internal/runtime/value.go` | `done` | `3dd006e` | `TestM4F08LazyStringBuilderRuneLen`, `BenchmarkM4F08StringBuilderAppend` |
+| `M4-F09` | M4 | `P2` | `internal/runtime/bytecode.go`, `internal/runtime/bytecode_compile.go`, `internal/runtime/vm.go`, `internal/runtime/value.go` | `done` | `a5c4d7a` | `TestM4F09SwitchJumpTableBinarySearchAndWideRecord`, `BenchmarkM4F09SwitchAndWideRecord` |
+| `M4-F10` | M4 | `P2` | `internal/runtime/vm.go`, `internal/runtime/value.go` | `done` | `7226a88` | `TestM4F10TreeWalkEnvReuseAndShadowing`, `BenchmarkM4F10TreeWalkLetChain` |
+| `M4-F11` | M4 | `P3` | `internal/runtime/vm.go`, `internal/runtime/bytecode_compile.go` | `done` | `7226a88` | `TestM4F11SinglePassMetaAndRefreshProgramParity`, `BenchmarkM4F11RefreshProgram` |
 | `M5-F01` | M5-LSP | `P0` | `internal/repl/lsp.go` | `done` | `1769cba` | `TestM5F01_*`, `BenchmarkLSP{DocumentSymbols,InlayHints,CodeLenses,CallHierarchy,DocumentHighlights,DocumentLinks}Cached` |
 | `M5-F02` | M5-LSP | `P0` | `internal/repl/lsp.go` | `done` | `1769cba` | `TestM5F02_MemoizedFoldingAndSelectionRanges`, `BenchmarkLSP{FoldingRanges,SelectionRanges}DeepNesting` |
 | `M5-F03` | M5-LSP | `P0` | `internal/repl/lsp_scope.go`, `internal/repl/lsp_ide.go`, `internal/project/manifest.go` | `done` | `7bd4626` | `TestM5F03_*`, `BenchmarkResolve{PathsDiamond,ModuleFile}`, `BenchmarkLSP{FindModuleDocAnalysis,CompleteOpenModules,WorkspaceSymbols}Cached` |
@@ -97,4 +96,4 @@ Canonical progress tracker and cross-session handoff document for the 53 grounde
 | `M5-F15` | M5-LSP | `P2` | `internal/repl/lsp_ide.go`, `internal/repl/lsp.go` | `done` | `6c98077` | `TestM5F15_*`, `BenchmarkLSP{SemanticTokensLongLine,SemanticTokensRangeViewport,HoverLargeDoc}` |
 | `M5-F16` | M5-LSP | `P2` | `internal/repl/repl.go` | `done` | `33d3f9b` | `TestM5F16_IncrementalREPLEvalAndRollback`, `BenchmarkREPL{EvalLine,InspectType}DeepHistory` |
 | `M5-F17` | M5-LSP | `P2` | `internal/repl/repl.go` | `done` | `33d3f9b` | `TestM5F17_FormatSourcePooledDocsAndConcurrency`, `BenchmarkFormatSourceLarge` |
-| `M5-F18` | M5-CLI | `P3` | `cmd/fml/main.go` | `pending` | — | — |
+| `M5-F18` | M5-CLI | `P3` | `cmd/fml/main.go` | `done` | `7a60100` | `TestM5F18ManifestReuseAndTestSuiteDirCache`, `BenchmarkM5F18RunDoc` |
