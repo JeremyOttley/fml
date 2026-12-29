@@ -135,9 +135,16 @@ func (vm *VM) CheckLimitsBatch(delta int64) error {
 
 // NewVM initializes a VM for prog with core built-in functions registered.
 func NewVM(prog *ir.Program) *VM {
+	slotCap := 256
+	if prog != nil && prog.Strings != nil {
+		if n := prog.Strings.Len() + 256; n > slotCap {
+			slotCap = n
+		}
+	}
 	vm := &VM{
 		Prog:         prog,
-		Globals:      make(map[token.StringID]Value),
+		Globals:      make(map[token.StringID]Value, 256),
+		globalSlots:  make([]Value, 0, slotCap),
 		Stdout:       os.Stdout,
 		MaxCallDepth: DefaultMaxCallDepth,
 	}
@@ -225,13 +232,17 @@ func (vm *VM) setGlobalSlot(sym token.StringID, val Value) {
 	vm.Globals[sym] = val
 	idx := int(sym)
 	if idx >= len(vm.globalSlots) {
-		newCap := len(vm.globalSlots) * 2
-		if newCap <= idx {
-			newCap = idx + 64
+		if idx < cap(vm.globalSlots) {
+			vm.globalSlots = vm.globalSlots[:idx+1]
+		} else {
+			newCap := cap(vm.globalSlots) * 2
+			if newCap <= idx {
+				newCap = idx + 64
+			}
+			ns := make([]Value, idx+1, newCap)
+			copy(ns, vm.globalSlots)
+			vm.globalSlots = ns
 		}
-		ns := make([]Value, idx+1, newCap)
-		copy(ns, vm.globalSlots)
-		vm.globalSlots = ns
 	}
 	vm.globalSlots[idx] = val
 }

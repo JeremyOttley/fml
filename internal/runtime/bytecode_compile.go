@@ -164,9 +164,14 @@ func bcToValue(v bcVal) Value {
 
 func bcDerefCell(v bcVal) bcVal {
 	if v.kind == bcBoxed {
-		if cell, ok := v.obj.(*RefCell); ok {
-			return bcFromValue(cell.Get())
-		}
+		return bcDerefBoxedCell(v)
+	}
+	return v
+}
+
+func bcDerefBoxedCell(v bcVal) bcVal {
+	if cell, ok := v.obj.(*RefCell); ok {
+		return bcFromValue(cell.Get())
 	}
 	return v
 }

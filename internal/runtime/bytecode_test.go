@@ -1400,3 +1400,121 @@ t.Alt + t.Pitch + t.Yaw
 		vm.RefreshProgram()
 	}
 }
+
+func TestW3F01SetGlobalSlotCapReuse(t *testing.T) {
+	prog := compileSourceToIR(t, `let x = 1; x`)
+	vm := NewVM(prog)
+	initCap := cap(vm.globalSlots)
+	if initCap < 256 {
+		t.Fatalf("expected NewVM globalSlots cap >= 256, got %d", initCap)
+	}
+	ids := make([]token.StringID, 300)
+	for i := range ids {
+		name := fmt.Sprintf("w3_global_%d", i)
+		ids[i] = prog.Strings.InternString(name)
+	}
+	// Pre-grow once then verify defining within capacity performs zero slice reallocations.
+	vm.setGlobalSlot(ids[len(ids)-1], IntVal{V: 999})
+	vm.syncGlobalSlots()
+	capBefore := cap(vm.globalSlots)
+	ptrBefore := &vm.globalSlots[0]
+	for i, id := range ids {
+		vm.setGlobalSlot(id, IntVal{V: int64(i)})
+	}
+	if cap(vm.globalSlots) != capBefore || &vm.globalSlots[0] != ptrBefore {
+		t.Fatalf("setGlobalSlot reallocated backing array despite sufficient capacity (cap %d -> %d)", capBefore, cap(vm.globalSlots))
+	}
+	for i, id := range ids {
+		if got, ok := vm.globalSlots[id].(IntVal); !ok || got.V != int64(i) {
+			t.Fatalf("slot[%d]=%v, want %d", id, vm.globalSlots[id], i)
+		}
+	}
+}
+
+func TestW3F03ExecProtoStepAccountingAndDeref(t *testing.T) {
+	// 1. Builtin reading vm.Steps mid-execution must see up-to-date steps and mutations propagate back.
+	src := `
+let mutable acc = 0
+for i = 1 to 10 do
+    acc <- acc + id i
+acc
+`
+	prog := compileSourceToIR(t, src)
+	vm := NewVM(prog)
+	var seen []int64
+	vm.DefineBuiltin("id", 1, func(curVM *VM, args []Value) (Value, error) {
+		if curVM.Steps <= 0 {
+			return nil, fmt.Errorf("expected positive vm.Steps inside builtin, got %d", curVM.Steps)
+		}
+		seen = append(seen, curVM.Steps)
+		curVM.Steps += 5 // mutate vm.Steps inside builtin; execProto must reload it
+		return args[0], nil
+	})
+	val, err := vm.Run()
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if iv, ok := val.(IntVal); !ok || iv.V != 55 {
+		t.Fatalf("got %v, want 55", val)
+	}
+	if len(seen) != 10 {
+		t.Fatalf("expected 10 builtin step observations, got %d", len(seen))
+	}
+	for i := 1; i < len(seen); i++ {
+		if seen[i] <= seen[i-1]+5 {
+			t.Fatalf("vm.Steps did not strictly advance with builtin delta: %v", seen)
+		}
+	}
+	if vm.Steps <= seen[len(seen)-1] {
+		t.Fatalf("final vm.Steps=%d not updated past last builtin step %d", vm.Steps, seen[len(seen)-1])
+	}
+
+	// 2. Exact MaxSteps enforcement and cancellation check under stepCheckAt.
+	loopProg := compileSourceToIR(t, `let rec spin n = if n <= 0 then 0 else spin (n - 1); spin 10000`)
+	vmLim := NewVM(loopProg)
+	vmLim.MaxSteps = 50
+	if _, err := vmLim.Run(); !errors.Is(err, ErrStepLimitExceeded) {
+		t.Fatalf("expected ErrStepLimitExceeded, got %v", err)
+	}
+	if vmLim.Steps != 51 {
+		t.Fatalf("expected exact vm.Steps=51 at MaxSteps=50 limit, got %d", vmLim.Steps)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	vmCtx := NewVM(loopProg)
+	vmCtx.Ctx = ctx
+	if _, err := vmCtx.Run(); !errors.Is(err, ErrExecutionCancelled) {
+		t.Fatalf("expected ErrExecutionCancelled, got %v", err)
+	}
+
+	// 3. try/with caught exception keeps vm.Steps intact.
+	tryProg := compileSourceToIR(t, `try failwith "boom" with _ -> 42`)
+	vmTry := NewVM(tryProg)
+	valTry, err := vmTry.Run()
+	if err != nil {
+		t.Fatalf("try/with failed: %v", err)
+	}
+	if iv, ok := valTry.(IntVal); !ok || iv.V != 42 {
+		t.Fatalf("try/with got %v, want 42", valTry)
+	}
+	if vmTry.Steps == 0 {
+		t.Fatalf("expected non-zero vm.Steps after caught try/with")
+	}
+}
+
+func BenchmarkW3F01DefineGlobals300(b *testing.B) {
+	prog := compileSourceToIR(b, `let x = 1; x`)
+	names := make([]string, 300)
+	for i := range names {
+		names[i] = fmt.Sprintf("Std.fn_%d", i)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		vm := NewVM(prog)
+		for j, name := range names {
+			vm.DefineGlobal(name, IntVal{V: int64(j)})
+		}
+	}
+}

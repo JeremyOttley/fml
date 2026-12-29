@@ -231,6 +231,25 @@ func (vm *VM) execClosure(clos *ClosureVal, argVal Value) (Value, error) {
 	return vm.execProto(clos.Proto, clos.Captures, clos, bcFromValue(argVal), false)
 }
 
+func nextBCStepCheck(steps, maxSteps int64, hasCtx bool) int64 {
+	limit := int64(math.MaxInt64)
+	if maxSteps > 0 {
+		limit = maxSteps + 1
+	}
+	if hasCtx {
+		var nextCtx int64
+		if steps < 1 {
+			nextCtx = 1
+		} else {
+			nextCtx = (steps &^ 1023) + 1024
+		}
+		if nextCtx < limit {
+			limit = nextCtx
+		}
+	}
+	return limit
+}
+
 func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *ClosureVal, argVal bcVal, commitGlobals bool) (Value, error) {
 	var stackBuf [32]bcVal
 	stack := stackBuf[:0]
@@ -264,20 +283,28 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 
 	maxSteps := vm.MaxSteps
 	ctx := vm.Ctx
+	hasCtx := ctx != nil
+	steps := vm.Steps
+	stepCheckAt := nextBCStepCheck(steps, maxSteps, hasCtx)
 	var ins BCInstr
 	var pendingErr error
 
 	for {
-		vm.Steps++
-		if maxSteps > 0 && vm.Steps > maxSteps {
-			pendingErr = fmt.Errorf("%w (limit: %d)", ErrStepLimitExceeded, maxSteps)
-			goto handleErrBlock
-		}
-		if ctx != nil && (vm.Steps&1023 == 0 || vm.Steps == 1) {
-			if cErr := ctx.Err(); cErr != nil {
-				pendingErr = fmt.Errorf("%w: %v", ErrExecutionCancelled, cErr)
+		steps++
+		if steps >= stepCheckAt {
+			if maxSteps > 0 && steps > maxSteps {
+				vm.Steps = steps
+				pendingErr = fmt.Errorf("%w (limit: %d)", ErrStepLimitExceeded, maxSteps)
 				goto handleErrBlock
 			}
+			if hasCtx {
+				if cErr := ctx.Err(); cErr != nil {
+					vm.Steps = steps
+					pendingErr = fmt.Errorf("%w: %v", ErrExecutionCancelled, cErr)
+					goto handleErrBlock
+				}
+			}
+			stepCheckAt = nextBCStepCheck(steps, maxSteps, hasCtx)
 		}
 
 		ins = code[pc]
@@ -302,9 +329,7 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 		case OpGetLocal:
 			v := stack[bp+int(ins.A)]
 			if v.kind == bcBoxed {
-				if cell, ok := v.obj.(*RefCell); ok {
-					v = bcFromValue(cell.Get())
-				}
+				v = bcDerefBoxedCell(v)
 			}
 			stack[sp] = v
 			sp++
@@ -480,22 +505,22 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 							vm.commitTopLevelGlobals(entry, stack)
 						}
 						nLoc := int(target.MaxLocals)
-						if need := bp + nLoc + int(target.MaxStack) + 8; need > len(stack) {
-							stack = growBCStack(stack, need)
+						if target != proto {
+							if need := bp + nLoc + int(target.MaxStack) + 8; need > len(stack) {
+								stack = growBCStack(stack, need)
+							}
+							proto = target
+							code = target.Code
+							consts = target.Consts
 						}
-						for i := 0; i < nLoc; i++ {
-							stack[bp+i] = bcVal{}
-						}
+						clear(stack[bp : bp+nLoc])
 						if target.SelfSlot != bcNoSlot {
 							stack[bp+int(target.SelfSlot)] = bcVal{kind: bcBoxed, obj: clos}
 						}
 						if target.ParamSlot != bcNoSlot {
 							stack[bp+int(target.ParamSlot)] = arg
 						}
-						proto = target
 						captures = clos.Captures
-						code = target.Code
-						consts = target.Consts
 						sp = bp + nLoc
 						pc = 0
 						continue
@@ -536,6 +561,7 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 				}
 				prevDepth := vm.callDepth
 				vm.callDepth += len(frames)
+				vm.Steps = steps
 				var res Value
 				var err error
 				if b, ok := fnVal.(*BuiltinVal); ok && len(b.Args)+1 == b.Arity {
@@ -543,6 +569,8 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 				} else {
 					res, err = vm.Apply(fnVal, bcToValue(arg))
 				}
+				steps = vm.Steps
+				stepCheckAt = nextBCStepCheck(steps, maxSteps, hasCtx)
 				vm.callDepth = prevDepth
 				if err != nil {
 					pendingErr = err
@@ -567,12 +595,15 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 						vm.commitTopLevelGlobals(entry, stack)
 					}
 					nLoc := int(target.MaxLocals)
-					if need := bp + nLoc + int(target.MaxStack) + 8; need > len(stack) {
-						stack = growBCStack(stack, need)
+					if target != proto {
+						if need := bp + nLoc + int(target.MaxStack) + 8; need > len(stack) {
+							stack = growBCStack(stack, need)
+						}
+						proto = target
+						code = target.Code
+						consts = target.Consts
 					}
-					for i := 0; i < nLoc; i++ {
-						stack[bp+i] = bcVal{}
-					}
+					clear(stack[bp : bp+nLoc])
 					if target.SelfSlot != bcNoSlot {
 						stack[bp+int(target.SelfSlot)] = bcVal{kind: bcBoxed, obj: clos}
 					}
@@ -581,10 +612,7 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 							stack[bp+int(pSlot)] = argCopy[i]
 						}
 					}
-					proto = target
 					captures = clos.Captures
-					code = target.Code
-					consts = target.Consts
 					sp = bp + nLoc
 					pc = 0
 					continue
@@ -643,7 +671,10 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 					}
 					prevDepth := vm.callDepth
 					vm.callDepth += len(frames)
+					vm.Steps = steps
 					res, err := b.Fn(vm, argsSlice)
+					steps = vm.Steps
+					stepCheckAt = nextBCStepCheck(steps, maxSteps, hasCtx)
 					vm.callDepth = prevDepth
 					clear(vm.argStack[argBase:need])
 					vm.argStack = vm.argStack[:argBase]
@@ -675,12 +706,15 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 			var callErr error
 			prevDepth := vm.callDepth
 			vm.callDepth += len(frames)
+			vm.Steps = steps
 			for i := 0; i < nArgs-1; i++ {
 				cur, callErr = vm.Apply(cur, bcToValue(bcDerefCell(stack[fnIdx+1+i])))
 				if callErr != nil {
 					break
 				}
 			}
+			steps = vm.Steps
+			stepCheckAt = nextBCStepCheck(steps, maxSteps, hasCtx)
 			vm.callDepth = prevDepth
 			if callErr != nil {
 				pendingErr = callErr
@@ -752,7 +786,10 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 			}
 			prevDepth = vm.callDepth
 			vm.callDepth += len(frames)
+			vm.Steps = steps
 			res, err := vm.Apply(cur, bcToValue(lastArg))
+			steps = vm.Steps
+			stepCheckAt = nextBCStepCheck(steps, maxSteps, hasCtx)
 			vm.callDepth = prevDepth
 			if err != nil {
 				pendingErr = err
@@ -768,6 +805,7 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 					commitGlobals = false
 					vm.commitTopLevelGlobals(entry, stack)
 				}
+				vm.Steps = steps
 				vm.inExecProto--
 				return bcDerefValue(retVal), nil
 			}
@@ -1576,7 +1614,10 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 
 	handleErrBlock:
 		{
+			vm.Steps = steps
 			caught, outErr, res := vm.handleBCErr(stack, handlers, forInts, forIters, finallies, pendingErr)
+			steps = vm.Steps
+			stepCheckAt = nextBCStepCheck(steps, maxSteps, hasCtx)
 			if !caught {
 				vm.inExecProto--
 				return nil, outErr
