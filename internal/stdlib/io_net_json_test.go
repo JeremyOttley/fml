@@ -1476,3 +1476,91 @@ func BenchmarkM5F14FileReadLines(b *testing.B) {
 		}
 	}
 }
+
+func TestW3F05JSONNestedDuplicateKeysAndListCollectSlabs(t *testing.T) {
+	st := token.NewStringTable(256, 64)
+	// Nested object with >16 keys, duplicate keys (both <=16 and >16), and nested arrays.
+	var sb strings.Builder
+	sb.WriteString(`{"outer": [1, {"k0": 1, "k0": 2`)
+	for i := 1; i < 20; i++ {
+		fmt.Fprintf(&sb, `, "k%d": %d`, i, i)
+	}
+	sb.WriteString(`, "k19": 999}, [10, 20, 30]], "outer": [{"a": 1, "b": 2}, {"a": 3, "b": 4}]}`)
+	v, err := decodeFMLJSONStrict(st, sb.String())
+	if err != nil {
+		t.Fatalf("decodeFMLJSONStrict failed: %v", err)
+	}
+	rec, ok := v.(*runtime.RecordVal)
+	if !ok || len(rec.Fields) != 1 {
+		t.Fatalf("expected outer 1-field record after duplicate overwrite, got %v", v)
+	}
+	items := runtime.ListToSlice(rec.Fields[0].Val)
+	if len(items) != 2 {
+		t.Fatalf("expected 2 elements in overwritten outer array, got %d", len(items))
+	}
+
+	// Verify wide object duplicate override preserved without losing outer stack.
+	wideJSON := `{"wrap": {` + func() string {
+		var w strings.Builder
+		for i := 0; i < 20; i++ {
+			if i > 0 {
+				w.WriteByte(',')
+			}
+			fmt.Fprintf(&w, `"f%d": %d`, i, i)
+		}
+		w.WriteString(`,"f0": 100,"f18": 1800`)
+		return w.String()
+	}() + `}, "tail": [1, 2, 3]}`
+	wv, err := decodeFMLJSONStrict(st, wideJSON)
+	if err != nil {
+		t.Fatalf("wide JSON decode failed: %v", err)
+	}
+	wRec := wv.(*runtime.RecordVal)
+	inner := wRec.Fields[0].Val.(*runtime.RecordVal)
+	if len(inner.Fields) != 20 {
+		t.Fatalf("expected 20 fields in wide object, got %d", len(inner.Fields))
+	}
+	f0, _ := inner.GetFieldByID(st.InternString("f0"))
+	f18, _ := inner.GetFieldByID(st.InternString("f18"))
+	if f0.(runtime.IntVal).V != 100 || f18.(runtime.IntVal).V != 1800 {
+		t.Fatalf("wide duplicate override mismatch: f0=%v f18=%v", f0, f18)
+	}
+
+	// Verify List.collect across multiple 32-node slabs preserves exact ordering & immutability.
+	prog := ir.NewProgram(8, st)
+	vm := runtime.NewVM(prog)
+	RegisterAll(vm)
+	collectFn := vm.Globals[st.InternString("List.collect")].(*runtime.BuiltinVal)
+	srcElems := make([]runtime.Value, 40)
+	for i := range srcElems {
+		srcElems[i] = runtime.IntVal{V: int64(i)}
+	}
+	mapper := &runtime.BuiltinVal{
+		Name:  "dup3",
+		Arity: 1,
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			n := args[0].(runtime.IntVal).V
+			return runtime.SliceToList([]runtime.Value{
+				runtime.IntVal{V: n * 10},
+				runtime.IntVal{V: n*10 + 1},
+				runtime.IntVal{V: n*10 + 2},
+			}), nil
+		},
+	}
+	res, err := collectFn.Fn(vm, []runtime.Value{mapper, runtime.SliceToList(srcElems)})
+	if err != nil {
+		t.Fatalf("List.collect failed: %v", err)
+	}
+	got := runtime.ListToSlice(res)
+	if len(got) != 120 {
+		t.Fatalf("expected 120 collected elements, got %d", len(got))
+	}
+	for i := 0; i < 40; i++ {
+		for k := 0; k < 3; k++ {
+			want := int64(i*10 + k)
+			if got[i*3+k].(runtime.IntVal).V != want {
+				t.Fatalf("got[%d]=%v, want %d", i*3+k, got[i*3+k], want)
+			}
+		}
+	}
+}

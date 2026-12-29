@@ -640,6 +640,9 @@ func registerListModule(vm *runtime.VM) {
 			}
 			var sentinel runtime.ListVal
 			tail := &sentinel
+			var slab []runtime.ListVal
+			slabIdx := 0
+			const collectSlabSize = 32
 			for curr := lv; curr != nil && !curr.Empty; curr = curr.Tail {
 				subListVal, err := vm.Apply(mapper, runtime.Deref(curr.Head))
 				if err != nil {
@@ -650,7 +653,13 @@ func registerListModule(vm *runtime.VM) {
 					return nil, fmt.Errorf("expected List, got %v", subListVal)
 				}
 				for sub := subLV; sub != nil && !sub.Empty; sub = sub.Tail {
-					node := &runtime.ListVal{Head: runtime.Deref(sub.Head)}
+					if slabIdx >= len(slab) {
+						slab = make([]runtime.ListVal, collectSlabSize)
+						slabIdx = 0
+					}
+					node := &slab[slabIdx]
+					slabIdx++
+					node.Head = runtime.Deref(sub.Head)
 					tail.Tail = node
 					tail = node
 				}

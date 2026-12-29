@@ -1607,16 +1607,22 @@ func (e *jsonEncodeState) encodeValue(v runtime.Value) error {
 }
 
 type fmlJSONParser struct {
-	s     string
-	pos   int
-	st    *token.StringTable
-	depth int
+	s          string
+	pos        int
+	st         *token.StringTable
+	depth      int
+	fieldStack []runtime.RecordField
+	elemStack  []runtime.Value
+	fieldBuf   [16]runtime.RecordField
+	elemBuf    [16]runtime.Value
 }
 
 // decodeFMLJSONStrict parses strict RFC 8259 JSON directly into FML runtime.Value
 // structures without intermediate Go any / []any / map[string]any / json.Number trees.
 func decodeFMLJSONStrict(st *token.StringTable, str string) (runtime.Value, error) {
 	p := fmlJSONParser{s: str, st: st}
+	p.fieldStack = p.fieldBuf[:0]
+	p.elemStack = p.elemBuf[:0]
 	p.skipWS()
 	if p.pos >= len(p.s) {
 		return nil, fmt.Errorf("unexpected end of JSON input")
@@ -1692,65 +1698,101 @@ func (p *fmlJSONParser) parseObject() (runtime.Value, error) {
 		return nil, fmt.Errorf("exceeded max JSON nesting depth")
 	}
 	p.depth++
-	defer func() { p.depth-- }()
 
 	p.pos++ // skip '{'
 	p.skipWS()
 	if p.pos >= len(p.s) {
+		p.depth--
 		return nil, fmt.Errorf("unexpected end of JSON object")
 	}
 	if p.s[p.pos] == '}' {
 		p.pos++
+		p.depth--
 		return runtime.NewRecordVal(0, true), nil
 	}
 
-	rec := runtime.NewRecordVal(4, true)
+	base := len(p.fieldStack)
 	var seen map[token.StringID]int
 	for {
 		if p.pos >= len(p.s) || p.s[p.pos] != '"' {
+			clear(p.fieldStack[base:])
+			p.fieldStack = p.fieldStack[:base]
+			p.depth--
 			return nil, fmt.Errorf("expected JSON object key string at offset %d", p.pos)
 		}
 		key, err := p.parseString()
 		if err != nil {
+			clear(p.fieldStack[base:])
+			p.fieldStack = p.fieldStack[:base]
+			p.depth--
 			return nil, err
 		}
 		p.skipWS()
 		if p.pos >= len(p.s) || p.s[p.pos] != ':' {
+			clear(p.fieldStack[base:])
+			p.fieldStack = p.fieldStack[:base]
+			p.depth--
 			return nil, fmt.Errorf("expected ':' after JSON object key at offset %d", p.pos)
 		}
 		p.pos++
 		p.skipWS()
 		val, err := p.parseValue()
 		if err != nil {
+			clear(p.fieldStack[base:])
+			p.fieldStack = p.fieldStack[:base]
+			p.depth--
 			return nil, err
 		}
 		fid := p.st.InternString(key)
 		if seen != nil {
-			if idx, ok := seen[fid]; ok {
-				rec.Fields[idx].Val = val
+			if relIdx, ok := seen[fid]; ok {
+				p.fieldStack[base+relIdx].Val = val
 			} else {
-				seen[fid] = len(rec.Fields)
-				rec.Fields = append(rec.Fields, runtime.RecordField{ID: fid, Name: key, Val: val})
+				seen[fid] = len(p.fieldStack) - base
+				p.fieldStack = append(p.fieldStack, runtime.RecordField{ID: fid, Name: key, Val: val})
 			}
 		} else {
-			rec.PutFieldInit(fid, key, val)
-			if len(rec.Fields) == 16 {
-				seen = make(map[token.StringID]int, 32)
-				for idx, f := range rec.Fields {
-					seen[f.ID] = idx
+			cur := p.fieldStack[base:]
+			found := false
+			for i := range cur {
+				if cur[i].ID == fid {
+					cur[i].Val = val
+					found = true
+					break
+				}
+			}
+			if !found {
+				p.fieldStack = append(p.fieldStack, runtime.RecordField{ID: fid, Name: key, Val: val})
+				if len(p.fieldStack)-base == 16 {
+					seen = make(map[token.StringID]int, 32)
+					for idx, f := range p.fieldStack[base:] {
+						seen[f.ID] = idx
+					}
 				}
 			}
 		}
 		p.skipWS()
 		if p.pos >= len(p.s) {
+			clear(p.fieldStack[base:])
+			p.fieldStack = p.fieldStack[:base]
+			p.depth--
 			return nil, fmt.Errorf("unexpected end of JSON object")
 		}
 		ch := p.s[p.pos]
 		if ch == '}' {
 			p.pos++
+			count := len(p.fieldStack) - base
+			rec := runtime.NewRecordVal(count, true)
+			rec.Fields = append(rec.Fields, p.fieldStack[base:]...)
+			clear(p.fieldStack[base:])
+			p.fieldStack = p.fieldStack[:base]
+			p.depth--
 			return rec, nil
 		}
 		if ch != ',' {
+			clear(p.fieldStack[base:])
+			p.fieldStack = p.fieldStack[:base]
+			p.depth--
 			return nil, fmt.Errorf("expected ',' or '}' in JSON object at offset %d", p.pos)
 		}
 		p.pos++
@@ -1763,39 +1805,58 @@ func (p *fmlJSONParser) parseArray() (runtime.Value, error) {
 		return nil, fmt.Errorf("exceeded max JSON nesting depth")
 	}
 	p.depth++
-	defer func() { p.depth-- }()
 
 	p.pos++ // skip '['
 	p.skipWS()
 	if p.pos >= len(p.s) {
+		p.depth--
 		return nil, fmt.Errorf("unexpected end of JSON array")
 	}
 	if p.s[p.pos] == ']' {
 		p.pos++
+		p.depth--
 		return runtime.EmptyList, nil
 	}
 
-	var sentinel runtime.ListVal
-	tail := &sentinel
+	base := len(p.elemStack)
 	for {
 		elem, err := p.parseValue()
 		if err != nil {
+			clear(p.elemStack[base:])
+			p.elemStack = p.elemStack[:base]
+			p.depth--
 			return nil, err
 		}
-		node := &runtime.ListVal{Head: elem}
-		tail.Tail = node
-		tail = node
+		p.elemStack = append(p.elemStack, elem)
 		p.skipWS()
 		if p.pos >= len(p.s) {
+			clear(p.elemStack[base:])
+			p.elemStack = p.elemStack[:base]
+			p.depth--
 			return nil, fmt.Errorf("unexpected end of JSON array")
 		}
 		ch := p.s[p.pos]
 		if ch == ']' {
 			p.pos++
-			tail.Tail = runtime.EmptyList
-			return sentinel.Tail, nil
+			elems := p.elemStack[base:]
+			nodes := make([]runtime.ListVal, len(elems))
+			for i, el := range elems {
+				nodes[i].Head = el
+				if i+1 < len(elems) {
+					nodes[i].Tail = &nodes[i+1]
+				} else {
+					nodes[i].Tail = runtime.EmptyList
+				}
+			}
+			clear(elems)
+			p.elemStack = p.elemStack[:base]
+			p.depth--
+			return &nodes[0], nil
 		}
 		if ch != ',' {
+			clear(p.elemStack[base:])
+			p.elemStack = p.elemStack[:base]
+			p.depth--
 			return nil, fmt.Errorf("expected ',' or ']' in JSON array at offset %d", p.pos)
 		}
 		p.pos++

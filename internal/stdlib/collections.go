@@ -6,13 +6,12 @@ package stdlib
 
 import (
 	"fmt"
-	"sync"
 
 	"fml/internal/runtime"
 )
 
 // AVLNode represents an immutable node in a persistent AVL Map or Set tree.
-// Pooling nodes with sync.Pool and balancing tree height keeps lookups O(log N).
+// Balancing tree height keeps lookups O(log N).
 type AVLNode struct {
 	Key    runtime.Value
 	Val    runtime.Value
@@ -22,12 +21,6 @@ type AVLNode struct {
 	Right  *AVLNode
 }
 
-var avlNodePool = sync.Pool{
-	New: func() any {
-		return &AVLNode{}
-	},
-}
-
 func nodeSize(n *AVLNode) int32 {
 	if n == nil {
 		return 0
@@ -35,19 +28,19 @@ func nodeSize(n *AVLNode) int32 {
 	return n.Size
 }
 
-// AcquireAVLNode fetches a clean AVLNode from the global sync.Pool.
+// AcquireAVLNode allocates and initializes a balanced AVLNode.
 func AcquireAVLNode(k, v runtime.Value, left, right *AVLNode) *AVLNode {
-	n := avlNodePool.Get().(*AVLNode)
-	n.Key = k
-	n.Val = v
-	n.Left = left
-	n.Right = right
-	n.Height = 1 + maxHeight(nodeHeight(left), nodeHeight(right))
-	n.Size = 1 + nodeSize(left) + nodeSize(right)
-	return n
+	return &AVLNode{
+		Key:    k,
+		Val:    v,
+		Height: 1 + maxHeight(nodeHeight(left), nodeHeight(right)),
+		Size:   1 + nodeSize(left) + nodeSize(right),
+		Left:   left,
+		Right:  right,
+	}
 }
 
-// ReleaseAVLNode returns an unshared AVLNode to the global sync.Pool.
+// ReleaseAVLNode clears an unshared AVLNode's references for garbage collection.
 func ReleaseAVLNode(n *AVLNode) {
 	if n == nil {
 		return
@@ -58,7 +51,6 @@ func ReleaseAVLNode(n *AVLNode) {
 	n.Right = nil
 	n.Height = 0
 	n.Size = 0
-	avlNodePool.Put(n)
 }
 
 func nodeHeight(n *AVLNode) int8 {
