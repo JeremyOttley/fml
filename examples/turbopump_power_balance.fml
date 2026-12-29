@@ -1,0 +1,217 @@
+// Aerospace Numerical Example 10: Gas-Generator Cycle Turbopump Steady-State Power Balance
+// Solves a coupled 5-variable nonlinear system for a LOX / RP-1 gas-generator cycle
+// liquid rocket engine:
+//   x = [Pc (bar), N_krpm, mdot_ox (kg/s), mdot_f (kg/s), mdot_gg (kg/s)]
+// Balancing pump affinity head-flow curves, hydraulic injector/jacket resistances,
+// main chamber choking, mixture ratio, and turbine-to-pump shaft power equilibrium
+// via damped multi-dimensional Newton-Raphson with 5x5 Gaussian elimination.
+type EngineCycleSpec = {
+    At: float // Main chamber throat area [m^2]
+    CStar: float // Main chamber characteristic velocity [m/s]
+    OFMain: float // Target main chamber oxidizer-to-fuel ratio
+    OFGG: float // Fuel-rich gas generator O/F ratio
+    RhoOx: float // LOX density [kg/m^3]
+    RhoF: float // RP-1 density [kg/m^3]
+    PTankOx: float // LOX tank pressure [Pa]
+    PTankF: float // RP-1 tank pressure [Pa]
+    EtaOx: float // LOX pump efficiency
+    EtaF: float // RP-1 pump efficiency
+    EtaTurb: float // Turbine efficiency
+    CpGG: float // Gas generator exhaust cp [J/(kg*K)]
+    GammaGG: float // Gas generator exhaust gamma
+    TGG: float // Turbine inlet temperature [K]
+    PiTurb: float // Turbine pressure ratio P_in / P_out
+    KOxInj: float // LOX feed + injector hydraulic resistance [Pa / (kg/s)^2]
+    KFInj: float // RP-1 regen + injector hydraulic resistance [Pa / (kg/s)^2]
+    // Pump head similarity coefficients: dP = rho * (c0 * (N/Nref)^2 - c2 * Q^2)
+    NRef: float // Reference shaft speed [krpm]
+    C0Ox: float // LOX pump shutoff head at Nref [m^2/s^2]
+    C2Ox: float // LOX pump droop coefficient [1 / m^4]
+    C0F: float // RP-1 pump shutoff head at Nref [m^2/s^2]
+    C2F: float // RP-1 pump droop coefficient [1 / m^4]
+}
+// Dense N x N linear solver via Gaussian elimination with partial pivoting.
+let solveLinearN (n: int) (aIn: array<float>) (bIn: array<float>) =
+    let a = Array.init (n * n) (fn i -> Array.get aIn i)
+    let b = Array.init n (fn i -> Array.get bIn i)
+    let idx r c = r * n + c
+    for col = 0 to n - 1 do
+        let mutable piv = col
+        let mutable best = Math.abs (Array.get a (idx col col))
+        for r = col + 1 to n - 1 do
+            let v = Math.abs (Array.get a (idx r col))
+            if v > best then
+                best <- v
+                piv <- r
+            else
+                ()
+        if piv <> col then
+            for c = col to n - 1 do
+                let tmp = Array.get a (idx col c)
+                Array.set a (idx col c) (Array.get a (idx piv c))
+                Array.set a (idx piv c) tmp
+            let tb = Array.get b col
+            Array.set b col (Array.get b piv)
+            Array.set b piv tb
+        else
+            ()
+        let diag = Array.get a (idx col col)
+        for r = col + 1 to n - 1 do
+            let fac = Array.get a (idx r col) / diag
+            for c = col to n - 1 do
+                Array.set a (idx r c) (Array.get a (idx r c) -
+                    fac * Array.get a (idx col c))
+            Array.set b r (Array.get b r - fac * Array.get b col)
+    let x = Array.init n (fn _ -> 0.0)
+    for k = 0 to n - 1 do
+        let r = n - 1 - k
+        let mutable sum = Array.get b r
+        for c = r + 1 to n - 1 do
+            sum <- sum - Array.get a (idx r c) * Array.get x c
+        Array.set x r (sum / Array.get a (idx r r))
+    x
+// Pump pressure rise [Pa] from affinity laws at shaft speed nKrpm and mass flow mdot.
+let pumpDeltaP (rho: float) (nRef: float) (c0: float) (c2: float) (nKrpm: float) (mdot: float) =
+    let q = mdot / rho
+    let nRat = nKrpm / nRef
+    rho * (c0 * nRat * nRat - c2 * q * q)
+// Turbine shaft power [W] = eta_t * mdot_gg * cp_gg * T_gg * (1 - pi_t^(-(gamma-1)/gamma))
+let turbinePower (e: EngineCycleSpec) (mdotGG: float) =
+    let expnt = -(e.GammaGG - 1.0) / e.GammaGG
+    e.EtaTurb * mdotGG * e.CpGG * e.TGG * (1.0 - Math.pow e.PiTurb expnt)
+// Evaluate 5 dimensionless residuals for state x = [PcBar, NKrpm, MdotOx, MdotF, MdotGG]
+// at throttle setting `throttle` (scales fuel-valve throttle factor via main-valve resistance).
+let cycleResiduals (e: EngineCycleSpec) (throttle: float) (x: array<float>) =
+    let pc = Array.get x 0 * 100000.0
+    let nKrpm = Array.get x 1
+    let mOx = Array.get x 2
+    let mF = Array.get x 3
+    let mGG = Array.get x 4
+    // Split total pump flows between main chamber and fuel-rich gas generator.
+    let mOxGG = mGG * (e.OFGG / (1.0 + e.OFGG))
+    let mFGG = mGG * (1.0 / (1.0 + e.OFGG))
+    let mOxMain = mOx - mOxGG
+    let mFMain = mF - mFGG
+    // Pump discharge pressures
+    let dpOx = pumpDeltaP e.RhoOx e.NRef e.C0Ox e.C2Ox nKrpm mOx
+    let dpF = pumpDeltaP e.RhoF e.NRef e.C0F e.C2F nKrpm mF
+    let pOutOx = e.PTankOx + dpOx
+    let pOutF = e.PTankF + dpF
+    // Hydraulic feed resistances (throttle valve adjusts effective line K as 1/throttle^2)
+    let kScale = 1.0 / (throttle * throttle)
+    let pReqOx = pc + e.KOxInj * kScale * mOxMain * mOxMain
+    let pReqF = pc + e.KFInj * kScale * mFMain * mFMain
+    // Shaft powers [W]
+    let pwrOx = mOx / e.RhoOx * dpOx / e.EtaOx
+    let pwrF = mF / e.RhoF * dpF / e.EtaF
+    let pwrTurb = turbinePower e mGG
+    // 5 normalized residuals:
+    //   r0: LOX discharge pressure balance
+    //   r1: RP-1 discharge pressure balance
+    //   r2: Main chamber sonic choke balance Pc * At = c* * (mOxMain + mFMain)
+    //   r3: Main chamber mixture ratio mOxMain = OFMain * mFMain (controlled by trim valve -> GG throttle)
+    //       Wait: with fixed KOx/KF and free Pc, N, mOx, mF, mGG, r3 enforces GG flow matching target Pc
+    //       or fixed turbine throat choking: mGG * sqrt(T_gg) / P_gg = const!
+    //       Even more physical: r3 is the turbine nozzle choking relation linking mGG to pump discharge P_out_F,
+    //       AND throttle scales turbine-nozzle admission area A_t_gg!
+    let pGG = 0.72 * pOutF
+    let ggChokeCoeff = 3.8e-07 * throttle // mdot_gg = ggChokeCoeff * P_gg
+    let r0 = (pOutOx - pReqOx) / 1e+07
+    let r1 = (pOutF - pReqF) / 1e+07
+    let r2 = (pc * e.At - e.CStar * (mOxMain + mFMain)) / 100000.0
+    let r3 = (mGG - ggChokeCoeff * pGG) / 5.0
+    let r4 = (pwrTurb - (pwrOx + pwrF)) / 1e+06
+    [| r0; r1; r2; r3; r4 |]
+type OperatingPoint = { ThrottlePct: float; PcBar: float; RPM: float; MdotOx: float; MdotF: float; MdotGG: float; OFActual: float; PumpPowerMW: float; TurbPowerMW: float; ThrustKN: float; ResidualNorm: float }
+// Damped 5D Newton-Raphson solver with central-difference Jacobian.
+let solveOperatingPoint (e: EngineCycleSpec) (throttle: float) =
+    let x =
+        [| 95.0 * throttle; 32.0 * throttle; 165.0 * throttle; 72.0 *
+            throttle; 5.0 * throttle |]
+    let n = 5
+    let vecNorm (v: array<float>) =
+        let mutable s = 0.0
+        for i = 0 to n - 1 do
+            s <- s + Math.abs (Array.get v i)
+        s
+    let rec newton iter =
+        let f = cycleResiduals e throttle x
+        let norm = vecNorm f
+        if norm < 1e-10 || iter >= 60 then
+            norm
+        else
+            let jac = Array.init (n * n) (fn _ -> 0.0)
+            for j = 0 to n - 1 do
+                let xj = Array.get x j
+                let h = Math.max 1e-06 (Math.abs xj * 1e-06)
+                Array.set x j (xj + h)
+                let fp = cycleResiduals e throttle x
+                Array.set x j (xj - h)
+                let fm = cycleResiduals e throttle x
+                Array.set x j xj
+                for i = 0 to n - 1 do
+                    Array.set jac (i * n + j) ((Array.get fp i -
+                        Array.get fm i) /
+                        (2.0 * h))
+            let rhs = Array.init n (fn i -> -Array.get f i)
+            let dx = solveLinearN n jac rhs
+            // Backtracking line search for global convergence
+            let xSave = Array.init n (fn i -> Array.get x i)
+            let rec lineSearch alpha k =
+                for i = 0 to n - 1 do
+                    Array.set x i (Math.max 0.5 (Array.get xSave i +
+                        alpha * Array.get dx i))
+                let fnNorm = vecNorm (cycleResiduals e throttle x)
+                if fnNorm < norm || k >= 10 then
+                    ()
+                else
+                    lineSearch (0.5 * alpha) (k + 1)
+            lineSearch 1.0 0
+            newton (iter + 1)
+    let resNorm = newton 0
+    let pcBar = Array.get x 0
+    let nKrpm = Array.get x 1
+    let mOx = Array.get x 2
+    let mF = Array.get x 3
+    let mGG = Array.get x 4
+    let mOxGG = mGG * (e.OFGG / (1.0 + e.OFGG))
+    let mFGG = mGG * (1.0 / (1.0 + e.OFGG))
+    let dpOx = pumpDeltaP e.RhoOx e.NRef e.C0Ox e.C2Ox nKrpm mOx
+    let dpF = pumpDeltaP e.RhoF e.NRef e.C0F e.C2F nKrpm mF
+    let pwrPump =
+        (mOx / e.RhoOx * dpOx / e.EtaOx + mF / e.RhoF * dpF / e.EtaF) / 1e+06
+    let pwrTurb = turbinePower e mGG / 1e+06
+    let thrustKN = 1.62 * (pcBar * 100000.0) * e.At / 1000.0
+    { ThrottlePct = throttle * 100.0; PcBar = pcBar; RPM = nKrpm *
+        1000.0; MdotOx = mOx; MdotF = mF; MdotGG = mGG; OFActual = (mOx -
+        mOxGG) /
+        (mF -
+            mFGG); PumpPowerMW = pwrPump; TurbPowerMW = pwrTurb; ThrustKN = thrustKN; ResidualNorm = resNorm }
+let engine =
+    { At = 0.042; CStar = 1750.0; OFMain = 2.35; OFGG = 0.35; RhoOx = 1140.0; RhoF = 810.0; PTankOx = 350000.0; PTankF = 300000.0; EtaOx = 0.76; EtaF = 0.74; EtaTurb = 0.68; CpGG = 2450.0; GammaGG = 1.16; TGG = 960.0; PiTurb = 14.0; KOxInj = 140.0; KFInj = 980.0; NRef = 32.0; C0Ox = 15200.0; C2Ox = 110000.0; C0F = 24500.0; C2F = 260000.0 }
+printfn "=== Gas-Generator Cycle Liquid Rocket Turbopump Power Balance (5D Newton-Raphson) ==="
+printfn "Throttle  Pc(bar)  Shaft(RPM)  m_ox(kg/s)  m_f(kg/s)  m_gg(kg/s)  O/F   P_pump(MW)  P_turb(MW)  Thrust(kN)"
+let throttles = [0.7; 1.0; 1.09]
+let runThrottle (th: float) =
+    let op = solveOperatingPoint engine th
+    if op.ResidualNorm > 1e-08 then
+        failwith $"Turbopump Newton solver failed to converge at throttle {th}: res={op.ResidualNorm}"
+    else
+        if Math.abs (op.PumpPowerMW - op.TurbPowerMW) > 1e-06 then
+            failwith $"Power imbalance: pump={op.PumpPowerMW} MW, turb={op.TurbPowerMW} MW"
+        else
+            printfn $"{op.ThrottlePct:.0f}%       {op.PcBar:.2f}    {op.RPM:.0f}       {op.MdotOx:.2f}      {op.MdotF:.2f}      {op.MdotGG:.2f}       {op.OFActual:.2f}  {op.PumpPowerMW:.4f}      {op.TurbPowerMW:.4f}      {op.ThrustKN:.1f}"
+            op
+let ops = List.map runThrottle throttles
+let op70 = List.head ops
+let op100 = List.head (List.tail ops)
+let op109 = List.head (List.tail (List.tail ops))
+// Verify affinity-law monotonicity across throttling sweep: 70% < 100% < 109%
+if not (op70.PcBar < op100.PcBar && op100.PcBar < op109.PcBar &&
+    op70.RPM < op100.RPM &&
+    op100.RPM < op109.RPM &&
+    op70.PumpPowerMW < op100.PumpPowerMW &&
+    op100.PumpPowerMW < op109.PumpPowerMW) then
+    failwith "Affinity law monotonicity violated across throttle sweep"
+else
+    printfn $"All 5D power-balance residuals < 1e-8, shaft power balanced to 1e-6 MW, and affinity-law throttling verified."

@@ -1,0 +1,155 @@
+// Aerospace Numerical Example 5: Solid Rocket Motor (SRM) Internal Ballistics
+// Simulates chamber pressure P_c(t) and grain web regression w(t) across ignition
+// transient, star-perforated progressive-neutral-regressive burn, and tail-off using
+// Saint-Robert's burn rate law (r = a * P_c^n) and compares explicit RK4 against an
+// implicit Backward Euler (Newton-solved) stiff ODE integrator.
+type MotorSpec = {
+    RhoP: float // Propellant density [kg/m^3]
+    BurnA: float // Saint-Robert coefficient a [m/s / Pa^n]
+    BurnN: float // Pressure exponent n
+    CStar: float // Characteristic velocity c* [m/s]
+    Gamma: float // Exhaust specific heat ratio
+    RGas: float // Specific gas constant [J/(kg*K)]
+    TComb: float // Combustion flame temperature [K]
+    At: float // Nozzle throat area [m^2]
+    WebMax: float // Total propellant web thickness [m]
+    V0: float // Initial chamber free volume [m^3]
+    Pa: float // Ambient pressure [Pa]
+    Cf: float // Effective thrust coefficient
+}
+// Star-perforated grain burning surface area A_b(w) [m^2]:
+// progressive during initial star-point opening, near-neutral mid-burn, regressive tail-off.
+let burnArea (m: MotorSpec) (w: float) =
+    if w >= m.WebMax then
+        0.0
+    else
+        let s = w / m.WebMax
+        let base = 0.55
+        if s < 0.25 then
+            base * (0.78 + 0.88 * s)
+        else
+            if s < 0.8 then
+                base * (1.0 + 0.06 * Math.sin ((s - 0.25) * Math.pi / 0.55))
+            else
+                let tail = (1.0 - s) / 0.2
+                base * (0.35 + 0.65 * tail)
+let burnRate (m: MotorSpec) (pc: float) (w: float) =
+    if w >= m.WebMax then
+        0.0
+    else
+        m.BurnA * Math.pow (Math.max 1000.0 pc) m.BurnN
+// Mass conservation in chamber free volume Vc:
+//   d(rho_g * Vc)/dt = mdot_gen - mdot_noz + mdot_ign
+//   => dPc/dt = (R*T/Vc) * (rho_p * Ab * r - Pc * At / c* + mdot_ign) - (Pc / Vc) * (Ab * r)
+let igniterMdot (t: float) = if t < 0.06 then 0.35 * (1.0 - t / 0.06) else 0.0
+let srmRHS (m: MotorSpec) (t: float) (pc: float) (w: float) (vc: float) =
+    let ab = burnArea m w
+    let r = burnRate m pc w
+    let mGen = m.RhoP * ab * r + igniterMdot t
+    let mNoz = if pc > m.Pa then pc * m.At / m.CStar else 0.0
+    let dVc = ab * r
+    let dPc = m.RGas * m.TComb / vc * (mGen - mNoz) - pc / vc * dVc
+    (dPc, r, dVc, mGen, mNoz)
+type SimSummary = { Method: string; PeakPcMPa: float; MidBurnPcMPa: float; FinalPcMPa: float; TotalImpulseNs: float; PropBurnedKg: float; MassDischargedKg: float; BurnTimeS: float }
+// Explicit 4th-order Runge-Kutta integrator.
+let simulateRK4 (m: MotorSpec) (dt: float) (tEnd: float) =
+    let rec loop t pc w vc peak midPc imp propMass disMass burnT =
+        if t >= tEnd then
+            { Method = "RK4 (explicit)       "; PeakPcMPa = peak /
+                1e+06; MidBurnPcMPa = midPc / 1e+06; FinalPcMPa = pc /
+                1e+06; TotalImpulseNs = imp; PropBurnedKg = propMass; MassDischargedKg = disMass; BurnTimeS = burnT }
+        else
+            let (k1p, k1w, k1v, g1, n1) = srmRHS m t pc w vc
+            let (k2p, k2w, k2v, _, _) =
+                srmRHS m (t + 0.5 * dt) (Math.max m.Pa (pc +
+                    0.5 * dt * k1p)) (Math.min m.WebMax (w +
+                    0.5 * dt * k1w)) (vc + 0.5 * dt * k1v)
+            let (k3p, k3w, k3v, _, _) =
+                srmRHS m (t + 0.5 * dt) (Math.max m.Pa (pc +
+                    0.5 * dt * k2p)) (Math.min m.WebMax (w +
+                    0.5 * dt * k2w)) (vc + 0.5 * dt * k2v)
+            let (k4p, k4w, k4v, _, _) =
+                srmRHS m (t + dt) (Math.max m.Pa (pc +
+                    dt * k3p)) (Math.min m.WebMax (w + dt * k3w)) (vc +
+                    dt * k3v)
+            let pcN =
+                Math.max m.Pa (pc +
+                    dt / 6.0 * (k1p + 2.0 * k2p + 2.0 * k3p + k4p))
+            let wN =
+                Math.min m.WebMax (w +
+                    dt / 6.0 * (k1w + 2.0 * k2w + 2.0 * k3w + k4w))
+            let vcN = vc + dt / 6.0 * (k1v + 2.0 * k2v + 2.0 * k3v + k4v)
+            let thrust = if pc > m.Pa then m.Cf * (pc - m.Pa) * m.At else 0.0
+            let peakN = Math.max peak pcN
+            let midN = if t <= 1.2 && t + dt > 1.2 then pcN else midPc
+            let burnTN =
+                if w < m.WebMax && wN >= m.WebMax then t + dt else burnT
+            loop (t + dt) pcN wN vcN peakN midN (imp + thrust * dt) (propMass +
+                g1 * dt) (disMass + n1 * dt) burnTN
+    loop 0.0 m.Pa 0.0 m.V0 m.Pa 0.0 0.0 0.0 0.0 tEnd
+// Implicit Backward Euler integrator using Newton-Raphson on P_{k+1} = P_k + dt * f(P_{k+1}).
+// Handles stiff rapid chamber pressure dynamics cleanly even at larger time steps!
+let simulateBackwardEuler (m: MotorSpec) (dt: float) (tEnd: float) =
+    let rec solveImplicit tNext pcOld wOld vcOld pcGuess iter =
+        let (dPc, _, _, _, _) = srmRHS m tNext pcGuess wOld vcOld
+        let res = pcGuess - pcOld - dt * dPc
+        if Math.abs res < 0.01 || iter >= 12 then
+            Math.max m.Pa pcGuess
+        else
+            let eps = Math.max 10.0 (pcGuess * 1e-05)
+            let (dPcP, _, _, _, _) = srmRHS m tNext (pcGuess + eps) wOld vcOld
+            let dRes = 1.0 - dt * ((dPcP - dPc) / eps)
+            let step = if Math.abs dRes > 1e-12 then res / dRes else 0.0
+            solveImplicit tNext pcOld wOld vcOld (Math.max m.Pa (pcGuess -
+                step)) (iter + 1)
+    let rec loop t pc w vc peak midPc imp propMass disMass burnT =
+        if t >= tEnd then
+            { Method = "Backward Euler (stiff)"; PeakPcMPa = peak /
+                1e+06; MidBurnPcMPa = midPc / 1e+06; FinalPcMPa = pc /
+                1e+06; TotalImpulseNs = imp; PropBurnedKg = propMass; MassDischargedKg = disMass; BurnTimeS = burnT }
+        else
+            let tN = t + dt
+            let pcN = solveImplicit tN pc w vc pc 0
+            let (_, rN, dVcN, gN, nN) = srmRHS m tN pcN w vc
+            let wN = Math.min m.WebMax (w + dt * rN)
+            let vcN = vc + dt * dVcN
+            let thrust = if pcN > m.Pa then m.Cf * (pcN - m.Pa) * m.At else 0.0
+            let peakN = Math.max peak pcN
+            let midN = if t <= 1.2 && tN > 1.2 then pcN else midPc
+            let burnTN = if w < m.WebMax && wN >= m.WebMax then tN else burnT
+            loop tN pcN wN vcN peakN midN (imp + thrust * dt) (propMass +
+                gN * dt) (disMass + nN * dt) burnTN
+    loop 0.0 m.Pa 0.0 m.V0 m.Pa 0.0 0.0 0.0 0.0 tEnd
+// Analytical quasi-steady Klemmung equilibrium pressure at web w:
+//   Pc_eq = (rho_p * a * c* * A_b / A_t)^(1 / (1 - n))
+let klemmungPc (m: MotorSpec) (w: float) =
+    let ab = burnArea m w
+    Math.pow (m.RhoP * m.BurnA * m.CStar * ab / m.At) (1.0 / (1.0 - m.BurnN))
+let motor =
+    { RhoP = 1750.0; BurnA = 1.8e-05; BurnN = 0.38; CStar = 1580.0; Gamma = 1.22; RGas = 320.0; TComb = 3150.0; At = 0.0028; WebMax = 0.015; V0 = 0.015; Pa = 101325.0; Cf = 1.48 }
+let rk4Res = simulateRK4 motor 0.002 3.8
+let beRes = simulateBackwardEuler motor 0.004 3.8
+let pcKlemmungMid = klemmungPc motor (0.5 * motor.WebMax) / 1e+06
+let printSummary (s: SimSummary) =
+    let isp = s.TotalImpulseNs / (s.PropBurnedKg * 9.80665)
+    printfn $"{s.Method} | Peak={s.PeakPcMPa:.3f} MPa | Mid={s.MidBurnPcMPa:.3f} MPa | End={s.FinalPcMPa:.3f} MPa | t_b={s.BurnTimeS:.3f} s | I_tot={s.TotalImpulseNs / 1000.0:.2f} kNs | Isp={isp:.1f} s"
+printfn "=== Solid Rocket Motor 0D Internal Ballistics (Saint-Robert + Star Grain) ==="
+printSummary rk4Res
+printSummary beRes
+printfn $"Quasi-steady Klemmung theory at mid-web: Pc_eq = {pcKlemmungMid:.3f} MPa"
+// Verify RK4 vs Backward Euler agreement, Klemmung equilibrium match, mass conservation, and tail-off decay.
+if Math.abs (rk4Res.PeakPcMPa - beRes.PeakPcMPa) > 0.15 then
+    failwith $"RK4 vs Backward Euler peak pressure mismatch: {rk4Res.PeakPcMPa} vs {beRes.PeakPcMPa}"
+else
+    if Math.abs (rk4Res.MidBurnPcMPa - pcKlemmungMid) > 0.25 then
+        failwith $"Mid-burn pressure {rk4Res.MidBurnPcMPa} deviates from Klemmung theory {pcKlemmungMid}"
+    else
+        if Math.abs (rk4Res.PropBurnedKg - rk4Res.MassDischargedKg) /
+            rk4Res.PropBurnedKg >
+            0.02 then
+            failwith $"Mass balance error: burned={rk4Res.PropBurnedKg} discharged={rk4Res.MassDischargedKg}"
+        else
+            if rk4Res.FinalPcMPa > 0.25 then
+                failwith $"Expected chamber tail-off near ambient, got {rk4Res.FinalPcMPa} MPa"
+            else
+                printfn $"Mass balance verified (burned={rk4Res.PropBurnedKg:.2f} kg, discharged={rk4Res.MassDischargedKg:.2f} kg) & stiff/explicit solvers agree."

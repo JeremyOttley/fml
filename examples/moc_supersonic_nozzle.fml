@@ -1,0 +1,243 @@
+// Aerospace Numerical Example 7: Minimum-Length Supersonic Nozzle Contour (Method of Characteristics)
+// Designs a 2D planar minimum-length supersonic nozzle contour for target exit Mach M_e = 2.4
+// using the Method of Characteristics (C+ and C- Mach lines, Prandtl-Meyer expansion fan
+// at the sharp throat corner, and wave-canceling straightening wall points).
+let deg2rad d = d * Math.pi / 180.0
+let rad2deg r = r * 180.0 / Math.pi
+let tanf x = Math.sin x / Math.cos x
+// Machine-precision atan(x) via argument reduction + Newton on tan(y) = x.
+let atanf (x: float) =
+    if x == 0.0 then
+        0.0
+    else
+        let sign = if x < 0.0 then -1.0 else 1.0
+        let ax = Math.abs x
+        let solveUnit u =
+            let y0 = u / (1.0 + 0.28 * u * u)
+            let rec newton y iter =
+                if iter >= 10 then
+                    y
+                else
+                    let s = Math.sin y
+                    let c = Math.cos y
+                    let dy = (s / c - u) * c * c
+                    if Math.abs dy < 1e-14 then
+                        y - dy
+                    else
+                        newton (y - dy) (iter + 1)
+            newton y0 0
+        let res =
+            if ax > 1.0 then
+                0.5 * Math.pi - solveUnit (1.0 / ax)
+            else
+                solveUnit ax
+        sign * res
+// Machine-precision asin(x) = atan(x / sqrt(1 - x^2)).
+let asinf (x: float) =
+    if x >= 1.0 then
+        0.5 * Math.pi
+    else
+        if x <= -1.0 then
+            -0.5 * Math.pi
+        else
+            atanf (x / Math.sqrt (1.0 - x * x))
+// Prandtl-Meyer function nu(M) [rad] for supersonic M >= 1.
+let prandtlMeyer (gamma: float) (m: float) =
+    if m <= 1.0 then
+        0.0
+    else
+        let gp1 = gamma + 1.0
+        let gm1 = gamma - 1.0
+        let k = Math.sqrt (gp1 / gm1)
+        let s = Math.sqrt (m * m - 1.0)
+        k * atanf (s / k) - atanf s
+// Inverse Prandtl-Meyer function M(nu) via guarded Newton-Raphson.
+let invPrandtlMeyer (gamma: float) (nuTarget: float) =
+    if nuTarget <= 1e-12 then
+        1.0
+    else
+        let rec bisectAndNewton m iter =
+            let f = prandtlMeyer gamma m - nuTarget
+            if Math.abs f < 1e-13 || iter >= 40 then
+                m
+            else
+                // Exact derivative d(nu)/dM = sqrt(M^2 - 1) / (M * (1 + ((gamma-1)/2)*M^2))
+                let df =
+                    Math.sqrt (Math.max 1e-12 (m * m - 1.0)) /
+                        (m * (1.0 + 0.5 * (gamma - 1.0) * m * m))
+                let mNext = Math.max 1.00001 (m - f / df)
+                bisectAndNewton mNext (iter + 1)
+        bisectAndNewton (1.2 + nuTarget * 2.0) 0
+// Mach angle mu(M) = asin(1 / M) [rad].
+let machAngle (m: float) = asinf (1.0 / Math.max 1.0 m)
+let areaMachRatio (gamma: float) (m: float) =
+    let gp1 = gamma + 1.0
+    let gm1 = gamma - 1.0
+    1.0 / m *
+        Math.pow (2.0 / gp1 * (1.0 + 0.5 * gm1 * m * m)) (gp1 / (2.0 * gm1))
+type CharPoint = {
+    X: float
+    Y: float
+    Theta: float // flow angle [rad]
+    Nu: float // Prandtl-Meyer angle [rad]
+    Mach: float
+    Mu: float // Mach angle [rad]
+}
+// Intersect two lines: from (x1,y1) with slope m1, and from (x2,y2) with slope m2.
+let intersectLines (x1: float) (y1: float) (m1: float) (x2: float) (y2: float) (m2: float) =
+    let x = (y2 - y1 + m1 * x1 - m2 * x2) / (m1 - m2)
+    let y = y1 + m1 * (x - x1)
+    (x, y)
+// Build the full 2D Minimum-Length Nozzle Method of Characteristics mesh with N expansion rays.
+// At the sharp throat corner (0, yThroat), N right-running C- waves fan out with angles
+// theta_0 .. theta_{N-1} up to thetaMax = nu(M_exit) / 2.
+// Characteristic invariants:
+//   C- (right-running, slope tan(theta - mu)): K- = theta + nu = const
+//   C+ (left-running,  slope tan(theta + mu)): K+ = theta - nu = const
+let designMinLengthNozzle (gamma: float) (mExit: float) (yThroat: float) (nRays: int) =
+    let nuExit = prandtlMeyer gamma mExit
+    let thetaMax = 0.5 * nuExit
+    // Initial expansion ray angles from small theta0 to thetaMax.
+    let theta0 = thetaMax / 20.0
+    let rec intF n acc = if n <= 0 then acc else intF (n - 1) (acc + 1.0)
+    let dTheta = (thetaMax - theta0) / intF (nRays - 1) 0.0
+    // Mesh rows: row i (0 <= i < nRays) has (nRays - i) interior/centerline points + 1 wall point.
+    // Store the active C+ wavefront from the previous C- reflection as an array of CharPoints.
+    let wallPts =
+        Array.init (nRays + 1) (fn _ ->
+            { X = 0.0; Y = yThroat; Theta = thetaMax; Nu = thetaMax; Mach = 1.0; Mu = 0.5 *
+                Math.pi })
+    // Build first C- family from the throat corner (0, yThroat) down to centerline and out to wall 1.
+    // Row r represents the r-th C+ left-running characteristic launched from centerline point r.
+    // Even simpler: march characteristic by characteristic along each C- ray j = 0 .. nRays-1:
+    //   Grid node (i, j) where 0 <= i <= j < nRays:
+    //     i = 0: centerline (y = 0, theta = 0, nu = K-_j = 2 * theta_j)
+    //     0 < i <= j: interior intersection of C- from (i-1, j) and C+ from (i, j-1)
+    //     wall point j+1: intersection of wall segment from wall[j] (slope avg of theta_w) and C+ from (j, j)
+    let dummyPt =
+        { X = 0.0; Y = 0.0; Theta = 0.0; Nu = 0.0; Mach = 1.0; Mu = 0.5 *
+            Math.pi }
+    let grid = Array.init (nRays * nRays) (fn _ -> dummyPt)
+    let gIdx i j = i * nRays + j
+    // Characteristic marching along each C+ family k (k = 0 .. nRays-1) from centerline to wall:
+    //   Node (k, r) for 0 <= k <= r < nRays:
+    //     k = 0: directly hit by C- rays from throat corner (0, yThroat)!
+    //       Wait: ray r leaves throat with (theta = th_r, nu = th_r, K- = 2*th_r).
+    //       Node (k=0, r=0): centerline intersection of ray 0 from (0, yThroat).
+    //       Node (k=0, r>0): intersection of C+ from (k=0, r-1) and C- from throat corner (0, yThroat) with ray r!
+    //     k > 0, r == k: centerline intersection of C- from (k-1, k) with y = 0!
+    //     k > 0, r > k: intersection of C+ from (k, r-1) and C- from (k-1, r)!
+    //     Wall point k+1 (for k = 0 .. nRays-1): intersection of wall from wall[k] and C+ from (k, nRays-1)!
+    for k = 0 to nRays - 1 do
+        for r = k to nRays - 1 do
+            let thR = theta0 + intF r 0.0 * dTheta
+            let kMinus = 2.0 * thR
+            let pt =
+                if k == 0 && r == 0 then
+                    let m0 = invPrandtlMeyer gamma thR
+                    let mu0 = machAngle m0
+                    let nu = kMinus
+                    let m = invPrandtlMeyer gamma nu
+                    let mu = machAngle m
+                    let slopeM = tanf (0.5 * (thR + 0.0) - 0.5 * (mu0 + mu))
+                    let x = -yThroat / slopeM
+                    { X = x; Y = 0.0; Theta = 0.0; Nu = nu; Mach = m; Mu = mu }
+                else
+                    if k == 0 then
+                        // Intersect C+ from (0, r-1) with C- from throat corner (0, yThroat) carrying ray r.
+                        let pLeft = Array.get grid (gIdx 0 (r - 1))
+                        let kPlus = pLeft.Theta - pLeft.Nu
+                        let th = 0.5 * (kMinus + kPlus)
+                        let nu = 0.5 * (kMinus - kPlus)
+                        let m = invPrandtlMeyer gamma nu
+                        let mu = machAngle m
+                        let mCorner = invPrandtlMeyer gamma thR
+                        let muCorner = machAngle mCorner
+                        let slopeP =
+                            tanf (0.5 * (pLeft.Theta + th) +
+                                0.5 * (pLeft.Mu + mu))
+                        let slopeM =
+                            tanf (0.5 * (thR + th) - 0.5 * (muCorner + mu))
+                        let (x, y) =
+                            intersectLines pLeft.X pLeft.Y slopeP 0.0 yThroat slopeM
+                        { X = x; Y = y; Theta = th; Nu = nu; Mach = m; Mu = mu }
+                    else
+                        if r == k then
+                            // Centerline point (k, k): C- from (k-1, k) hits y = 0 where theta = 0.
+                            let pUp = Array.get grid (gIdx (k - 1) k)
+                            let kMinusUp = pUp.Theta + pUp.Nu
+                            let nu = kMinusUp
+                            let m = invPrandtlMeyer gamma nu
+                            let mu = machAngle m
+                            let slopeM =
+                                tanf (0.5 * (pUp.Theta + 0.0) -
+                                    0.5 * (pUp.Mu + mu))
+                            let x = pUp.X - pUp.Y / slopeM
+                            { X = x; Y = 0.0; Theta = 0.0; Nu = nu; Mach = m; Mu = mu }
+                        else
+                            // Interior point (k, r): C+ from (k, r-1) meets C- from (k-1, r).
+                            let pLeft = Array.get grid (gIdx k (r - 1))
+                            let pUp = Array.get grid (gIdx (k - 1) r)
+                            let kPlus = pLeft.Theta - pLeft.Nu
+                            let kMinusUp = pUp.Theta + pUp.Nu
+                            let th = 0.5 * (kMinusUp + kPlus)
+                            let nu = 0.5 * (kMinusUp - kPlus)
+                            let m = invPrandtlMeyer gamma nu
+                            let mu = machAngle m
+                            let slopeP =
+                                tanf (0.5 * (pLeft.Theta + th) +
+                                    0.5 * (pLeft.Mu + mu))
+                            let slopeM =
+                                tanf (0.5 * (pUp.Theta + th) -
+                                    0.5 * (pUp.Mu + mu))
+                            let (x, y) =
+                                intersectLines pLeft.X pLeft.Y slopeP pUp.X pUp.Y slopeM
+                            { X = x; Y = y; Theta = th; Nu = nu; Mach = m; Mu = mu }
+            Array.set grid (gIdx k r) pt
+        // Wave-canceling wall point k+1: C+ ray leaving (k, nRays-1) meets contour from wall[k].
+        let pLast = Array.get grid (gIdx k (nRays - 1))
+        let wPrev = Array.get wallPts k
+        let thWall = pLast.Theta
+        let slopeW = tanf (0.5 * (wPrev.Theta + thWall))
+        let slopeP = tanf (pLast.Theta + pLast.Mu)
+        let (xw, yw) =
+            intersectLines wPrev.X wPrev.Y slopeW pLast.X pLast.Y slopeP
+        Array.set wallPts (k +
+            1) { X = xw; Y = yw; Theta = thWall; Nu = pLast.Nu; Mach = pLast.Mach; Mu = pLast.Mu }
+    (wallPts, Array.get grid (gIdx (nRays - 1) (nRays - 1)))
+let gamma = 1.4
+let mTarget = 2.4
+let yThroat = 1.0
+let nRays = 20
+let (wall, exitCenter) = designMinLengthNozzle gamma mTarget yThroat nRays
+let exitWall = Array.get wall nRays
+let arTheory = areaMachRatio gamma mTarget
+let arMoC = exitWall.Y / yThroat
+let arErrPct = Math.abs (arMoC - arTheory) / arTheory * 100.0
+printfn $"=== 2D Minimum-Length Supersonic Nozzle (Method of Characteristics, M_e = {mTarget:.2f}, N = {nRays} rays) ==="
+printfn $"Throat half-height y_t = {yThroat:.3f}, max expansion angle theta_max = {rad2deg (0.5 * prandtlMeyer gamma mTarget):.3f} deg"
+printfn "Sample Wall Contour Stations (x/y_t, y/y_t, wall angle deg, local Mach):"
+for i in [0 .. 4 .. nRays] do
+    let w = Array.get wall i
+    printfn $"  station {i}: x = {w.X:.4f} | y = {w.Y:.4f} | theta = {rad2deg w.Theta:.3f} deg | M = {w.Mach:.4f}"
+printfn $"Exit plane: L_nozzle/y_t = {exitWall.X:.4f} | y_e/y_t (MoC) = {arMoC:.4f} vs 1D isentropic A/A* = {arTheory:.4f} (diff {arErrPct:.2f}%)"
+printfn $"Exit uniformity: center M = {exitCenter.Mach:.5f} (theta = {rad2deg exitCenter.Theta:.4f} deg), wall M = {exitWall.Mach:.5f} (theta = {rad2deg exitWall.Theta:.4f} deg)"
+// Verify monotonicity of wall coordinates, exit Mach accuracy, parallel exit flow, and area ratio match.
+for i = 0 to nRays - 1 do
+    let w0 = Array.get wall i
+    let w1 = Array.get wall (i + 1)
+    if not (w1.X > w0.X && w1.Y > w0.Y && w1.Theta <= w0.Theta + 1e-09) then
+        failwith $"Wall monotonicity/turning violated at station {i}"
+    else
+        ()
+if Math.abs (exitWall.Mach - mTarget) > 0.0001 ||
+    Math.abs (exitCenter.Mach - mTarget) > 0.0001 then
+    failwith $"Exit Mach mismatch: wall={exitWall.Mach}, center={exitCenter.Mach}, target={mTarget}"
+else
+    if Math.abs (rad2deg exitWall.Theta) > 0.0001 then
+        failwith $"Expected parallel exit flow (theta=0), got {rad2deg exitWall.Theta} deg"
+    else
+        if arErrPct > 1.5 then
+            failwith $"MoC exit area ratio {arMoC} deviates from 1D isentropic {arTheory} by {arErrPct}%"
+        else
+            printfn "Method of Characteristics nozzle contour, Mach uniformity, and area-ratio checks passed."

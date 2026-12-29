@@ -1,0 +1,157 @@
+// Aerospace Numerical Example 2: Normal Shock Placement in an Overexpanded Nozzle
+// Couples inner isentropic area-Mach solvers with Rankine-Hugoniot normal shock jump
+// conditions inside an outer Brent root-finder to determine the exact axial shock
+// location x_s inside a converging-diverging nozzle for a given backpressure P_a.
+type NozzleGeom = { Gamma: float; Pc: float; At: float; Ae: float; Length: float }
+type NozzleRegime = SubsonicVenturi of float | NormalShockInside of float * float * float * float | OverexpandedNoShock of float | Underexpanded of float
+let areaAt (g: NozzleGeom) (x: float) =
+    let s = x / g.Length
+    g.At + (g.Ae - g.At) * s * s
+let areaMachRatio (gamma: float) (m: float) =
+    let gp1 = gamma + 1.0
+    let gm1 = gamma - 1.0
+    let term = 2.0 / gp1 * (1.0 + 0.5 * gm1 * m * m)
+    1.0 / m * Math.pow term (gp1 / (2.0 * gm1))
+let isentropicPRatio (gamma: float) (m: float) =
+    let gm1 = gamma - 1.0
+    Math.pow (1.0 + 0.5 * gm1 * m * m) (-gamma / gm1)
+let brentSolve (f: float -> float) (a0: float) (b0: float) (tol: float) (maxIter: int) =
+    let fa0 = f a0
+    let fb0 = f b0
+    if fa0 * fb0 > 0.0 then
+        failwith "Brent bracket invalid"
+    else
+        let rec loop a b c d fa fb fc mflag iter =
+            if Math.abs fb < tol || Math.abs (b - a) < tol ||
+                iter >= maxIter then
+                b
+            else
+                let sRaw =
+                    if fa <> fc && fb <> fc then
+                        let t1 = a * fb * fc / ((fa - fb) * (fa - fc))
+                        let t2 = b * fa * fc / ((fb - fa) * (fb - fc))
+                        let t3 = c * fa * fb / ((fc - fa) * (fc - fb))
+                        t1 + t2 + t3
+                    else
+                        b - fb * (b - a) / (fb - fa)
+                let lo = Math.min ((3.0 * a + b) / 4.0) b
+                let hi = Math.max ((3.0 * a + b) / 4.0) b
+                let c1 = sRaw < lo || sRaw > hi
+                let c2 = mflag && Math.abs (sRaw - b) >= 0.5 * Math.abs (b - c)
+                let c3 =
+                    not mflag && Math.abs (sRaw - b) >= 0.5 * Math.abs (c - d)
+                let useBisect = c1 || c2 || c3
+                let s = if useBisect then 0.5 * (a + b) else sRaw
+                let fs = f s
+                let (aN, faN, bN, fbN) =
+                    if fa * fs < 0.0 then (a, fa, s, fs) else (s, fs, b, fb)
+                if Math.abs faN < Math.abs fbN then
+                    loop bN aN b c fbN faN fb useBisect (iter + 1)
+                else
+                    loop aN bN b c faN fbN fb useBisect (iter + 1)
+        if Math.abs fa0 < Math.abs fb0 then
+            loop b0 a0 b0 b0 fb0 fa0 fb0 true 0
+        else
+            loop a0 b0 a0 a0 fa0 fb0 fa0 true 0
+let solveSubsonic (gamma: float) (ar: float) =
+    if ar <= 1.0 then
+        1.0
+    else
+        brentSolve (fn m -> areaMachRatio gamma m - ar) 1e-06 1.0 1e-12 120
+let solveSupersonic (gamma: float) (ar: float) =
+    if ar <= 1.0 then
+        1.0
+    else
+        brentSolve (fn m -> areaMachRatio gamma m - ar) 1.0 20.0 1e-12 120
+// Rankine-Hugoniot normal shock jump relations for upstream Mach m1 >= 1.
+let normalShockMach2 (gamma: float) (m1: float) =
+    let gm1 = gamma - 1.0
+    let num = 1.0 + 0.5 * gm1 * m1 * m1
+    let den = gamma * m1 * m1 - 0.5 * gm1
+    Math.sqrt (num / den)
+let normalShockP0Ratio (gamma: float) (m1: float) =
+    let gp1 = gamma + 1.0
+    let gm1 = gamma - 1.0
+    let m1sq = m1 * m1
+    let t1 = gp1 * m1sq / (gm1 * m1sq + 2.0)
+    let t2 = gp1 / (2.0 * gamma * m1sq - gm1)
+    Math.pow t1 (gamma / gm1) * Math.pow t2 (1.0 / gm1)
+// Given a shock at axial coordinate xs in (0, L], compute exit static pressure Pe(xs).
+let exitPressureForShock (g: NozzleGeom) (xs: float) =
+    let arShock = areaAt g xs / g.At
+    let m1 = solveSupersonic g.Gamma arShock
+    let p0Ratio = normalShockP0Ratio g.Gamma m1
+    let p02 = g.Pc * p0Ratio
+    let aStar2 = g.At / p0Ratio
+    let arExit2 = g.Ae / aStar2
+    let mExit = solveSubsonic g.Gamma arExit2
+    let pe = p02 * isentropicPRatio g.Gamma mExit
+    (pe, m1, normalShockMach2 g.Gamma m1, p0Ratio)
+let classifyAndSolveNozzle (g: NozzleGeom) (pa: float) =
+    let arExit = g.Ae / g.At
+    let mSubExit = solveSubsonic g.Gamma arExit
+    let mSupExit = solveSupersonic g.Gamma arExit
+    let pSubChoked = g.Pc * isentropicPRatio g.Gamma mSubExit
+    let pDesign = g.Pc * isentropicPRatio g.Gamma mSupExit
+    let (pShockAtExit, _, _, _) = exitPressureForShock g g.Length
+    if pa >= pSubChoked then
+        SubsonicVenturi mSubExit
+    else
+        if pa > pShockAtExit then
+            let xs =
+                brentSolve (fn x ->
+                    let (pe, _, _, _) = exitPressureForShock g x
+                    pe - pa) 1e-05 g.Length 1e-09 120
+            let (_, m1, m2, p0r) = exitPressureForShock g xs
+            NormalShockInside (xs, m1, m2, p0r)
+        else
+            if pa >= pDesign then
+                OverexpandedNoShock mSupExit
+            else
+                Underexpanded mSupExit
+let assertNear (label: string) (expected: float) (actual: float) (tol: float) =
+    if Math.abs (expected - actual) > tol then
+        failwith $"ASSERTION FAILED [{label}]: expected {expected}, got {actual}"
+    else
+        ()
+let nozzle = { Gamma = 1.4; Pc = 1e+06; At = 0.01; Ae = 0.03; Length = 0.5 }
+let arExit = nozzle.Ae / nozzle.At
+let pSubLimit =
+    nozzle.Pc *
+        isentropicPRatio nozzle.Gamma (solveSubsonic nozzle.Gamma arExit)
+let pDesign =
+    nozzle.Pc *
+        isentropicPRatio nozzle.Gamma (solveSupersonic nozzle.Gamma arExit)
+let (pExitShock, mExitSup, _, _) = exitPressureForShock nozzle nozzle.Length
+printfn "=== Overexpanded Converging-Diverging Nozzle Shock Placement ==="
+printfn $"Nozzle: Pc = {nozzle.Pc / 1000.0:.1f} kPa, Ae/At = {arExit:.2f}, L = {nozzle.Length:.2f} m"
+printfn $"Critical Pressures: P_sub_choke = {pSubLimit / 1000.0:.2f} kPa | P_exit_shock = {pExitShock / 1000.0:.2f} kPa | P_design = {pDesign / 1000.0:.2f} kPa (M_e = {mExitSup:.4f})"
+let backpressures = [980000.0; 800000.0; 650000.0; 500000.0; 200000.0; 30000.0]
+let reportPa (pa: float) =
+    match classifyAndSolveNozzle nozzle pa with
+    | SubsonicVenturi m ->
+        printfn $"Pa = {pa / 1000.0:.1f} kPa -> Subsonic Venturi (M_exit_choke_limit = {m:.4f})"
+    | NormalShockInside (xs, m1, m2, p0r) ->
+        let (peCheck, _, _, _) = exitPressureForShock nozzle xs
+        assertNear $"Pe-match-{pa}" pa peCheck 1.0
+        if not (m1 > 1.0 && m2 < 1.0 && p0r < 1.0) then
+            failwith "Rankine-Hugoniot physical invariants violated"
+        else
+            printfn $"Pa = {pa / 1000.0:.1f} kPa -> Normal Shock at x_s = {xs:.4f} m (A_s/At = {areaAt nozzle xs / nozzle.At:.3f}, M1 = {m1:.4f}, M2 = {m2:.4f}, P02/P01 = {p0r:.4f})"
+    | OverexpandedNoShock m ->
+        printfn $"Pa = {pa / 1000.0:.1f} kPa -> Overexpanded (oblique shocks outside exit, M_e = {m:.4f})"
+    | Underexpanded m ->
+        printfn $"Pa = {pa / 1000.0:.1f} kPa -> Underexpanded (Prandtl-Meyer expansion outside exit, M_e = {m:.4f})"
+let _ = List.map reportPa backpressures
+// Verify monotonicity: higher backpressure pushes the shock upstream (smaller x_s).
+let shockLoc (pa: float) =
+    match classifyAndSolveNozzle nozzle pa with
+    | NormalShockInside (xs, _, _, _) -> xs
+    | _ -> failwith $"expected standing shock at Pa = {pa}"
+let xsHigh = shockLoc 800000.0
+let xsMid = shockLoc 650000.0
+let xsLow = shockLoc 500000.0
+if not (xsHigh < xsMid && xsMid < xsLow) then
+    failwith $"expected shock to move downstream as Pa drops: {xsHigh}, {xsMid}, {xsLow}"
+else
+    printfn $"Monotonicity verified: x_s(800kPa)={xsHigh:.4f}m < x_s(650kPa)={xsMid:.4f}m < x_s(500kPa)={xsLow:.4f}m."

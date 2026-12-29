@@ -1,0 +1,196 @@
+// Aerospace Numerical Example 4: 1D Generalized Quasi-1D Nozzle Flow (Shapiro Equations)
+// Integrates coupled ODEs for (M^2, P, T) along a converging-diverging duct with
+// simultaneous area change (dA/dx), Darcy friction (f), and heat addition (dT0/dx).
+// Uses adaptive step-doubling RK4 with event detection and L'Hopital removable 0/0
+// singularity crossing across the sonic point M = 1.
+type DuctConfig = { Gamma: float; Friction: float; HeatRate: float; XThroat: float; Length: float }
+type ShapiroState = { X: float; M2: float; P: float; T: float; P0: float; T0: float }
+// Smooth symmetric converging-diverging parabolic nozzle with throat at XThroat.
+// A(x) = At * (1 + k * (x - xt)^2), At = 0.04 m^2, k = 6.0 m^-2.
+let ductArea (cfg: DuctConfig) (x: float) =
+    let dx = x - cfg.XThroat
+    0.04 * (1.0 + 6.0 * dx * dx)
+let ductAreaDeriv (cfg: DuctConfig) (x: float) =
+    let dx = x - cfg.XThroat
+    0.04 * 12.0 * dx
+let ductDiameter (a: float) = Math.sqrt (4.0 * a / Math.pi)
+// Shapiro influence-coefficient numerator N(x, M^2) for:
+//   d(M^2)/dx = M^2 * (1 + ((gamma-1)/2)*M^2) / (1 - M^2) * N(x, M^2)
+// where:
+//   N(x, M^2) = -2*(dA/dx)/A + (1 + gamma*M^2)*(dT0/dx)/T0 + gamma*M^2*(4*f/D)
+let shapiroNum (cfg: DuctConfig) (x: float) (m2: float) (t0: float) =
+    let a = ductArea cfg x
+    let dAdx = ductAreaDeriv cfg x
+    let d = ductDiameter a
+    let areaTerm = -2.0 * (dAdx / a)
+    let heatTerm = (1.0 + cfg.Gamma * m2) * (cfg.HeatRate / t0)
+    let fricTerm = cfg.Gamma * m2 * (4.0 * cfg.Friction / d)
+    areaTerm + heatTerm + fricTerm
+// Exact derivative dN/dx at fixed M^2=1, used in L'Hopital's rule at the 0/0 sonic saddle:
+//   let z = M^2; dz/dx = G(x, z) / (1 - z) where G(x, 1) = 0 at the sonic point x*.
+//   Applying L'Hopital gives quadratic for slope s = dz/dx at M=1:
+//     s^2 - (dG/dz)*s - (dG/dx) = 0, taking the accelerating positive root s > 0.
+let lhopitalSonicSlope (cfg: DuctConfig) (x: float) (t0: float) =
+    let eps = 1e-06
+    let gVal xx zz tt =
+        let factor = zz * (1.0 + 0.5 * (cfg.Gamma - 1.0) * zz)
+        factor * shapiroNum cfg xx zz tt
+    let dGdx =
+        (gVal (x + eps) 1.0 (t0 + cfg.HeatRate * eps) -
+            gVal (x - eps) 1.0 (t0 - cfg.HeatRate * eps)) /
+            (2.0 * eps)
+    let dGdz = (gVal x (1.0 + eps) t0 - gVal x (1.0 - eps) t0) / (2.0 * eps)
+    // From s = (dG/dx + (dG/dz)*s) / (-s) => s^2 + (dG/dz)*s + (dG/dx) = 0:
+    let disc = Math.max 0.0 (dGdz * dGdz - 4.0 * dGdx)
+    0.5 * (-dGdz + Math.sqrt disc)
+// Coupled ODE RHS (dM2/dx, dP/dx, dT/dx) away from the sonic singularity.
+let shapiroRHS (cfg: DuctConfig) (x: float) (m2: float) (p: float) (t: float) =
+    let g = cfg.Gamma
+    let gm1 = g - 1.0
+    let a = ductArea cfg x
+    let dAdx = ductAreaDeriv cfg x
+    let d = ductDiameter a
+    let t0 = t * (1.0 + 0.5 * gm1 * m2)
+    let dT0_T0 = cfg.HeatRate / t0
+    let fric = 4.0 * cfg.Friction / d
+    let dA_A = dAdx / a
+    let denom = 1.0 - m2
+    let dM2 =
+        if Math.abs denom < 0.025 then
+            lhopitalSonicSlope cfg x t0
+        else
+            m2 * (1.0 + 0.5 * gm1 * m2) / denom * shapiroNum cfg x m2 t0
+    // From continuity + state + energy:
+    //   dT/T = dT0/T0 - (gm1/2)/(1 + gm1/2*M^2) * dM^2
+    //   dP/P = -dA/A - 0.5*dM^2/M^2 + 0.5*dT/T
+    let dT_T = dT0_T0 - 0.5 * gm1 / (1.0 + 0.5 * gm1 * m2) * dM2
+    let dP_P = -dA_A - 0.5 * (dM2 / m2) + 0.5 * dT_T
+    (dM2, p * dP_P, t * dT_T)
+let rk4Step (cfg: DuctConfig) (x: float) (m2: float) (p: float) (t: float) (h: float) =
+    let (k1m, k1p, k1t) = shapiroRHS cfg x m2 p t
+    let (k2m, k2p, k2t) =
+        shapiroRHS cfg (x + 0.5 * h) (m2 + 0.5 * h * k1m) (p +
+            0.5 * h * k1p) (t + 0.5 * h * k1t)
+    let (k3m, k3p, k3t) =
+        shapiroRHS cfg (x + 0.5 * h) (m2 + 0.5 * h * k2m) (p +
+            0.5 * h * k2p) (t + 0.5 * h * k2t)
+    let (k4m, k4p, k4t) =
+        shapiroRHS cfg (x + h) (m2 + h * k3m) (p + h * k3p) (t + h * k3t)
+    let m2N = m2 + h / 6.0 * (k1m + 2.0 * k2m + 2.0 * k3m + k4m)
+    let pN = p + h / 6.0 * (k1p + 2.0 * k2p + 2.0 * k3p + k4p)
+    let tN = t + h / 6.0 * (k1t + 2.0 * k2t + 2.0 * k3t + k4t)
+    (m2N, pN, tN)
+// Find the exact sonic saddle location x* where N(x*, M^2=1) = 0 by bisection.
+let findSonicPoint (cfg: DuctConfig) (t0In: float) =
+    let f x = shapiroNum cfg x 1.0 (t0In + cfg.HeatRate * x)
+    let rec bisect lo hi iter =
+        let mid = 0.5 * (lo + hi)
+        if Math.abs (hi - lo) < 1e-12 || iter >= 80 then
+            mid
+        else
+            if f lo * f mid <= 0.0 then
+                bisect lo mid (iter + 1)
+            else
+                bisect mid hi (iter + 1)
+    bisect cfg.XThroat cfg.Length 0
+// Adaptive step-doubling RK4 marching from xStart to xEnd with directional sign (+1 or -1).
+let marchAdaptive (cfg: DuctConfig) (xStart: float) (xEnd: float) (m2Start: float) (pStart: float) (tStart: float) =
+    let dir = if xEnd >= xStart then 1.0 else -1.0
+    let tol = 1e-08
+    let rec step x m2 p t h steps =
+        let rem = (xEnd - x) * dir
+        if rem <= 1e-12 || steps >= 2000 then
+            let gm1 = cfg.Gamma - 1.0
+            let t0 = t * (1.0 + 0.5 * gm1 * m2)
+            let p0 = p * Math.pow (1.0 + 0.5 * gm1 * m2) (cfg.Gamma / gm1)
+            ({ X = x; M2 = m2; P = p; T = t; P0 = p0; T0 = t0 }, steps)
+        else
+            let hUse = dir * Math.min (Math.abs h) rem
+            let (mFull, pFull, tFull) = rk4Step cfg x m2 p t hUse
+            let (mHalf, pHalf, tHalf) = rk4Step cfg x m2 p t (0.5 * hUse)
+            let (m2Step, p2Step, t2Step) =
+                rk4Step cfg (x + 0.5 * hUse) mHalf pHalf tHalf (0.5 * hUse)
+            let errM = Math.abs (m2Step - mFull) / (1.0 + Math.abs m2Step)
+            let errP = Math.abs (p2Step - pFull) / (1.0 + Math.abs p2Step)
+            let errT = Math.abs (t2Step - tFull) / (1.0 + Math.abs t2Step)
+            let err = Math.max errM (Math.max errP errT)
+            if err <= tol || Math.abs hUse <= 1e-05 then
+                // Richardson extrapolation for 5th-order local accuracy.
+                let mAcc = m2Step + (m2Step - mFull) / 15.0
+                let pAcc = p2Step + (p2Step - pFull) / 15.0
+                let tAcc = t2Step + (t2Step - tFull) / 15.0
+                let grow =
+                    if err < 1e-12 then
+                        2.0
+                    else
+                        Math.min 2.0 (0.9 * Math.pow (tol / err) 0.2)
+                step (x + hUse) mAcc pAcc tAcc (Math.min 0.04 (Math.abs hUse *
+                    grow)) (steps + 1)
+            else
+                let shrink = Math.max 0.2 (0.9 * Math.pow (tol / err) 0.25)
+                step x m2 p t (Math.abs hUse * shrink) steps
+    step xStart m2Start pStart tStart 0.01 0
+// Solve complete transonic duct flow by anchoring the choked sonic saddle x* (M = 1),
+// stepping off x* using the L'Hopital slope, and marching both upstream (subsonic)
+// and downstream (supersonic) with adaptive RK4!
+let solveTransonicDuct (cfg: DuctConfig) (p0In: float) (t0In: float) =
+    let xStar = findSonicPoint cfg t0In
+    let t0Star = t0In + cfg.HeatRate * xStar
+    let gm1 = cfg.Gamma - 1.0
+    let tStar = t0Star / (1.0 + 0.5 * gm1)
+    let pStarInit = p0In * Math.pow (1.0 + 0.5 * gm1) (-cfg.Gamma / gm1)
+    let slope = lhopitalSonicSlope cfg xStar t0Star
+    let eps = 0.002
+    // Seed both sides of the removable 0/0 singularity via L'Hopital linear step.
+    let (dM2, dP, dT) = shapiroRHS cfg xStar 1.0 pStarInit tStar
+    let (inletRaw, stepsUp) =
+        marchAdaptive cfg (xStar - eps) 0.0 (1.0 - slope * eps) (pStarInit -
+            dP * eps) (tStar - dT * eps)
+    // Scale static pressure linearly (Shapiro P ODE is homogeneous in P) so inlet P0 matches p0In exactly!
+    let pScale = p0In / inletRaw.P0
+    let inlet =
+        { inletRaw with P = inletRaw.P * pScale; P0 = inletRaw.P0 * pScale }
+    let (exitRaw, stepsDn) =
+        marchAdaptive cfg (xStar + eps) cfg.Length (1.0 +
+            slope * eps) (pStarInit * pScale + dP * pScale * eps) (tStar +
+            dT * eps)
+    (xStar, slope, inlet, exitRaw, stepsUp + stepsDn)
+let areaMachRatio (gamma: float) (m: float) =
+    let gp1 = gamma + 1.0
+    let gm1 = gamma - 1.0
+    1.0 / m *
+        Math.pow (2.0 / gp1 * (1.0 + 0.5 * gm1 * m * m)) (gp1 / (2.0 * gm1))
+let assertNear (label: string) (expected: float) (actual: float) (tol: float) =
+    if Math.abs (expected - actual) > tol then
+        failwith $"ASSERTION FAILED [{label}]: expected {expected}, got {actual}"
+    else
+        ()
+printfn "=== 1D Generalized Quasi-1D Nozzle Flow (Shapiro Equations + L'Hopital Sonic Crossing) ==="
+// Case 1: Frictionless, adiabatic reference (must recover exact isentropic relations!)
+let cfgIsen =
+    { Gamma = 1.4; Friction = 0.0; HeatRate = 0.0; XThroat = 0.4; Length = 1.0 }
+let (xS1, sl1, in1, ex1, st1) = solveTransonicDuct cfgIsen 500000.0 1000.0
+let mIn1 = Math.sqrt in1.M2
+let mEx1 = Math.sqrt ex1.M2
+let arInExact = ductArea cfgIsen 0.0 / ductArea cfgIsen cfgIsen.XThroat
+let arExExact =
+    ductArea cfgIsen cfgIsen.Length / ductArea cfgIsen cfgIsen.XThroat
+printfn $"[Isentropic]  x* = {xS1:.5f} m | dM2/dx* = {sl1:.4f} | M_in = {mIn1:.5f} | M_exit = {mEx1:.5f} | P0_exit/P0_in = {ex1.P0 / in1.P0:.6f} | steps = {st1}"
+assertNear "isentropic x*" cfgIsen.XThroat xS1 1e-09
+assertNear "isentropic inlet A/A*" arInExact (areaMachRatio 1.4 mIn1) 0.001
+assertNear "isentropic exit A/A*" arExExact (areaMachRatio 1.4 mEx1) 0.001
+assertNear "isentropic P0 conservation" 1.0 (ex1.P0 / in1.P0) 0.0001
+// Case 2: Combined Darcy friction (f = 0.005) + axial heat addition (dT0/dx = 250 K/m)
+let cfgReal =
+    { Gamma = 1.4; Friction = 0.005; HeatRate = 250.0; XThroat = 0.4; Length = 1.0 }
+let (xS2, sl2, in2, ex2, st2) = solveTransonicDuct cfgReal 500000.0 1000.0
+let mIn2 = Math.sqrt in2.M2
+let mEx2 = Math.sqrt ex2.M2
+printfn $"[Fric+Heat]   x* = {xS2:.5f} m | dM2/dx* = {sl2:.4f} | M_in = {mIn2:.5f} | M_exit = {mEx2:.5f} | P0_exit/P0_in = {ex2.P0 / in2.P0:.6f} | T0_exit = {ex2.T0:.1f} K | steps = {st2}"
+// Physics checks: friction & heating shift sonic point downstream of geometric throat,
+// cause irreversible total pressure loss (P0_exit < P0_in), and raise stagnation temperature!
+if not (xS2 > cfgReal.XThroat && ex2.P0 < in2.P0 && mIn2 < 1.0 && mEx2 > 1.0 &&
+    ex2.T0 > in2.T0) then
+    failwith "Shapiro physical invariants violated"
+else
+    printfn $"Verified downstream sonic shift dx* = +{(xS2 - cfgReal.XThroat) * 1000.0:.2f} mm and total pressure loss {(1.0 - ex2.P0 / in2.P0) * 100.0:.2f}%."

@@ -1,0 +1,238 @@
+// Aerospace Numerical Example 8: 1D Unsteady Shock Tube (Sod Problem / Roe Approximate Riemann Solver)
+// Solves the 1D compressible Euler equations for the classic Sod shock tube initial-value
+// problem using a finite-volume Godunov scheme with Roe's Approximate Riemann Solver,
+// Harten entropy fix, and MUSCL minmod slope limiting, then compares against the exact
+// analytical Sod Riemann solution for L1 accuracy and conservation verification.
+let gamma = 1.4
+let gm1 = gamma - 1.0
+let gp1 = gamma + 1.0
+let pressure (rho: float) (rhou: float) (rhoE: float) =
+    let u = rhou / rho
+    Math.max 1e-12 (gm1 * (rhoE - 0.5 * rho * u * u))
+let minmod (a: float) (b: float) =
+    if a * b <= 0.0 then 0.0 else if Math.abs a < Math.abs b then a else b
+// Roe's Approximate Riemann Solver flux F_{i+1/2} between left state (rL, uL, pL) and right state (rR, uR, pR)
+// with Harten's entropy fix on acoustic eigenvalues to avoid unphysical expansion shocks.
+let roeFlux (rL: float) (uL: float) (pL: float) (rR: float) (uR: float) (pR: float) =
+    let eL = pL / gm1 + 0.5 * rL * uL * uL
+    let eR = pR / gm1 + 0.5 * rR * uR * uR
+    let hL = (eL + pL) / rL
+    let hR = (eR + pR) / rR
+    // Physical fluxes F(U_L) and F(U_R)
+    let fL0 = rL * uL
+    let fL1 = rL * uL * uL + pL
+    let fL2 = uL * (eL + pL)
+    let fR0 = rR * uR
+    let fR1 = rR * uR * uR + pR
+    let fR2 = uR * (eR + pR)
+    // Roe-averaged quantities
+    let sqL = Math.sqrt rL
+    let sqR = Math.sqrt rR
+    let invDen = 1.0 / (sqL + sqR)
+    let uT = (sqL * uL + sqR * uR) * invDen
+    let hT = (sqL * hL + sqR * hR) * invDen
+    let aT = Math.sqrt (Math.max 1e-12 (gm1 * (hT - 0.5 * uT * uT)))
+    // Conservative jumps
+    let dr = rR - rL
+    let du = uR - uL
+    let dp = pR - pL
+    let rhoT = sqL * sqR
+    // Wave strengths alpha_1, alpha_2, alpha_3
+    let a1 = (dp - rhoT * aT * du) / (2.0 * aT * aT)
+    let a2 = dr - dp / (aT * aT)
+    let a3 = (dp + rhoT * aT * du) / (2.0 * aT * aT)
+    // Eigenvalues with Harten entropy fix on acoustic waves
+    let epsFix = 0.1 * aT
+    let fixLam lam =
+        let al = Math.abs lam
+        if al < epsFix then 0.5 * (al * al / epsFix + epsFix) else al
+    let l1 = fixLam (uT - aT)
+    let l2 = Math.abs uT
+    let l3 = fixLam (uT + aT)
+    // Right eigenvectors scaled by |lambda_k| * alpha_k
+    let w1 = l1 * a1
+    let w2 = l2 * a2
+    let w3 = l3 * a3
+    let d0 = w1 + w2 + w3
+    let d1 = w1 * (uT - aT) + w2 * uT + w3 * (uT + aT)
+    let d2 = w1 * (hT - uT * aT) + w2 * (0.5 * uT * uT) + w3 * (hT + uT * aT)
+    (0.5 * (fL0 + fR0 - d0), 0.5 * (fL1 + fR1 - d1), 0.5 * (fL2 + fR2 - d2))
+// Exact analytical Sod shock-tube solution at position x and time t (diaphragm at x0 = 0.5).
+// Uses Newton-Raphson to solve for star-region pressure p*.
+let solveSodPStar (rL: float) (pL: float) (rR: float) (pR: float) =
+    let aL = Math.sqrt (gamma * pL / rL)
+    let aR = Math.sqrt (gamma * pR / rR)
+    let fStar p =
+        // Left rarefaction wave + right shock wave for Sod (pL > p* > pR)
+        let fL =
+            2.0 * aL / gm1 * (Math.pow (p / pL) (gm1 / (2.0 * gamma)) - 1.0)
+        let bigA = 2.0 / (gp1 * rR)
+        let bigB = gm1 / gp1 * pR
+        let fR = (p - pR) * Math.sqrt (bigA / (p + bigB))
+        fL + fR
+    let rec bisect lo hi iter =
+        let mid = 0.5 * (lo + hi)
+        if Math.abs (hi - lo) < 1e-12 || iter >= 80 then
+            mid
+        else
+            if fStar mid < 0.0 then
+                bisect mid hi (iter + 1)
+            else
+                bisect lo mid (iter + 1)
+    bisect pR pL 0
+let exactSodAt (pStar: float) (t: float) (x: float) =
+    let rL = 1.0
+    let pL = 1.0
+    let rR = 0.125
+    let pR = 0.1
+    let aL = Math.sqrt (gamma * pL / rL)
+    let aR = Math.sqrt (gamma * pR / rR)
+    let uStar =
+        2.0 * aL / gm1 * (1.0 - Math.pow (pStar / pL) (gm1 / (2.0 * gamma)))
+    let rStarL = rL * Math.pow (pStar / pL) (1.0 / gamma)
+    let aStarL = aL * Math.pow (pStar / pL) (gm1 / (2.0 * gamma))
+    let rStarR =
+        rR * ((pStar / pR + gm1 / gp1) / (gm1 / gp1 * (pStar / pR) + 1.0))
+    let sShock =
+        aR *
+            Math.sqrt (gp1 / (2.0 * gamma) * (pStar / pR) + gm1 / (2.0 * gamma))
+    let xi = (x - 0.5) / t
+    if xi < -aL then
+        (rL, 0.0, pL)
+    else
+        if xi < uStar - aStarL then
+            let u = 2.0 / gp1 * (aL + xi)
+            let a = 2.0 / gp1 * (aL - 0.5 * gm1 * xi)
+            let r = rL * Math.pow (a / aL) (2.0 / gm1)
+            let p = pL * Math.pow (a / aL) (2.0 * gamma / gm1)
+            (r, u, p)
+        else
+            if xi < uStar then
+                (rStarL, uStar, pStar)
+            else
+                if xi < sShock then (rStarR, uStar, pStar) else (rR, 0.0, pR)
+// Run 1D MUSCL-Roe finite-volume solver on [0, 1] with N cells to tEnd = 0.20.
+let nCells = 160
+let rec intToF n acc = if n <= 0 then acc else intToF (n - 1) (acc + 1.0)
+let dx = 1.0 / intToF nCells 0.0
+let cfl = 0.45
+let tEnd = 0.2
+let u0 = Array.init nCells (fn i -> if i < nCells / 2 then 1.0 else 0.125)
+let u1 = Array.init nCells (fn _ -> 0.0)
+let u2 =
+    Array.init nCells (fn i -> if i < nCells / 2 then 1.0 / gm1 else 0.1 / gm1)
+let f0 = Array.init (nCells + 1) (fn _ -> 0.0)
+let f1 = Array.init (nCells + 1) (fn _ -> 0.0)
+let f2 = Array.init (nCells + 1) (fn _ -> 0.0)
+let sumArr (arr: array<float>) =
+    let mutable s = 0.0
+    for i = 0 to Array.length arr - 1 do
+        s <- s + Array.get arr i
+    s * dx
+let initMass = sumArr u0
+let initMom = sumArr u1
+let initEng = sumArr u2
+let rhoArr = Array.init nCells (fn _ -> 0.0)
+let velArr = Array.init nCells (fn _ -> 0.0)
+let pArr = Array.init nCells (fn _ -> 0.0)
+let rec march (t: float) (steps: int) =
+    if t >= tEnd - 1e-12 || steps >= 1000 then
+        steps
+    else
+        // Extract primitive variables and compute CFL max wave speed
+        let mutable maxSpeed = 1e-06
+        for i = 0 to nCells - 1 do
+            let r = Array.get u0 i
+            let ru = Array.get u1 i
+            let rE = Array.get u2 i
+            let u = ru / r
+            let p = pressure r ru rE
+            let a = Math.sqrt (gamma * p / r)
+            Array.set rhoArr i r
+            Array.set velArr i u
+            Array.set pArr i p
+            let sp = Math.abs u + a
+            if sp > maxSpeed then maxSpeed <- sp else ()
+        let dt = Math.min (cfl * dx / maxSpeed) (tEnd - t)
+        // Compute MUSCL-reconstructed Roe fluxes at interfaces j = 0 .. nCells
+        for j = 0 to nCells do
+            let iL = if j == 0 then 0 else j - 1
+            let iR = if j == nCells then nCells - 1 else j
+            let iLL = if iL == 0 then 0 else iL - 1
+            let iRR = if iR == nCells - 1 then nCells - 1 else iR + 1
+            let rL0 = Array.get rhoArr iL
+            let uL0 = Array.get velArr iL
+            let pL0 = Array.get pArr iL
+            let rR0 = Array.get rhoArr iR
+            let uR0 = Array.get velArr iR
+            let pR0 = Array.get pArr iR
+            let srL = minmod (rL0 - Array.get rhoArr iLL) (rR0 - rL0)
+            let suL = minmod (uL0 - Array.get velArr iLL) (uR0 - uL0)
+            let spL = minmod (pL0 - Array.get pArr iLL) (pR0 - pL0)
+            let srR = minmod (rR0 - rL0) (Array.get rhoArr iRR - rR0)
+            let suR = minmod (uR0 - uL0) (Array.get velArr iRR - uR0)
+            let spR = minmod (pR0 - pL0) (Array.get pArr iRR - pR0)
+            let rFaceL = Math.max 1e-08 (rL0 + 0.5 * srL)
+            let uFaceL = uL0 + 0.5 * suL
+            let pFaceL = Math.max 1e-08 (pL0 + 0.5 * spL)
+            let rFaceR = Math.max 1e-08 (rR0 - 0.5 * srR)
+            let uFaceR = uR0 - 0.5 * suR
+            let pFaceR = Math.max 1e-08 (pR0 - 0.5 * spR)
+            let (fl0, fl1, fl2) =
+                roeFlux rFaceL uFaceL pFaceL rFaceR uFaceR pFaceR
+            Array.set f0 j fl0
+            Array.set f1 j fl1
+            Array.set f2 j fl2
+        // Conservative finite-volume update
+        let lam = dt / dx
+        for i = 0 to nCells - 1 do
+            Array.set u0 i (Array.get u0 i -
+                lam * (Array.get f0 (i + 1) - Array.get f0 i))
+            Array.set u1 i (Array.get u1 i -
+                lam * (Array.get f1 (i + 1) - Array.get f1 i))
+            Array.set u2 i (Array.get u2 i -
+                lam * (Array.get f2 (i + 1) - Array.get f2 i))
+        march (t + dt) (steps + 1)
+let nSteps = march 0.0 0
+let pStar = solveSodPStar 1.0 1.0 0.125 0.1
+let mutable l1Rho = 0.0
+let mutable l1P = 0.0
+let mutable minRho = 100.0
+let mutable minP = 100.0
+for i = 0 to nCells - 1 do
+    let x = (intToF i 0.0 + 0.5) * dx
+    let r = Array.get u0 i
+    let ru = Array.get u1 i
+    let rE = Array.get u2 i
+    let p = pressure r ru rE
+    let (rEx, _, pEx) = exactSodAt pStar tEnd x
+    l1Rho <- l1Rho + Math.abs (r - rEx) * dx
+    l1P <- l1P + Math.abs (p - pEx) * dx
+    if r < minRho then minRho <- r else ()
+    if p < minP then minP <- p else ()
+let finalMass = sumArr u0
+let finalEng = sumArr u2
+let massDrift = Math.abs (finalMass - initMass)
+let engDrift = Math.abs (finalEng - initEng)
+printfn $"=== 1D Unsteady Sod Shock Tube (MUSCL-Roe Solver, N = {nCells}, t = {tEnd:.2f} s, steps = {nSteps}) ==="
+printfn $"Exact star-region pressure p* = {pStar:.5f}"
+printfn "Sample stations (x | rho_num vs rho_exact | u_num vs u_exact | p_num vs p_exact):"
+for idx in [16; 56; 88; 108; 128; 148] do
+    let x = (intToF idx 0.0 + 0.5) * dx
+    let r = Array.get u0 idx
+    let u = Array.get u1 idx / r
+    let p = pressure r (Array.get u1 idx) (Array.get u2 idx)
+    let (rEx, uEx, pEx) = exactSodAt pStar tEnd x
+    printfn $"  x={x:.3f} | rho={r:.4f} ({rEx:.4f}) | u={u:.4f} ({uEx:.4f}) | p={p:.4f} ({pEx:.4f})"
+printfn $"L1 errors vs exact Riemann solution: L1(rho) = {l1Rho:.5f}, L1(p) = {l1P:.5f}"
+printfn $"Conservation drift: |dMass| = {massDrift:.10f}, |dEnergy| = {engDrift:.10f} (initial mom = {initMom:.4f})"
+if not (minRho > 0.0 && minP > 0.0) then
+    failwith "Positivity violated in Roe shock tube"
+else
+    if l1Rho > 0.025 || l1P > 0.025 then
+        failwith $"Roe L1 error too large: L1(rho)={l1Rho}, L1(p)={l1P}"
+    else
+        if massDrift > 0.0001 || engDrift > 0.0001 then
+            failwith $"Conservation error too large: dMass={massDrift}, dEng={engDrift}"
+        else
+            printfn "Sod shock-tube MUSCL-Roe accuracy, positivity, and conservation checks passed."

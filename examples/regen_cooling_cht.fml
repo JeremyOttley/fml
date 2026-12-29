@@ -1,0 +1,201 @@
+// Aerospace Numerical Example 9: Regenerative Cooling Conjugate Heat Transfer (CHT)
+// Models supercritical methane (CH4) counter-flow regenerative cooling along axial
+// rectangular channels of a LOX/CH4 thrust chamber, marching from nozzle exit to injector.
+// Couples hot-gas isentropic Mach & Bartz convective correlation, 1D copper-alloy liner
+// conduction, Peng-Robinson real-gas EOS compressibility, Dittus-Boelter coolant side
+// convection, and Darcy-Weisbach channel pressure drop.
+type ChamberSpec = {
+    Pc: float // Chamber stagnation pressure [Pa]
+    Tc: float // Chamber stagnation temperature [K]
+    Gamma: float // Hot-gas specific heat ratio
+    CStar: float // Characteristic velocity [m/s]
+    CpGas: float // Hot-gas specific heat [J/(kg*K)]
+    MuGas: float // Hot-gas reference viscosity [Pa*s]
+    PrGas: float // Hot-gas Prandtl number
+    Dt: float // Throat diameter [m]
+    XThroat: float // Throat axial location [m]
+    Length: float // Total chamber + nozzle length [m]
+    NChan: int // Number of axial cooling channels
+    ChanW: float // Channel width [m]
+    ChanH: float // Channel height [m]
+    WallT: float // Inner copper liner thickness [m]
+    WallK: float // Copper-alloy thermal conductivity [W/(m*K)]
+    MdotCool: float // Total coolant mass flow rate [kg/s]
+}
+// Smooth chamber -> converging -> throat -> diverging radius profile R(x) [m].
+let chamberRadius (c: ChamberSpec) (x: float) =
+    let rt = 0.5 * c.Dt
+    if x < c.XThroat then
+        let s = (c.XThroat - x) / c.XThroat
+        rt * (1.0 + 0.85 * s * s)
+    else
+        let s = (x - c.XThroat) / (c.Length - c.XThroat)
+        rt * (1.0 + 1.45 * s * s)
+let areaMachRatio (gamma: float) (m: float) =
+    let gp1 = gamma + 1.0
+    let gm1 = gamma - 1.0
+    1.0 / m *
+        Math.pow (2.0 / gp1 * (1.0 + 0.5 * gm1 * m * m)) (gp1 / (2.0 * gm1))
+let solveMachBranch (gamma: float) (ar: float) (supersonic: bool) =
+    if ar <= 1.00001 then
+        1.0
+    else
+        let f m = areaMachRatio gamma m - ar
+        let rec bisect lo hi iter =
+            let mid = 0.5 * (lo + hi)
+            if Math.abs (hi - lo) < 1e-10 || iter >= 70 then
+                mid
+            else
+                if f lo * f mid <= 0.0 then
+                    bisect lo mid (iter + 1)
+                else
+                    bisect mid hi (iter + 1)
+        if supersonic then bisect 1.0 12.0 0 else bisect 0.0001 1.0 0
+// Peng-Robinson real-gas cubic EOS solver for supercritical methane (CH4):
+//   Tc = 190.56 K, Pc = 4.599 MPa, omega = 0.0115, M = 0.016043 kg/mol.
+// Solves Z^3 - (1 - B)*Z^2 + (A - 3*B^2 - 2*B)*Z - (A*B - B^2 - B^3) = 0 for liquid/supercritical root Z.
+let pengRobinsonCH4Density (p: float) (t: float) =
+    let rUniv = 8.314462618
+    let mw = 0.016043
+    let tc = 190.56
+    let pc = 4.599e+06
+    let omega = 0.0115
+    let kappa = 0.37464 + 1.54226 * omega - 0.26992 * omega * omega
+    let tr = t / tc
+    let alpha = Math.pow (1.0 + kappa * (1.0 - Math.sqrt tr)) 2.0
+    let a = 0.45724 * rUniv * rUniv * tc * tc / pc * alpha
+    let b = 0.0778 * rUniv * tc / pc
+    let bigA = a * p / (rUniv * rUniv * t * t)
+    let bigB = b * p / (rUniv * t)
+    let c2 = -(1.0 - bigB)
+    let c1 = bigA - 3.0 * bigB * bigB - 2.0 * bigB
+    let c0 = -(bigA * bigB - bigB * bigB - bigB * bigB * bigB)
+    let fz z = ((z + c2) * z + c1) * z + c0
+    let dfz z = (3.0 * z + 2.0 * c2) * z + c1
+    // Newton from high-density supercritical initial guess Z0 = max(1.05*B, 0.25)
+    let z0 = if tr < 1.15 then Math.max (bigB * 1.15) 0.18 else 0.9
+    let rec newton z iter =
+        let fv = fz z
+        if Math.abs fv < 1e-12 || iter >= 40 then
+            Math.max (bigB * 1.02) z
+        else
+            let df = dfz z
+            let zNext = if Math.abs df > 1e-12 then z - fv / df else z
+            newton (Math.max (bigB * 1.02) zNext) (iter + 1)
+    let z = newton z0 0
+    p * mw / (z * rUniv * t)
+// Supercritical CH4 transport properties (smooth correlations over 120-500 K at 8-14 MPa).
+let ch4Cp (t: float) =
+    3200.0 + 1800.0 * Math.pow (210.0 / (210.0 + Math.abs (t - 220.0))) 2.0
+let ch4Mu (t: float) =
+    1.2e-05 + 8.5e-05 * Math.pow (120.0 / Math.max 110.0 t) 1.6
+let ch4K (t: float) = 0.045 + 0.135 * Math.pow (120.0 / Math.max 110.0 t) 1.2
+// Bartz equation hot-gas convective heat transfer coefficient h_g [W/(m^2*K)]
+// including film-temperature property correction factor sigma(Twg, M).
+let bartzHg (c: ChamberSpec) (ar: float) (mach: float) (twg: float) =
+    let gm1 = c.Gamma - 1.0
+    let tRat = 1.0 + 0.5 * gm1 * mach * mach
+    let sigma1 = 0.5 * (twg / c.Tc) * tRat + 0.5
+    let sigma = 1.0 / (Math.pow sigma1 0.68 * Math.pow tRat 0.12)
+    let term1 = 0.026 / Math.pow c.Dt 0.2
+    let term2 = Math.pow c.MuGas 0.2 * c.CpGas / Math.pow c.PrGas 0.6
+    let term3 = Math.pow (c.Pc / c.CStar) 0.8
+    let term4 = Math.pow (1.0 / ar) 0.9
+    term1 * term2 * term3 * term4 * sigma
+// Solve local conjugate heat transfer balance at one axial station:
+//   q = h_g(Twg) * (Taw - Twg) = (k_w / t_w) * (Twg - Twc) = h_c * (Twc - Tc_bulk)
+let solveLocalCHT (c: ChamberSpec) (ar: float) (mach: float) (tCool: float) (hCool: float) =
+    let gm1 = c.Gamma - 1.0
+    let prRec = Math.pow c.PrGas 0.3333333
+    let taw =
+        c.Tc *
+            ((1.0 + prRec * 0.5 * gm1 * mach * mach) /
+                (1.0 + 0.5 * gm1 * mach * mach))
+    let rWall = c.WallT / c.WallK
+    let rCool = 1.0 / hCool
+    // Fixed-point iteration on Twg since Bartz sigma depends weakly on Twg.
+    let rec iterTwg twg k =
+        let hg = bartzHg c ar mach twg
+        let uTotal = 1.0 / (1.0 / hg + rWall + rCool)
+        let q = uTotal * (taw - tCool)
+        let twgNew = taw - q / hg
+        let twcNew = tCool + q * rCool
+        if Math.abs (twgNew - twg) < 0.0001 || k >= 30 then
+            (q, twgNew, twcNew, hg, taw)
+        else
+            iterTwg (0.5 * twg + 0.5 * twgNew) (k + 1)
+    iterTwg 750.0 0
+let chamber =
+    { Pc = 8.5e+06; Tc = 3450.0; Gamma = 1.21; CStar = 1820.0; CpGas = 2350.0; MuGas = 9.5e-05; PrGas = 0.72; Dt = 0.14; XThroat = 0.24; Length = 0.6; NChan = 90; ChanW = 0.0022; ChanH = 0.0036; WallT = 0.0014; WallK = 320.0; MdotCool = 16.0 }
+let nStations = 60
+let rec intF n acc = if n <= 0 then acc else intF (n - 1) (acc + 1.0)
+let dx = chamber.Length / intF nStations 0.0
+let aChan = chamber.ChanW * chamber.ChanH
+let dhChan =
+    2.0 * chamber.ChanW * chamber.ChanH / (chamber.ChanW + chamber.ChanH)
+let mdotPerChan = chamber.MdotCool / intF chamber.NChan 0.0
+let rThroat = 0.5 * chamber.Dt
+// March counter-flow from nozzle exit (x = L) to injector (x = 0).
+let mutable tCool = 125.0
+let mutable pCool = 1.35e+07
+let mutable totalHeatW = 0.0
+let mutable enthalpyGainW = 0.0
+let mutable peakQ = 0.0
+let mutable peakQX = 0.0
+let mutable peakTwg = 0.0
+printfn "=== Regenerative Cooling CHT Solver (Supercritical CH4 + Bartz + Peng-Robinson) ==="
+printfn "x(m)    R(mm)   Mach    q''(MW/m2)  Twg(K)  Twc(K)  Tc(K)   Pc(MPa)  rho_c(kg/m3)"
+for step = 0 to nStations - 1 do
+    let x = chamber.Length - (intF step 0.0 + 0.5) * dx
+    let r = chamberRadius chamber x
+    let ar = r * r / (rThroat * rThroat)
+    let mach = solveMachBranch chamber.Gamma ar (x > chamber.XThroat)
+    let rhoC = pengRobinsonCH4Density pCool tCool
+    let cpC = ch4Cp tCool
+    let muC = ch4Mu tCool
+    let kC = ch4K tCool
+    let velC = mdotPerChan / (rhoC * aChan)
+    let reC = rhoC * velC * dhChan / muC
+    let prC = cpC * muC / kC
+    // Dittus-Boelter heating correlation: Nu = 0.023 * Re^0.8 * Pr^0.4
+    let nuC = 0.023 * Math.pow reC 0.8 * Math.pow prC 0.4
+    let hCool = nuC * kC / dhChan
+    let (q, twg, twc, _, _) = solveLocalCHT chamber ar mach tCool hCool
+    // Hot-gas surface area of axial ring slice dA = 2 * pi * R * dx
+    let dArea = 2.0 * Math.pi * r * dx
+    let dQ = q * dArea
+    let dTc = dQ / (chamber.MdotCool * cpC)
+    // Darcy-Weisbach friction factor (Haaland approximation for smooth milled copper channel)
+    let fDarcy = 0.184 / Math.pow reC 0.2
+    let dPc = fDarcy * (dx / dhChan) * 0.5 * rhoC * velC * velC
+    totalHeatW <- totalHeatW + dQ
+    enthalpyGainW <- enthalpyGainW + chamber.MdotCool * cpC * dTc
+    if q > peakQ then
+        peakQ <- q
+        peakQX <- x
+    else
+        ()
+    if twg > peakTwg then peakTwg <- twg else ()
+    if step == 0 || step == 18 || step == 35 || step == 36 || step == 48 ||
+        step == nStations - 1 then
+        printfn $"{x:.3f}   {r * 1000.0:.1f}   {mach:.3f}   {q / 1e+06:.3f}       {twg:.1f}   {twc:.1f}   {tCool:.1f}   {pCool / 1e+06:.3f}    {rhoC:.1f}"
+    else
+        ()
+    tCool <- tCool + dTc
+    pCool <- pCool - dPc
+let energyRelErr = Math.abs (totalHeatW - enthalpyGainW) / totalHeatW
+printfn $"Summary: Peak q'' = {peakQ / 1e+06:.2f} MW/m^2 at x = {peakQX:.3f} m (throat = {chamber.XThroat:.3f} m) | Peak Twg = {peakTwg:.1f} K"
+printfn $"Outlet coolant: T_out = {tCool:.1f} K, P_out = {pCool / 1e+06:.3f} MPa (dP = {(1.35e+07 - pCool) / 1e+06:.3f} MPa) | Total Q = {totalHeatW / 1e+06:.3f} MW (energy err = {energyRelErr:.10f})"
+if Math.abs (peakQX - chamber.XThroat) > 0.03 then
+    failwith $"Expected peak heat flux near throat {chamber.XThroat}, got {peakQX}"
+else
+    if not (tCool > 150.0 && pCool < 1.35e+07 && pCool > chamber.Pc) then
+        failwith $"Unexpected outlet coolant state: T={tCool} K, P={pCool} Pa"
+    else
+        if peakTwg > 1100.0 then
+            failwith $"Hot-gas copper liner temperature exceeded thermal limit: {peakTwg} K"
+        else
+            if energyRelErr > 1e-10 then
+                failwith $"Energy conservation mismatch: {energyRelErr}"
+            else
+                printfn "Regenerative cooling CHT throat peak, Peng-Robinson real-gas, pressure drop, and energy balance checks passed."

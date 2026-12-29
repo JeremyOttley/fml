@@ -1,0 +1,130 @@
+// Aerospace Numerical Example 1: Isentropic Area-Mach Relation (Subsonic & Supersonic Branches)
+// Solves A/A* = (1/M) * ((2/(gamma+1)) * (1 + ((gamma-1)/2)*M^2))^((gamma+1)/(2*(gamma-1)))
+// for both M < 1 (subsonic) and M > 1 (supersonic) branches across the M = 1 singularity
+// using Brent's bracketed root-finder and guarded Newton-Raphson.
+type FlowState = { Branch: string; Gamma: float; AreaRatio: float; Mach: float; PRatio: float; TRatio: float; RhoRatio: float }
+let areaMachRatio (gamma: float) (m: float) =
+    let gp1 = gamma + 1.0
+    let gm1 = gamma - 1.0
+    let expnt = gp1 / (2.0 * gm1)
+    let term = 2.0 / gp1 * (1.0 + 0.5 * gm1 * m * m)
+    1.0 / m * Math.pow term expnt
+let areaMachDeriv (gamma: float) (m: float) =
+    let gp1 = gamma + 1.0
+    let gm1 = gamma - 1.0
+    let ar = areaMachRatio gamma m
+    let num = m * m - 1.0
+    let den = m * (1.0 + 0.5 * gm1 * m * m)
+    ar * (num / den)
+// Brent's method: combines bisection, secant, and inverse quadratic interpolation
+// for guaranteed superlinear convergence inside a sign-changing bracket [a, b].
+let brentSolve (f: float -> float) (a0: float) (b0: float) (tol: float) (maxIter: int) =
+    let fa0 = f a0
+    let fb0 = f b0
+    if fa0 * fb0 > 0.0 then
+        failwith "Brent bracket does not straddle root"
+    else
+        let rec loop a b c d e fa fb fc mflag iter =
+            if Math.abs fb < tol || Math.abs (b - a) < tol ||
+                iter >= maxIter then
+                b
+            else
+                let sRaw =
+                    if fa <> fc && fb <> fc then
+                        let t1 = a * fb * fc / ((fa - fb) * (fa - fc))
+                        let t2 = b * fa * fc / ((fb - fa) * (fb - fc))
+                        let t3 = c * fa * fb / ((fc - fa) * (fc - fb))
+                        t1 + t2 + t3
+                    else
+                        b - fb * (b - a) / (fb - fa)
+                let lo = Math.min ((3.0 * a + b) / 4.0) b
+                let hi = Math.max ((3.0 * a + b) / 4.0) b
+                let cond1 = sRaw < lo || sRaw > hi
+                let cond2 =
+                    mflag && Math.abs (sRaw - b) >= 0.5 * Math.abs (b - c)
+                let cond3 =
+                    not mflag && Math.abs (sRaw - b) >= 0.5 * Math.abs (c - d)
+                let cond4 = mflag && Math.abs (b - c) < tol
+                let cond5 = not mflag && Math.abs (c - d) < tol
+                let useBisect = cond1 || cond2 || cond3 || cond4 || cond5
+                let s = if useBisect then 0.5 * (a + b) else sRaw
+                let fs = f s
+                let dNext = c
+                let cNext = b
+                let fcNext = fb
+                let (aNext, faNext, bNext, fbNext) =
+                    if fa * fs < 0.0 then (a, fa, s, fs) else (s, fs, b, fb)
+                if Math.abs faNext < Math.abs fbNext then
+                    loop bNext aNext cNext dNext e fbNext faNext fcNext useBisect (iter +
+                        1)
+                else
+                    loop aNext bNext cNext dNext e faNext fbNext fcNext useBisect (iter +
+                        1)
+        if Math.abs fa0 < Math.abs fb0 then
+            loop b0 a0 b0 b0 0.0 fb0 fa0 fb0 true 0
+        else
+            loop a0 b0 a0 a0 0.0 fa0 fb0 fa0 true 0
+// Guarded Newton-Raphson staying strictly within (lo, hi) so iterations never cross M = 1.
+let newtonGuarded (f: float -> float) (df: float -> float) (lo: float) (hi: float) (x0: float) (tol: float) (maxIter: int) =
+    let rec step x a b iter =
+        let fx = f x
+        if Math.abs fx < tol || iter >= maxIter then
+            x
+        else
+            let dfx = df x
+            let cand =
+                if Math.abs dfx > 1e-15 then x - fx / dfx else 0.5 * (a + b)
+            let xNext = if cand > a && cand < b then cand else 0.5 * (a + b)
+            let fa = f a
+            let (aNext, bNext) = if fa * fx < 0.0 then (a, x) else (x, b)
+            step xNext aNext bNext (iter + 1)
+    step x0 lo hi 0
+let solveSubsonic (gamma: float) (targetAR: float) =
+    if targetAR <= 1.0 then
+        1.0
+    else
+        let f m = areaMachRatio gamma m - targetAR
+        brentSolve f 1e-06 1.0 1e-13 120
+let solveSupersonic (gamma: float) (targetAR: float) =
+    if targetAR <= 1.0 then
+        1.0
+    else
+        let f m = areaMachRatio gamma m - targetAR
+        let rec expandHi hi = if f hi >= 0.0 then hi else expandHi (hi * 2.0)
+        let hi = expandHi 2.0
+        brentSolve f 1.0 hi 1e-13 120
+let buildFlowState (branch: string) (gamma: float) (ar: float) (m: float) =
+    let gm1 = gamma - 1.0
+    let tInv = 1.0 + 0.5 * gm1 * m * m
+    let tRatio = 1.0 / tInv
+    let pRatio = Math.pow tRatio (gamma / gm1)
+    let rhoRatio = Math.pow tRatio (1.0 / gm1)
+    { Branch = branch; Gamma = gamma; AreaRatio = ar; Mach = m; PRatio = pRatio; TRatio = tRatio; RhoRatio = rhoRatio }
+let assertNear (label: string) (expected: float) (actual: float) (tol: float) =
+    if Math.abs (expected - actual) > tol then
+        failwith $"ASSERTION FAILED [{label}]: expected {expected}, got {actual} (tol {tol})"
+    else
+        ()
+printfn "=== Isentropic Area-Mach Solver (Brent vs Guarded Newton-Raphson) ==="
+printfn "gamma  A/A*    Branch      M(Brent)    M(Newton)   P/P0       T/T0       Residual"
+let testCases = [(1.4, 1.5); (1.4, 2.0); (1.4, 4.0); (1.4, 10.0); (1.2, 25.0)]
+let checkCase (gamma, ar) =
+    let f m = areaMachRatio gamma m - ar
+    let df m = areaMachDeriv gamma m
+    let mSubB = solveSubsonic gamma ar
+    let mSubN = newtonGuarded f df 1e-06 1.0 0.2 1e-13 100
+    let mSupB = solveSupersonic gamma ar
+    let mSupN = newtonGuarded f df 1.0 40.0 2.5 1e-13 100
+    assertNear $"sub-agree-{ar}" mSubB mSubN 1e-10
+    assertNear $"sup-agree-{ar}" mSupB mSupN 1e-10
+    assertNear $"sub-res-{ar}" 0.0 (f mSubB) 1e-10
+    assertNear $"sup-res-{ar}" 0.0 (f mSupB) 1e-10
+    let stSub = buildFlowState "subsonic  " gamma ar mSubB
+    let stSup = buildFlowState "supersonic" gamma ar mSupB
+    printfn $"{gamma:.2f}  {ar:.1f}  {stSub.Branch}  {mSubB:.6f}  {mSubN:.6f}  {stSub.PRatio:.6f}  {stSub.TRatio:.6f}  {Math.abs (f mSubB):.12f}"
+    printfn $"{gamma:.2f}  {ar:.1f}  {stSup.Branch}  {mSupB:.6f}  {mSupN:.6f}  {stSup.PRatio:.6f}  {stSup.TRatio:.6f}  {Math.abs (f mSupB):.12f}"
+let _ = List.map checkCase testCases
+// Textbook NACA 1135 verification at gamma = 1.4, A/A* = 2.0
+assertNear "NACA1135 subsonic A/A*=2.0" 0.305904 (solveSubsonic 1.4 2.0) 1e-05
+assertNear "NACA1135 supersonic A/A*=2.0" 2.197198 (solveSupersonic 1.4 2.0) 1e-05
+printfn "All isentropic area-Mach branch assertions passed."
