@@ -27,11 +27,6 @@ func ConvertClosures(prog *Program) {
 	}
 
 	maxSym := 1
-	if prog.Strings != nil {
-		if sLen := prog.Strings.Len() + 1; sLen > maxSym {
-			maxSym = sLen
-		}
-	}
 	for i := 0; i < n; i++ {
 		ins := prog.Instrs[i]
 		switch ins.Kind {
@@ -54,15 +49,17 @@ func ConvertClosures(prog *Program) {
 		}
 	}
 
+	boolSlab := make([]bool, maxSym+n)
+	u32Slab := make([]uint32, maxSym*2+n)
 	cc := closureConverter{
 		prog:         prog,
-		lexBound:     make([]bool, maxSym),
+		lexBound:     boolSlab[:maxSym],
 		recSelfOwner: make([]token.StringID, n),
-		boundCount:   make([]uint32, maxSym),
+		boundCount:   u32Slab[:maxSym],
 		trail:        make([]token.StringID, 0, 64),
-		freeStamp:    make([]uint32, maxSym),
-		visitedStamp: make([]uint32, n),
-		fnComputed:   make([]bool, n),
+		freeStamp:    u32Slab[maxSym : maxSym*2],
+		visitedStamp: u32Slab[maxSym*2 : maxSym*2+n],
+		fnComputed:   boolSlab[maxSym : maxSym+n],
 		fnFree:       make([][]token.StringID, n),
 	}
 

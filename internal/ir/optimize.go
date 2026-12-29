@@ -1137,6 +1137,8 @@ type optInlineState struct {
 	localRenames   map[token.StringID]token.StringID
 	renameTrail    []renameUndoEntry
 	memo           map[InstrID]InstrID
+	freshCounter   int
+	usedSyms       map[token.StringID]bool
 }
 
 func (s *optInlineState) nextStamp(n int) uint32 {
@@ -1458,7 +1460,7 @@ func tryInlineApp(prog *Program, appIns IRInstr, isReachable bool, fnEnv, allocE
 			continue
 		}
 		// Non-leaf multi-use, closure-captured, or impure arg: bind once via fresh IRLet (strict CBV).
-		freshSym := freshOptSym(prog, param)
+		freshSym := freshOptSym(prog, param, state)
 		letBinds = append(letBinds, letBind{sym: freshSym, argID: argID})
 		varID := prog.Emit(IRInstr{Kind: IRVar, Data: uint64(freshSym)})
 		subst[param] = varID
@@ -1500,7 +1502,7 @@ func tryInlineApp(prog *Program, appIns IRInstr, isReachable bool, fnEnv, allocE
 	return res, true
 }
 
-func freshOptSym(prog *Program, base token.StringID) token.StringID {
+func freshOptSym(prog *Program, base token.StringID, state *optInlineState) token.StringID {
 	var stackBuf [64]byte
 	var buf []byte
 	if prog.Strings != nil && base != token.NoString {
@@ -1509,13 +1511,51 @@ func freshOptSym(prog *Program, base token.StringID) token.StringID {
 		buf = append(stackBuf[:0], "__inl"...)
 	}
 	buf = append(buf, '$', 'i')
-	buf = strconv.AppendInt(buf, int64(len(prog.Instrs)), 10)
-	// Ensure uniqueness even if called twice before Emit
-	for {
-		if _, exists := prog.Strings.Lookup(buf); !exists {
-			return prog.Strings.Intern(buf)
+	baseLen := len(buf)
+
+	if state != nil {
+		if state.usedSyms == nil {
+			used := make(map[token.StringID]bool, 32)
+			for i := range prog.Instrs {
+				ins := prog.Instrs[i]
+				switch ins.Kind {
+				case IRVar, IRLet, IRFn:
+					if sym := token.StringID(ins.Data); sym != token.NoString {
+						used[sym] = true
+					}
+				case IRPrim:
+					if ins.SubOp == PrimForIn || ins.SubOp == PrimForTo || ins.SubOp == PrimTryWith {
+						if sym := token.StringID(ins.Data); sym != token.NoString {
+							used[sym] = true
+						}
+					}
+				case IRStore:
+					if ins.SubOp == StoreVar {
+						if sym := token.StringID(ins.Data); sym != token.NoString {
+							used[sym] = true
+						}
+					}
+				}
+			}
+			state.usedSyms = used
 		}
-		buf = append(buf, 'x')
+		for {
+			state.freshCounter++
+			cand := strconv.AppendInt(buf[:baseLen], int64(state.freshCounter), 10)
+			sym := prog.Strings.Intern(cand)
+			if !state.usedSyms[sym] {
+				state.usedSyms[sym] = true
+				return sym
+			}
+		}
+	}
+
+	// Fallback without state: decimal suffix probe (never unary padding).
+	for n := int64(len(prog.Instrs)); ; n++ {
+		cand := strconv.AppendInt(buf[:baseLen], n, 10)
+		if _, exists := prog.Strings.Lookup(cand); !exists {
+			return prog.Strings.Intern(cand)
+		}
 	}
 }
 
@@ -1755,7 +1795,7 @@ func cloneAndSubstituteState(prog *Program, id InstrID, paramToArg map[token.Str
 		newSym := sym
 		mark := len(state.renameTrail)
 		if sym != token.NoString {
-			newSym = freshOptSym(prog, sym)
+			newSym = freshOptSym(prog, sym, state)
 			state.pushRename(sym, newSym)
 		}
 		var body InstrID = NoInstr
@@ -1782,7 +1822,7 @@ func cloneAndSubstituteState(prog *Program, id InstrID, paramToArg map[token.Str
 		sym := token.StringID(ins.Data)
 		newSym := sym
 		if sym != token.NoString {
-			newSym = freshOptSym(prog, sym)
+			newSym = freshOptSym(prog, sym, state)
 			state.pushRename(sym, newSym)
 		}
 		body, ok := cloneAndSubstituteState(prog, InstrID(ins.Arg0), paramToArg, true, state)
@@ -2157,7 +2197,7 @@ func tryFuseStdlibCombinator(prog *Program, qualName string, headID InstrID, rev
 				innerSrc := innerRevArgs[0]
 				if isPureCallback(prog, firstArg, fnEnv, userSyms, mutableSyms) && isPureCallback(prog, innerFn, fnEnv, userSyms, mutableSyms) {
 					delete(appEnv, consumedSym)
-					paramSym := freshOptSym(prog, prog.Strings.InternString("__fuse"))
+					paramSym := freshOptSym(prog, prog.Strings.InternString("__fuse"), state)
 					varRef := prog.Emit(IRInstr{Kind: IRVar, Data: uint64(paramSym)})
 					innerAppIns := IRInstr{Kind: IRApp, Arg0: uint32(innerFn), Arg1: uint32(varRef)}
 					if inlined, okIn := tryInlineApp(prog, innerAppIns, false, fnEnv, allocEnv, nil, userSyms, nonFlatSyms, mutableSyms, state); okIn {
@@ -2188,7 +2228,7 @@ func tryFuseStdlibCombinator(prog *Program, qualName string, headID InstrID, rev
 				innerSrc := innerRevArgs[0]
 				if isPureCallback(prog, firstArg, fnEnv, userSyms, mutableSyms) && isPureCallback(prog, innerPred, fnEnv, userSyms, mutableSyms) {
 					delete(appEnv, consumedSym)
-					paramSym := freshOptSym(prog, prog.Strings.InternString("__flt"))
+					paramSym := freshOptSym(prog, prog.Strings.InternString("__flt"), state)
 					varRef := prog.Emit(IRInstr{Kind: IRVar, Data: uint64(paramSym)})
 					p1App := IRInstr{Kind: IRApp, Arg0: uint32(innerPred), Arg1: uint32(varRef)}
 					if inlined, okIn := tryInlineApp(prog, p1App, false, fnEnv, allocEnv, nil, userSyms, nonFlatSyms, mutableSyms, state); okIn {
@@ -2233,7 +2273,7 @@ func tryFuseStdlibCombinator(prog *Program, qualName string, headID InstrID, rev
 				innerSrc := innerRevArgs[0]
 				if isPureCallback(prog, firstArg, fnEnv, userSyms, mutableSyms) && isPureCallback(prog, mapFn, fnEnv, userSyms, mutableSyms) {
 					delete(appEnv, consumedSym)
-					paramSym := freshOptSym(prog, prog.Strings.InternString("__pred"))
+					paramSym := freshOptSym(prog, prog.Strings.InternString("__pred"), state)
 					varRef := prog.Emit(IRInstr{Kind: IRVar, Data: uint64(paramSym)})
 					innerApp := IRInstr{Kind: IRApp, Arg0: uint32(mapFn), Arg1: uint32(varRef)}
 					if inlined, okIn := tryInlineApp(prog, innerApp, false, fnEnv, allocEnv, nil, userSyms, nonFlatSyms, mutableSyms, state); okIn {
@@ -2376,8 +2416,8 @@ func tryFuseStdlibCombinator(prog *Program, qualName string, headID InstrID, rev
 			return IRInstr{}, false
 		}
 		delete(appEnv, consumedSym)
-		accSym := freshOptSym(prog, prog.Strings.InternString("__a"))
-		elemSym := freshOptSym(prog, prog.Strings.InternString("__x"))
+		accSym := freshOptSym(prog, prog.Strings.InternString("__a"), state)
+		elemSym := freshOptSym(prog, prog.Strings.InternString("__x"), state)
 		accRef := prog.Emit(IRInstr{Kind: IRVar, Data: uint64(accSym)})
 		elemRef := prog.Emit(IRInstr{Kind: IRVar, Data: uint64(elemSym)})
 
@@ -2547,16 +2587,40 @@ func (info *liveScopeInfo) soleVarID(sym token.StringID) (InstrID, bool) {
 // in a single O(N) pass.
 func analyzeLiveAndSameScopeUses(prog *Program) liveScopeInfo {
 	n := len(prog.Instrs)
-	symCap := 0
-	if prog.Strings != nil {
-		symCap = prog.Strings.Len() + 1
+	maxSym := 0
+	for i := 0; i < n; i++ {
+		ins := prog.Instrs[i]
+		var s int
+		switch ins.Kind {
+		case IRVar, IRLet, IRFn:
+			s = int(token.StringID(ins.Data))
+		case IRStore:
+			if ins.SubOp == StoreVar {
+				s = int(token.StringID(ins.Data))
+			}
+		case IRPrim:
+			if ins.SubOp == PrimForIn || ins.SubOp == PrimForTo || ins.SubOp == PrimTryWith {
+				s = int(token.StringID(ins.Data))
+			}
+		}
+		if s > maxSym {
+			maxSym = s
+		}
 	}
+	symCap := 0
+	if maxSym > 0 {
+		symCap = maxSym + 1
+		if symCap > 4096 {
+			symCap = 4096
+		}
+	}
+	slab := make([]uint32, n*3+symCap*2)
 	info := liveScopeInfo{
-		nodeScope:    make([]uint32, n),
-		enterTime:    make([]uint32, n),
-		exitTime:     make([]uint32, n),
-		uses:         make([]uint32, symCap),
-		soleVarPlus1: make([]uint32, symCap),
+		nodeScope:    slab[0:n],
+		enterTime:    slab[n : n*2],
+		exitTime:     slab[n*2 : n*3],
+		uses:         slab[n*3 : n*3+symCap],
+		soleVarPlus1: slab[n*3+symCap : n*3+symCap*2],
 	}
 
 	var nextScope uint32 = 2

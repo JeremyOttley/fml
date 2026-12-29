@@ -1377,3 +1377,69 @@ let ys =
 		Optimize(work)
 	}
 }
+
+func TestW3F02FreshOptSymZeroTableGrowthAndNoCollision(t *testing.T) {
+	src := []byte(`
+let xs = [1; 2; 3; 4; 5; 6; 7; 8]
+let total =
+    xs
+    |> List.filter (fn x -> x % 2 == 0)
+    |> List.map (fn x -> x * 3)
+    |> List.fold (fn acc x -> acc + x) 0
+let rec fib n = if n <= 1 then n else fib (n - 1) + fib (n - 2)
+total + fib 10
+`)
+	p, root, err := parser.ParseSource(src, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chk := types.NewChecker(p.Arena, nil)
+	if _, err := chk.Infer(root); err != nil {
+		t.Fatal(err)
+	}
+
+	// Warm up one pass to populate reused optimizer symbols.
+	first := Lower(p.Arena, chk.Types, root)
+	Optimize(first)
+	lenAfterFirst := p.Arena.Strings.Len()
+
+	// Repeated Lower+Optimize on the shared StringTable must NOT intern new symbols.
+	for i := 0; i < 100; i++ {
+		prog := Lower(p.Arena, chk.Types, root)
+		Optimize(prog)
+		if err := Verify(prog); err != nil {
+			t.Fatalf("iter %d Verify failed: %v", i, err)
+		}
+	}
+	if got := p.Arena.Strings.Len(); got != lenAfterFirst {
+		t.Fatalf("StringTable grew across repeated Optimize runs: %d -> %d", lenAfterFirst, got)
+	}
+
+	// Pre-existing symbol collision in prog.Instrs must be avoided cleanly.
+	st := token.NewStringTable(256, 32)
+	prog := NewProgram(32, st)
+	base := st.InternString("v")
+	existing1 := st.InternString("v$i1")
+	c1 := prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: 1})
+	v1 := prog.Emit(IRInstr{Kind: IRVar, Data: uint64(existing1)})
+	prog.Root = prog.Emit(IRInstr{Kind: IRLet, Arg0: uint32(c1), Arg1: uint32(v1), Data: uint64(existing1)})
+	var state optInlineState
+	s1 := freshOptSym(prog, base, &state)
+	s2 := freshOptSym(prog, base, &state)
+	if s1 == existing1 || s2 == existing1 || s1 == s2 {
+		t.Fatalf("freshOptSym collided: existing=%q s1=%q s2=%q", st.String(existing1), st.String(s1), st.String(s2))
+	}
+
+	// Sparse high StringIDs (>4096) in analyzeLiveAndSameScopeUses and ConvertClosures must work cleanly.
+	for i := 0; i < 4200; i++ {
+		st.InternString(fmt.Sprintf("pad_%d", i))
+	}
+	highSym := st.InternString("high_sym")
+	hc := prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: 99})
+	hv := prog.Emit(IRInstr{Kind: IRVar, Data: uint64(highSym)})
+	prog.Root = prog.Emit(IRInstr{Kind: IRLet, Arg0: uint32(hc), Arg1: uint32(hv), Data: uint64(highSym)})
+	Optimize(prog)
+	if err := Verify(prog); err != nil {
+		t.Fatalf("high-ID Verify failed: %v", err)
+	}
+}
