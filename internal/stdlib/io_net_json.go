@@ -334,6 +334,7 @@ func RegisterAll(vm *runtime.VM) {
 	RegisterIONetJSON(vm)
 	RegisterCompAndQuotes(vm)
 	RegisterAsync(vm)
+	RegisterLazy(vm)
 }
 
 // RegisterIONetJSON binds Go's os/io, encoding/json, and net/http primitives

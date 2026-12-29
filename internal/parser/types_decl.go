@@ -488,7 +488,12 @@ func (p *Parser) parseAtomicType() ast.NodeID {
 		p.expect(token.TokenRParen)
 	} else {
 		baseTokIdx := p.curTokIdx()
-		tk := p.expect(token.TokenIdent)
+		var tk token.Token
+		if p.peek().Kind == token.TokenLazy {
+			tk = p.advance()
+		} else {
+			tk = p.expect(token.TokenIdent)
+		}
 		rawName := tk.Slice(p.src)
 		sid := p.internQualifiedFrom(tk)
 		base = p.Arena.Add(ast.Node{
@@ -542,8 +547,8 @@ func (p *Parser) parseAtomicType() ast.NodeID {
 			}
 		}
 	}
-	// Postfix type constructors on the same line: e.g. `int list`, `'a option`, `A list`
-	for p.peek().Kind == token.TokenIdent && p.peek().Line == startLine {
+	// Postfix type constructors on the same line: e.g. `int list`, `'a option`, `int lazy`, `A list`
+	for (p.peek().Kind == token.TokenIdent || p.peek().Kind == token.TokenLazy) && p.peek().Line == startLine {
 		ctorTokIdx := p.curTokIdx()
 		ctorTok := p.advance()
 		ctorSID := p.internTok(ctorTok)

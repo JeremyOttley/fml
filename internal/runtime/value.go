@@ -1287,6 +1287,93 @@ func (sb *StringBuilderVal) String() string {
 // ErrChanClosed is returned when sending on a closed ChanVal.
 var ErrChanClosed = errors.New("channel is closed")
 
+// LazyVal represents a thread-safe, single-evaluation deferred computation (`'a lazy` / `Lazy<'a>`).
+// Concurrent callers forcing the same LazyVal synchronize via waitCh so the thunk executes
+// at most once; re-entrant self-forcing on the same VM returns a deterministic cycle error.
+type LazyVal struct {
+	mu     sync.Mutex
+	done   bool
+	val    Value
+	thunk  Value
+	evalVM *VM
+	waitCh chan struct{}
+}
+
+// NewLazyVal wraps a `unit -> 'a` thunk in an unevaluated LazyVal.
+func NewLazyVal(thunk Value) *LazyVal {
+	return &LazyVal{thunk: Deref(thunk)}
+}
+
+// NewLazyEvaluated wraps an already-computed value in a realized LazyVal.
+func NewLazyEvaluated(v Value) *LazyVal {
+	return &LazyVal{done: true, val: Deref(v)}
+}
+
+func (*LazyVal) isValue() {}
+
+// IsValueCreated reports whether the lazy value has already been evaluated.
+func (l *LazyVal) IsValueCreated() bool {
+	l.mu.Lock()
+	done := l.done
+	l.mu.Unlock()
+	return done
+}
+
+// Force evaluates the lazy thunk at most once (memoizing the result) and returns the value.
+func (l *LazyVal) Force(vm *VM) (Value, error) {
+	for {
+		l.mu.Lock()
+		if l.done {
+			v := l.val
+			l.mu.Unlock()
+			return v, nil
+		}
+		if l.evalVM != nil {
+			if l.evalVM == vm {
+				l.mu.Unlock()
+				return nil, fmt.Errorf("Lazy.force: recursive lazy evaluation cycle detected")
+			}
+			ch := l.waitCh
+			l.mu.Unlock()
+			<-ch
+			continue
+		}
+		fn := l.thunk
+		ch := make(chan struct{})
+		l.evalVM = vm
+		l.waitCh = ch
+		l.mu.Unlock()
+
+		res, err := vm.Apply(fn, Unit)
+
+		l.mu.Lock()
+		if err == nil {
+			l.val = Deref(res)
+			l.done = true
+			l.thunk = nil
+		}
+		l.evalVM = nil
+		l.waitCh = nil
+		close(ch)
+		val := l.val
+		l.mu.Unlock()
+
+		if err != nil {
+			return nil, err
+		}
+		return val, nil
+	}
+}
+
+func (l *LazyVal) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.done {
+		return fmt.Sprintf("lazy(%s)", l.val.String())
+	}
+	return "<lazy>"
+}
+
 // ChanVal represents a first-class typed CSP channel (`Chan<'a>`) backed by a
 // native Go channel with atomic double-close protection and context cancellation.
 type ChanVal struct {

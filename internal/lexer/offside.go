@@ -37,7 +37,7 @@ func init() {
 	for _, k := range []token.TokenKind{
 		token.TokenAssign, token.TokenArrow, token.TokenDo, token.TokenThen,
 		token.TokenElse, token.TokenWith, token.TokenTry, token.TokenFinally,
-		token.TokenLBrace, token.TokenModule, token.TokenStruct, token.TokenSig,
+		token.TokenLazy, token.TokenLBrace, token.TokenModule, token.TokenStruct, token.TokenSig,
 	} {
 		tokFlags[k] |= tfBlockOpener
 	}
@@ -53,7 +53,7 @@ func init() {
 		token.TokenComma, token.TokenSemicolon, token.TokenSemi, token.TokenIndent,
 		token.TokenIn, token.TokenThen, token.TokenElse, token.TokenElif, token.TokenWith,
 		token.TokenTry, token.TokenFinally, token.TokenWhen, token.TokenWhile, token.TokenFor,
-		token.TokenDo, token.TokenLet, token.TokenMatch, token.TokenIf, token.TokenLBrace,
+		token.TokenDo, token.TokenLet, token.TokenMatch, token.TokenIf, token.TokenLazy, token.TokenLBrace,
 	} {
 		tokFlags[k] |= tfContPrev
 	}

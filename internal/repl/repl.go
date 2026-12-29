@@ -1482,7 +1482,7 @@ func exprPrec(arena *ast.Arena, id ast.NodeID) (prec int, rightAssoc bool) {
 		default:
 			return fmtPrecLow, false
 		}
-	case ast.KindPrefix, ast.KindRaise:
+	case ast.KindPrefix, ast.KindRaise, ast.KindLazy:
 		return fmtPrecPrefix, true
 	case ast.KindApply:
 		return fmtPrecApply, false
@@ -1493,7 +1493,7 @@ func exprPrec(arena *ast.Arena, id ast.NodeID) (prec int, rightAssoc bool) {
 		return fmtPrecAtom, false
 	case ast.KindResult:
 		return fmtPrecApply, false
-	case ast.KindFieldAccess:
+	case ast.KindFieldAccess, ast.KindSlice:
 		return fmtPrecDot, false
 	case ast.KindLambda, ast.KindIf, ast.KindMatch, ast.KindTryWith, ast.KindTryFinally,
 		ast.KindLet, ast.KindLetMutable, ast.KindLetRec, ast.KindUse,
@@ -3171,6 +3171,15 @@ func (f *formatter) formatDoc(id ast.NodeID, allowZero bool) *stdlib.Doc {
 		}
 		return f.seq(f.text("raise "), argDoc)
 
+	case ast.KindLazy:
+		argID := ast.NodeID(n.Left)
+		argNode := f.arena.Get(argID)
+		argDoc := f.formatDoc(argID, false)
+		if needsApplyArgParens(f.arena, argNode) {
+			argDoc = f.seq(f.text("("), argDoc, f.text(")"))
+		}
+		return f.seq(f.text("lazy "), argDoc)
+
 	case ast.KindInterpolatedString:
 		parts := f.arena.ExtraSlice(n.Left, n.Right)
 		docs := make([]*stdlib.Doc, 0, len(parts)+2)
@@ -3526,7 +3535,7 @@ func fieldRecvNeedsParens(arena *ast.Arena, recvID ast.NodeID) bool {
 	case ast.KindInt, ast.KindFloat, ast.KindApply, ast.KindInfix, ast.KindPrefix,
 		ast.KindLambda, ast.KindIf, ast.KindMatch, ast.KindLet, ast.KindLetMutable,
 		ast.KindLetRec, ast.KindUse, ast.KindPipeRight, ast.KindPipeLeft, ast.KindCompose,
-		ast.KindTryWith, ast.KindTryFinally, ast.KindRaise, ast.KindMutate, ast.KindRange,
+		ast.KindTryWith, ast.KindTryFinally, ast.KindRaise, ast.KindLazy, ast.KindMutate, ast.KindRange,
 		ast.KindResult, ast.KindWhile, ast.KindForIn, ast.KindForTo:
 		return true
 	case ast.KindOption:

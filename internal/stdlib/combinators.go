@@ -233,6 +233,7 @@ func RegisterCombinators(vm *runtime.VM) {
 	registerCryptoModule(vm)
 	registerTestModule(vm)
 	registerSliceHelper(vm)
+	RegisterLazy(vm)
 }
 
 func clampInclusiveSliceBounds(n int64, hasStart bool, start int64, hasEnd bool, end int64) (int64, int64, bool) {

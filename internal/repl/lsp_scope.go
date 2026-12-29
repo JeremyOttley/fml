@@ -759,7 +759,7 @@ func (sb *scopeBuilder) walk(id ast.NodeID, isTop bool) {
 		sb.walk(ast.NodeID(n.Left), false)
 		sb.walk(ast.NodeID(n.Right), false)
 
-	case ast.KindPrefix, ast.KindOption, ast.KindResult, ast.KindRaise,
+	case ast.KindPrefix, ast.KindOption, ast.KindResult, ast.KindRaise, ast.KindLazy,
 		ast.KindCompExpr, ast.KindSeq, ast.KindReturn, ast.KindAttr, ast.KindQuote, ast.KindInterpHole:
 		sb.walk(ast.NodeID(n.Left), false)
 	}

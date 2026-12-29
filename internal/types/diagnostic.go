@@ -116,7 +116,7 @@ func (c *Checker) findNodeTokenDepth(id ast.NodeID, tokens []token.Token, depth 
 	// Nodes with a single child NodeID in Left (Right is unused or a StringID).
 	case ast.KindPrefix, ast.KindFieldAccess, ast.KindRecordField, ast.KindDUCase,
 		ast.KindOption, ast.KindResult, ast.KindPatAs, ast.KindPatConst,
-		ast.KindGuard, ast.KindRaise, ast.KindMember,
+		ast.KindGuard, ast.KindRaise, ast.KindLazy, ast.KindMember,
 		ast.KindCompExpr, ast.KindSeq, ast.KindReturn, ast.KindOpen,
 		ast.KindQuote, ast.KindAttr, ast.KindExceptionDecl, ast.KindInterpHole,
 		ast.KindValDecl, ast.KindInterface, ast.KindObjExpr, ast.KindTypeExt:

@@ -28,6 +28,8 @@ func (c *Checker) registerBuiltins() {
 	c.symSet = s.InternString("Set")
 	c.symChan = s.InternString("Chan")
 	c.symSelectCase = s.InternString("SelectCase")
+	c.symLazy = s.InternString("lazy")
+	c.symLazyCap = s.InternString("Lazy")
 
 	c.NamedTypes[s.InternString("unit")] = TypeUnit
 	c.NamedTypes[s.InternString("bool")] = TypeBool
@@ -215,7 +217,7 @@ func (c *Checker) registerCombinatorTypes() {
 		"List", "Array", "Seq", "String", "Option", "Result", "Async", "Test",
 		"Map", "Set", "Regex", "Math", "Time", "Sys", "Crypto", "File", "Json",
 		"Http", "Dict", "StringBuilder", "Chan", "Format", "Mailbox", "ReplyChannel",
-		"Quote", "Csv", "Env", "option", "result", "async", "task",
+		"Quote", "Csv", "Env", "Lazy", "option", "result", "async", "task",
 	} {
 		c.qualPrefixes[s.InternString(mod)] = true
 	}
@@ -591,6 +593,24 @@ func (c *Checker) registerCombinatorTypes() {
 	def("task.Return", varsA, asyncRetTy)
 	def("task.ReturnFrom", varsA, asyncRetFromTy)
 	def("task.Zero", nil, asyncZeroTy)
+
+	// Lazy module
+	lazyA := c.lazyOf(a)
+	lazyB := c.lazyOf(b)
+	def("Lazy.create", varsA, arrow(arrow(TypeUnit, a), lazyA))
+	def("Lazy.ofValue", varsA, arrow(a, lazyA))
+	def("Lazy.force", varsA, arrow(lazyA, a))
+	def("Lazy.value", varsA, arrow(lazyA, a))
+	def("Lazy.isValueCreated", varsA, arrow(lazyA, TypeBool))
+	def("Lazy.map", varsAB, arrow(fnAB, arrow(lazyA, lazyB)))
+	def("Lazy.bind", varsAB, arrow(arrow(a, lazyB), arrow(lazyA, lazyB)))
+}
+
+func (c *Checker) lazyOf(elem TypeID) TypeID {
+	var elemBuf [1]TypeID
+	elemBuf[0] = elem
+	start, count := c.Types.AddExtra(elemBuf[:])
+	return c.Types.Add(TypeNode{Kind: TyADT, Name: c.symLazyCap, Left: start, Right: count})
 }
 
 func (c *Checker) asyncOf(elem TypeID) TypeID {

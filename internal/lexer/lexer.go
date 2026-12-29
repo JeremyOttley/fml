@@ -937,6 +937,10 @@ func classifyKeyword(w []byte) token.TokenKind {
 			if string(w) == "elif" {
 				return token.TokenElif
 			}
+		case 'l':
+			if string(w) == "lazy" {
+				return token.TokenLazy
+			}
 		case 'o':
 			if string(w) == "open" {
 				return token.TokenOpen

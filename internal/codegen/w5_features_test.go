@@ -186,3 +186,72 @@ printfn $"{s}|{l}|{a}|{ch}"`,
 		}
 	})
 }
+
+func TestW5F03LazyExpressionsAndModule(t *testing.T) {
+	cases := []parityCorpusCase{
+		{
+			name: "w5_f03_lazy_memoization_and_combinators",
+			src: `let calls = [| 0 |]
+let x: int lazy = lazy
+    let _ = Array.set calls 0 (Array.get calls 0 + 1)
+    21 * 2
+let before = Lazy.isValueCreated x
+let v1 = Lazy.force x
+let v2 = Lazy.value x
+let after = Lazy.isValueCreated x
+let mapped: Lazy<int> = x |> Lazy.map (fn n -> n + 8)
+let mappedBefore = Lazy.isValueCreated mapped
+let mappedVal = Lazy.force mapped
+let bound = Lazy.ofValue 10 |> Lazy.bind (fn n -> lazy (n * 3))
+let pipeVal = lazy 5 + 7 |> Lazy.force
+printfn $"{before},{v1},{v2},{after},{Array.get calls 0},{mappedBefore},{mappedVal},{Lazy.force bound},{pipeVal}"`,
+			wantOut: "false,42,42,true,1,false,50,30,12",
+		},
+		{
+			name: "w5_f03_lazy_concurrent_single_eval",
+			src: `let d = Dict.create 4
+let shared = lazy
+    let _ = Time.sleepMs 5
+    let prev = match Dict.tryFind d "n" with | Some v -> v | None -> 0
+    let _ = Dict.set d "n" (prev + 1)
+    123
+let workers = [
+    async { return Lazy.force shared };
+    async { return Lazy.force shared };
+    async { return Lazy.force shared };
+    async { return Lazy.force shared }
+]
+let results = Async.RunSynchronously (Async.Parallel workers)
+let evalCount = match Dict.tryFind d "n" with | Some v -> v | None -> 0
+printfn $"{results}|{evalCount}|{Lazy.isValueCreated shared}"`,
+			wantOut: "[123; 123; 123; 123]|1|true",
+		},
+		{
+			name: "w5_f03_lazy_exception_not_memoized",
+			src: `let attempt = [| 0 |]
+let flaky = lazy
+    let n = Array.get attempt 0 + 1
+    let _ = Array.set attempt 0 n
+    if n == 1 then failwith "boom" else 99
+let r1 = try Lazy.force flaky with _ -> -1
+let created1 = Lazy.isValueCreated flaky
+let r2 = Lazy.force flaky
+let created2 = Lazy.isValueCreated flaky
+printfn $"{r1},{created1},{r2},{created2},{Array.get attempt 0}"`,
+			wantOut: "-1,false,99,true,2",
+		},
+		{
+			name: "w5_f03_lazy_cycle_detection",
+			src: `let holder = Dict.create 4
+let cyc = lazy
+    match Dict.tryFind holder "self" with
+    | Some l -> Lazy.force l
+    | None -> 0
+let _ = Dict.set holder "self" cyc
+let _ = Lazy.force cyc`,
+			wantErr:         true,
+			wantErrContains: "recursive lazy evaluation cycle",
+		},
+	}
+	runW5ThreeWayParity(t, cases)
+}

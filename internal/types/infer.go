@@ -115,6 +115,8 @@ type Checker struct {
 	symSet                     token.StringID
 	symChan                    token.StringID
 	symSelectCase              token.StringID
+	symLazy                    token.StringID
+	symLazyCap                 token.StringID
 	typeEnvUndoDepth           int
 	undoNamedTypes             []undoNamedTypeEntry
 	undoTypeAliases            []undoTypeAliasEntry
@@ -1085,6 +1087,13 @@ func (c *Checker) inferNodeBody(id ast.NodeID, n ast.Node) (TypeID, error) {
 			}
 		}
 		return c.recordNodeType(id, c.Types.FreshVar()), nil
+
+	case ast.KindLazy:
+		bodyTy, err := c.inferNode(ast.NodeID(n.Left))
+		if err != nil {
+			return NoType, err
+		}
+		return c.recordNodeType(id, c.lazyOf(bodyTy)), nil
 
 	case ast.KindTryWith:
 		bodyTy, err := c.inferNode(ast.NodeID(n.Left))

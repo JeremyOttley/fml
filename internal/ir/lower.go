@@ -780,6 +780,19 @@ func (l *Lowerer) lowerNode(id ast.NodeID, tailPos bool) InstrID {
 			Arg0:  uint32(argID),
 		})
 
+	case ast.KindLazy:
+		bodyID := l.lowerNode(ast.NodeID(n.Left), false)
+		param := l.freshTemp("lazy_thunk")
+		thunk := l.Prog.Emit(IRInstr{
+			Kind: IRFn,
+			Arg0: uint32(bodyID),
+			Arg1: uint32(NoInstr),
+			Data: uint64(param),
+		})
+		sym := l.AST.Strings.InternString("Lazy.create")
+		fn := l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(sym)})
+		return l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(fn), Arg1: uint32(thunk)})
+
 	case ast.KindSeq:
 		bodyAstID := ast.NodeID(n.Left)
 		if l.containsSeqYield(bodyAstID) {

@@ -190,6 +190,20 @@ func (p *Parser) parsePrefix() ast.NodeID {
 			TokenIdx: tokIdx,
 			Left:     uint32(arg),
 		})
+	case token.TokenLazy:
+		tokIdx := p.curTokIdx()
+		p.advance()
+		var arg ast.NodeID
+		if p.peek().Kind == token.TokenIndent {
+			arg = p.parseBlockBody()
+		} else {
+			arg = p.parseExpr(precPipe)
+		}
+		return p.Arena.Add(ast.Node{
+			Kind:     ast.KindLazy,
+			TokenIdx: tokIdx,
+			Left:     uint32(arg),
+		})
 	case token.TokenSeq, token.TokenAsync, token.TokenTask:
 		if p.peekAt(1).Kind == token.TokenLBrace {
 			return p.parseComputationExpr()

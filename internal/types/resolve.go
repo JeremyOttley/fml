@@ -412,7 +412,7 @@ func (c *Checker) builtinTypeCtorAritySym(sym token.StringID) (int, bool) {
 	case c.symList, c.symListCap, c.symOption, c.symOptionCap,
 		c.symArray, c.symArrayCap, c.symSeq, c.symSeqCap,
 		c.symAsync, c.symAsyncCap, c.symTask, c.symTaskCap,
-		c.symSet, c.symChan, c.symSelectCase:
+		c.symSet, c.symChan, c.symSelectCase, c.symLazy, c.symLazyCap:
 		return 1, true
 	case c.symResult, c.symResultCap, c.symMap, c.symDict:
 		return 2, true
@@ -619,6 +619,12 @@ func (c *Checker) resolveTypeASTWithEnvPtr(nodeID ast.NodeID, substPtr *map[toke
 				return NoType, err
 			}
 			return c.asyncOf(args[0]), nil
+		case c.symLazy, c.symLazyCap:
+			args, err := resolveArgs(1)
+			if err != nil {
+				return NoType, err
+			}
+			return c.lazyOf(args[0]), nil
 		case c.symMap, c.symDict:
 			args, err := resolveArgs(2)
 			if err != nil {

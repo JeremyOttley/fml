@@ -31,6 +31,11 @@ func TestW5FormatStepRangeAndRecordPunning(t *testing.T) {
 			src:      "let a = xs.[1..3]\nlet b = xs.[2..]\nlet c = xs.[..4]\nlet d = xs.[..]\n",
 			contains: "let a = xs.[1..3]\nlet b = xs.[2..]\nlet c = xs.[..4]\nlet d = xs.[..]",
 		},
+		{
+			name:     "lazy_expr_and_type",
+			src:      "let x: int lazy = lazy (1 + 2)\n",
+			contains: "let x = (lazy (1 + 2): lazy<int>)",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

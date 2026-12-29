@@ -44,6 +44,7 @@ const (
 	TokenSeq        // seq
 	TokenAsync      // async
 	TokenTask       // task
+	TokenLazy       // lazy
 
 	// Keywords: Types & Data Structures
 	TokenType    // type
@@ -205,6 +206,7 @@ var kindNames = [...]string{
 	TokenSeq:           "seq",
 	TokenAsync:         "async",
 	TokenTask:          "task",
+	TokenLazy:          "lazy",
 	TokenType:          "type",
 	TokenOf:            "of",
 	TokenSome:          "Some",
