@@ -710,6 +710,74 @@ tcoLoop:
 					}
 					return vm.ApplyN(b, argVals[:nArgs])
 				}
+				// Multi-arg direct fast path for curried closures (`fn p0 -> fn p1 -> ...`)
+				// to eliminate intermediate partial ClosureVal/Env allocations in TreeWalk.
+				if clos, ok := headVal.(*ClosureVal); ok && vm.CustomEval == nil {
+					var params [4]token.StringID
+					params[0] = clos.Param
+					bodyID := clos.Body
+					peeled := 1
+					for peeled < nArgs && bodyID != ir.NoInstr && int(bodyID) < len(vm.Prog.Instrs) {
+						fnIns := vm.Prog.Instrs[bodyID]
+						if fnIns.Kind != ir.IRFn {
+							break
+						}
+						params[peeled] = token.StringID(fnIns.Data)
+						bodyID = ir.InstrID(fnIns.Arg0)
+						peeled++
+					}
+					if peeled == nArgs {
+						var argVals [4]Value
+						for i := 0; i < nArgs; i++ {
+							v, err := vm.Eval(argIDs[i], env)
+							if err != nil {
+								return nil, err
+							}
+							argVals[i] = DerefCell(v)
+						}
+						if ins.Flags&ir.IRFlagTailCall != 0 {
+							if env == vm.rootEnv {
+								env.CommitToGlobals(vm.Globals)
+								env = &Env{}
+								ownedEnv = true
+							} else if env.Escaped || !ownedEnv {
+								env = &Env{}
+								ownedEnv = true
+							} else {
+								env.N = 0
+								env.Extra = env.Extra[:0]
+							}
+							env.Captures = clos.Captures
+							if clos.SelfSym != token.NoString {
+								env.Bind(clos.SelfSym, clos)
+							}
+							for i := 0; i < nArgs; i++ {
+								if params[i] != token.NoString {
+									env.Bind(params[i], argVals[i])
+								}
+							}
+							id = bodyID
+							continue tcoLoop
+						}
+						maxDepth := vm.effectiveMaxCallDepth()
+						if maxDepth > 0 && vm.callDepth >= maxDepth {
+							return nil, fmt.Errorf("%w (limit: %d)", ErrCallDepthExceeded, maxDepth)
+						}
+						callEnv := &Env{Captures: clos.Captures}
+						if clos.SelfSym != token.NoString {
+							callEnv.Bind(clos.SelfSym, clos)
+						}
+						for i := 0; i < nArgs; i++ {
+							if params[i] != token.NoString {
+								callEnv.Bind(params[i], argVals[i])
+							}
+						}
+						vm.callDepth++
+						res, err := vm.evalInternal(bodyID, callEnv, true)
+						vm.callDepth--
+						return res, err
+					}
+				}
 				cur := headVal
 				for i := 0; i < nArgs-1; i++ {
 					v, err := vm.Eval(argIDs[i], env)

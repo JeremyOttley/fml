@@ -65,11 +65,15 @@ func NewLocalStringTable(byteCap, symbolCap int) *StringTable {
 }
 
 func newStringTable(byteCap, symbolCap int, unshared bool) *StringTable {
-	if byteCap < 1024 {
+	if byteCap <= 0 {
 		byteCap = 1024
+	} else if byteCap < 256 {
+		byteCap = 256
 	}
-	if symbolCap < 128 {
+	if symbolCap <= 0 {
 		symbolCap = 128
+	} else if symbolCap < 32 {
+		symbolCap = 32
 	}
 	bucketCap := nextPow2(uint32(symbolCap * 2))
 	st := &StringTable{

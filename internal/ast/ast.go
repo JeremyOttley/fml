@@ -244,11 +244,15 @@ func (a *Arena) AddOwnedSource(path string, src []byte, tokens []token.Token) ui
 
 // NewArena creates a pre-allocated AST Arena with index 0 reserved as NoNode.
 func NewArena(nodeCap, extraCap int, strings *token.StringTable) *Arena {
-	if nodeCap < 256 {
+	if nodeCap <= 0 {
 		nodeCap = 256
+	} else if nodeCap < 16 {
+		nodeCap = 16
 	}
-	if extraCap < 256 {
+	if extraCap <= 0 {
 		extraCap = 256
+	} else if extraCap < 16 {
+		extraCap = 16
 	}
 	if strings == nil {
 		strings = token.NewStringTable(4096, 512)

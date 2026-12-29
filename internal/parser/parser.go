@@ -118,10 +118,10 @@ func New(src []byte, tokens []token.Token, arena *ast.Arena) *Parser {
 
 func newWithPath(path string, src []byte, tokens []token.Token, arena *ast.Arena, ownedTokens bool) *Parser {
 	if arena == nil {
-		nodeCap := max(256, len(tokens))
-		extraCap := max(256, len(tokens)/2)
-		byteCap := max(1024, len(src)/2)
-		symCap := max(128, len(tokens)/4)
+		nodeCap := max(32, len(tokens))
+		extraCap := max(32, len(tokens)/2)
+		byteCap := max(256, len(src)/2)
+		symCap := max(32, len(tokens)/4)
 		arena = ast.NewArena(nodeCap, extraCap, token.NewLocalStringTable(byteCap, symCap))
 	}
 	var tokOffset uint32

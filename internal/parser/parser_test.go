@@ -576,3 +576,16 @@ func BenchmarkM1F04ParseWithPaths(b *testing.B) {
 		}
 	})
 }
+
+func TestW3F08ProportionalArenaAndStringTableSizing(t *testing.T) {
+	p, root, err := ParseSource([]byte("let x = 1 + 2\nx\n"), nil)
+	if err != nil || root == ast.NoNode {
+		t.Fatalf("ParseSource failed: root=%v err=%v", root, err)
+	}
+	if cap(p.Arena.Nodes) >= 256 {
+		t.Fatalf("expected proportional small Arena.Nodes cap < 256 for tiny snippet, got %d", cap(p.Arena.Nodes))
+	}
+	if cap(p.Arena.Extra) >= 256 {
+		t.Fatalf("expected proportional small Arena.Extra cap < 256 for tiny snippet, got %d", cap(p.Arena.Extra))
+	}
+}

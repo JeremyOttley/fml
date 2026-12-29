@@ -1518,3 +1518,64 @@ func BenchmarkW3F01DefineGlobals300(b *testing.B) {
 		}
 	}
 }
+
+func TestW3F08TreeWalkCurriedTCOAndShadowingParity(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		want int64
+	}{
+		{
+			name: "tail_rec_3arg",
+			src: `
+let rec loop n a b =
+    if n <= 0 then a + b
+    else loop (n - 1) (a + n) (b + 1)
+loop 200 0 0
+`,
+			want: 20100 + 200,
+		},
+		{
+			name: "param_shadowing_curried",
+			src: `
+let f x = fn x -> x * 10
+let g = fn x -> fn x -> fn y -> x + y
+f 1 7 + g 1 2 3
+`,
+			want: 75,
+		},
+		{
+			name: "non_tail_curried_and_capture",
+			src: `
+let makeAdder k = fn a b -> k + a + b
+let add10 = makeAdder 10
+let rec sumNonTail n =
+    if n <= 0 then 0
+    else add10 n (sumNonTail (n - 1))
+sumNonTail 5
+`,
+			want: 65,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prog := compileSourceToIR(t, tc.src)
+			vmBC := NewVM(prog)
+			bcVal, err := vmBC.Run()
+			if err != nil {
+				t.Fatalf("bytecode Run failed: %v", err)
+			}
+			vmTW := NewVM(prog)
+			twVal, err := vmTW.RunTreeWalk()
+			if err != nil {
+				t.Fatalf("RunTreeWalk failed: %v", err)
+			}
+			if bcVal.String() != twVal.String() {
+				t.Fatalf("bytecode=%v != treewalk=%v", bcVal, twVal)
+			}
+			if iv, ok := twVal.(IntVal); !ok || iv.V != tc.want {
+				t.Fatalf("got %v, want %d", twVal, tc.want)
+			}
+		})
+	}
+}
