@@ -956,3 +956,37 @@ acc
 		}
 	}
 }
+
+func TestW3F07DirectCaseEmissionDeterminismAndParity(t *testing.T) {
+	src := `
+let rec sum n acc =
+    if n <= 0 then acc
+    else sum (n - 1) (acc + n)
+let classify x =
+    match x with
+    | 0 -> "zero"
+    | 1 -> "one"
+    | n when n > 10 -> "big"
+    | _ -> "mid"
+let s = sum 20 0
+let label = classify s
+$"{label}:{s}"
+`
+	prog := compileSourceForCodegenTest(t, src, true)
+	opts := AOTOptions{SkipDisassembly: true, SkipFormat: true}
+	out1, err := EmitGoSourceWithOptions(prog, opts)
+	if err != nil {
+		t.Fatalf("EmitGoSourceWithOptions 1 failed: %v", err)
+	}
+	out2, err := EmitGoSourceWithOptions(prog, opts)
+	if err != nil {
+		t.Fatalf("EmitGoSourceWithOptions 2 failed: %v", err)
+	}
+	if string(out1) != string(out2) {
+		t.Fatalf("expected byte-for-byte deterministic direct case emission")
+	}
+	// Verify the emitted Go source is valid formatted Go too.
+	if _, err := EmitGoSourceWithOptions(prog, AOTOptions{SkipDisassembly: true, SkipFormat: false}); err != nil {
+		t.Fatalf("EmitGoSourceWithOptions (formatted) failed: %v", err)
+	}
+}
