@@ -21,6 +21,9 @@ The FML standard library takes inspiration from OCaml `Stdlib`, the Standard ML 
 13. [`Dict`: Mutable O(1) Thread-Safe Hash Dictionaries](#13-dict-mutable-o1-thread-safe-hash-dictionaries)
 14. [`StringBuilder`: Mutable Linear-Time String Assembly](#14-stringbuilder-mutable-linear-time-string-assembly)
 15. [`Chan`: First-Class CSP Channels and `select` Multiplexing](#15-chan-first-class-csp-channels-and-select-multiplexing)
+16. [`Lazy`: Thread-Safe Single-Evaluation Deferred Values](#16-lazy-thread-safe-single-evaluation-deferred-values)
+17. [`Path`, `Process`, `Url`, and `Rand`: Systems & Scripting Modules](#17-path-process-url-and-rand-systems--scripting-modules)
+18. [`Bytes`, `Deque`, and `PriorityQueue`: Binary Buffers & Persistent Data Structures](#18-bytes-deque-and-priorityqueue-binary-buffers--persistent-data-structures)
 
 ---
 
@@ -786,3 +789,42 @@ let event =
         Chan.onTimeout 2000 (fn () -> "Timed out waiting for worker")
     ]
 ```
+
+---
+
+## 16. `Lazy`: Thread-Safe Single-Evaluation Deferred Values
+
+**Implementation:** [`internal/stdlib/lazy.go`](internal/stdlib/lazy.go), [`internal/runtime/value.go`](internal/runtime/value.go)
+
+First-class `lazy expr` expressions and the `Lazy` module defer evaluation until first forced. Concurrent goroutines forcing the same `Lazy<'a>` synchronize so the thunk executes at most once; re-entrant self-forcing on the same VM returns a cycle error.
+
+| Symbol | Signature | Description |
+| :--- | :--- | :--- |
+| `Lazy.create` | `(unit -> 'a) -> 'a lazy` | Wraps a thunk in an unevaluated lazy value. |
+| `Lazy.ofValue` | `'a -> 'a lazy` | Wraps an already-evaluated value (`isValueCreated` is `true`). |
+| `Lazy.force` / `Lazy.value` | `'a lazy -> 'a` | Evaluates the thunk on first call and memoizes the result. |
+| `Lazy.isValueCreated` | `'a lazy -> bool` | Returns `true` if the value has already been evaluated. |
+| `Lazy.map` | `('a -> 'b) -> 'a lazy -> 'b lazy` | Lazily transforms the value when forced. |
+| `Lazy.bind` | `('a -> 'b lazy) -> 'a lazy -> 'b lazy` | Lazily chains dependent lazy computations. |
+
+---
+
+## 17. `Path`, `Process`, `Url`, and `Rand`: Systems & Scripting Modules
+
+**Implementation:** [`internal/stdlib/systems.go`](internal/stdlib/systems.go)
+
+- **`Path`**: `join`, `joinList`, `dir`, `base`, `ext`, `clean`, `abs`, `isAbs`, `rel`, `splitExt`, `isMatch`.
+- **`Process`**: `run`, `runWithTimeout`, `runWithCwd` (returning `Result<{ exitCode: int; stdout: string; stderr: string }, string>`), `lookPath`, `pid`.
+- **`Url`**: `parse` (returning `Result<{ scheme: string; host: string; path: string; rawQuery: string; fragment: string }, string>`), `encode`, `decode`, `pathEscape`, `pathUnescape`, `parseQuery`, `buildQuery`, `joinPath`.
+- **`Rand`**: thread-safe `int`, `intRange`, `float`, `bool`, `choice`, `shuffle`, plus deterministic PCG `seededIntList`, `seededFloatList`, `seededShuffle`.
+
+---
+
+## 18. `Bytes`, `Deque`, and `PriorityQueue`: Binary Buffers & Persistent Data Structures
+
+**Implementation:** [`internal/stdlib/datastructs.go`](internal/stdlib/datastructs.go), [`internal/runtime/value.go`](internal/runtime/value.go)
+
+- **`Bytes`**: immutable byte buffer with structural equality (`==`), lexicographical ordering (`<`/`>`), and `b.[a..c]` inclusive slicing: `empty`, `ofString`, `toString`, `ofList`, `toList`, `length`, `isEmpty`, `get`, `slice`, `append`, `concat`, `toHex`, `fromHex`, `toBase64`, `fromBase64`, `equal`.
+- **`Deque`**: persistent amortized O(1) banker's two-list double-ended queue (`Deque<'a>`): `empty`, `isEmpty`, `length`, `pushFront`, `pushBack`, `peekFront`, `peekBack`, `popFront`, `popBack`, `ofList`, `toList`, `rev`.
+- **`PriorityQueue`**: persistent min-heap leftist heap (`PriorityQueue<'a>`): `empty`, `isEmpty`, `length`, `push`, `peek`, `pop`, `merge`, `ofList`, `toList`.
+
