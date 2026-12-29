@@ -38,11 +38,11 @@ func TestM2F08ExtractSourceLineAndSinglePassDiagnostic(t *testing.T) {
 	t.Run("extractSourceLine_edge_cases", func(t *testing.T) {
 		t.Parallel()
 		cases := []struct {
-			name    string
-			src     string
-			line    int
-			want    string
-			wantOK  bool
+			name   string
+			src    string
+			line   int
+			want   string
+			wantOK bool
 		}{
 			{"first_line", "a\nb\nc", 1, "a", true},
 			{"middle_line", "a\nb\nc", 2, "b", true},

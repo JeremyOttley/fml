@@ -138,20 +138,23 @@ func NewTypeArena(nodeCap int, strings *token.StringTable) *TypeArena {
 	if nodeCap < 256 {
 		nodeCap = 256
 	}
+	extraCap := nodeCap / 4
+	if extraCap < 64 {
+		extraCap = 64
+	}
 	if strings == nil {
 		strings = token.NewStringTable(4096, 512)
 	}
 	ta := &TypeArena{
-		Nodes:        make([]TypeNode, 7, nodeCap),
-		Extra:        make([]TypeID, 0, nodeCap),
-		Measures:     make([]MeasureExpr, 1, 64), // Index 0 is dimensionless (1)
-		measureIndex: make(map[uint64][]uint32, 32),
-		Strings:      strings,
-		RowFields:    make(map[TypeID]map[token.StringID]TypeID),
-		RowMutable:   make(map[TypeID]map[token.StringID]bool),
-		Level:        1,
-		workPairs:    make([][2]TypeID, 0, 64),
-		workStack:    make([]TypeID, 0, 64),
+		Nodes:      make([]TypeNode, 7, nodeCap),
+		Extra:      make([]TypeID, 0, extraCap),
+		Measures:   make([]MeasureExpr, 1, 4), // Index 0 is dimensionless (1)
+		Strings:    strings,
+		RowFields:  make(map[TypeID]map[token.StringID]TypeID, 2),
+		RowMutable: make(map[TypeID]map[token.StringID]bool),
+		Level:      1,
+		workPairs:  make([][2]TypeID, 0, 16),
+		workStack:  make([]TypeID, 0, 16),
 	}
 	ta.Nodes[TypeUnit] = TypeNode{Kind: TyUnit, Parent: TypeUnit}
 	ta.Nodes[TypeBool] = TypeNode{Kind: TyBool, Parent: TypeBool}

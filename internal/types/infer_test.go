@@ -2706,3 +2706,50 @@ let mk () = { X = 1; Y = 2; Z = 3 }
 		}
 	})
 }
+
+func TestW3F04NewCheckerBuiltinParityAndNoRehash(t *testing.T) {
+	arena := ast.NewArena(16, 16, nil)
+	chk := NewChecker(arena, nil)
+
+	// Verify every dotted builtin in Scopes[0] has its module prefix registered in qualPrefixes.
+	for symID := range chk.Scopes[0] {
+		name := arena.Strings.String(symID)
+		if dot := strings.IndexByte(name, '.'); dot > 0 {
+			prefixID := arena.Strings.InternString(name[:dot])
+			if !chk.qualPrefixes[prefixID] {
+				t.Fatalf("missing qualPrefix %q for builtin %q", name[:dot], name)
+			}
+		}
+	}
+
+	// Verify TypeArena did not exceed its initial capacity during registerBuiltins.
+	if len(chk.Types.Nodes) > 640 {
+		t.Fatalf("expected deduplicated registerBuiltins TypeNodes <= 640, got %d", len(chk.Types.Nodes))
+	}
+	if chk.Types.measureIndex != nil {
+		t.Fatalf("expected measureIndex to remain lazily nil when no measures are used")
+	}
+
+	// Verify open + lazy measureIndex work seamlessly after NewChecker.
+	src := `
+open List
+[<Measure>] type m
+let xs = map (fn x -> x * 2.0<m>) [1.0; 2.0; 3.0]
+head xs
+`
+	p, root, err := parser.ParseSource([]byte(src), nil)
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	chk2 := NewChecker(p.Arena, nil)
+	ty, err := chk2.Infer(root)
+	if err != nil {
+		t.Fatalf("infer error: %v", err)
+	}
+	if got := chk2.Types.Format(ty); got != "float<m>" {
+		t.Fatalf("expected float<m>, got %s", got)
+	}
+	if chk2.Types.measureIndex == nil {
+		t.Fatalf("expected measureIndex to initialize lazily when measures are used")
+	}
+}
