@@ -454,6 +454,26 @@ func (l *Lowerer) lowerNode(id ast.NodeID, tailPos bool) InstrID {
 
 	case ast.KindTuple, ast.KindList, ast.KindArray:
 		children := l.AST.ExtraSlice(n.Left, n.Right)
+		if (n.Kind == ast.KindList || n.Kind == ast.KindArray) && len(children) == 1 {
+			childID := ast.NodeID(children[0])
+			if rn := l.AST.Get(childID); rn.Kind == ast.KindRange {
+				if n.Kind == ast.KindList {
+					return l.lowerNode(childID, tailPos)
+				}
+				sID := l.lowerNode(ast.NodeID(rn.Left), false)
+				var stepID InstrID
+				if rn.Data != 0 {
+					stepID = l.lowerNode(ast.NodeID(rn.Data), false)
+				} else if rn.Flags != 0 {
+					negOne := int64(-1)
+					stepID = l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: uint64(negOne)})
+				} else {
+					stepID = l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: 1})
+				}
+				eID := l.lowerNode(ast.NodeID(rn.Right), false)
+				return l.emitQualifiedApp3("Array.rangeStep", sID, stepID, eID)
+			}
+		}
 		elemIDs := make([]InstrID, len(children))
 		for i, ch := range children {
 			elemIDs[i] = l.lowerNode(ast.NodeID(ch), false)
@@ -474,6 +494,11 @@ func (l *Lowerer) lowerNode(id ast.NodeID, tailPos bool) InstrID {
 
 	case ast.KindRange:
 		sID := l.lowerNode(ast.NodeID(n.Left), false)
+		if n.Data != 0 {
+			stepID := l.lowerNode(ast.NodeID(n.Data), false)
+			eID := l.lowerNode(ast.NodeID(n.Right), false)
+			return l.emitQualifiedApp3("List.rangeStep", sID, stepID, eID)
+		}
 		eID := l.lowerNode(ast.NodeID(n.Right), false)
 		return l.Prog.Emit(IRInstr{
 			Kind:  IRPrim,
@@ -893,6 +918,14 @@ func (l *Lowerer) emitSeqApp1(name string, arg0 InstrID) InstrID {
 func (l *Lowerer) emitSeqApp2(name string, arg0, arg1 InstrID) InstrID {
 	app1 := l.emitSeqApp1(name, arg0)
 	return l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(app1), Arg1: uint32(arg1)})
+}
+
+func (l *Lowerer) emitQualifiedApp3(qualName string, arg0, arg1, arg2 InstrID) InstrID {
+	sym := l.AST.Strings.InternString(qualName)
+	fn := l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(sym)})
+	app1 := l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(fn), Arg1: uint32(arg0)})
+	app2 := l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(app1), Arg1: uint32(arg1)})
+	return l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(app2), Arg1: uint32(arg2)})
 }
 
 func (l *Lowerer) lowerSeqDelay(bodyInstr InstrID) InstrID {

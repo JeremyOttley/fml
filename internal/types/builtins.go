@@ -256,6 +256,7 @@ func (c *Checker) registerCombinatorTypes() {
 	listListA := listOf(listA)
 	def("List.chunkBySize", varsA, arrow(TypeInt, arrow(listA, listListA)))
 	def("List.windowed", varsA, arrow(TypeInt, arrow(listA, listListA)))
+	def("List.rangeStep", nil, arrow(TypeInt, arrow(TypeInt, arrow(TypeInt, listOf(TypeInt)))))
 
 	// Array combinators
 	def("Array.length", varsA, arrow(arrA, TypeInt))
@@ -276,6 +277,7 @@ func (c *Checker) registerCombinatorTypes() {
 	def("Array.rev", varsA, arrow(arrA, arrA))
 	def("Array.append", varsA, arrow(arrA, arrow(arrA, arrA)))
 	def("Array.sub", varsA, arrow(arrA, arrow(TypeInt, arrow(TypeInt, arrA))))
+	def("Array.rangeStep", nil, arrow(TypeInt, arrow(TypeInt, arrow(TypeInt, arrOf(TypeInt)))))
 
 	// Seq combinators
 	def("Seq.empty", varsA, seqA)

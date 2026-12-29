@@ -2515,6 +2515,10 @@ func (f *formatter) formatDoc(id ast.NodeID, allowZero bool) *stdlib.Doc {
 	case ast.KindRange:
 		lDoc := f.wrapChildLeft(ast.NodeID(n.Left), fmtPrecConsAppend)
 		rDoc := f.wrapChildRight(ast.NodeID(n.Right), fmtPrecConsAppend, true)
+		if n.Data != 0 {
+			stepDoc := f.wrapChildLeft(ast.NodeID(n.Data), fmtPrecConsAppend)
+			return f.seq(lDoc, f.text(" .. "), stepDoc, f.text(" .. "), rDoc)
+		}
 		return f.seq(lDoc, f.text(" .. "), rDoc)
 
 	case ast.KindMutate:

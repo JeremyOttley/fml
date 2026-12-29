@@ -74,6 +74,23 @@ func (p *Parser) parseExpr(minPrec int) ast.NodeID {
 
 		opTokIdx := p.curTokIdx()
 		opTok := p.advance()
+		if opTok.Kind == token.TokenRange {
+			mid := p.parseExpr(prec)
+			var stepNode ast.NodeID
+			endNode := mid
+			if p.match(token.TokenRange) {
+				stepNode = mid
+				endNode = p.parseExpr(prec)
+			}
+			lhs = p.Arena.Add(ast.Node{
+				Kind:     ast.KindRange,
+				TokenIdx: opTokIdx,
+				Left:     uint32(lhs),
+				Right:    uint32(endNode),
+				Data:     uint64(stepNode),
+			})
+			continue
+		}
 		nextMinPrec := prec
 		if rightAssoc {
 			nextMinPrec = prec - 1
@@ -119,13 +136,6 @@ func (p *Parser) parseExpr(minPrec int) ast.NodeID {
 			lhs = p.Arena.Add(ast.Node{
 				Kind:     ast.KindCompose,
 				Flags:    ast.FlagBackward,
-				TokenIdx: opTokIdx,
-				Left:     uint32(lhs),
-				Right:    uint32(rhs),
-			})
-		case token.TokenRange:
-			lhs = p.Arena.Add(ast.Node{
-				Kind:     ast.KindRange,
 				TokenIdx: opTokIdx,
 				Left:     uint32(lhs),
 				Right:    uint32(rhs),

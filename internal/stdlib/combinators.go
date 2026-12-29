@@ -850,6 +850,44 @@ func registerListModule(vm *runtime.VM) {
 		},
 	}
 
+	listRangeStep := &runtime.BuiltinVal{
+		Name:  "List.rangeStep",
+		Arity: 3,
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			start, err := expectInt("List.rangeStep", args[0])
+			if err != nil {
+				return nil, err
+			}
+			step, err := expectInt("List.rangeStep", args[1])
+			if err != nil {
+				return nil, err
+			}
+			stop, err := expectInt("List.rangeStep", args[2])
+			if err != nil {
+				return nil, err
+			}
+			count, err := rangeStepCount(start, step, stop)
+			if err != nil {
+				return nil, err
+			}
+			if count == 0 {
+				return runtime.EmptyList, nil
+			}
+			slab := make([]runtime.ListVal, count)
+			v := start
+			for i := 0; i < count; i++ {
+				slab[i].Head = runtime.IntVal{V: v}
+				if i+1 < count {
+					slab[i].Tail = &slab[i+1]
+					v += step
+				} else {
+					slab[i].Tail = runtime.EmptyList
+				}
+			}
+			return &slab[0], nil
+		},
+	}
+
 	defineModuleRecord(vm, "List", map[string]runtime.Value{
 		"empty":       runtime.EmptyList,
 		"isEmpty":     listIsEmpty,
@@ -876,7 +914,33 @@ func registerListModule(vm *runtime.VM) {
 		"groupBy":     listGroupBy,
 		"chunkBySize": listChunkBySize,
 		"windowed":    listWindowed,
+		"rangeStep":   listRangeStep,
 	})
+}
+
+func rangeStepCount(start, step, stop int64) (int, error) {
+	if step == 0 {
+		return 0, fmt.Errorf("range step cannot be 0")
+	}
+	var span, ustep uint64
+	if step > 0 {
+		if start > stop {
+			return 0, nil
+		}
+		span = uint64(stop) - uint64(start)
+		ustep = uint64(step)
+	} else {
+		if start < stop {
+			return 0, nil
+		}
+		span = uint64(start) - uint64(stop)
+		ustep = uint64(-step)
+	}
+	n := span/ustep + 1
+	if n > math.MaxInt32 {
+		return 0, fmt.Errorf("range length %d exceeds limit", n)
+	}
+	return int(n), nil
 }
 
 func registerArrayModule(vm *runtime.VM) {
@@ -1270,25 +1334,61 @@ func registerArrayModule(vm *runtime.VM) {
 		},
 	}
 
+	arrRangeStep := &runtime.BuiltinVal{
+		Name:  "Array.rangeStep",
+		Arity: 3,
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			start, err := expectInt("Array.rangeStep", args[0])
+			if err != nil {
+				return nil, err
+			}
+			step, err := expectInt("Array.rangeStep", args[1])
+			if err != nil {
+				return nil, err
+			}
+			stop, err := expectInt("Array.rangeStep", args[2])
+			if err != nil {
+				return nil, err
+			}
+			count, err := rangeStepCount(start, step, stop)
+			if err != nil {
+				return nil, err
+			}
+			if count == 0 {
+				return &runtime.ArrayVal{Elems: nil}, nil
+			}
+			out := make([]runtime.Value, count)
+			v := start
+			for i := 0; i < count; i++ {
+				out[i] = runtime.IntVal{V: v}
+				if i+1 < count {
+					v += step
+				}
+			}
+			return &runtime.ArrayVal{Elems: out}, nil
+		},
+	}
+
 	defineModuleRecord(vm, "Array", map[string]runtime.Value{
-		"length":  arrLength,
-		"get":     arrGet,
-		"set":     arrSet,
-		"map":     arrMap,
-		"filter":  arrFilter,
-		"fold":    arrFold,
-		"ofList":  arrOfList,
-		"toList":  arrToList,
-		"init":    arrInit,
-		"find":    arrFind,
-		"tryFind": arrTryFind,
-		"exists":  arrExists,
-		"forall":  arrForall,
-		"sort":    arrSort,
-		"sortBy":  arrSortBy,
-		"rev":     arrRev,
-		"append":  arrAppend,
-		"sub":     arrSub,
+		"length":    arrLength,
+		"get":       arrGet,
+		"set":       arrSet,
+		"map":       arrMap,
+		"filter":    arrFilter,
+		"fold":      arrFold,
+		"ofList":    arrOfList,
+		"toList":    arrToList,
+		"init":      arrInit,
+		"find":      arrFind,
+		"tryFind":   arrTryFind,
+		"exists":    arrExists,
+		"forall":    arrForall,
+		"sort":      arrSort,
+		"sortBy":    arrSortBy,
+		"rev":       arrRev,
+		"append":    arrAppend,
+		"sub":       arrSub,
+		"rangeStep": arrRangeStep,
 	})
 }
 

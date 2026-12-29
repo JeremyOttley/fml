@@ -401,8 +401,17 @@ func (p *Parser) parseAtomicPattern() ast.NodeID {
 			fTokIdx := p.curTokIdx()
 			fTok := p.expect(token.TokenIdent)
 			fID := p.internTok(fTok)
-			p.expect(token.TokenAssign)
-			subPat := p.parsePattern()
+			var subPat ast.NodeID
+			if p.match(token.TokenAssign) {
+				subPat = p.parsePattern()
+			} else {
+				// Record pattern punning: `{ x; y }` desugars to `{ x = x; y = y }`.
+				subPat = p.Arena.Add(ast.Node{
+					Kind:     ast.KindPatVar,
+					TokenIdx: fTokIdx,
+					Data:     uint64(fID),
+				})
+			}
 			p.scratch = append(p.scratch, uint32(p.Arena.Add(ast.Node{
 				Kind:     ast.KindRecordField,
 				TokenIdx: fTokIdx,

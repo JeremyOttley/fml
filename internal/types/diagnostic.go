@@ -122,10 +122,10 @@ func (c *Checker) findNodeTokenDepth(id ast.NodeID, tokens []token.Token, depth 
 		ast.KindValDecl, ast.KindInterface, ast.KindObjExpr, ast.KindTypeExt:
 		return tryChild(ast.NodeID(n.Left))
 
-	// Nodes with child NodeIDs in Left and Right (and optional Data for If / MatchArm).
+	// Nodes with child NodeIDs in Left and Right (and optional Data for If / MatchArm / Range).
 	case ast.KindMutate, ast.KindLambda, ast.KindApply, ast.KindInfix,
 		ast.KindPipeRight, ast.KindPipeLeft, ast.KindCompose,
-		ast.KindRange, ast.KindMeasure, ast.KindMatch,
+		ast.KindMeasure, ast.KindMatch,
 		ast.KindPatCons, ast.KindPatAnd, ast.KindPatDU,
 		ast.KindForIn, ast.KindForTo, ast.KindWhile,
 		ast.KindTryWith, ast.KindTryFinally, ast.KindBindBang,
@@ -137,7 +137,7 @@ func (c *Checker) findNodeTokenDepth(id ast.NodeID, tokens []token.Token, depth 
 		}
 		return tryChild(ast.NodeID(n.Right))
 
-	case ast.KindIf, ast.KindMatchArm:
+	case ast.KindIf, ast.KindMatchArm, ast.KindRange:
 		if tokIdx, tk, ok := tryChild(ast.NodeID(n.Left)); ok {
 			return tokIdx, tk, true
 		}

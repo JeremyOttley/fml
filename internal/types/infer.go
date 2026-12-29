@@ -563,6 +563,16 @@ func (c *Checker) inferNodeBody(id ast.NodeID, n ast.Node) (TypeID, error) {
 
 	case ast.KindList, ast.KindArray:
 		children := c.AST.ExtraSlice(n.Left, n.Right)
+		if len(children) == 1 && c.AST.Get(ast.NodeID(children[0])).Kind == ast.KindRange {
+			if _, err := c.inferNode(ast.NodeID(children[0])); err != nil {
+				return NoType, err
+			}
+			k := TyList
+			if n.Kind == ast.KindArray {
+				k = TyArray
+			}
+			return c.recordNodeType(id, c.Types.Add(TypeNode{Kind: k, Left: uint32(TypeInt)})), nil
+		}
 		elemTy := c.Types.FreshVar()
 		for _, ch := range children {
 			t, err := c.inferNode(ast.NodeID(ch))
@@ -583,6 +593,15 @@ func (c *Checker) inferNodeBody(id ast.NodeID, n ast.Node) (TypeID, error) {
 		sTy, err := c.inferNode(ast.NodeID(n.Left))
 		if err != nil {
 			return NoType, err
+		}
+		if n.Data != 0 {
+			stepTy, err := c.inferNode(ast.NodeID(n.Data))
+			if err != nil {
+				return NoType, err
+			}
+			if err := c.Types.Unify(stepTy, TypeInt); err != nil {
+				return NoType, err
+			}
 		}
 		eTy, err := c.inferNode(ast.NodeID(n.Right))
 		if err != nil {

@@ -446,7 +446,7 @@ func (c *lineBoundsComputer) visit(id ast.NodeID) (int32, int32) {
 			cMin, cMax = c.visit(ast.NodeID(n.Right))
 			minL, maxL = mergeIntBounds(minL, maxL, cMin, cMax)
 		}
-	case ast.KindIf:
+	case ast.KindIf, ast.KindRange:
 		cMin, cMax := c.visit(ast.NodeID(n.Left))
 		minL, maxL = mergeIntBounds(minL, maxL, cMin, cMax)
 		cMin, cMax = c.visit(ast.NodeID(n.Right))
@@ -736,7 +736,7 @@ func collectSubtreeIdentCalls(p *parser.Parser, id ast.NodeID, visited []uint32,
 			// and continue walking n.Right (`in` body).
 			collectSubtreeIdentCalls(p, ast.NodeID(n.Right), visited, gen, decl)
 		}
-	case ast.KindIf:
+	case ast.KindIf, ast.KindRange:
 		collectSubtreeIdentCalls(p, ast.NodeID(n.Left), visited, gen, decl)
 		collectSubtreeIdentCalls(p, ast.NodeID(n.Right), visited, gen, decl)
 		collectSubtreeIdentCalls(p, ast.NodeID(n.Data), visited, gen, decl)
@@ -916,7 +916,7 @@ func (c *tokenSpanComputer) visit(id ast.NodeID) (int32, int32) {
 			cMin, cMax = c.visit(ast.NodeID(n.Right))
 			minT, maxT = mergeIntBounds(minT, maxT, cMin, cMax)
 		}
-	case ast.KindIf:
+	case ast.KindIf, ast.KindRange:
 		cMin, cMax := c.visit(ast.NodeID(n.Left))
 		minT, maxT = mergeIntBounds(minT, maxT, cMin, cMax)
 		cMin, cMax = c.visit(ast.NodeID(n.Right))

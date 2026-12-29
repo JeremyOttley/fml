@@ -825,10 +825,10 @@ func (p *Parser) parseBraceRecordOrObjExpr() ast.NodeID {
 		})
 	}
 
-	// Record literal: `{ Name = "Alice"; Age = 30 }` or `{ r with Age = 31 }`
+	// Record literal: `{ Name = "Alice"; Age = 30 }`, `{ x; y }`, or `{ r with Age = 31; x }`
 	var baseExpr ast.NodeID
 	p.skipSeparators()
-	if !(p.peek().Kind == token.TokenIdent && p.peekAt(1).Kind == token.TokenAssign) && p.peek().Kind != token.TokenRBrace && p.peek().Kind != token.TokenDedent {
+	if p.looksLikeRecordUpdateBase() {
 		baseExpr = p.parseExpr(0)
 		p.expect(token.TokenWith)
 		if !braceIndented {
@@ -849,8 +849,17 @@ func (p *Parser) parseBraceRecordOrObjExpr() ast.NodeID {
 		fieldTokIdx := p.curTokIdx()
 		fTok := p.expect(token.TokenIdent)
 		fID := p.internTok(fTok)
-		p.expect(token.TokenAssign)
-		val := p.parseExpr(0)
+		var val ast.NodeID
+		if p.match(token.TokenAssign) {
+			val = p.parseExpr(0)
+		} else {
+			// Record field punning: `{ x; y }` desugars to `{ x = x; y = y }`.
+			val = p.Arena.Add(ast.Node{
+				Kind:     ast.KindIdent,
+				TokenIdx: fieldTokIdx,
+				Data:     uint64(fID),
+			})
+		}
 		p.scratch = append(p.scratch, uint32(p.Arena.Add(ast.Node{
 			Kind:     ast.KindRecordField,
 			TokenIdx: fieldTokIdx,
@@ -872,6 +881,50 @@ func (p *Parser) parseBraceRecordOrObjExpr() ast.NodeID {
 		Right:    count,
 		Data:     uint64(baseExpr),
 	})
+}
+
+// looksLikeRecordUpdateBase scans forward from the current token inside `{ ... }`
+// to distinguish record copy-and-update (`{ baseExpr with field = ... }`) from
+// record literals with explicit assignments (`{ a = 1 }`) or punned fields (`{ x; y }`).
+func (p *Parser) looksLikeRecordUpdateBase() bool {
+	k := p.peek().Kind
+	if k == token.TokenRBrace || k == token.TokenDedent || k == token.TokenEOF {
+		return false
+	}
+	depth := 0
+	for off := 0; ; off++ {
+		tk := p.peekAt(off)
+		switch tk.Kind {
+		case token.TokenEOF:
+			return false
+		case token.TokenLParen, token.TokenLBrack, token.TokenLArray, token.TokenLBrace:
+			depth++
+		case token.TokenRParen, token.TokenRBrack, token.TokenRArray:
+			if depth > 0 {
+				depth--
+			}
+		case token.TokenRBrace:
+			if depth == 0 {
+				return false
+			}
+			depth--
+		case token.TokenWith:
+			if depth == 0 {
+				return true
+			}
+		case token.TokenAssign, token.TokenSemicolon:
+			if depth == 0 {
+				return false
+			}
+		case token.TokenSemi:
+			if depth == 0 {
+				// Allow newline before `with`, otherwise multiline punned fields.
+				if p.peekAt(off+1).Kind != token.TokenWith {
+					return false
+				}
+			}
+		}
+	}
 }
 
 func (p *Parser) parseOptionLiteral() ast.NodeID {
