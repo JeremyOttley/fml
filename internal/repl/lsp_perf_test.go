@@ -1051,3 +1051,46 @@ func BenchmarkLSPHoverLargeDoc(b *testing.B) {
 		_ = srv.computeHover(uri, pos)
 	}
 }
+
+func TestW3F06SemanticTokensAndCompletionCacheInvalidation(t *testing.T) {
+	srv := NewLSPServer(&bytes.Buffer{})
+	uri := "file:///w3f06_cache.fml"
+	src1 := "let alpha = 10\nlet beta = alpha + 1\n"
+	srv.Docs[uri] = src1
+	srv.Versions = map[string]int{uri: 1}
+
+	toks1 := srv.computeSemanticTokens(uri)
+	toks2 := srv.computeSemanticTokens(uri)
+	if toks1 != toks2 || len(toks1.Data) == 0 {
+		t.Fatalf("expected cached semantic tokens pointer reuse, got %p vs %p (len=%d)", toks1, toks2, len(toks1.Data))
+	}
+
+	items1 := srv.computeCompletion(uri, lspPosition{Line: 1, Character: 16})
+	foundAlpha := false
+	for _, it := range items1 {
+		if it.Label == "alpha" && it.Detail == "int" {
+			foundAlpha = true
+		}
+	}
+	if !foundAlpha {
+		t.Fatalf("expected alpha:int in initial completion, got %+v", items1)
+	}
+
+	// Update document text/version -> both semantic token cache and completion index must invalidate.
+	srv.Docs[uri] = "let alpha = \"hello\"\nlet gamma = alph\n"
+	srv.Versions[uri] = 2
+	toks3 := srv.computeSemanticTokens(uri)
+	if toks3 == toks1 {
+		t.Fatalf("expected semantic token cache invalidation after document edit")
+	}
+	items2 := srv.computeCompletion(uri, lspPosition{Line: 1, Character: 16})
+	foundAlphaStr := false
+	for _, it := range items2 {
+		if it.Label == "alpha" && it.Detail == "string" {
+			foundAlphaStr = true
+		}
+	}
+	if !foundAlphaStr {
+		t.Fatalf("expected updated alpha:string completion after edit, got %+v", items2)
+	}
+}

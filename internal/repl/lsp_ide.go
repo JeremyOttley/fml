@@ -105,6 +105,181 @@ func leadingSpaces(line string) string {
 	return line[:i]
 }
 
+type lspCompletionEntry struct {
+	label        string
+	kind         int
+	sortText     string
+	staticDetail string
+	nodeID       int // > 0 for document declaration whose type is in checker.NodeTypes[nodeID]
+	schemeBody   types.TypeID
+	ctorADT      types.TypeID
+	ctorPayload  types.TypeID
+}
+
+type lspCompletionIndex struct {
+	entries []lspCompletionEntry // sorted lexicographically by label for O(log N) prefix search
+}
+
+func (e *lspDocAnalysis) getCompletionIndex() *lspCompletionIndex {
+	if e == nil || e.parser == nil || e.checker == nil {
+		return nil
+	}
+	if e.completionIdx != nil {
+		return e.completionIdx
+	}
+	arena := e.parser.Arena
+	chk := e.checker
+	seen := make(map[string]bool, len(chk.Scopes[0])+len(chk.Constructors)+len(fmlCompletionKeywords)+32)
+	entries := make([]lspCompletionEntry, 0, len(chk.Scopes[0])+len(chk.Constructors)+len(fmlCompletionKeywords)+32)
+
+	// 1. Document declarations first (highest priority, group "1"/"2").
+	for id := 1; id < len(arena.Nodes); id++ {
+		n := arena.Nodes[id]
+		if n.Data == 0 {
+			continue
+		}
+		var kind int
+		var sortGroup string
+		var needType bool
+		var staticPrefix string
+		switch n.Kind {
+		case ast.KindLet, ast.KindLetRec, ast.KindLetMutable, ast.KindUse:
+			kind = 6
+			if n.Op == 0 && ast.NodeID(n.Left) != ast.NoNode && arena.Get(ast.NodeID(n.Left)).Kind == ast.KindLambda {
+				kind = 3
+			}
+			sortGroup = "1"
+			needType = true
+		case ast.KindModule, ast.KindFunctor:
+			kind = 9
+			sortGroup = "1"
+			staticPrefix = "module "
+		case ast.KindDUCase, ast.KindExceptionDecl:
+			kind = 20
+			sortGroup = "2"
+			needType = true
+		case ast.KindRecordType, ast.KindDUType, ast.KindTypeAlias, ast.KindClass, ast.KindInterface, ast.KindSig:
+			kind = 22
+			sortGroup = "2"
+			staticPrefix = "type "
+		default:
+			continue
+		}
+		name := arena.Strings.String(token.StringID(n.Data))
+		if name == "" || seen[name] || strings.HasPrefix(name, "__") {
+			continue
+		}
+		seen[name] = true
+		entry := lspCompletionEntry{
+			label:    name,
+			kind:     kind,
+			sortText: sortGroup + "_" + name,
+		}
+		if needType {
+			entry.nodeID = id
+		} else {
+			entry.staticDetail = staticPrefix + name
+		}
+		entries = append(entries, entry)
+	}
+
+	// 2. Stdlib & top-level scope symbols + module prefixes (group "3").
+	for symID, b := range chk.Scopes[0] {
+		fullName := arena.Strings.String(symID)
+		if idx := strings.IndexByte(fullName, '.'); idx > 0 {
+			modName := fullName[:idx]
+			if modName != "" && !seen[modName] {
+				seen[modName] = true
+				entries = append(entries, lspCompletionEntry{
+					label:        modName,
+					kind:         9,
+					sortText:     "3_" + modName,
+					staticDetail: "module " + modName,
+				})
+			}
+			continue
+		}
+		if fullName == "" || seen[fullName] {
+			continue
+		}
+		seen[fullName] = true
+		ty := chk.Types.Find(b.Scheme.Body)
+		kind := 6
+		if ty != types.NoType && int(ty) < len(chk.Types.Nodes) && chk.Types.Nodes[ty].Kind == types.TyArrow {
+			kind = 3
+		}
+		entries = append(entries, lspCompletionEntry{
+			label:      fullName,
+			kind:       kind,
+			sortText:   "3_" + fullName,
+			schemeBody: b.Scheme.Body,
+		})
+	}
+
+	// 3. Constructors (group "2").
+	for ctorID, info := range chk.Constructors {
+		ctorName := arena.Strings.String(ctorID)
+		if ctorName == "" || seen[ctorName] {
+			continue
+		}
+		seen[ctorName] = true
+		entries = append(entries, lspCompletionEntry{
+			label:       ctorName,
+			kind:        20,
+			sortText:    "2_" + ctorName,
+			ctorADT:     info.ADTType,
+			ctorPayload: info.Payload,
+		})
+	}
+
+	// 4. Keywords (group "4").
+	for _, kw := range fmlCompletionKeywords {
+		if seen[kw] {
+			continue
+		}
+		seen[kw] = true
+		entries = append(entries, lspCompletionEntry{
+			label:        kw,
+			kind:         14,
+			sortText:     "4_" + kw,
+			staticDetail: "keyword",
+		})
+	}
+
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].label < entries[j].label
+	})
+	e.completionIdx = &lspCompletionIndex{entries: entries}
+	return e.completionIdx
+}
+
+func formatCompletionEntryDetail(ent *lspDocAnalysis, ce lspCompletionEntry) string {
+	if ce.staticDetail != "" {
+		return ce.staticDetail
+	}
+	if ent == nil || ent.checker == nil {
+		return ""
+	}
+	chk := ent.checker
+	if ce.nodeID > 0 {
+		if ce.nodeID < len(chk.NodeTypes) && chk.NodeTypes[ce.nodeID] != types.NoType {
+			return chk.Types.Format(chk.NodeTypes[ce.nodeID])
+		}
+		return ""
+	}
+	if ce.schemeBody != types.NoType {
+		return chk.Types.Format(ce.schemeBody)
+	}
+	if ce.ctorADT != types.NoType {
+		detail := chk.Types.Format(ce.ctorADT)
+		if ce.ctorPayload != types.NoType {
+			detail = chk.Types.Format(ce.ctorPayload) + " -> " + detail
+		}
+		return detail
+	}
+	return ""
+}
+
 func (s *LSPServer) computeCompletion(uri string, pos lspPosition) []lspCompletionItem {
 	text, ok := s.Docs[uri]
 	if !ok {
@@ -146,6 +321,36 @@ func (s *LSPServer) computeCompletion(uri string, pos lspPosition) []lspCompleti
 		identPrefix = m[1]
 	}
 
+	if idx := ent.getCompletionIndex(); idx != nil {
+		entries := idx.entries
+		start := 0
+		if identPrefix != "" {
+			start = sort.Search(len(entries), func(i int) bool {
+				return entries[i].label >= identPrefix
+			})
+		}
+		var items []lspCompletionItem
+		for i := start; i < len(entries); i++ {
+			ce := entries[i]
+			if identPrefix != "" && !strings.HasPrefix(ce.label, identPrefix) {
+				break
+			}
+			items = append(items, lspCompletionItem{
+				Label:    ce.label,
+				Kind:     ce.kind,
+				Detail:   formatCompletionEntryDetail(ent, ce),
+				SortText: ce.sortText,
+			})
+		}
+		sort.Slice(items, func(i, j int) bool {
+			if items[i].SortText != items[j].SortText {
+				return items[i].SortText < items[j].SortText
+			}
+			return items[i].Label < items[j].Label
+		})
+		return items
+	}
+
 	seen := make(map[string]bool)
 	var items []lspCompletionItem
 	addItem := func(label string, kind int, detail, sortGroup string) {
@@ -161,57 +366,7 @@ func (s *LSPServer) computeCompletion(uri string, pos lspPosition) []lspCompleti
 		})
 	}
 
-	// Local & document declarations first (highest priority).
-	if ent != nil && ent.parser != nil {
-		for id := 1; id < len(ent.parser.Arena.Nodes); id++ {
-			n := ent.parser.Arena.Nodes[id]
-			if n.Data == 0 {
-				continue
-			}
-			var kind int
-			var sortGroup string
-			var needType bool
-			var staticPrefix string
-			switch n.Kind {
-			case ast.KindLet, ast.KindLetRec, ast.KindLetMutable, ast.KindUse:
-				kind = 6 // Variable
-				if n.Op == 0 && ast.NodeID(n.Left) != ast.NoNode && ent.parser.Arena.Get(ast.NodeID(n.Left)).Kind == ast.KindLambda {
-					kind = 3 // Function
-				}
-				sortGroup = "1"
-				needType = true
-			case ast.KindModule, ast.KindFunctor:
-				kind = 9
-				sortGroup = "1"
-				staticPrefix = "module "
-			case ast.KindDUCase, ast.KindExceptionDecl:
-				kind = 20
-				sortGroup = "2"
-				needType = true
-			case ast.KindRecordType, ast.KindDUType, ast.KindTypeAlias, ast.KindClass, ast.KindInterface, ast.KindSig:
-				kind = 22
-				sortGroup = "2"
-				staticPrefix = "type "
-			default:
-				continue
-			}
-			name := ent.parser.Arena.Strings.String(token.StringID(n.Data))
-			if name == "" || seen[name] || strings.HasPrefix(name, "__") || !strings.HasPrefix(name, identPrefix) {
-				continue
-			}
-			var detail string
-			if needType {
-				if ent.checker != nil && id < len(ent.checker.NodeTypes) && ent.checker.NodeTypes[id] != types.NoType {
-					detail = ent.checker.Types.Format(ent.checker.NodeTypes[id])
-				}
-			} else {
-				detail = staticPrefix + name
-			}
-			addItem(name, kind, detail, sortGroup)
-		}
-	}
-
-	// Stdlib & top-level scope symbols + modules (filter before Types.Format).
+	// Stdlib & top-level scope symbols + modules (fallback when no cached doc analysis).
 	for symID, b := range chk.Scopes[0] {
 		fullName := arena.Strings.String(symID)
 		if idx := strings.IndexByte(fullName, '.'); idx > 0 {
@@ -232,7 +387,6 @@ func (s *LSPServer) computeCompletion(uri string, pos lspPosition) []lspCompleti
 		addItem(fullName, kind, chk.Types.Format(b.Scheme.Body), "3")
 	}
 
-	// Constructors from type-checker (filter before Types.Format).
 	for ctorID, info := range chk.Constructors {
 		ctorName := arena.Strings.String(ctorID)
 		if ctorName == "" || seen[ctorName] || !strings.HasPrefix(ctorName, identPrefix) {
@@ -245,7 +399,6 @@ func (s *LSPServer) computeCompletion(uri string, pos lspPosition) []lspCompleti
 		addItem(ctorName, 20, detail, "2")
 	}
 
-	// Keywords (only when prefix is non-empty or general completion requested).
 	for _, kw := range fmlCompletionKeywords {
 		addItem(kw, 14, "keyword", "4")
 	}
@@ -1581,7 +1734,16 @@ func encodeSemanticTokens(raw []rawSemanticToken) *lspSemanticTokens {
 }
 
 func (s *LSPServer) computeSemanticTokens(uri string) *lspSemanticTokens {
-	return encodeSemanticTokens(s.collectSemanticTokens(uri))
+	ent := s.getDocAnalysis(uri)
+	if ent != nil && ent.fullSemTokensReady {
+		return ent.fullSemTokens
+	}
+	res := encodeSemanticTokens(s.collectSemanticTokens(uri))
+	if ent != nil {
+		ent.fullSemTokens = res
+		ent.fullSemTokensReady = true
+	}
+	return res
 }
 
 func (s *LSPServer) computeSemanticTokensRange(uri string, rng lspRange) *lspSemanticTokens {

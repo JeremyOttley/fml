@@ -110,6 +110,9 @@ type lspDocAnalysis struct {
 	semIdx                *semanticTokenIndex
 	commentTokens         []rawSemanticToken
 	commentTokensReady    bool
+	fullSemTokens         *lspSemanticTokens
+	fullSemTokensReady    bool
+	completionIdx         *lspCompletionIndex
 }
 
 type lexicalDecl struct {
