@@ -217,7 +217,7 @@ func (c *Checker) registerCombinatorTypes() {
 		"List", "Array", "Seq", "String", "Option", "Result", "Async", "Test",
 		"Map", "Set", "Regex", "Math", "Time", "Sys", "Crypto", "File", "Json",
 		"Http", "Dict", "StringBuilder", "Chan", "Format", "Mailbox", "ReplyChannel",
-		"Quote", "Csv", "Env", "Lazy", "option", "result", "async", "task",
+		"Quote", "Csv", "Env", "Lazy", "Path", "Process", "Url", "Rand", "option", "result", "async", "task",
 	} {
 		c.qualPrefixes[s.InternString(mod)] = true
 	}
@@ -604,6 +604,63 @@ func (c *Checker) registerCombinatorTypes() {
 	def("Lazy.isValueCreated", varsA, arrow(lazyA, TypeBool))
 	def("Lazy.map", varsAB, arrow(fnAB, arrow(lazyA, lazyB)))
 	def("Lazy.bind", varsAB, arrow(arrow(a, lazyB), arrow(lazyA, lazyB)))
+
+	// Path module (W5-F04)
+	extra2[0], extra2[1] = TypeString, TypeString
+	ssStart, ssCount := c.Types.AddExtra(extra2[:2])
+	strPairTy := c.Types.Add(TypeNode{Kind: TyTuple, Left: ssStart, Right: ssCount})
+	listStrPair := listOf(strPairTy)
+	resBoolStr := resOf(TypeBool, TypeString)
+	def("Path.join", nil, strStrToStr)
+	def("Path.joinList", nil, arrow(listStr, TypeString))
+	def("Path.dir", nil, strToStr)
+	def("Path.base", nil, strToStr)
+	def("Path.ext", nil, strToStr)
+	def("Path.clean", nil, strToStr)
+	def("Path.abs", nil, arrow(TypeString, resStrStr))
+	def("Path.isAbs", nil, strToBool)
+	def("Path.rel", nil, arrow(TypeString, arrow(TypeString, resStrStr)))
+	def("Path.splitExt", nil, arrow(TypeString, strPairTy))
+	def("Path.isMatch", nil, arrow(TypeString, arrow(TypeString, resBoolStr)))
+
+	// Process module (W5-F04)
+	procResRec := c.Types.Add(TypeNode{Kind: TyRecord, Name: token.NoString})
+	c.Types.SetRowField(procResRec, s.InternString("exitCode"), TypeInt)
+	c.Types.SetRowField(procResRec, s.InternString("stdout"), TypeString)
+	c.Types.SetRowField(procResRec, s.InternString("stderr"), TypeString)
+	resProcStr := resOf(procResRec, TypeString)
+	def("Process.run", nil, arrow(TypeString, arrow(listStr, resProcStr)))
+	def("Process.runWithTimeout", nil, arrow(TypeInt, arrow(TypeString, arrow(listStr, resProcStr))))
+	def("Process.runWithCwd", nil, arrow(TypeString, arrow(TypeString, arrow(listStr, resProcStr))))
+	def("Process.lookPath", nil, arrow(TypeString, optOf(TypeString)))
+	def("Process.pid", nil, unitToInt)
+
+	// Url module (W5-F04)
+	parsedUrlRec := c.Types.Add(TypeNode{Kind: TyRecord, Name: token.NoString})
+	c.Types.SetRowField(parsedUrlRec, s.InternString("scheme"), TypeString)
+	c.Types.SetRowField(parsedUrlRec, s.InternString("host"), TypeString)
+	c.Types.SetRowField(parsedUrlRec, s.InternString("path"), TypeString)
+	c.Types.SetRowField(parsedUrlRec, s.InternString("rawQuery"), TypeString)
+	c.Types.SetRowField(parsedUrlRec, s.InternString("fragment"), TypeString)
+	def("Url.parse", nil, arrow(TypeString, resOf(parsedUrlRec, TypeString)))
+	def("Url.encode", nil, strToStr)
+	def("Url.decode", nil, arrow(TypeString, resStrStr))
+	def("Url.pathEscape", nil, strToStr)
+	def("Url.pathUnescape", nil, arrow(TypeString, resStrStr))
+	def("Url.parseQuery", nil, arrow(TypeString, resOf(listStrPair, TypeString)))
+	def("Url.buildQuery", nil, arrow(listStrPair, TypeString))
+	def("Url.joinPath", nil, arrow(TypeString, arrow(listStr, resStrStr)))
+
+	// Rand module (W5-F04)
+	def("Rand.int", nil, arrow(TypeInt, TypeInt))
+	def("Rand.intRange", nil, arrow(TypeInt, arrow(TypeInt, TypeInt)))
+	def("Rand.float", nil, arrow(TypeUnit, TypeFloat))
+	def("Rand.bool", nil, arrow(TypeUnit, TypeBool))
+	def("Rand.choice", varsA, arrow(listA, optA))
+	def("Rand.shuffle", varsA, arrow(listA, listA))
+	def("Rand.seededIntList", nil, arrow(TypeInt, arrow(TypeInt, arrow(TypeInt, arrow(TypeInt, listOf(TypeInt))))))
+	def("Rand.seededFloatList", nil, arrow(TypeInt, arrow(TypeInt, listOf(TypeFloat))))
+	def("Rand.seededShuffle", varsA, arrow(TypeInt, arrow(listA, listA)))
 }
 
 func (c *Checker) lazyOf(elem TypeID) TypeID {

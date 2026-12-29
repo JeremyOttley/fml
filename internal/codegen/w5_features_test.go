@@ -255,3 +255,62 @@ let _ = Lazy.force cyc`,
 	}
 	runW5ThreeWayParity(t, cases)
 }
+
+func TestW5F04SystemsStdlib(t *testing.T) {
+	cases := []parityCorpusCase{
+		{
+			name: "w5_f04_path_and_url",
+			src: `let p = Path.joinList ["a"; "b"; ".."; "c.tar.gz"]
+let dir = Path.dir p
+let base = Path.base p
+let ext = Path.ext p
+let (stem, spExt) = Path.splitExt "dir/file.fml"
+let matched = match Path.isMatch "*.fml" "main.fml" with | Ok b -> b | Error _ -> false
+let badPat = match Path.isMatch "[" "x" with | Ok _ -> "ok" | Error _ -> "err"
+let rel = match Path.rel "/a/b" "/a/b/c/d.txt" with | Ok r -> r | Error _ -> ""
+let parsed = match Url.parse "https://example.com:8080/v1/items?b=2&a=1#top" with
+    | Ok u -> $"{u.scheme}|{u.host}|{u.path}|{u.rawQuery}|{u.fragment}"
+    | Error e -> e
+let enc = Url.encode "hello world&x=1"
+let dec = match Url.decode enc with | Ok s -> s | Error e -> e
+let q = match Url.parseQuery "b=2&a=1" with | Ok xs -> Url.buildQuery xs | Error e -> e
+let joined = match Url.joinPath "https://api.example.com/v1" ["users"; "42"] with | Ok s -> s | Error e -> e
+printfn $"{p}|{dir}|{base}|{ext}|{stem}:{spExt}|{matched}|{badPat}|{rel}|{parsed}|{dec}|{q}|{joined}"`,
+			wantOut: "a/c.tar.gz|a|c.tar.gz|.gz|dir/file:.fml|true|err|c/d.txt|https|example.com:8080|/v1/items|b=2&a=1|top|hello world&x=1|a=1&b=2|https://api.example.com/v1/users/42",
+		},
+		{
+			name: "w5_f04_process_run_and_exit_code",
+			src: `let okRes = match Process.run "sh" ["-c"; "printf hi-out; printf hi-err >&2"] with
+    | Ok r -> $"{r.exitCode}:{r.stdout}:{r.stderr}"
+    | Error e -> $"ERR:{e}"
+let failRes = match Process.run "sh" ["-c"; "exit 7"] with
+    | Ok r -> $"{r.exitCode}"
+    | Error e -> $"ERR:{e}"
+let missing = match Process.run "__fml_nonexistent_cmd_xyz__" [] with
+    | Ok _ -> "ok"
+    | Error _ -> "missing"
+let foundSh = match Process.lookPath "sh" with | Some _ -> true | None -> false
+let pidOk = Process.pid () > 0
+printfn $"{okRes}|{failRes}|{missing}|{foundSh}|{pidOk}"`,
+			wantOut: "0:hi-out:hi-err|7|missing|true|true",
+		},
+		{
+			name: "w5_f04_rand_deterministic_and_bounds",
+			src: `let a1 = Rand.seededIntList 42 5 10 20
+let a2 = Rand.seededIntList 42 5 10 20
+let s1 = Rand.seededShuffle 99 [1; 2; 3; 4; 5]
+let s2 = Rand.seededShuffle 99 [1; 2; 3; 4; 5]
+let f1 = Rand.seededFloatList 7 3
+let f2 = Rand.seededFloatList 7 3
+let inRange = List.forall (fn x -> x >= 10 && x < 20) a1
+let fInRange = List.forall (fn x -> x >= 0.0 && x < 1.0) f1
+let rInt = Rand.int 100
+let rRange = Rand.intRange 50 60
+let cEmpty = match Rand.choice [] with | None -> true | Some _ -> false
+let cOne = match Rand.choice [77] with | Some v -> v | None -> 0
+printfn $"{a1 == a2}|{s1 == s2}|{f1 == f2}|{inRange}|{fInRange}|{rInt >= 0 && rInt < 100}|{rRange >= 50 && rRange < 60}|{cEmpty}|{cOne}"`,
+			wantOut: "true|true|true|true|true|true|true|true|77",
+		},
+	}
+	runW5ThreeWayParity(t, cases)
+}
