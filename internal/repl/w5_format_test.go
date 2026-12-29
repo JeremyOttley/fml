@@ -26,6 +26,11 @@ func TestW5FormatStepRangeAndRecordPunning(t *testing.T) {
 			src:      "let x = 1\nlet y = 2\nlet p = { x; y }\n",
 			contains: "{ x = x; y = y }",
 		},
+		{
+			name:     "slice_full_and_open_bounds",
+			src:      "let a = xs.[1..3]\nlet b = xs.[2..]\nlet c = xs.[..4]\nlet d = xs.[..]\n",
+			contains: "let a = xs.[1..3]\nlet b = xs.[2..]\nlet c = xs.[..4]\nlet d = xs.[..]",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

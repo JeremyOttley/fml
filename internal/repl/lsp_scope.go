@@ -746,7 +746,7 @@ func (sb *scopeBuilder) walk(id ast.NodeID, isTop bool) {
 			sb.walk(ast.NodeID(fn.Left), false)
 		}
 
-	case ast.KindIf, ast.KindRange:
+	case ast.KindIf, ast.KindRange, ast.KindSlice:
 		sb.walk(ast.NodeID(n.Left), false)
 		sb.walk(ast.NodeID(n.Right), false)
 		if n.Data != 0 {

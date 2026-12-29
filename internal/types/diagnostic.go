@@ -137,7 +137,7 @@ func (c *Checker) findNodeTokenDepth(id ast.NodeID, tokens []token.Token, depth 
 		}
 		return tryChild(ast.NodeID(n.Right))
 
-	case ast.KindIf, ast.KindMatchArm, ast.KindRange:
+	case ast.KindIf, ast.KindMatchArm, ast.KindRange, ast.KindSlice:
 		if tokIdx, tk, ok := tryChild(ast.NodeID(n.Left)); ok {
 			return tokIdx, tk, true
 		}

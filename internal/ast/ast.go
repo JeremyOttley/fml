@@ -134,6 +134,7 @@ const (
 	KindInterpHole         // {expr[:fmtSpec]} inside KindInterpolatedString (Left = expr, Data = fmtSpec StringID)
 	KindSig                // module type S = sig ... end (Data = name StringID or 0 if inline; Left/Right = Extra slice of specs)
 	KindValDecl            // val x : TypeExpr inside sig (Data = name StringID; Left = typeExpr NodeID; Flags = FlagMutable)
+	KindSlice              // xs.[a..b], xs.[a..], xs.[..b], xs.[..] (Left = target, Right = start or 0, Data = end or 0)
 )
 
 // Binding and node flag constants stored in Node.Flags.

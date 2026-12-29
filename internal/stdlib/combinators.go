@@ -232,6 +232,143 @@ func RegisterCombinators(vm *runtime.VM) {
 	registerSysModule(vm)
 	registerCryptoModule(vm)
 	registerTestModule(vm)
+	registerSliceHelper(vm)
+}
+
+func clampInclusiveSliceBounds(n int64, hasStart bool, start int64, hasEnd bool, end int64) (int64, int64, bool) {
+	if n <= 0 {
+		return 0, 0, false
+	}
+	if !hasStart {
+		start = 0
+	} else if start < 0 {
+		start = 0
+	}
+	if !hasEnd {
+		end = n - 1
+	} else if end >= n {
+		end = n - 1
+	}
+	if start > end || start >= n || end < 0 {
+		return 0, 0, false
+	}
+	return start, end, true
+}
+
+func sliceStringInclusive(s string, hasStart bool, start int64, hasEnd bool, end int64) string {
+	if len(s) == 0 {
+		return ""
+	}
+	// Fast path: check if ASCII; if non-ASCII encountered, count runes.
+	ascii := true
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			ascii = false
+			break
+		}
+	}
+	if ascii {
+		lo, hi, ok := clampInclusiveSliceBounds(int64(len(s)), hasStart, start, hasEnd, end)
+		if !ok {
+			return ""
+		}
+		return s[lo : hi+1]
+	}
+	runeCount := int64(utf8.RuneCountInString(s))
+	lo, hi, ok := clampInclusiveSliceBounds(runeCount, hasStart, start, hasEnd, end)
+	if !ok {
+		return ""
+	}
+	byteStart := 0
+	var rIdx int64
+	for rIdx < lo && byteStart < len(s) {
+		_, sz := utf8.DecodeRuneInString(s[byteStart:])
+		byteStart += sz
+		rIdx++
+	}
+	byteEnd := byteStart
+	for rIdx <= hi && byteEnd < len(s) {
+		_, sz := utf8.DecodeRuneInString(s[byteEnd:])
+		byteEnd += sz
+		rIdx++
+	}
+	return s[byteStart:byteEnd]
+}
+
+func sliceArrayInclusive(av *runtime.ArrayVal, hasStart bool, start int64, hasEnd bool, end int64) *runtime.ArrayVal {
+	lo, hi, ok := clampInclusiveSliceBounds(int64(len(av.Elems)), hasStart, start, hasEnd, end)
+	if !ok {
+		return &runtime.ArrayVal{Elems: nil}
+	}
+	count := int(hi - lo + 1)
+	out := make([]runtime.Value, count)
+	copy(out, av.Elems[lo:hi+1])
+	return &runtime.ArrayVal{Elems: out}
+}
+
+func sliceListInclusive(lv *runtime.ListVal, hasStart bool, start int64, hasEnd bool, end int64) *runtime.ListVal {
+	var n int64
+	for cur := lv; cur != nil && !cur.Empty; cur = cur.Tail {
+		n++
+	}
+	lo, hi, ok := clampInclusiveSliceBounds(n, hasStart, start, hasEnd, end)
+	if !ok {
+		return runtime.EmptyList
+	}
+	cur := lv
+	for i := int64(0); i < lo; i++ {
+		cur = cur.Tail
+	}
+	count := int(hi - lo + 1)
+	slab := make([]runtime.ListVal, count)
+	for i := 0; i < count; i++ {
+		slab[i].Head = runtime.Deref(cur.Head)
+		if i+1 < count {
+			slab[i].Tail = &slab[i+1]
+		} else {
+			slab[i].Tail = runtime.EmptyList
+		}
+		cur = cur.Tail
+	}
+	return &slab[0]
+}
+
+func registerSliceHelper(vm *runtime.VM) {
+	sliceFn := &runtime.BuiltinVal{
+		Name:  "__slice",
+		Arity: 5,
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			hasStartVal, ok := runtime.Deref(args[0]).(runtime.BoolVal)
+			if !ok {
+				return nil, fmt.Errorf("__slice: expected bool for hasStart, got %v", args[0])
+			}
+			hasStart := hasStartVal.V
+			start, err := expectInt("__slice", args[1])
+			if err != nil {
+				return nil, err
+			}
+			hasEndVal, ok := runtime.Deref(args[2]).(runtime.BoolVal)
+			if !ok {
+				return nil, fmt.Errorf("__slice: expected bool for hasEnd, got %v", args[2])
+			}
+			hasEnd := hasEndVal.V
+			end, err := expectInt("__slice", args[3])
+			if err != nil {
+				return nil, err
+			}
+			switch v := runtime.Deref(args[4]).(type) {
+			case runtime.StringVal:
+				return runtime.StringVal{V: sliceStringInclusive(v.V, hasStart, start, hasEnd, end)}, nil
+			case *runtime.ArrayVal:
+				return sliceArrayInclusive(v, hasStart, start, hasEnd, end), nil
+			case *runtime.ListVal:
+				return sliceListInclusive(v, hasStart, start, hasEnd, end), nil
+			default:
+				return nil, fmt.Errorf("cannot slice value of type %T", v)
+			}
+		},
+	}
+	vm.DefineGlobal("__slice", sliceFn)
 }
 
 func listToSlice(v runtime.Value) ([]runtime.Value, error) {
@@ -888,6 +1025,26 @@ func registerListModule(vm *runtime.VM) {
 		},
 	}
 
+	listSlice := &runtime.BuiltinVal{
+		Name:  "List.slice",
+		Arity: 3,
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			start, err := expectInt("List.slice", args[0])
+			if err != nil {
+				return nil, err
+			}
+			end, err := expectInt("List.slice", args[1])
+			if err != nil {
+				return nil, err
+			}
+			lv, ok := runtime.Deref(args[2]).(*runtime.ListVal)
+			if !ok {
+				return nil, fmt.Errorf("List.slice: expected List, got %v", args[2])
+			}
+			return sliceListInclusive(lv, true, start, true, end), nil
+		},
+	}
+
 	defineModuleRecord(vm, "List", map[string]runtime.Value{
 		"empty":       runtime.EmptyList,
 		"isEmpty":     listIsEmpty,
@@ -915,6 +1072,7 @@ func registerListModule(vm *runtime.VM) {
 		"chunkBySize": listChunkBySize,
 		"windowed":    listWindowed,
 		"rangeStep":   listRangeStep,
+		"slice":       listSlice,
 	})
 }
 
@@ -1369,6 +1527,26 @@ func registerArrayModule(vm *runtime.VM) {
 		},
 	}
 
+	arrSlice := &runtime.BuiltinVal{
+		Name:  "Array.slice",
+		Arity: 3,
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			start, err := expectInt("Array.slice", args[0])
+			if err != nil {
+				return nil, err
+			}
+			end, err := expectInt("Array.slice", args[1])
+			if err != nil {
+				return nil, err
+			}
+			av, ok := runtime.Deref(args[2]).(*runtime.ArrayVal)
+			if !ok {
+				return nil, fmt.Errorf("Array.slice: expected Array, got %v", args[2])
+			}
+			return sliceArrayInclusive(av, true, start, true, end), nil
+		},
+	}
+
 	defineModuleRecord(vm, "Array", map[string]runtime.Value{
 		"length":    arrLength,
 		"get":       arrGet,
@@ -1389,6 +1567,7 @@ func registerArrayModule(vm *runtime.VM) {
 		"append":    arrAppend,
 		"sub":       arrSub,
 		"rangeStep": arrRangeStep,
+		"slice":     arrSlice,
 	})
 }
 
@@ -1836,6 +2015,26 @@ func registerStringModule(vm *runtime.VM) {
 		},
 	}
 
+	strSlice := &runtime.BuiltinVal{
+		Name:  "String.slice",
+		Arity: 3,
+		Fn: func(_ *runtime.VM, args []runtime.Value) (runtime.Value, error) {
+			start, err := expectInt("String.slice", args[0])
+			if err != nil {
+				return nil, err
+			}
+			end, err := expectInt("String.slice", args[1])
+			if err != nil {
+				return nil, err
+			}
+			sv, err := expectString("String.slice", args[2])
+			if err != nil {
+				return nil, err
+			}
+			return runtime.StringVal{V: sliceStringInclusive(sv, true, start, true, end)}, nil
+		},
+	}
+
 	defineModuleRecord(vm, "String", map[string]runtime.Value{
 		"length":      strLength,
 		"isEmpty":     strIsEmpty,
@@ -1851,6 +2050,7 @@ func registerStringModule(vm *runtime.VM) {
 		"indexOf":     strIndexOf,
 		"lastIndexOf": strLastIndexOf,
 		"substring":   strSubstring,
+		"slice":       strSlice,
 		"repeat":      strRepeat,
 		"padLeft":     strPadLeft,
 		"padRight":    strPadRight,

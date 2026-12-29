@@ -1871,7 +1871,7 @@ func (f *formatter) nodeStartTokenIdx(id ast.NodeID, allowZero bool) (uint32, bo
 			}
 			return idx, true
 		}
-	case ast.KindInfix, ast.KindApply, ast.KindFieldAccess,
+	case ast.KindInfix, ast.KindApply, ast.KindFieldAccess, ast.KindSlice,
 		ast.KindPipeRight, ast.KindPipeLeft, ast.KindCompose,
 		ast.KindRange, ast.KindMutate:
 		if n.Left != 0 {
@@ -2945,6 +2945,25 @@ func (f *formatter) formatDoc(id ast.NodeID, allowZero bool) *stdlib.Doc {
 			recvDoc = f.seq(f.text("("), recvDoc, f.text(")"))
 		}
 		return f.seq(recvDoc, f.text("."+s.String(token.StringID(n.Data))))
+
+	case ast.KindSlice:
+		recvID := ast.NodeID(n.Left)
+		recvDoc := f.formatDoc(recvID, false)
+		if fieldRecvNeedsParens(f.arena, recvID) {
+			recvDoc = f.seq(f.text("("), recvDoc, f.text(")"))
+		}
+		var startDoc, endDoc *stdlib.Doc
+		if n.Right != 0 {
+			startDoc = f.formatDoc(ast.NodeID(n.Right), false)
+		} else {
+			startDoc = f.text("")
+		}
+		if n.Data != 0 {
+			endDoc = f.formatDoc(ast.NodeID(n.Data), false)
+		} else {
+			endDoc = f.text("")
+		}
+		return f.seq(recvDoc, f.text(".["), startDoc, f.text(".."), endDoc, f.text("]"))
 
 	case ast.KindMeasure:
 		if n.Left == 0 {

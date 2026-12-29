@@ -615,6 +615,38 @@ func (c *Checker) inferNodeBody(id ast.NodeID, n ast.Node) (TypeID, error) {
 		}
 		return c.recordNodeType(id, c.Types.Add(TypeNode{Kind: TySeq, Left: uint32(TypeInt)})), nil
 
+	case ast.KindSlice:
+		targetTy, err := c.inferNode(ast.NodeID(n.Left))
+		if err != nil {
+			return NoType, err
+		}
+		if n.Right != 0 {
+			sTy, err := c.inferNode(ast.NodeID(n.Right))
+			if err != nil {
+				return NoType, err
+			}
+			if err := c.Types.Unify(sTy, TypeInt); err != nil {
+				return NoType, err
+			}
+		}
+		if n.Data != 0 {
+			eTy, err := c.inferNode(ast.NodeID(n.Data))
+			if err != nil {
+				return NoType, err
+			}
+			if err := c.Types.Unify(eTy, TypeInt); err != nil {
+				return NoType, err
+			}
+		}
+		rt := c.Types.Find(targetTy)
+		if rt != TypeString {
+			rk := c.Types.Nodes[rt].Kind
+			if rk != TyList && rk != TyArray && rk != TyVar {
+				return NoType, fmt.Errorf("cannot slice value of type %s (expected string, list, or array)", c.Types.Format(rt))
+			}
+		}
+		return c.recordNodeType(id, rt), nil
+
 	case ast.KindSeq:
 		bodyID := ast.NodeID(n.Left)
 		prevBuilder := c.ActiveBuilder

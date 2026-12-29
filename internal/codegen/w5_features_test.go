@@ -123,3 +123,66 @@ printfn $"{l1}|{l2}|{l3}|{l4}|{a1}|{a2}|{a3}|{s1}|{acc}"`,
 	}
 	runW5ThreeWayParity(t, cases)
 }
+
+func TestW5F02CollectionAndStringSlicing(t *testing.T) {
+	cases := []parityCorpusCase{
+		{
+			name: "w5_f02_slice_string_ascii_and_utf8",
+			src: `let s = "abcdef"
+let u = "αβγδε"
+let a = s.[1..3]
+let b = s.[2..]
+let c = s.[..2]
+let d = s.[..]
+let e = s.[4..2]
+let f = s.[-5..1]
+let g = s.[4..99]
+let h = u.[1..3]
+let i = String.slice 1 3 s
+printfn $"{a}|{b}|{c}|{d}|{e}|{f}|{g}|{h}|{i}"`,
+			wantOut: "bcd|cdef|abc|abcdef||ab|ef|βγδ|bcd",
+		},
+		{
+			name: "w5_f02_slice_array_and_list_and_placeholder",
+			src: `let arr = [| 10; 20; 30; 40; 50 |]
+let subArr = arr.[1..3]
+let _ = Array.set subArr 0 999
+let xs = [1; 2; 3; 4; 5]
+let ys = xs.[1..3]
+let head2 = xs.[..1]
+let tail2 = xs.[3..]
+let copyAll = xs.[..]
+let empty = xs.[10..20]
+let words = ["hello"; "world"; "fml"]
+let prefixes = words |> List.map _.[0..1]
+let viaMod = (List.slice 2 4 xs, Array.slice 2 4 arr)
+printfn $"{arr.[1..1]}|{subArr}|{ys}|{head2}|{tail2}|{copyAll}|{empty}|{prefixes}|{viaMod}"`,
+			wantOut: "[|20|]|[|999; 30; 40|]|[2; 3; 4]|[1; 2]|[4; 5]|[1; 2; 3; 4; 5]|[]|[he; wo; fm]|([3; 4; 5], [|30; 40; 50|])",
+		},
+		{
+			name: "w5_f02_slice_polymorphic_and_chained",
+			src: `let mid xs = xs.[1..3]
+let s = mid "012345"
+let l = mid [0; 1; 2; 3; 4; 5]
+let a = mid [| 0; 1; 2; 3; 4; 5 |]
+let ch = "abcdef".[1..4].[1..2]
+printfn $"{s}|{l}|{a}|{ch}"`,
+			wantOut: "123|[1; 2; 3]|[|1; 2; 3|]|cd",
+		},
+	}
+	runW5ThreeWayParity(t, cases)
+
+	// Compile-time type error on slicing non-sliceable type.
+	t.Run("w5_f02_slice_int_type_error", func(t *testing.T) {
+		p, root, err := parser.ParseSource([]byte(`let bad = (42).[0..1]`), nil)
+		if err != nil {
+			t.Fatalf("parse failed: %v", err)
+		}
+		chk := types.NewChecker(p.Arena, types.NewTypeArena(64, p.Arena.Strings))
+		if _, err := chk.Infer(root); err == nil {
+			t.Fatalf("expected type error when slicing int")
+		} else if !strings.Contains(err.Error(), "cannot slice") {
+			t.Fatalf("expected 'cannot slice' error, got: %v", err)
+		}
+	})
+}

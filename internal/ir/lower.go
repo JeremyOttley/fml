@@ -508,6 +508,32 @@ func (l *Lowerer) lowerNode(id ast.NodeID, tailPos bool) InstrID {
 			Arg1:  uint32(eID),
 		})
 
+	case ast.KindSlice:
+		targetID := l.lowerNode(ast.NodeID(n.Left), false)
+		var hasStartData, hasEndData uint64
+		var startID, endID InstrID
+		if n.Right != 0 {
+			hasStartData = 1
+			startID = l.lowerNode(ast.NodeID(n.Right), false)
+		} else {
+			startID = l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: 0})
+		}
+		if n.Data != 0 {
+			hasEndData = 1
+			endID = l.lowerNode(ast.NodeID(n.Data), false)
+		} else {
+			endID = l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstInt, Data: 0})
+		}
+		hasStartID := l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstBool, Data: hasStartData})
+		hasEndID := l.Prog.Emit(IRInstr{Kind: IRConst, SubOp: ConstBool, Data: hasEndData})
+		sym := l.AST.Strings.InternString("__slice")
+		fn := l.Prog.Emit(IRInstr{Kind: IRVar, Data: uint64(sym)})
+		app1 := l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(fn), Arg1: uint32(hasStartID)})
+		app2 := l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(app1), Arg1: uint32(startID)})
+		app3 := l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(app2), Arg1: uint32(hasEndID)})
+		app4 := l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(app3), Arg1: uint32(endID)})
+		return l.Prog.Emit(IRInstr{Kind: IRApp, Arg0: uint32(app4), Arg1: uint32(targetID)})
+
 	case ast.KindOption:
 		var tag token.StringID
 		var payload InstrID = NoInstr

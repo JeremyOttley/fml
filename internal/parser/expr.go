@@ -262,13 +262,13 @@ func (p *Parser) parsePrimary() ast.NodeID {
 	case token.TokenString:
 		p.advance()
 		sid := p.decodeStringTok(tk)
-		return p.Arena.Add(ast.Node{
+		return p.parsePostfixDot(p.Arena.Add(ast.Node{
 			Kind:     ast.KindString,
 			TokenIdx: tokIdx,
 			Data:     uint64(sid),
-		})
+		}))
 	case token.TokenInterpLiteral, token.TokenInterpStart:
-		return p.parseInterpolatedString()
+		return p.parsePostfixDot(p.parseInterpolatedString())
 	case token.TokenTrue:
 		p.advance()
 		return p.Arena.Add(ast.Node{
@@ -320,26 +320,15 @@ func (p *Parser) parsePrimary() ast.NodeID {
 			TokenIdx: tokIdx,
 			Data:     uint64(sid),
 		})
-		for p.peek().Kind == token.TokenDot {
-			p.advance()
-			fTok := p.expect(token.TokenIdent)
-			fID := p.internTok(fTok)
-			node = p.Arena.Add(ast.Node{
-				Kind:     ast.KindFieldAccess,
-				TokenIdx: p.prevTokIdx(),
-				Left:     uint32(node),
-				Data:     uint64(fID),
-			})
-		}
-		return node
+		return p.parsePostfixDot(node)
 	case token.TokenLParen:
-		return p.parseParenOrTuple()
+		return p.parsePostfixDot(p.parseParenOrTuple())
 	case token.TokenLBrack:
-		return p.parseListLiteral()
+		return p.parsePostfixDot(p.parseListLiteral())
 	case token.TokenLArray:
-		return p.parseArrayLiteral()
+		return p.parsePostfixDot(p.parseArrayLiteral())
 	case token.TokenLBrace:
-		return p.parseBraceRecordOrObjExpr()
+		return p.parsePostfixDot(p.parseBraceRecordOrObjExpr())
 	case token.TokenLQuote:
 		return p.parseQuotation()
 	case token.TokenUnderscore:
@@ -349,6 +338,53 @@ func (p *Parser) parsePrimary() ast.NodeID {
 		p.advance()
 		return ast.NoNode
 	}
+}
+
+func (p *Parser) parsePostfixDot(node ast.NodeID) ast.NodeID {
+	for p.peek().Kind == token.TokenDot {
+		p.advance()
+		if p.peek().Kind == token.TokenLBrack {
+			brackTokIdx := p.curTokIdx()
+			p.advance()
+			savedBase := p.placeholderBase
+			savedBare := p.barePlaceholder
+			p.placeholderBase = len(p.placeholderParams)
+			p.barePlaceholder = ast.NoNode
+			var startNode, endNode ast.NodeID
+			if p.match(token.TokenRange) {
+				if p.peek().Kind != token.TokenRBrack {
+					endNode = p.parseExpr(0)
+				}
+			} else {
+				startNode = p.parseExpr(precConsAppend)
+				p.expect(token.TokenRange)
+				if p.peek().Kind != token.TokenRBrack {
+					endNode = p.parseExpr(0)
+				}
+			}
+			p.placeholderParams = p.placeholderParams[:p.placeholderBase]
+			p.placeholderBase = savedBase
+			p.barePlaceholder = savedBare
+			p.expect(token.TokenRBrack)
+			node = p.Arena.Add(ast.Node{
+				Kind:     ast.KindSlice,
+				TokenIdx: brackTokIdx,
+				Left:     uint32(node),
+				Right:    uint32(startNode),
+				Data:     uint64(endNode),
+			})
+			continue
+		}
+		fTok := p.expect(token.TokenIdent)
+		fID := p.internTok(fTok)
+		node = p.Arena.Add(ast.Node{
+			Kind:     ast.KindFieldAccess,
+			TokenIdx: p.prevTokIdx(),
+			Left:     uint32(node),
+			Data:     uint64(fID),
+		})
+	}
+	return node
 }
 
 func (p *Parser) parseUnderscoreExpr() ast.NodeID {
@@ -373,18 +409,7 @@ func (p *Parser) parseUnderscoreExpr() ast.NodeID {
 		}
 		return node
 	}
-	for p.peek().Kind == token.TokenDot {
-		p.advance()
-		fTok := p.expect(token.TokenIdent)
-		fID := p.internTok(fTok)
-		node = p.Arena.Add(ast.Node{
-			Kind:     ast.KindFieldAccess,
-			TokenIdx: p.prevTokIdx(),
-			Left:     uint32(node),
-			Data:     uint64(fID),
-		})
-	}
-	return node
+	return p.parsePostfixDot(node)
 }
 
 func (p *Parser) parseAppArg() ast.NodeID {

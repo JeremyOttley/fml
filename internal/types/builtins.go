@@ -257,6 +257,7 @@ func (c *Checker) registerCombinatorTypes() {
 	def("List.chunkBySize", varsA, arrow(TypeInt, arrow(listA, listListA)))
 	def("List.windowed", varsA, arrow(TypeInt, arrow(listA, listListA)))
 	def("List.rangeStep", nil, arrow(TypeInt, arrow(TypeInt, arrow(TypeInt, listOf(TypeInt)))))
+	def("List.slice", varsA, arrow(TypeInt, arrow(TypeInt, arrow(listA, listA))))
 
 	// Array combinators
 	def("Array.length", varsA, arrow(arrA, TypeInt))
@@ -278,6 +279,7 @@ func (c *Checker) registerCombinatorTypes() {
 	def("Array.append", varsA, arrow(arrA, arrow(arrA, arrA)))
 	def("Array.sub", varsA, arrow(arrA, arrow(TypeInt, arrow(TypeInt, arrA))))
 	def("Array.rangeStep", nil, arrow(TypeInt, arrow(TypeInt, arrow(TypeInt, arrOf(TypeInt)))))
+	def("Array.slice", varsA, arrow(TypeInt, arrow(TypeInt, arrow(arrA, arrA))))
 
 	// Seq combinators
 	def("Seq.empty", varsA, seqA)
@@ -316,6 +318,7 @@ func (c *Checker) registerCombinatorTypes() {
 	def("String.indexOf", nil, arrow(TypeString, strToInt))
 	def("String.lastIndexOf", nil, arrow(TypeString, strToInt))
 	def("String.substring", nil, arrow(TypeInt, arrow(TypeInt, strToStr)))
+	def("String.slice", nil, arrow(TypeInt, arrow(TypeInt, strToStr)))
 	def("String.repeat", nil, arrow(TypeInt, strToStr))
 	def("String.padLeft", nil, arrow(TypeInt, strStrToStr))
 	def("String.padRight", nil, arrow(TypeInt, strStrToStr))
