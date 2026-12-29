@@ -314,3 +314,46 @@ printfn $"{a1 == a2}|{s1 == s2}|{f1 == f2}|{inRange}|{fInRange}|{rInt >= 0 && rI
 	}
 	runW5ThreeWayParity(t, cases)
 }
+
+func TestW5F05DataStructsStdlib(t *testing.T) {
+	cases := []parityCorpusCase{
+		{
+			name: "w5_f05_bytes_operations_and_slice",
+			src: `let b1: Bytes = Bytes.ofString "hello"
+let b2 = Bytes.ofString " world"
+let joined = Bytes.append b1 b2
+let cat = Bytes.concat [b1; Bytes.ofString "-"; b2]
+let sub = joined.[1..4]
+let sub2 = Bytes.slice 6 10 joined
+let hx = Bytes.toHex (Bytes.ofString "AB")
+let fromHx = match Bytes.fromHex hx with | Ok b -> Bytes.toString b | Error e -> e
+let b64 = Bytes.toBase64 b1
+let fromB64 = match Bytes.fromBase64 b64 with | Ok b -> Bytes.toString b | Error e -> e
+let fromLst = match Bytes.ofList [65; 66; 67] with | Ok b -> Bytes.toList b | Error _ -> []
+let g0 = match Bytes.get 0 b1 with | Some v -> v | None -> -1
+printfn $"{Bytes.length joined}|{Bytes.isEmpty Bytes.empty}|{Bytes.toString sub}|{Bytes.toString sub2}|{Bytes.toString cat}|{hx}|{fromHx}|{b64}|{fromB64}|{fromLst}|{g0}|{Bytes.equal sub (Bytes.ofString "ello")}"`,
+			wantOut: "11|true|ello|world|hello- world|4142|AB|aGVsbG8=|hello|[65; 66; 67]|104|true",
+		},
+		{
+			name: "w5_f05_deque_persistent_ops",
+			src: `let d = Deque.empty |> Deque.pushBack 2 |> Deque.pushFront 1 |> Deque.pushBack 3 |> Deque.pushFront 0
+let pf = match Deque.peekFront d with | Some v -> v | None -> -1
+let pb = match Deque.peekBack d with | Some v -> v | None -> -1
+let (h, d2) = match Deque.popFront d with | Some p -> p | None -> (-1, d)
+let (t, d3) = match Deque.popBack d2 with | Some p -> p | None -> (-1, d2)
+printfn $"{Deque.length d}|{pf}|{pb}|{h}|{t}|{Deque.toList d}|{Deque.toList d3}|{Deque.toList (Deque.rev d)}"`,
+			wantOut: "4|0|3|0|3|[0; 1; 2; 3]|[1; 2]|[3; 2; 1; 0]",
+		},
+		{
+			name: "w5_f05_priority_queue_heap_sort_and_merge",
+			src: `let pq1 = PriorityQueue.ofList [5; 1; 4; 2; 3]
+let pq2 = PriorityQueue.empty |> PriorityQueue.push 9 |> PriorityQueue.push 0
+let pq3 = PriorityQueue.merge pq1 pq2
+let pk = match PriorityQueue.peek pq3 with | Some v -> v | None -> -1
+let (m, rest) = match PriorityQueue.pop pq3 with | Some p -> p | None -> (-1, pq3)
+printfn $"{PriorityQueue.length pq3}|{pk}|{m}|{PriorityQueue.toList pq1}|{PriorityQueue.toList rest}"`,
+			wantOut: "7|0|0|[1; 2; 3; 4; 5]|[1; 2; 3; 4; 5; 9]",
+		},
+	}
+	runW5ThreeWayParity(t, cases)
+}

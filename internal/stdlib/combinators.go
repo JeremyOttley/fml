@@ -235,6 +235,7 @@ func RegisterCombinators(vm *runtime.VM) {
 	registerSliceHelper(vm)
 	RegisterLazy(vm)
 	RegisterSystems(vm)
+	RegisterDataStructs(vm)
 }
 
 func clampInclusiveSliceBounds(n int64, hasStart bool, start int64, hasEnd bool, end int64) (int64, int64, bool) {
@@ -365,6 +366,8 @@ func registerSliceHelper(vm *runtime.VM) {
 				return sliceArrayInclusive(v, hasStart, start, hasEnd, end), nil
 			case *runtime.ListVal:
 				return sliceListInclusive(v, hasStart, start, hasEnd, end), nil
+			case *runtime.BytesVal:
+				return sliceBytesInclusive(v, hasStart, start, hasEnd, end), nil
 			default:
 				return nil, fmt.Errorf("cannot slice value of type %T", v)
 			}

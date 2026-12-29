@@ -5,8 +5,10 @@
 package runtime
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -64,6 +66,27 @@ type StringVal struct{ V string }
 
 func (StringVal) isValue()         {}
 func (s StringVal) String() string { return s.V }
+
+// BytesVal represents an immutable byte buffer (`Bytes`) with structural equality and ordering.
+type BytesVal struct{ Data []byte }
+
+// NewBytesVal clones src into an immutable BytesVal (cap == len).
+func NewBytesVal(src []byte) *BytesVal {
+	if len(src) == 0 {
+		return EmptyBytes
+	}
+	cp := make([]byte, len(src))
+	copy(cp, src)
+	return &BytesVal{Data: cp}
+}
+
+// EmptyBytes is the canonical zero-length BytesVal.
+var EmptyBytes = &BytesVal{}
+
+func (*BytesVal) isValue() {}
+func (b *BytesVal) String() string {
+	return "bytes(" + hex.EncodeToString(b.Data) + ")"
+}
 
 // TupleVal represents a heterogeneous tuple `(v1, v2, ...)`.
 type TupleVal struct{ Elems []Value }
@@ -917,6 +940,13 @@ func hashValue(v Value) uint64 {
 		return fnvMix(fnvMix(h, 5), math.Float64bits(f))
 	case StringVal:
 		return fnvHashString(fnvMix(h, 6), tv.V)
+	case *BytesVal:
+		h = fnvMix(h, 19)
+		for _, by := range tv.Data {
+			h ^= uint64(by)
+			h *= 1099511628211
+		}
+		return h
 	case TupleVal:
 		h = fnvMix(h, 7)
 		h = fnvMix(h, uint64(len(tv.Elems)))
@@ -1537,6 +1567,9 @@ func ValuesEqual(a, b Value) bool {
 	case StringVal:
 		vb, ok := b.(StringVal)
 		return ok && va.V == vb.V
+	case *BytesVal:
+		vb, ok := b.(*BytesVal)
+		return ok && bytes.Equal(va.Data, vb.Data)
 	case TupleVal:
 		vb, ok := b.(TupleVal)
 		if !ok || len(va.Elems) != len(vb.Elems) {
@@ -1717,6 +1750,10 @@ func compareValuesImpl(a, b Value, totalOrder bool) (int, bool) {
 	case StringVal:
 		if vb, ok := b.(StringVal); ok {
 			return strings.Compare(va.V, vb.V), true
+		}
+	case *BytesVal:
+		if vb, ok := b.(*BytesVal); ok {
+			return bytes.Compare(va.Data, vb.Data), true
 		}
 	case TupleVal:
 		if vb, ok := b.(TupleVal); ok {

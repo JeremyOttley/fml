@@ -30,6 +30,9 @@ func (c *Checker) registerBuiltins() {
 	c.symSelectCase = s.InternString("SelectCase")
 	c.symLazy = s.InternString("lazy")
 	c.symLazyCap = s.InternString("Lazy")
+	c.symBytes = s.InternString("Bytes")
+	c.symDeque = s.InternString("Deque")
+	c.symPriorityQueue = s.InternString("PriorityQueue")
 
 	c.NamedTypes[s.InternString("unit")] = TypeUnit
 	c.NamedTypes[s.InternString("bool")] = TypeBool
@@ -217,7 +220,8 @@ func (c *Checker) registerCombinatorTypes() {
 		"List", "Array", "Seq", "String", "Option", "Result", "Async", "Test",
 		"Map", "Set", "Regex", "Math", "Time", "Sys", "Crypto", "File", "Json",
 		"Http", "Dict", "StringBuilder", "Chan", "Format", "Mailbox", "ReplyChannel",
-		"Quote", "Csv", "Env", "Lazy", "Path", "Process", "Url", "Rand", "option", "result", "async", "task",
+		"Quote", "Csv", "Env", "Lazy", "Path", "Process", "Url", "Rand",
+		"Bytes", "Deque", "PriorityQueue", "option", "result", "async", "task",
 	} {
 		c.qualPrefixes[s.InternString(mod)] = true
 	}
@@ -661,6 +665,70 @@ func (c *Checker) registerCombinatorTypes() {
 	def("Rand.seededIntList", nil, arrow(TypeInt, arrow(TypeInt, arrow(TypeInt, arrow(TypeInt, listOf(TypeInt))))))
 	def("Rand.seededFloatList", nil, arrow(TypeInt, arrow(TypeInt, listOf(TypeFloat))))
 	def("Rand.seededShuffle", varsA, arrow(TypeInt, arrow(listA, listA)))
+
+	// Bytes module (W5-F05)
+	bytesTy := c.Types.Add(TypeNode{Kind: TyADT, Name: c.symBytes})
+	c.NamedTypes[c.symBytes] = bytesTy
+	resBytesStr := resOf(bytesTy, TypeString)
+	def("Bytes.empty", nil, bytesTy)
+	def("Bytes.ofString", nil, arrow(TypeString, bytesTy))
+	def("Bytes.toString", nil, arrow(bytesTy, TypeString))
+	def("Bytes.ofList", nil, arrow(listOf(TypeInt), resBytesStr))
+	def("Bytes.toList", nil, arrow(bytesTy, listOf(TypeInt)))
+	def("Bytes.length", nil, arrow(bytesTy, TypeInt))
+	def("Bytes.isEmpty", nil, arrow(bytesTy, TypeBool))
+	def("Bytes.get", nil, arrow(TypeInt, arrow(bytesTy, optOf(TypeInt))))
+	def("Bytes.slice", nil, arrow(TypeInt, arrow(TypeInt, arrow(bytesTy, bytesTy))))
+	def("Bytes.append", nil, arrow(bytesTy, arrow(bytesTy, bytesTy)))
+	def("Bytes.concat", nil, arrow(listOf(bytesTy), bytesTy))
+	def("Bytes.toHex", nil, arrow(bytesTy, TypeString))
+	def("Bytes.fromHex", nil, arrow(TypeString, resBytesStr))
+	def("Bytes.toBase64", nil, arrow(bytesTy, TypeString))
+	def("Bytes.fromBase64", nil, arrow(TypeString, resBytesStr))
+	def("Bytes.equal", nil, arrow(bytesTy, arrow(bytesTy, TypeBool)))
+
+	// Deque module (W5-F05)
+	dequeOf := func(elem TypeID) TypeID {
+		extra2[0] = elem
+		start, count := c.Types.AddExtra(extra2[:1])
+		return c.Types.Add(TypeNode{Kind: TyADT, Name: c.symDeque, Left: start, Right: count})
+	}
+	dequeA := dequeOf(a)
+	extra2[0], extra2[1] = a, dequeA
+	dqPairStart, dqPairCount := c.Types.AddExtra(extra2[:2])
+	dqPairA := c.Types.Add(TypeNode{Kind: TyTuple, Left: dqPairStart, Right: dqPairCount})
+	def("Deque.empty", varsA, dequeA)
+	def("Deque.isEmpty", varsA, arrow(dequeA, TypeBool))
+	def("Deque.length", varsA, arrow(dequeA, TypeInt))
+	def("Deque.pushFront", varsA, arrow(a, arrow(dequeA, dequeA)))
+	def("Deque.pushBack", varsA, arrow(a, arrow(dequeA, dequeA)))
+	def("Deque.peekFront", varsA, arrow(dequeA, optA))
+	def("Deque.peekBack", varsA, arrow(dequeA, optA))
+	def("Deque.popFront", varsA, arrow(dequeA, optOf(dqPairA)))
+	def("Deque.popBack", varsA, arrow(dequeA, optOf(dqPairA)))
+	def("Deque.ofList", varsA, arrow(listA, dequeA))
+	def("Deque.toList", varsA, arrow(dequeA, listA))
+	def("Deque.rev", varsA, arrow(dequeA, dequeA))
+
+	// PriorityQueue module (W5-F05)
+	pqOf := func(elem TypeID) TypeID {
+		extra2[0] = elem
+		start, count := c.Types.AddExtra(extra2[:1])
+		return c.Types.Add(TypeNode{Kind: TyADT, Name: c.symPriorityQueue, Left: start, Right: count})
+	}
+	pqA := pqOf(a)
+	extra2[0], extra2[1] = a, pqA
+	pqPairStart, pqPairCount := c.Types.AddExtra(extra2[:2])
+	pqPairA := c.Types.Add(TypeNode{Kind: TyTuple, Left: pqPairStart, Right: pqPairCount})
+	def("PriorityQueue.empty", varsA, pqA)
+	def("PriorityQueue.isEmpty", varsA, arrow(pqA, TypeBool))
+	def("PriorityQueue.length", varsA, arrow(pqA, TypeInt))
+	def("PriorityQueue.push", varsA, arrow(a, arrow(pqA, pqA)))
+	def("PriorityQueue.peek", varsA, arrow(pqA, optA))
+	def("PriorityQueue.pop", varsA, arrow(pqA, optOf(pqPairA)))
+	def("PriorityQueue.merge", varsA, arrow(pqA, arrow(pqA, pqA)))
+	def("PriorityQueue.ofList", varsA, arrow(listA, pqA))
+	def("PriorityQueue.toList", varsA, arrow(pqA, listA))
 }
 
 func (c *Checker) lazyOf(elem TypeID) TypeID {

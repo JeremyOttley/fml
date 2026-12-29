@@ -117,6 +117,9 @@ type Checker struct {
 	symSelectCase              token.StringID
 	symLazy                    token.StringID
 	symLazyCap                 token.StringID
+	symBytes                   token.StringID
+	symDeque                   token.StringID
+	symPriorityQueue           token.StringID
 	typeEnvUndoDepth           int
 	undoNamedTypes             []undoNamedTypeEntry
 	undoTypeAliases            []undoTypeAliasEntry
@@ -642,9 +645,10 @@ func (c *Checker) inferNodeBody(id ast.NodeID, n ast.Node) (TypeID, error) {
 		}
 		rt := c.Types.Find(targetTy)
 		if rt != TypeString {
-			rk := c.Types.Nodes[rt].Kind
-			if rk != TyList && rk != TyArray && rk != TyVar {
-				return NoType, fmt.Errorf("cannot slice value of type %s (expected string, list, or array)", c.Types.Format(rt))
+			rn := c.Types.Nodes[rt]
+			isBytes := rn.Kind == TyADT && rn.Right == 0 && rn.Name == c.symBytes
+			if rn.Kind != TyList && rn.Kind != TyArray && rn.Kind != TyVar && !isBytes {
+				return NoType, fmt.Errorf("cannot slice value of type %s (expected string, list, array, or Bytes)", c.Types.Format(rt))
 			}
 		}
 		return c.recordNodeType(id, rt), nil
