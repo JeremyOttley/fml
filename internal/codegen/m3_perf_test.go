@@ -12,6 +12,7 @@ import (
 
 	"fml/internal/ir"
 	"fml/internal/parser"
+	"fml/internal/runtime"
 	"fml/internal/types"
 )
 
@@ -988,5 +989,76 @@ $"{label}:{s}"
 	// Verify the emitted Go source is valid formatted Go too.
 	if _, err := EmitGoSourceWithOptions(prog, AOTOptions{SkipDisassembly: true, SkipFormat: false}); err != nil {
 		t.Fatalf("EmitGoSourceWithOptions (formatted) failed: %v", err)
+	}
+}
+
+func TestW6F02NativeEmitterAndScalarAnalysisParity(t *testing.T) {
+	src := `
+type Op = Add of int | Sub of int | Zero
+type Pair = { a: int; b: int }
+let makePair x =
+    let lo = -17
+    let edge1 = -16
+    let edge2 = 255
+    let hi = 256
+    { a = x + lo + edge1; b = x + edge2 + hi }
+let rec foldOps n acc =
+    if n <= 0 then acc
+    else
+        let op = if n % 2 == 0 then Add n else Sub 1
+        let delta =
+            match op with
+            | Add k when k > 4 -> k
+            | Add k -> k + 1
+            | Sub k -> -k
+            | Zero -> 0
+        foldOps (n - 1) (acc + delta)
+let p = makePair 10
+let total = foldOps 10 (p.a + p.b)
+total
+`
+	prog := compileSourceForCodegenTest(t, src, true)
+	opts := AOTOptions{SkipDisassembly: true, SkipFormat: true}
+	out1, err := EmitGoSourceWithOptions(prog, opts)
+	if err != nil {
+		t.Fatalf("EmitGoSourceWithOptions 1 failed: %v", err)
+	}
+	out2, err := EmitGoSourceWithOptions(prog, opts)
+	if err != nil {
+		t.Fatalf("EmitGoSourceWithOptions 2 failed: %v", err)
+	}
+	if string(out1) != string(out2) {
+		t.Fatalf("expected byte-for-byte deterministic BuildFast emission across runs")
+	}
+	// Verify formatted Go source parses cleanly (valid syntax for all streamed blocks/switches/literals).
+	formatted, err := EmitGoSourceWithOptions(prog, AOTOptions{SkipDisassembly: true, SkipFormat: false})
+	if err != nil {
+		t.Fatalf("EmitGoSourceWithOptions formatted failed: %v", err)
+	}
+	if !strings.Contains(string(formatted), "aotFn_") {
+		t.Fatalf("expected native aotFn_ functions in emitted Go source")
+	}
+
+	// Verify AOT binary matches VM execution exactly.
+	vm := runtime.NewVM(prog)
+	vmVal, err := vm.Run()
+	if err != nil {
+		t.Fatalf("VM Run failed: %v", err)
+	}
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "w6f02.fml")
+	binPath := filepath.Join(dir, "w6f02_bin")
+	if err := os.WriteFile(srcPath, []byte(src), 0600); err != nil {
+		t.Fatalf("write failed: %v", err)
+	}
+	if err := BuildBinary(srcPath, binPath); err != nil {
+		t.Fatalf("BuildBinary failed: %v", err)
+	}
+	out, err := exec.Command(binPath).CombinedOutput()
+	if err != nil {
+		t.Fatalf("AOT binary run failed: %v\n%s", err, string(out))
+	}
+	if strings.TrimSpace(string(out)) != vmVal.String() {
+		t.Fatalf("AOT output %q != VM output %q", strings.TrimSpace(string(out)), vmVal.String())
 	}
 }

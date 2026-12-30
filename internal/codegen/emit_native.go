@@ -20,14 +20,154 @@ type nativeFallbackCtx struct {
 	active map[ir.InstrID]*nativeFallbackLabel
 }
 
+var smallInt64Literals = func() [272]string {
+	var t [272]string
+	for i := range t {
+		v := int64(i) - 16
+		t[i] = "int64(" + strconv.FormatInt(v, 10) + ")"
+	}
+	return t
+}()
+
+var smallParamNames = [...]string{
+	"p_0", "p_1", "p_2", "p_3", "p_4", "p_5", "p_6", "p_7",
+	"p_8", "p_9", "p_10", "p_11", "p_12", "p_13", "p_14", "p_15",
+}
+
+func formatInt64Literal(v int64) string {
+	if v >= -16 && v <= 255 {
+		return smallInt64Literals[v+16]
+	}
+	var buf [32]byte
+	b := append(buf[:0], "int64("...)
+	b = strconv.AppendInt(b, v, 10)
+	b = append(b, ')')
+	return string(b)
+}
+
+func formatParamName(k int) string {
+	if k >= 0 && k < len(smallParamNames) {
+		return smallParamNames[k]
+	}
+	var buf [24]byte
+	b := append(buf[:0], "p_"...)
+	b = strconv.AppendInt(b, int64(k), 10)
+	return string(b)
+}
+
+func formatLocalName(id ir.InstrID) string {
+	var buf [24]byte
+	b := append(buf[:0], "local_"...)
+	b = strconv.AppendUint(b, uint64(id), 10)
+	return string(b)
+}
+
+func formatCompLocalName(id ir.InstrID, idx int) string {
+	var buf [32]byte
+	b := append(buf[:0], "local_"...)
+	b = strconv.AppendUint(b, uint64(id), 10)
+	b = append(b, "_c"...)
+	b = strconv.AppendInt(b, int64(idx), 10)
+	return string(b)
+}
+
+func formatTmpCompName(id ir.InstrID, idx int) string {
+	var buf [32]byte
+	b := append(buf[:0], "tmp_"...)
+	b = strconv.AppendUint(b, uint64(id), 10)
+	b = append(b, "_c"...)
+	b = strconv.AppendInt(b, int64(idx), 10)
+	return string(b)
+}
+
+func writeCommaJoined(sb *strings.Builder, items []string) {
+	for i, s := range items {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		sb.WriteString(s)
+	}
+}
+
+func writeCommaJoinedBuf(buf *bytes.Buffer, items []string) {
+	for i, s := range items {
+		if i > 0 {
+			buf.WriteString(", ")
+		}
+		buf.WriteString(s)
+	}
+}
+
+func formatAotFnCall(defID ir.InstrID, argExprs []string) string {
+	n := 16
+	for _, a := range argExprs {
+		n += len(a) + 2
+	}
+	var sb strings.Builder
+	sb.Grow(n)
+	sb.WriteString("aotFn_")
+	var numBuf [20]byte
+	sb.Write(strconv.AppendUint(numBuf[:0], uint64(defID), 10))
+	sb.WriteByte('(')
+	writeCommaJoined(&sb, argExprs)
+	sb.WriteByte(')')
+	return sb.String()
+}
+
+func formatCommaAssign(lhs []string, op string, rhs []string) string {
+	n := len(op) + 4
+	for _, s := range lhs {
+		n += len(s) + 2
+	}
+	for _, s := range rhs {
+		n += len(s) + 2
+	}
+	var sb strings.Builder
+	sb.Grow(n)
+	sb.WriteByte('\t')
+	writeCommaJoined(&sb, lhs)
+	sb.WriteString(op)
+	writeCommaJoined(&sb, rhs)
+	sb.WriteByte('\n')
+	return sb.String()
+}
+
+func formatCommaAssignSingle(lhs []string, op string, rhs string) string {
+	n := len(op) + len(rhs) + 4
+	for _, s := range lhs {
+		n += len(s) + 2
+	}
+	var sb strings.Builder
+	sb.Grow(n)
+	sb.WriteByte('\t')
+	writeCommaJoined(&sb, lhs)
+	sb.WriteString(op)
+	sb.WriteString(rhs)
+	sb.WriteByte('\n')
+	return sb.String()
+}
+
+func formatCommaReturn(items []string) string {
+	n := 12
+	for _, s := range items {
+		n += len(s) + 2
+	}
+	var sb strings.Builder
+	sb.Grow(n)
+	sb.WriteString("\treturn ")
+	writeCommaJoined(&sb, items)
+	sb.WriteByte('\n')
+	return sb.String()
+}
+
 func (c *nativeFallbackCtx) register(scalars *aotScalarInfo, id ir.InstrID, withFlag bool) *nativeFallbackLabel {
 	scalars.nextFBLabelID++
 	n := scalars.nextFBLabelID
 	entry := &nativeFallbackLabel{
-		label: fmt.Sprintf("aotSW_%d", n),
+		label: "aotSW_" + strconv.Itoa(n),
 	}
 	if withFlag {
-		entry.flag = fmt.Sprintf("aotFB_%d", n)
+		entry.flag = "aotFB_" + strconv.Itoa(n)
 	}
 	if c.active == nil {
 		c.active = make(map[ir.InstrID]*nativeFallbackLabel, 4)
@@ -264,13 +404,13 @@ func zeroLiteralForScalar(k scalarKind) string {
 func boxScalarExpr(k scalarKind, expr string) string {
 	switch k {
 	case scalarInt:
-		return fmt.Sprintf("runtime.IntVal{V: %s}", expr)
+		return "runtime.IntVal{V: " + expr + "}"
 	case scalarFloat:
-		return fmt.Sprintf("runtime.FloatVal{V: %s}", expr)
+		return "runtime.FloatVal{V: " + expr + "}"
 	case scalarBool:
-		return fmt.Sprintf("runtime.BoolVal{V: %s}", expr)
+		return "runtime.BoolVal{V: " + expr + "}"
 	case scalarString:
-		return fmt.Sprintf("runtime.StringVal{V: %s}", expr)
+		return "runtime.StringVal{V: " + expr + "}"
 	default:
 		return "runtime.Unit"
 	}
@@ -281,11 +421,17 @@ func goReturnTypeForFn(fn *aotNativeFn) string {
 		if fn.retComp.kind == compList || fn.retComp.kind == compArray {
 			return goTypeForCompositeComponent(fn.retComp, 0)
 		}
-		parts := make([]string, len(fn.retComp.components))
+		var sb strings.Builder
+		sb.Grow(len(fn.retComp.components)*8 + 2)
+		sb.WriteByte('(')
 		for i, ck := range fn.retComp.components {
-			parts[i] = goTypeForScalar(ck)
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			sb.WriteString(goTypeForScalar(ck))
 		}
-		return fmt.Sprintf("(%s)", strings.Join(parts, ", "))
+		sb.WriteByte(')')
+		return sb.String()
 	}
 	return goTypeForScalar(fn.retKind)
 }
@@ -294,19 +440,30 @@ func emitAOTNativeFunctions(buf *bytes.Buffer, _ *ir.Program, scalars *aotScalar
 	if scalars == nil || len(scalars.nativeFns) == 0 {
 		return
 	}
-	var ids []int
+	ids := make([]int, 0, len(scalars.nativeFns))
 	for id := range scalars.nativeFns {
 		ids = append(ids, int(id))
 	}
 	sort.Ints(ids)
+	var numBuf [24]byte
 	for _, rawID := range ids {
 		fn := scalars.nativeFns[ir.InstrID(rawID)]
-		var params []string
+		buf.WriteString("// Native unboxed Go function for ")
+		buf.WriteString(fn.name)
+		buf.WriteString("\nfunc aotFn_")
+		buf.Write(strconv.AppendUint(numBuf[:0], uint64(fn.letID), 10))
+		buf.WriteByte('(')
 		for k, pk := range fn.paramKinds {
-			params = append(params, fmt.Sprintf("p_%d %s", k, goTypeForScalar(pk)))
+			if k > 0 {
+				buf.WriteString(", ")
+			}
+			buf.WriteString(formatParamName(k))
+			buf.WriteByte(' ')
+			buf.WriteString(goTypeForScalar(pk))
 		}
-		fmt.Fprintf(buf, "// Native unboxed Go function for %s\n", fn.name)
-		fmt.Fprintf(buf, "func aotFn_%d(%s) %s {\n", fn.letID, strings.Join(params, ", "), goReturnTypeForFn(fn))
+		buf.WriteString(") ")
+		buf.WriteString(goReturnTypeForFn(fn))
+		buf.WriteString(" {\n")
 		if fn.hasTailLoop {
 			buf.WriteString("\tvar aotTick int64\n")
 			buf.WriteString("aotTailLoop:\n\tfor {\n")
@@ -353,6 +510,15 @@ func newNativeVarScope(capHint int) *nativeVarScope {
 		localVars:  make(map[ir.InstrID]string, capHint),
 		localTrail: make([]localVarUndo, 0, capHint),
 	}
+}
+
+func (s *nativeVarScope) reset() {
+	clear(s.localVars)
+	if s.compVars != nil {
+		clear(s.compVars)
+	}
+	s.localTrail = s.localTrail[:0]
+	s.compTrail = s.compTrail[:0]
 }
 
 func (s *nativeVarScope) mark() nativeVarScopeMark {
@@ -423,61 +589,77 @@ func isLetOnlySeqBlock(prog *ir.Program, id ir.InstrID) bool {
 	return true
 }
 
-func flattenSeqBlockChildren(prog *ir.Program, ins ir.IRInstr) []ir.InstrID {
-	var out []ir.InstrID
-	var appendChildren func(bIns ir.IRInstr, allLets bool)
-	appendChildren = func(bIns ir.IRInstr, allLets bool) {
-		for i := uint32(0); i < bIns.Arg1; i++ {
-			if int(bIns.Arg0+i) >= len(prog.Extra) {
-				continue
-			}
-			ch := ir.InstrID(prog.Extra[bIns.Arg0+i])
-			isLast := !allLets && (i == bIns.Arg1-1)
-			if !isLast && isLetOnlySeqBlock(prog, ch) {
-				appendChildren(prog.Instrs[ch], true)
-			} else {
-				out = append(out, ch)
-			}
+func appendSeqBlockChildren(prog *ir.Program, bIns ir.IRInstr, allLets bool, out []ir.InstrID) []ir.InstrID {
+	for i := uint32(0); i < bIns.Arg1; i++ {
+		if int(bIns.Arg0+i) >= len(prog.Extra) {
+			continue
+		}
+		ch := ir.InstrID(prog.Extra[bIns.Arg0+i])
+		isLast := !allLets && (i == bIns.Arg1-1)
+		if !isLast && isLetOnlySeqBlock(prog, ch) {
+			out = appendSeqBlockChildren(prog, prog.Instrs[ch], true, out)
+		} else {
+			out = append(out, ch)
 		}
 	}
-	appendChildren(ins, false)
 	return out
 }
 
-func emitNativeLetBinding(prog *ir.Program, letID, rhsID ir.InstrID, scalars *aotScalarInfo, candidates map[ir.InstrID]*aotNativeFn, vars *nativeVarScope) (string, bool) {
+func flattenSeqBlockChildren(prog *ir.Program, ins ir.IRInstr, dst []ir.InstrID) []ir.InstrID {
+	return appendSeqBlockChildren(prog, ins, false, dst)
+}
+
+func emitNativeLetBindingBuf(out *bytes.Buffer, prog *ir.Program, letID, rhsID ir.InstrID, scalars *aotScalarInfo, candidates map[ir.InstrID]*aotNativeFn, vars *nativeVarScope) bool {
 	isMutable := int(letID) < len(prog.Instrs) && prog.Instrs[letID].Flags&ir.IRFlagMutable != 0
-	if compShape := scalars.compDef[letID]; compShape != nil {
+	if compShape := scalars.getCompDef(letID); compShape != nil {
 		if isMutable {
-			return "", false
+			return false
 		}
 		cVars := make([]string, len(compShape.components))
 		for i := range compShape.components {
-			cVars[i] = fmt.Sprintf("local_%d_c%d", letID, i)
+			cVars[i] = formatCompLocalName(letID, i)
 		}
-		stmtCode, ok := emitNativeCompositeDecl(prog, rhsID, compShape, cVars, scalars, candidates, vars)
-		if !ok {
-			return "", false
+		bufMark := out.Len()
+		if !emitNativeCompositeDeclBuf(out, prog, rhsID, compShape, cVars, scalars, candidates, vars) {
+			out.Truncate(bufMark)
+			return false
 		}
 		vars.setComp(letID, cVars)
-		var sb strings.Builder
-		sb.WriteString(stmtCode)
 		for _, cv := range cVars {
-			fmt.Fprintf(&sb, "\t_ = %s\n", cv)
+			out.WriteString("\t_ = ")
+			out.WriteString(cv)
+			out.WriteByte('\n')
 		}
-		return sb.String(), true
+		return true
 	}
 
-	k := scalars.def[letID]
+	k := scalars.getDef(letID)
 	if !isNativeScalarKind(k) {
-		return "", false
+		return false
 	}
 	rhsExpr, ok := nativeScalarExpr(prog, rhsID, k, scalars, candidates, vars)
 	if !ok {
+		return false
+	}
+	localName := formatLocalName(letID)
+	vars.setLocal(letID, localName)
+	out.WriteByte('\t')
+	out.WriteString(localName)
+	out.WriteString(" := ")
+	out.WriteString(rhsExpr)
+	out.WriteString("\n\t_ = ")
+	out.WriteString(localName)
+	out.WriteByte('\n')
+	return true
+}
+
+func emitNativeLetBinding(prog *ir.Program, letID, rhsID ir.InstrID, scalars *aotScalarInfo, candidates map[ir.InstrID]*aotNativeFn, vars *nativeVarScope) (string, bool) {
+	var buf bytes.Buffer
+	buf.Grow(64)
+	if !emitNativeLetBindingBuf(&buf, prog, letID, rhsID, scalars, candidates, vars) {
 		return "", false
 	}
-	localName := fmt.Sprintf("local_%d", letID)
-	vars.setLocal(letID, localName)
-	return fmt.Sprintf("\t%s := %s\n\t_ = %s\n", localName, rhsExpr, localName), true
+	return buf.String(), true
 }
 
 func isUnboxableNativeLet(ins ir.IRInstr, letID ir.InstrID, scalars *aotScalarInfo) bool {
@@ -487,7 +669,7 @@ func isUnboxableNativeLet(ins ir.IRInstr, letID ir.InstrID, scalars *aotScalarIn
 	if ins.Flags == 0 {
 		return true
 	}
-	return ins.Flags == ir.IRFlagMutable && scalars != nil && !scalars.capturedDefs[letID]
+	return ins.Flags == ir.IRFlagMutable && scalars != nil && !scalars.isCapturedDef(letID)
 }
 
 // emitNativeStmt lowers unit-valued imperative statements (let mutable, IRStore,
@@ -503,7 +685,7 @@ func emitNativeStmtWithFB(prog *ir.Program, id ir.InstrID, scalars *aotScalarInf
 	if fbCtx != nil {
 		if entry, ok := fbCtx.active[id]; ok {
 			entry.used = true
-			return fmt.Sprintf("\t%s = true\n\tbreak %s\n", entry.flag, entry.label), true
+			return "\t" + entry.flag + " = true\n\tbreak " + entry.label + "\n", true
 		}
 	}
 	ins := prog.Instrs[id]
@@ -553,8 +735,8 @@ func emitNativeStmtWithFB(prog *ir.Program, id ir.InstrID, scalars *aotScalarInf
 		if ins.SubOp != ir.StoreVar {
 			return "", false
 		}
-		defID, ok := scalars.storeDef[id]
-		if !ok || defID == ir.NoInstr || scalars.capturedDefs[defID] {
+		defID, ok := scalars.lookupStoreDef(id)
+		if !ok || defID == ir.NoInstr || scalars.isCapturedDef(defID) {
 			return "", false
 		}
 		if int(defID) >= len(prog.Instrs) || prog.Instrs[defID].Kind != ir.IRLet || prog.Instrs[defID].Flags != ir.IRFlagMutable {
@@ -564,7 +746,7 @@ func emitNativeStmtWithFB(prog *ir.Program, id ir.InstrID, scalars *aotScalarInf
 		if !exists {
 			return "", false
 		}
-		k := scalars.def[defID]
+		k := scalars.getDef(defID)
 		if !isNativeScalarKind(k) {
 			return "", false
 		}
@@ -572,7 +754,7 @@ func emitNativeStmtWithFB(prog *ir.Program, id ir.InstrID, scalars *aotScalarInf
 		if !ok {
 			return "", false
 		}
-		return fmt.Sprintf("\t%s = %s\n", targetVar, rhsExpr), true
+		return "\t" + targetVar + " = " + rhsExpr + "\n", true
 
 	case ir.IRPrim:
 		switch ins.SubOp {
@@ -580,9 +762,10 @@ func emitNativeStmtWithFB(prog *ir.Program, id ir.InstrID, scalars *aotScalarInf
 			if ins.Arg1 == 0 {
 				return "", true
 			}
-			children := flattenSeqBlockChildren(prog, ins)
+			var childBuf [16]ir.InstrID
+			children := flattenSeqBlockChildren(prog, ins, childBuf[:0])
 			mark := vars.mark()
-			var out strings.Builder
+			var out bytes.Buffer
 			for idx, ch := range children {
 				if int(ch) >= len(prog.Instrs) {
 					vars.unwind(mark)
@@ -590,12 +773,10 @@ func emitNativeStmtWithFB(prog *ir.Program, id ir.InstrID, scalars *aotScalarInf
 				}
 				chIns := prog.Instrs[ch]
 				if isUnboxableNativeLet(chIns, ch, scalars) && ir.InstrID(chIns.Arg1) == ir.NoInstr {
-					bindCode, ok := emitNativeLetBinding(prog, ch, ir.InstrID(chIns.Arg0), scalars, candidates, vars)
-					if !ok {
+					if !emitNativeLetBindingBuf(&out, prog, ch, ir.InstrID(chIns.Arg0), scalars, candidates, vars) {
 						vars.unwind(mark)
 						return "", false
 					}
-					out.WriteString(bindCode)
 					continue
 				}
 				chFB := fbCtx
@@ -718,21 +899,34 @@ func emitNativeStmtWithFB(prog *ir.Program, id ir.InstrID, scalars *aotScalarInf
 }
 
 func emitNativeBlock(prog *ir.Program, id ir.InstrID, retKind scalarKind, retComp *aotCompositeShape, scalars *aotScalarInfo, candidates map[ir.InstrID]*aotNativeFn, vars *nativeVarScope, selfLetID ir.InstrID) (string, bool) {
-	return emitNativeBlockWithFB(prog, id, retKind, retComp, scalars, candidates, vars, selfLetID, &nativeFallbackCtx{}, nil)
+	var buf bytes.Buffer
+	buf.Grow(128)
+	if !emitNativeBlockBuf(&buf, prog, id, retKind, retComp, scalars, candidates, vars, selfLetID, &nativeFallbackCtx{}, nil) {
+		return "", false
+	}
+	return buf.String(), true
 }
 
 func emitNativeBlockWithTailFlag(prog *ir.Program, id ir.InstrID, retKind scalarKind, retComp *aotCompositeShape, scalars *aotScalarInfo, candidates map[ir.InstrID]*aotNativeFn, vars *nativeVarScope, selfLetID ir.InstrID, hasTailLoop *bool) (string, bool) {
-	return emitNativeBlockWithFB(prog, id, retKind, retComp, scalars, candidates, vars, selfLetID, &nativeFallbackCtx{}, hasTailLoop)
+	var buf bytes.Buffer
+	buf.Grow(256)
+	if !emitNativeBlockBuf(&buf, prog, id, retKind, retComp, scalars, candidates, vars, selfLetID, &nativeFallbackCtx{}, hasTailLoop) {
+		return "", false
+	}
+	return buf.String(), true
 }
 
-func emitNativeBlockWithFB(prog *ir.Program, id ir.InstrID, retKind scalarKind, retComp *aotCompositeShape, scalars *aotScalarInfo, candidates map[ir.InstrID]*aotNativeFn, vars *nativeVarScope, selfLetID ir.InstrID, fbCtx *nativeFallbackCtx, hasTailLoop *bool) (string, bool) {
+func emitNativeBlockBuf(out *bytes.Buffer, prog *ir.Program, id ir.InstrID, retKind scalarKind, retComp *aotCompositeShape, scalars *aotScalarInfo, candidates map[ir.InstrID]*aotNativeFn, vars *nativeVarScope, selfLetID ir.InstrID, fbCtx *nativeFallbackCtx, hasTailLoop *bool) bool {
 	if id == ir.NoInstr || int(id) >= len(prog.Instrs) {
-		return "", false
+		return false
 	}
 	if fbCtx != nil {
 		if entry, ok := fbCtx.active[id]; ok {
 			entry.used = true
-			return fmt.Sprintf("\tbreak %s\n", entry.label), true
+			out.WriteString("\tbreak ")
+			out.WriteString(entry.label)
+			out.WriteByte('\n')
+			return true
 		}
 	}
 	ins := prog.Instrs[id]
@@ -740,10 +934,10 @@ func emitNativeBlockWithFB(prog *ir.Program, id ir.InstrID, retKind scalarKind, 
 	switch ins.Kind {
 	case ir.IRLet:
 		if !isUnboxableNativeLet(ins, id, scalars) || ir.InstrID(ins.Arg1) == ir.NoInstr {
-			return "", false
+			return false
 		}
 		mark := vars.mark()
-		var out strings.Builder
+		bufMark := out.Len()
 		curID := id
 		for curID != ir.NoInstr && int(curID) < len(prog.Instrs) {
 			if curID != id && fbCtx != nil && fbCtx.active[curID] != nil {
@@ -753,61 +947,62 @@ func emitNativeBlockWithFB(prog *ir.Program, id ir.InstrID, retKind scalarKind, 
 			if cIns.Kind != ir.IRLet || !isUnboxableNativeLet(cIns, curID, scalars) || ir.InstrID(cIns.Arg1) == ir.NoInstr {
 				break
 			}
-			bindCode, ok := emitNativeLetBinding(prog, curID, ir.InstrID(cIns.Arg0), scalars, candidates, vars)
-			if !ok {
+			if !emitNativeLetBindingBuf(out, prog, curID, ir.InstrID(cIns.Arg0), scalars, candidates, vars) {
 				vars.unwind(mark)
-				return "", false
+				out.Truncate(bufMark)
+				return false
 			}
-			out.WriteString(bindCode)
 			curID = ir.InstrID(cIns.Arg1)
 		}
-		restCode, ok := emitNativeBlockWithFB(prog, curID, retKind, retComp, scalars, candidates, vars, selfLetID, fbCtx, hasTailLoop)
+		ok := emitNativeBlockBuf(out, prog, curID, retKind, retComp, scalars, candidates, vars, selfLetID, fbCtx, hasTailLoop)
 		vars.unwind(mark)
 		if !ok {
-			return "", false
+			out.Truncate(bufMark)
+			return false
 		}
-		out.WriteString(restCode)
-		return out.String(), true
+		return true
 
 	case ir.IRPrim:
 		if ins.SubOp == ir.PrimSeqBlock && ins.Arg1 > 0 {
-			children := flattenSeqBlockChildren(prog, ins)
+			var childBuf [16]ir.InstrID
+			children := flattenSeqBlockChildren(prog, ins, childBuf[:0])
 			if len(children) == 0 {
-				return "", false
+				return false
 			}
 			mark := vars.mark()
-			var out strings.Builder
+			bufMark := out.Len()
 			for j := 0; j < len(children)-1; j++ {
 				ch := children[j]
 				if int(ch) >= len(prog.Instrs) {
 					vars.unwind(mark)
-					return "", false
+					out.Truncate(bufMark)
+					return false
 				}
 				chIns := prog.Instrs[ch]
 				if isUnboxableNativeLet(chIns, ch, scalars) && ir.InstrID(chIns.Arg1) == ir.NoInstr {
-					bindCode, ok := emitNativeLetBinding(prog, ch, ir.InstrID(chIns.Arg0), scalars, candidates, vars)
-					if !ok {
+					if !emitNativeLetBindingBuf(out, prog, ch, ir.InstrID(chIns.Arg0), scalars, candidates, vars) {
 						vars.unwind(mark)
-						return "", false
+						out.Truncate(bufMark)
+						return false
 					}
-					out.WriteString(bindCode)
 					continue
 				}
 				stmtCode, ok := emitNativeStmt(prog, ch, scalars, candidates, vars)
 				if !ok {
 					vars.unwind(mark)
-					return "", false
+					out.Truncate(bufMark)
+					return false
 				}
 				out.WriteString(stmtCode)
 			}
 			lastChild := children[len(children)-1]
-			tailCode, ok := emitNativeBlockWithFB(prog, lastChild, retKind, retComp, scalars, candidates, vars, selfLetID, fbCtx, hasTailLoop)
+			ok := emitNativeBlockBuf(out, prog, lastChild, retKind, retComp, scalars, candidates, vars, selfLetID, fbCtx, hasTailLoop)
 			vars.unwind(mark)
 			if !ok {
-				return "", false
+				out.Truncate(bufMark)
+				return false
 			}
-			out.WriteString(tailCode)
-			return out.String(), true
+			return true
 		}
 
 	case ir.IRSwitch:
@@ -822,21 +1017,51 @@ func emitNativeBlockWithFB(prog *ir.Program, id ir.InstrID, retKind scalarKind, 
 					if fbCtx != nil && isSharedFallbackTarget(prog, scalars, auxID) && !isIgnorableSwitchBranch(prog, auxID) && fbCtx.active[auxID] == nil {
 						fbEntry = fbCtx.register(scalars, auxID, false)
 					}
-					targetCode, okT := emitNativeBlockWithFB(prog, target, retKind, retComp, scalars, candidates, vars, selfLetID, fbCtx, hasTailLoop)
-					if fbEntry != nil {
-						delete(fbCtx.active, auxID)
+					cond := condExpr
+					if caseTag == 0 {
+						cond = "!(" + condExpr + ")"
 					}
-					auxCode, okA := emitNativeBlockWithFB(prog, auxID, retKind, retComp, scalars, candidates, vars, selfLetID, fbCtx, hasTailLoop)
-					if okT && okA {
-						cond := condExpr
-						if caseTag == 0 {
-							cond = fmt.Sprintf("!(%s)", condExpr)
+					bufMark := out.Len()
+					if fbEntry == nil {
+						out.WriteString("\tif ")
+						out.WriteString(cond)
+						out.WriteString(" {\n")
+						if !emitNativeBlockBuf(out, prog, target, retKind, retComp, scalars, candidates, vars, selfLetID, fbCtx, hasTailLoop) {
+							out.Truncate(bufMark)
+							return false
 						}
-						if fbEntry != nil && fbEntry.used {
-							return fmt.Sprintf("%s:\n\tswitch {\n\tcase %s:\n%s\t}\n%s", fbEntry.label, cond, targetCode, auxCode), true
+						out.WriteString("\t}\n")
+						if !emitNativeBlockBuf(out, prog, auxID, retKind, retComp, scalars, candidates, vars, selfLetID, fbCtx, hasTailLoop) {
+							out.Truncate(bufMark)
+							return false
 						}
-						return fmt.Sprintf("\tif %s {\n%s\t}\n%s", cond, targetCode, auxCode), true
+						return true
 					}
+					var targetBuf bytes.Buffer
+					okT := emitNativeBlockBuf(&targetBuf, prog, target, retKind, retComp, scalars, candidates, vars, selfLetID, fbCtx, hasTailLoop)
+					delete(fbCtx.active, auxID)
+					if !okT {
+						return false
+					}
+					if fbEntry.used {
+						out.WriteString(fbEntry.label)
+						out.WriteString(":\n\tswitch {\n\tcase ")
+						out.WriteString(cond)
+						out.WriteString(":\n")
+						out.Write(targetBuf.Bytes())
+						out.WriteString("\t}\n")
+					} else {
+						out.WriteString("\tif ")
+						out.WriteString(cond)
+						out.WriteString(" {\n")
+						out.Write(targetBuf.Bytes())
+						out.WriteString("\t}\n")
+					}
+					if !emitNativeBlockBuf(out, prog, auxID, retKind, retComp, scalars, candidates, vars, selfLetID, fbCtx, hasTailLoop) {
+						out.Truncate(bufMark)
+						return false
+					}
+					return true
 				}
 			}
 		}
@@ -845,8 +1070,52 @@ func emitNativeBlockWithFB(prog *ir.Program, id ir.InstrID, retKind scalarKind, 
 			if fbCtx != nil && isSharedFallbackTarget(prog, scalars, auxID) && !isIgnorableSwitchBranch(prog, auxID) && fbCtx.active[auxID] == nil {
 				fbEntry = fbCtx.register(scalars, auxID, false)
 			}
-			var casesBuf strings.Builder
+			var numBuf [24]byte
 			seenTags := make(map[uint32]bool, count)
+			bufMark := out.Len()
+			if fbEntry == nil {
+				out.WriteString("\tswitch int64(")
+				out.WriteString(scrExpr)
+				out.WriteString(") {\n")
+				for i := uint32(0); i < count; i++ {
+					caseTag := prog.Extra[ins.Arg1+i*2]
+					target := ir.InstrID(prog.Extra[ins.Arg1+i*2+1])
+					if seenTags[caseTag] {
+						continue
+					}
+					seenTags[caseTag] = true
+					out.WriteString("\tcase ")
+					out.Write(strconv.AppendUint(numBuf[:0], uint64(caseTag), 10))
+					out.WriteString(":\n")
+					if !emitNativeBlockBuf(out, prog, target, retKind, retComp, scalars, candidates, vars, selfLetID, fbCtx, hasTailLoop) {
+						out.Truncate(bufMark)
+						return false
+					}
+				}
+				out.WriteString("\tdefault:\n")
+				if isIgnorableSwitchBranch(prog, auxID) {
+					if retComp != nil {
+						out.WriteString("\treturn ")
+						for i := range retComp.components {
+							if i > 0 {
+								out.WriteString(", ")
+							}
+							out.WriteString(zeroLiteralForCompositeComponent(retComp, i))
+						}
+						out.WriteByte('\n')
+					} else {
+						out.WriteString("\treturn ")
+						out.WriteString(zeroLiteralForScalar(retKind))
+						out.WriteByte('\n')
+					}
+				} else if !emitNativeBlockBuf(out, prog, auxID, retKind, retComp, scalars, candidates, vars, selfLetID, fbCtx, hasTailLoop) {
+					out.Truncate(bufMark)
+					return false
+				}
+				out.WriteString("\t}\n")
+				return true
+			}
+			var casesBuf bytes.Buffer
 			for i := uint32(0); i < count; i++ {
 				caseTag := prog.Extra[ins.Arg1+i*2]
 				target := ir.InstrID(prog.Extra[ins.Arg1+i*2+1])
@@ -854,45 +1123,41 @@ func emitNativeBlockWithFB(prog *ir.Program, id ir.InstrID, retKind scalarKind, 
 					continue
 				}
 				seenTags[caseTag] = true
-				cCode, okC := emitNativeBlockWithFB(prog, target, retKind, retComp, scalars, candidates, vars, selfLetID, fbCtx, hasTailLoop)
-				if !okC {
-					if fbEntry != nil {
-						delete(fbCtx.active, auxID)
-					}
-					return "", false
-				}
-				fmt.Fprintf(&casesBuf, "\tcase %d:\n%s", caseTag, cCode)
-			}
-			if fbEntry != nil {
-				delete(fbCtx.active, auxID)
-			}
-			var dCode string
-			if isIgnorableSwitchBranch(prog, auxID) {
-				if retComp != nil {
-					zeros := make([]string, len(retComp.components))
-					for i := range retComp.components {
-						zeros[i] = zeroLiteralForCompositeComponent(retComp, i)
-					}
-					dCode = fmt.Sprintf("\treturn %s\n", strings.Join(zeros, ", "))
-				} else {
-					dCode = fmt.Sprintf("\treturn %s\n", zeroLiteralForScalar(retKind))
-				}
-			} else {
-				var okD bool
-				dCode, okD = emitNativeBlockWithFB(prog, auxID, retKind, retComp, scalars, candidates, vars, selfLetID, fbCtx, hasTailLoop)
-				if !okD {
-					return "", false
+				casesBuf.WriteString("\tcase ")
+				casesBuf.Write(strconv.AppendUint(numBuf[:0], uint64(caseTag), 10))
+				casesBuf.WriteString(":\n")
+				if !emitNativeBlockBuf(&casesBuf, prog, target, retKind, retComp, scalars, candidates, vars, selfLetID, fbCtx, hasTailLoop) {
+					delete(fbCtx.active, auxID)
+					return false
 				}
 			}
-			var sb strings.Builder
-			if fbEntry != nil && fbEntry.used {
-				fmt.Fprintf(&sb, "%s:\n\tswitch int64(%s) {\n%s\t}\n%s", fbEntry.label, scrExpr, casesBuf.String(), dCode)
-			} else {
-				fmt.Fprintf(&sb, "\tswitch int64(%s) {\n%s\tdefault:\n%s\t}\n", scrExpr, casesBuf.String(), dCode)
+			delete(fbCtx.active, auxID)
+			if fbEntry.used {
+				out.WriteString(fbEntry.label)
+				out.WriteString(":\n\tswitch int64(")
+				out.WriteString(scrExpr)
+				out.WriteString(") {\n")
+				out.Write(casesBuf.Bytes())
+				out.WriteString("\t}\n")
+				if !emitNativeBlockBuf(out, prog, auxID, retKind, retComp, scalars, candidates, vars, selfLetID, fbCtx, hasTailLoop) {
+					out.Truncate(bufMark)
+					return false
+				}
+				return true
 			}
-			return sb.String(), true
+			out.WriteString("\tswitch int64(")
+			out.WriteString(scrExpr)
+			out.WriteString(") {\n")
+			out.Write(casesBuf.Bytes())
+			out.WriteString("\tdefault:\n")
+			if !emitNativeBlockBuf(out, prog, auxID, retKind, retComp, scalars, candidates, vars, selfLetID, fbCtx, hasTailLoop) {
+				out.Truncate(bufMark)
+				return false
+			}
+			out.WriteString("\t}\n")
+			return true
 		}
-		return "", false
+		return false
 
 	case ir.IRApp:
 		if selfFn, okSelf := candidates[selfLetID]; okSelf && selfFn != nil {
@@ -903,9 +1168,9 @@ func emitNativeBlockWithFB(prog *ir.Program, id ir.InstrID, retKind scalarKind, 
 				revArgs = append(revArgs, ir.InstrID(prog.Instrs[spine].Arg1))
 				spine = ir.InstrID(prog.Instrs[spine].Arg0)
 			}
-			if defID, okDef := scalars.varDef[spine]; okDef && defID == selfLetID && len(revArgs) == len(selfFn.paramDefs) {
-				lhsParams := make([]string, len(revArgs))
-				rhsArgs := make([]string, len(revArgs))
+			if defID, okDef := scalars.lookupVarDef(spine); okDef && defID == selfLetID && len(revArgs) == len(selfFn.paramDefs) {
+				var rhsBuf [8]string
+				rhsArgs := rhsBuf[:0]
 				allArgsOK := true
 				for k := 0; k < len(revArgs); k++ {
 					argID := revArgs[len(revArgs)-1-k]
@@ -914,15 +1179,23 @@ func emitNativeBlockWithFB(prog *ir.Program, id ir.InstrID, retKind scalarKind, 
 						allArgsOK = false
 						break
 					}
-					lhsParams[k] = fmt.Sprintf("p_%d", k)
-					rhsArgs[k] = aExpr
+					rhsArgs = append(rhsArgs, aExpr)
 				}
 				if allArgsOK {
 					if hasTailLoop != nil {
 						*hasTailLoop = true
 					}
-					return fmt.Sprintf("\t// Native tail-call loop step (zero-allocation TCO)\n\t%s = %s\n\tcontinue aotTailLoop\n",
-						strings.Join(lhsParams, ", "), strings.Join(rhsArgs, ", ")), true
+					out.WriteString("\t// Native tail-call loop step (zero-allocation TCO)\n\t")
+					for k := range rhsArgs {
+						if k > 0 {
+							out.WriteString(", ")
+						}
+						out.WriteString(formatParamName(k))
+					}
+					out.WriteString(" = ")
+					writeCommaJoinedBuf(out, rhsArgs)
+					out.WriteString("\n\tcontinue aotTailLoop\n")
+					return true
 				}
 			}
 		}
@@ -930,20 +1203,29 @@ func emitNativeBlockWithFB(prog *ir.Program, id ir.InstrID, retKind scalarKind, 
 
 	if retComp != nil {
 		if callExpr, ok := nativeCompositeCallExpr(prog, id, retComp, scalars, candidates, vars); ok {
-			return fmt.Sprintf("\treturn %s\n", callExpr), true
+			out.WriteString("\treturn ")
+			out.WriteString(callExpr)
+			out.WriteByte('\n')
+			return true
 		}
 		exprs, ok := nativeCompositeExprs(prog, id, retComp, scalars, candidates, vars)
 		if !ok {
-			return "", false
+			return false
 		}
-		return fmt.Sprintf("\treturn %s\n", strings.Join(exprs, ", ")), true
+		out.WriteString("\treturn ")
+		writeCommaJoinedBuf(out, exprs)
+		out.WriteByte('\n')
+		return true
 	}
 
 	expr, ok := nativeScalarExpr(prog, id, retKind, scalars, candidates, vars)
 	if !ok {
-		return "", false
+		return false
 	}
-	return fmt.Sprintf("\treturn %s\n", expr), true
+	out.WriteString("\treturn ")
+	out.WriteString(expr)
+	out.WriteByte('\n')
+	return true
 }
 
 func nativeCompositeCallExpr(prog *ir.Program, id ir.InstrID, wantShape *aotCompositeShape, scalars *aotScalarInfo, candidates map[ir.InstrID]*aotNativeFn, vars *nativeVarScope) (string, bool) {
@@ -953,13 +1235,14 @@ func nativeCompositeCallExpr(prog *ir.Program, id ir.InstrID, wantShape *aotComp
 	if prog.Instrs[id].Kind != ir.IRApp {
 		return "", false
 	}
-	var revArgs []ir.InstrID
+	var revBuf [8]ir.InstrID
+	revArgs := revBuf[:0]
 	spine := id
 	for spine != ir.NoInstr && int(spine) < len(prog.Instrs) && prog.Instrs[spine].Kind == ir.IRApp {
 		revArgs = append(revArgs, ir.InstrID(prog.Instrs[spine].Arg1))
 		spine = ir.InstrID(prog.Instrs[spine].Arg0)
 	}
-	defID, ok := scalars.varDef[spine]
+	defID, ok := scalars.lookupVarDef(spine)
 	if !ok {
 		return "", false
 	}
@@ -984,26 +1267,48 @@ func nativeCompositeCallExpr(prog *ir.Program, id ir.InstrID, wantShape *aotComp
 		}
 		argExprs[k] = aExpr
 	}
-	return fmt.Sprintf("aotFn_%d(%s)", defID, strings.Join(argExprs, ", ")), true
+	return formatAotFnCall(defID, argExprs), true
 }
 
-func emitNativeCompositeDecl(prog *ir.Program, id ir.InstrID, wantShape *aotCompositeShape, targetVars []string, scalars *aotScalarInfo, candidates map[ir.InstrID]*aotNativeFn, vars *nativeVarScope) (string, bool) {
+func emitNativeCompositeDeclBuf(out *bytes.Buffer, prog *ir.Program, id ir.InstrID, wantShape *aotCompositeShape, targetVars []string, scalars *aotScalarInfo, candidates map[ir.InstrID]*aotNativeFn, vars *nativeVarScope) bool {
 	if callExpr, ok := nativeCompositeCallExpr(prog, id, wantShape, scalars, candidates, vars); ok {
-		return fmt.Sprintf("\t%s := %s\n", strings.Join(targetVars, ", "), callExpr), true
+		out.WriteByte('\t')
+		writeCommaJoinedBuf(out, targetVars)
+		out.WriteString(" := ")
+		out.WriteString(callExpr)
+		out.WriteByte('\n')
+		return true
 	}
 	if exprs, ok := nativeCompositeExprs(prog, id, wantShape, scalars, candidates, vars); ok {
-		return fmt.Sprintf("\t%s := %s\n", strings.Join(targetVars, ", "), strings.Join(exprs, ", ")), true
-	}
-	var sb strings.Builder
-	for i := range wantShape.components {
-		fmt.Fprintf(&sb, "\tvar %s %s\n", targetVars[i], goTypeForCompositeComponent(wantShape, i))
+		out.WriteByte('\t')
+		writeCommaJoinedBuf(out, targetVars)
+		out.WriteString(" := ")
+		writeCommaJoinedBuf(out, exprs)
+		out.WriteByte('\n')
+		return true
 	}
 	assignCode, ok := emitNativeCompositeAssign(prog, id, wantShape, targetVars, scalars, candidates, vars)
 	if !ok {
+		return false
+	}
+	for i := range wantShape.components {
+		out.WriteString("\tvar ")
+		out.WriteString(targetVars[i])
+		out.WriteByte(' ')
+		out.WriteString(goTypeForCompositeComponent(wantShape, i))
+		out.WriteByte('\n')
+	}
+	out.WriteString(assignCode)
+	return true
+}
+
+func emitNativeCompositeDecl(prog *ir.Program, id ir.InstrID, wantShape *aotCompositeShape, targetVars []string, scalars *aotScalarInfo, candidates map[ir.InstrID]*aotNativeFn, vars *nativeVarScope) (string, bool) {
+	var buf bytes.Buffer
+	buf.Grow(len(wantShape.components)*24 + 32)
+	if !emitNativeCompositeDeclBuf(&buf, prog, id, wantShape, targetVars, scalars, candidates, vars) {
 		return "", false
 	}
-	sb.WriteString(assignCode)
-	return sb.String(), true
+	return buf.String(), true
 }
 
 func emitNativeCompositeAssign(prog *ir.Program, id ir.InstrID, wantShape *aotCompositeShape, targetVars []string, scalars *aotScalarInfo, candidates map[ir.InstrID]*aotNativeFn, vars *nativeVarScope) (string, bool) {
@@ -1017,14 +1322,14 @@ func emitNativeCompositeAssignWithFB(prog *ir.Program, id ir.InstrID, wantShape 
 	if fbCtx != nil {
 		if entry, ok := fbCtx.active[id]; ok {
 			entry.used = true
-			return fmt.Sprintf("\t%s = true\n\tbreak %s\n", entry.flag, entry.label), true
+			return "\t" + entry.flag + " = true\n\tbreak " + entry.label + "\n", true
 		}
 	}
 	if callExpr, ok := nativeCompositeCallExpr(prog, id, wantShape, scalars, candidates, vars); ok {
-		return fmt.Sprintf("\t%s = %s\n", strings.Join(targetVars, ", "), callExpr), true
+		return formatCommaAssignSingle(targetVars, " = ", callExpr), true
 	}
 	if exprs, ok := nativeCompositeExprs(prog, id, wantShape, scalars, candidates, vars); ok {
-		return fmt.Sprintf("\t%s = %s\n", strings.Join(targetVars, ", "), strings.Join(exprs, ", ")), true
+		return formatCommaAssign(targetVars, " = ", exprs), true
 	}
 	ins := prog.Instrs[id]
 	switch ins.Kind {
@@ -1061,12 +1366,13 @@ func emitNativeCompositeAssignWithFB(prog *ir.Program, id ir.InstrID, wantShape 
 
 	case ir.IRPrim:
 		if ins.SubOp == ir.PrimSeqBlock && ins.Arg1 > 0 {
-			children := flattenSeqBlockChildren(prog, ins)
+			var childBuf [16]ir.InstrID
+			children := flattenSeqBlockChildren(prog, ins, childBuf[:0])
 			if len(children) == 0 {
 				return "", false
 			}
 			mark := vars.mark()
-			var out strings.Builder
+			var out bytes.Buffer
 			for j := 0; j < len(children)-1; j++ {
 				ch := children[j]
 				if int(ch) >= len(prog.Instrs) {
@@ -1078,12 +1384,10 @@ func emitNativeCompositeAssignWithFB(prog *ir.Program, id ir.InstrID, wantShape 
 					vars.unwind(mark)
 					return "", false
 				}
-				bindCode, ok := emitNativeLetBinding(prog, ch, ir.InstrID(chIns.Arg0), scalars, candidates, vars)
-				if !ok {
+				if !emitNativeLetBindingBuf(&out, prog, ch, ir.InstrID(chIns.Arg0), scalars, candidates, vars) {
 					vars.unwind(mark)
 					return "", false
 				}
-				out.WriteString(bindCode)
 			}
 			lastChild := children[len(children)-1]
 			tailCode, ok := emitNativeCompositeAssignWithFB(prog, lastChild, wantShape, targetVars, scalars, candidates, vars, fbCtx)
@@ -1189,12 +1493,12 @@ func nativeCompositeExprs(prog *ir.Program, id ir.InstrID, wantShape *aotComposi
 		if vars == nil || vars.compVars == nil {
 			return nil, false
 		}
-		defID, ok := scalars.varDef[id]
+		defID, ok := scalars.lookupVarDef(id)
 		if !ok || defID == ir.NoInstr {
 			return nil, false
 		}
 		cNames, exists := vars.compVars[defID]
-		defShape := scalars.compDef[defID]
+		defShape := scalars.getCompDef(defID)
 		if !exists || defShape == nil || defShape.kind != wantShape.kind {
 			return nil, false
 		}
@@ -1508,20 +1812,29 @@ func nativeScalarFromCompositeSlot(prog *ir.Program, srcID ir.InstrID, srcShape 
 	}
 	tmpVars := make([]string, len(srcShape.components))
 	for i := range srcShape.components {
-		tmpVars[i] = fmt.Sprintf("tmp_%d_c%d", srcID, i)
+		tmpVars[i] = formatTmpCompName(srcID, i)
 	}
 	declCode, ok := emitNativeCompositeDecl(prog, srcID, srcShape, tmpVars, scalars, candidates, vars)
 	if !ok {
 		return "", false
 	}
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "func() %s {\n%s", goTypeForScalar(wantKind), declCode)
+	goTy := goTypeForScalar(wantKind)
+	sb.Grow(len(goTy) + len(declCode) + len(tmpVars)*20 + 32)
+	sb.WriteString("func() ")
+	sb.WriteString(goTy)
+	sb.WriteString(" {\n")
+	sb.WriteString(declCode)
 	for i, tv := range tmpVars {
 		if i != slot {
-			fmt.Fprintf(&sb, "\t_ = %s\n", tv)
+			sb.WriteString("\t_ = ")
+			sb.WriteString(tv)
+			sb.WriteByte('\n')
 		}
 	}
-	fmt.Fprintf(&sb, "\treturn %s\n}()", tmpVars[slot])
+	sb.WriteString("\treturn ")
+	sb.WriteString(tmpVars[slot])
+	sb.WriteString("\n}()")
 	return sb.String(), true
 }
 
@@ -1536,11 +1849,15 @@ func nativeScalarExpr(prog *ir.Program, id ir.InstrID, wantKind scalarKind, scal
 		switch wantKind {
 		case scalarInt:
 			if ins.SubOp == ir.ConstInt {
-				return "int64(" + strconv.FormatInt(int64(ins.Data), 10) + ")", true
+				return formatInt64Literal(int64(ins.Data)), true
 			}
 		case scalarFloat:
 			if ins.SubOp == ir.ConstFloat {
-				return "math.Float64frombits(0x" + strconv.FormatUint(ins.Data, 16) + ")", true
+				var buf [48]byte
+				b := append(buf[:0], "math.Float64frombits(0x"...)
+				b = strconv.AppendUint(b, ins.Data, 16)
+				b = append(b, ')')
+				return string(b), true
 			}
 		case scalarBool:
 			if ins.SubOp == ir.ConstBool {
@@ -1559,23 +1876,24 @@ func nativeScalarExpr(prog *ir.Program, id ir.InstrID, wantKind scalarKind, scal
 		if wantKind == scalarFloat && resolveMathSymbol(prog, id, scalars) == "Math.pi" {
 			return "float64(math.Pi)", true
 		}
-		defID, ok := scalars.varDef[id]
-		if !ok || defID == ir.NoInstr || scalars.def[defID] != wantKind {
+		defID, ok := scalars.lookupVarDef(id)
+		if !ok || defID == ir.NoInstr || scalars.getDef(defID) != wantKind {
 			return "", false
 		}
 		if vars != nil {
 			name, exists := vars.localVars[defID]
 			return name, exists
 		}
+		symStr := strconv.FormatUint(ins.Data, 10)
 		switch wantKind {
 		case scalarInt:
-			return fmt.Sprintf("aotLoadInt(vm, env, token.StringID(%d))", ins.Data), true
+			return "aotLoadInt(vm, env, token.StringID(" + symStr + "))", true
 		case scalarFloat:
-			return fmt.Sprintf("aotLoadFloat(vm, env, token.StringID(%d))", ins.Data), true
+			return "aotLoadFloat(vm, env, token.StringID(" + symStr + "))", true
 		case scalarBool:
-			return fmt.Sprintf("aotLoadBool(vm, env, token.StringID(%d))", ins.Data), true
+			return "aotLoadBool(vm, env, token.StringID(" + symStr + "))", true
 		case scalarString:
-			return fmt.Sprintf("aotLoadString(vm, env, token.StringID(%d))", ins.Data), true
+			return "aotLoadString(vm, env, token.StringID(" + symStr + "))", true
 		}
 
 	case ir.IRLoad:
@@ -1965,7 +2283,7 @@ func nativeScalarExpr(prog *ir.Program, id ir.InstrID, wantKind scalarKind, scal
 		if candidates == nil {
 			return "", false
 		}
-		defID, ok := scalars.varDef[spine]
+		defID, ok := scalars.lookupVarDef(spine)
 		if !ok {
 			return "", false
 		}
@@ -1982,12 +2300,12 @@ func nativeScalarExpr(prog *ir.Program, id ir.InstrID, wantKind scalarKind, scal
 			}
 			argExprs[k] = aExpr
 		}
-		return fmt.Sprintf("aotFn_%d(%s)", defID, strings.Join(argExprs, ", ")), true
+		return formatAotFnCall(defID, argExprs), true
 
 	case ir.IRPrim:
 		if ins.SubOp == ir.PrimSeqBlock && vars != nil {
 			if blockCode, ok := emitNativeBlock(prog, id, wantKind, nil, scalars, candidates, vars, ir.NoInstr); ok {
-				return fmt.Sprintf("func() %s {\n%s}()", goTypeForScalar(wantKind), blockCode), true
+				return "func() " + goTypeForScalar(wantKind) + " {\n" + blockCode + "}()", true
 			}
 			return "", false
 		}
@@ -1996,7 +2314,7 @@ func nativeScalarExpr(prog *ir.Program, id ir.InstrID, wantKind scalarKind, scal
 			switch ins.SubOp {
 			case ir.PrimNeg:
 				if op, ok := nativeScalarExpr(prog, ir.InstrID(ins.Arg0), scalarInt, scalars, candidates, vars); ok {
-					return fmt.Sprintf("(-%s)", op), true
+					return "(-" + op + ")", true
 				}
 			case ir.PrimAdd, ir.PrimSub, ir.PrimMul:
 				if int(ins.Arg0) >= len(scalars.instr) || int(ins.Arg1) >= len(scalars.instr) ||
@@ -2006,13 +2324,13 @@ func nativeScalarExpr(prog *ir.Program, id ir.InstrID, wantKind scalarKind, scal
 				lhs, okL := nativeScalarExpr(prog, ir.InstrID(ins.Arg0), scalarInt, scalars, candidates, vars)
 				rhs, okR := nativeScalarExpr(prog, ir.InstrID(ins.Arg1), scalarInt, scalars, candidates, vars)
 				if okL && okR {
-					op := "+"
+					op := " + "
 					if ins.SubOp == ir.PrimSub {
-						op = "-"
+						op = " - "
 					} else if ins.SubOp == ir.PrimMul {
-						op = "*"
+						op = " * "
 					}
-					return fmt.Sprintf("(%s %s %s)", lhs, op, rhs), true
+					return "(" + lhs + op + rhs + ")", true
 				}
 			case ir.PrimDiv, ir.PrimMod:
 				if int(ins.Arg0) >= len(scalars.instr) || int(ins.Arg1) >= len(scalars.instr) ||
@@ -2023,11 +2341,11 @@ func nativeScalarExpr(prog *ir.Program, id ir.InstrID, wantKind scalarKind, scal
 					rIns := prog.Instrs[ins.Arg1]
 					if rIns.Kind == ir.IRConst && rIns.SubOp == ir.ConstInt && int64(rIns.Data) != 0 {
 						if lhs, okL := nativeScalarExpr(prog, ir.InstrID(ins.Arg0), scalarInt, scalars, candidates, vars); okL {
-							op := "/"
+							op := " / "
 							if ins.SubOp == ir.PrimMod {
-								op = "%"
+								op = " % "
 							}
-							return fmt.Sprintf("(%s %s int64(%d))", lhs, op, int64(rIns.Data)), true
+							return "(" + lhs + op + formatInt64Literal(int64(rIns.Data)) + ")", true
 						}
 					}
 				}
@@ -2036,9 +2354,9 @@ func nativeScalarExpr(prog *ir.Program, id ir.InstrID, wantKind scalarKind, scal
 					rhs, okR := nativeScalarExpr(prog, ir.InstrID(ins.Arg1), scalarInt, scalars, candidates, vars)
 					if okL && okR {
 						if ins.SubOp == ir.PrimMod {
-							return fmt.Sprintf("aotModInt(%s, %s)", lhs, rhs), true
+							return "aotModInt(" + lhs + ", " + rhs + ")", true
 						}
-						return fmt.Sprintf("aotDivInt(%s, %s)", lhs, rhs), true
+						return "aotDivInt(" + lhs + ", " + rhs + ")", true
 					}
 				}
 			}
@@ -2047,7 +2365,7 @@ func nativeScalarExpr(prog *ir.Program, id ir.InstrID, wantKind scalarKind, scal
 			switch ins.SubOp {
 			case ir.PrimNeg:
 				if op, ok := nativeScalarExpr(prog, ir.InstrID(ins.Arg0), scalarFloat, scalars, candidates, vars); ok {
-					return fmt.Sprintf("(-%s)", op), true
+					return "(-" + op + ")", true
 				}
 			case ir.PrimAdd, ir.PrimSub, ir.PrimMul:
 				if int(ins.Arg0) >= len(scalars.instr) || int(ins.Arg1) >= len(scalars.instr) ||
@@ -2057,13 +2375,13 @@ func nativeScalarExpr(prog *ir.Program, id ir.InstrID, wantKind scalarKind, scal
 				lhs, okL := nativeScalarExpr(prog, ir.InstrID(ins.Arg0), scalarFloat, scalars, candidates, vars)
 				rhs, okR := nativeScalarExpr(prog, ir.InstrID(ins.Arg1), scalarFloat, scalars, candidates, vars)
 				if okL && okR {
-					op := "+"
+					op := " + "
 					if ins.SubOp == ir.PrimSub {
-						op = "-"
+						op = " - "
 					} else if ins.SubOp == ir.PrimMul {
-						op = "*"
+						op = " * "
 					}
-					return fmt.Sprintf("(%s %s %s)", lhs, op, rhs), true
+					return "(" + lhs + op + rhs + ")", true
 				}
 			case ir.PrimDiv:
 				if int(ins.Arg0) >= len(scalars.instr) || int(ins.Arg1) >= len(scalars.instr) ||
@@ -2073,7 +2391,7 @@ func nativeScalarExpr(prog *ir.Program, id ir.InstrID, wantKind scalarKind, scal
 				lhs, okL := nativeScalarExpr(prog, ir.InstrID(ins.Arg0), scalarFloat, scalars, candidates, vars)
 				rhs, okR := nativeScalarExpr(prog, ir.InstrID(ins.Arg1), scalarFloat, scalars, candidates, vars)
 				if okL && okR {
-					return fmt.Sprintf("aotDivFloat(%s, %s)", lhs, rhs), true
+					return "aotDivFloat(" + lhs + ", " + rhs + ")", true
 				}
 			}
 
@@ -2081,7 +2399,7 @@ func nativeScalarExpr(prog *ir.Program, id ir.InstrID, wantKind scalarKind, scal
 			switch ins.SubOp {
 			case ir.PrimNot:
 				if op, ok := nativeScalarExpr(prog, ir.InstrID(ins.Arg0), scalarBool, scalars, candidates, vars); ok {
-					return fmt.Sprintf("(!%s)", op), true
+					return "(!" + op + ")", true
 				}
 			case ir.PrimAnd, ir.PrimOr:
 				if int(ins.Arg0) >= len(scalars.instr) || int(ins.Arg1) >= len(scalars.instr) ||
@@ -2091,11 +2409,11 @@ func nativeScalarExpr(prog *ir.Program, id ir.InstrID, wantKind scalarKind, scal
 				lhs, okL := nativeScalarExpr(prog, ir.InstrID(ins.Arg0), scalarBool, scalars, candidates, vars)
 				rhs, okR := nativeScalarExpr(prog, ir.InstrID(ins.Arg1), scalarBool, scalars, candidates, vars)
 				if okL && okR {
-					op := "&&"
+					op := " && "
 					if ins.SubOp == ir.PrimOr {
-						op = "||"
+						op = " || "
 					}
-					return fmt.Sprintf("(%s %s %s)", lhs, op, rhs), true
+					return "(" + lhs + op + rhs + ")", true
 				}
 			case ir.PrimEq, ir.PrimNeq, ir.PrimLt, ir.PrimLe, ir.PrimGt, ir.PrimGe:
 				if int(ins.Arg0) >= len(scalars.instr) || int(ins.Arg1) >= len(scalars.instr) {
@@ -2114,7 +2432,7 @@ func nativeScalarExpr(prog *ir.Program, id ir.InstrID, wantKind scalarKind, scal
 				cmpOp := primCmpOpString(ins.SubOp)
 				if lhs, okL := nativeScalarExpr(prog, ir.InstrID(ins.Arg0), argKind, scalars, candidates, vars); okL {
 					if rhs, okR := nativeScalarExpr(prog, ir.InstrID(ins.Arg1), argKind, scalars, candidates, vars); okR {
-						return fmt.Sprintf("(%s %s %s)", lhs, cmpOp, rhs), true
+						return "(" + lhs + " " + cmpOp + " " + rhs + ")", true
 					}
 				}
 			}
@@ -2128,7 +2446,7 @@ func nativeScalarExpr(prog *ir.Program, id ir.InstrID, wantKind scalarKind, scal
 				lhs, okL := nativeScalarExpr(prog, ir.InstrID(ins.Arg0), scalarString, scalars, candidates, vars)
 				rhs, okR := nativeScalarExpr(prog, ir.InstrID(ins.Arg1), scalarString, scalars, candidates, vars)
 				if okL && okR {
-					return fmt.Sprintf("(%s + %s)", lhs, rhs), true
+					return "(" + lhs + " + " + rhs + ")", true
 				}
 			}
 			if ins.SubOp == ir.PrimSprintf {
