@@ -1579,3 +1579,185 @@ sumNonTail 5
 		})
 	}
 }
+
+func TestW6F01SuperinstructionsAndUnboxedADT(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{
+			name: "unboxed_adt_all_payloads_and_nesting",
+			src: `
+type Val = Zero | I of int | F of float | B of bool | U of unit | S of string | Wrap of Val
+let unwrap v =
+    match v with
+    | Zero -> 0
+    | I n -> n
+    | F x -> if x > 3.0 then 3 else 0
+    | B b -> if b then 1 else 0
+    | U () -> 7
+    | S s -> if s == "hello" then 5 else 0
+    | Wrap (I k) -> k * 10
+    | Wrap _ -> -1
+let a = unwrap Zero + unwrap (I 10) + unwrap (F 3.5) + unwrap (B true) + unwrap (U ()) + unwrap (S "hello") + unwrap (Wrap (I 4))
+a
+`,
+			want: "66",
+		},
+		{
+			name: "unboxed_adt_escape_collections_sprintf_eq_capture_mut",
+			src: `
+type Op = Add of int | Sub of int | Zero
+let x = Add 5
+let y = Add 5
+let z = Sub 5
+let eq1 = if x == y && x != z && Zero == Zero && Add 1 != Add 2 then 1 else 0
+let f () = match x with Add k -> k | _ -> 0
+let mutable m = Add 10
+m <- Sub 3
+let mVal = match m with Sub k -> k | _ -> 0
+let recVal = { op = Add 8 }
+let rVal = match recVal.op with Add k -> k | _ -> 0
+let s = $"{x}:{Zero}"
+let okS = if s == "Add(5):Zero" then 100 else 0
+eq1 + f () + mVal + rVal + okS
+`,
+			want: "117",
+		},
+		{
+			name: "unboxed_adt_top_level_return_tagname",
+			src: `
+type Res = OkVal of int | ErrVal of string
+OkVal 42
+`,
+			want: "OkVal(42)",
+		},
+		{
+			name: "superinstr_arith_cmp_nan_and_string_fallback",
+			src: `
+let mutable sum = 0
+for i = 1 to 10 do
+    sum <- sum + i
+let mutable fsum = 0.0
+for i = 1 to 4 do
+    fsum <- fsum + 0.5
+let mutable acc = ""
+let step = "a"
+for i = 1 to 3 do
+    acc <- acc + step
+let nan = 0.0 / 0.0
+let nanLt = if nan < 1.0 then 1000 else 0
+let nanLe = if nan <= 1.0 then 1000 else 0
+let nanGt = if nan > 1.0 then 1000 else 0
+let nanGe = if nan >= 1.0 then 1000 else 0
+let nanEq = if nan == nan then 1000 else 0
+let nanNeq = if nan != nan then 1 else 0
+let fOk = if fsum == 2.0 then 10 else 0
+let sOk = if acc == "aaa" then 100 else 0
+sum + fOk + sOk + nanLt + nanLe + nanGt + nanGe + nanEq + nanNeq
+`,
+			want: "166",
+		},
+		{
+			name: "superinstr_boxed_refcell_in_loop",
+			src: `
+let mutable acc = 0
+let peek () = acc
+for i = 1 to 10 do
+    acc <- acc + i
+peek ()
+`,
+			want: "55",
+		},
+		{
+			name: "fast_arity_6_tail_rec_and_partial",
+			src: `
+let rec step6 n a b c d e =
+    if n <= 0 then a + b + c + d + e
+    else step6 (n - 1) (a + 1) (b + 2) (c + 3) (d + 4) (e + 5)
+let part = step6 10 1 2
+part 3 4 5
+`,
+			want: "165",
+		},
+		{
+			name: "large_adt_switch_local",
+			src: `
+type K = K0 | K1 of int | K2 of int | K3 of int | K4 of int | K5 of int | K6 of int
+let eval k =
+    match k with
+    | K0 -> 0
+    | K1 x -> x + 1
+    | K2 x -> x + 2
+    | K3 x -> x + 3
+    | K4 x -> x + 4
+    | K5 x -> x + 5
+    | K6 x -> x + 6
+eval K0 + eval (K1 10) + eval (K3 20) + eval (K6 30)
+`,
+			want: "70",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prog := compileSourceToIR(t, tc.src)
+			vmBC := NewVM(prog)
+			bcVal, err := vmBC.Run()
+			if err != nil {
+				t.Fatalf("bytecode Run failed: %v", err)
+			}
+			vmTW := NewVM(prog)
+			twVal, err := vmTW.RunTreeWalk()
+			if err != nil {
+				t.Fatalf("RunTreeWalk failed: %v", err)
+			}
+			if bcVal.String() != twVal.String() {
+				t.Fatalf("bytecode=%v != treewalk=%v", bcVal, twVal)
+			}
+			if bcVal.String() != tc.want {
+				t.Fatalf("got %q, want %q", bcVal.String(), tc.want)
+			}
+		})
+	}
+
+	// Verify peephole superinstructions actually fire and ADTMatchLoop500 stays low-alloc.
+	adtSrc := `
+type Op = Add of int | Sub of int | Zero
+let eval op acc =
+    match op with
+    | Add k -> acc + k
+    | Sub k -> acc - k
+    | Zero -> 0
+let mutable acc = 0
+for i = 1 to 500 do
+    acc <- eval (Add i) acc
+acc
+`
+	prog := compileSourceToIR(t, adtSrc)
+	vm := NewVM(prog)
+	if v, err := vm.Run(); err != nil || v.String() != "125250" {
+		t.Fatalf("ADTMatchLoop500 got (%v, %v), want 125250", v, err)
+	}
+	foundSuper := false
+	for _, p := range vm.Bytecode().Protos {
+		for _, ins := range p.Code {
+			if ins.Op == OpSwitchLocal || ins.Op == OpLoadADTPayloadToLocal || ins.Op == OpStoreLocalDirectPop || ins.Op == OpBinOpLocals {
+				foundSuper = true
+				break
+			}
+		}
+	}
+	if !foundSuper {
+		t.Fatalf("expected peephole superinstructions to be emitted for ADTMatchLoop500")
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		if _, err := vm.Run(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs > 12 {
+		t.Fatalf("ADTMatchLoop500 allocs/run = %.1f, want <= 12 (unboxed bcADT regression)", allocs)
+	}
+}

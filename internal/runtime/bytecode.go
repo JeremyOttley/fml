@@ -93,7 +93,7 @@ func (vm *VM) commitTopLevelGlobals(entry *BCProto, stack []bcVal) {
 	for _, tls := range entry.TopLevelSlots {
 		sv := stack[int(tls.Slot)]
 		if sv.kind != bcNil {
-			val := bcToValue(sv)
+			val := vm.bcValToValue(sv)
 			if tls.Mutable {
 				if _, isCell := val.(*RefCell); !isCell {
 					val = &RefCell{Val: DerefCell(val)}
@@ -102,6 +102,349 @@ func (vm *VM) commitTopLevelGlobals(entry *BCProto, stack []bcVal) {
 			vm.setGlobalSlot(tls.Sym, val)
 		}
 	}
+}
+
+func (vm *VM) bcEvalBinarySlow(subOp uint16, flags uint8, a, b bcVal) (bcVal, error) {
+	res, err := EvalBinaryPrim(subOp, flags, vm.bcValDerefValue(a), vm.bcValDerefValue(b))
+	if err != nil {
+		return bcVal{}, err
+	}
+	return bcFromValue(res), nil
+}
+
+func (vm *VM) bcEvalCmpSlow(flags uint8, a, b bcVal) bool {
+	if a.kind == bcFloat && b.kind == bcFloat {
+		fa := math.Float64frombits(uint64(a.bits))
+		fb := math.Float64frombits(uint64(b.bits))
+		switch flags {
+		case bcCmpEq:
+			return fa == fb
+		case bcCmpNeq:
+			return fa != fb
+		case bcCmpLt:
+			return fa < fb
+		case bcCmpLe:
+			return fa <= fb
+		case bcCmpGt:
+			return fa > fb
+		case bcCmpGe:
+			return fa >= fb
+		}
+	}
+	if a.kind == bcBool && b.kind == bcBool && (flags == bcCmpEq || flags == bcCmpNeq) {
+		if flags == bcCmpEq {
+			return a.bits == b.bits
+		}
+		return a.bits != b.bits
+	}
+	av := vm.bcValDerefValue(a)
+	bv := vm.bcValDerefValue(b)
+	switch flags {
+	case bcCmpEq:
+		return ValuesEqual(av, bv)
+	case bcCmpNeq:
+		return !ValuesEqual(av, bv)
+	case bcCmpLt:
+		return ValuesLt(av, bv)
+	case bcCmpLe:
+		return ValuesLe(av, bv)
+	case bcCmpGt:
+		return ValuesGt(av, bv)
+	case bcCmpGe:
+		return ValuesGe(av, bv)
+	default:
+		return false
+	}
+}
+
+func (vm *VM) bcResolveSwitch(tbl *BCSwitchTable, v bcVal) uint32 {
+	var tag uint32
+	ok := true
+	switch v.kind {
+	case bcADT:
+		tag = uint32(v.tag)
+	case bcBool:
+		if v.bits != 0 {
+			tag = 1
+		}
+	case bcInt:
+		if v.bits < 0 || v.bits > math.MaxUint32 {
+			ok = false
+		} else {
+			tag = uint32(v.bits)
+		}
+	default:
+		tag, ok = extractSwitchTagChecked(vm.bcValDerefValue(v), vm.Prog.Strings)
+	}
+	if !ok {
+		return tbl.Default
+	}
+	if tbl.JumpTable != nil {
+		if tag >= tbl.MinTag {
+			if off := tag - tbl.MinTag; int(off) < len(tbl.JumpTable) {
+				return tbl.JumpTable[off]
+			}
+		}
+		return tbl.Default
+	}
+	if tbl.Sorted {
+		lo, hi := 0, len(tbl.Cases)
+		for lo < hi {
+			mid := int(uint(lo+hi) >> 1)
+			mt := tbl.Cases[mid].Tag
+			if mt < tag {
+				lo = mid + 1
+			} else if mt > tag {
+				hi = mid
+			} else {
+				return tbl.Cases[mid].Target
+			}
+		}
+		return tbl.Default
+	}
+	for i := range tbl.Cases {
+		if tbl.Cases[i].Tag == tag {
+			return tbl.Cases[i].Target
+		}
+	}
+	return tbl.Default
+}
+
+func (vm *VM) bcLoadADTPayloadSlow(v bcVal, expectedTag token.StringID) (bcVal, error) {
+	if v.kind == bcADT {
+		return bcVal{}, fmt.Errorf("match failure: expected constructor %s, got %s",
+			vm.Prog.Strings.String(expectedTag), vm.Prog.Strings.String(v.tag))
+	}
+	target := vm.bcValDerefValue(v)
+	if adt, ok := target.(ADTVal); ok {
+		if expectedTag != 0 && adt.Tag != expectedTag {
+			return bcVal{}, fmt.Errorf("match failure: expected constructor %s, got %s",
+				vm.Prog.Strings.String(expectedTag), adt.TagName)
+		}
+		if adt.Payload != nil {
+			return bcFromValue(adt.Payload), nil
+		}
+	}
+	return bcVal{kind: bcUnit}, nil
+}
+
+func (vm *VM) bcSetRecLocal(proto *BCProto, stack []bcVal, bp int, ins BCInstr, bv bcVal) bcVal {
+	sym := token.StringID(ins.B)
+	if bv.kind == bcBoxed {
+		if clos, ok := bv.obj.(*ClosureVal); ok {
+			if clos.Proto != nil && clos == clos.Proto.Singleton {
+				cloned := *clos
+				clos = &cloned
+				bv.obj = clos
+			}
+			clos.SelfSym = sym
+			for i := range clos.Captures {
+				if clos.Captures[i].Sym == sym && clos.Captures[i].Val == nil {
+					clos.Captures[i].Val = clos
+				}
+			}
+			for _, prevSlot := range proto.RecSlots {
+				if prevSlot == ins.A {
+					continue
+				}
+				pv := stack[bp+int(prevSlot)]
+				if pv.kind != bcBoxed {
+					continue
+				}
+				prevClos, ok := pv.obj.(*ClosureVal)
+				if !ok || prevClos == clos || prevClos.SelfSym == token.NoString {
+					continue
+				}
+				filled := false
+				for i := range prevClos.Captures {
+					if prevClos.Captures[i].Sym == sym {
+						if prevClos.Captures[i].Val == nil {
+							prevClos.Captures[i].Val = clos
+						}
+						filled = true
+						break
+					}
+				}
+				if !filled && !prevClos.Closed {
+					prevClos.BindCapture(sym, clos)
+				}
+				if !clos.Closed {
+					clos.BindCapture(prevClos.SelfSym, prevClos)
+				} else {
+					for i := range clos.Captures {
+						if clos.Captures[i].Sym == prevClos.SelfSym && clos.Captures[i].Val == nil {
+							clos.Captures[i].Val = prevClos
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+	if ins.Flags != 0 {
+		bv = bcVal{kind: bcBoxed, obj: &RefCell{Val: vm.bcValDerefValue(bv)}}
+	}
+	return bv
+}
+
+func (vm *VM) bcAllocClosure(cp *BCProto, stack []bcVal, bp int, captures []EnvBinding) bcVal {
+	vm.Allocs++
+	var capVals []EnvBinding
+	if len(cp.Captures) > 0 {
+		capVals = make([]EnvBinding, len(cp.Captures))
+		for i, spec := range cp.Captures {
+			var cv Value
+			switch spec.Kind {
+			case CaptureLocal:
+				cv = vm.bcValToValue(stack[bp+int(spec.Index)])
+			case CaptureUpvalue:
+				cv = captures[spec.Index].Val
+			case CaptureGlobal:
+				if int(spec.Sym) < len(vm.globalSlots) {
+					cv = vm.globalSlots[spec.Sym]
+				}
+				if cv == nil {
+					cv = vm.Globals[spec.Sym]
+				}
+			case CaptureForward:
+				cv = nil
+			}
+			capVals[i] = EnvBinding{Sym: spec.Sym, Val: cv}
+		}
+	}
+	return bcVal{
+		kind: bcBoxed,
+		obj: &ClosureVal{
+			Param:    cp.ParamSym,
+			Body:     cp.BodyIR,
+			Captures: capVals,
+			Closed:   cp.Closed,
+			Proto:    cp,
+		},
+	}
+}
+
+func (vm *VM) bcSprintf(specs []string, vals []bcVal) bcVal {
+	var sb strings.Builder
+	sb.Grow(len(specs) * 8)
+	for i := range specs {
+		sv := vals[i]
+		if sv.kind == bcADT {
+			appendFormattedValue(&sb, vm.bcADTToValue(sv), specs[i])
+		} else {
+			appendFormattedBCVal(&sb, sv, specs[i])
+		}
+	}
+	return bcVal{kind: bcBoxed, obj: StringVal{V: sb.String()}}
+}
+
+func (vm *VM) bcAllocTuple(vals []bcVal) bcVal {
+	vm.Allocs++
+	elems := make([]Value, len(vals))
+	for i := range vals {
+		elems[i] = vm.bcValToValue(bcDerefCell(vals[i]))
+	}
+	return bcVal{kind: bcBoxed, obj: TupleVal{Elems: elems}}
+}
+
+func (vm *VM) bcAllocArray(vals []bcVal) bcVal {
+	vm.Allocs++
+	elems := make([]Value, len(vals))
+	for i := range vals {
+		elems[i] = vm.bcValDerefValue(vals[i])
+	}
+	return bcVal{kind: bcBoxed, obj: &ArrayVal{Elems: elems}}
+}
+
+func (vm *VM) bcAllocList(vals []bcVal) bcVal {
+	vm.Allocs++
+	res := EmptyList
+	for i := len(vals) - 1; i >= 0; i-- {
+		res = &ListVal{Head: vm.bcValDerefValue(vals[i]), Tail: res}
+	}
+	return bcVal{kind: bcBoxed, obj: res}
+}
+
+func (vm *VM) bcAllocRecord(spec *BCRecordSpec, stack []bcVal, valBase int) (bcVal, int) {
+	vm.Allocs++
+	n := len(spec.FieldIDs)
+	capHint := n
+	if spec.HasBase {
+		capHint += 4
+	}
+	rec := NewRecordVal(capHint, spec.Immutable)
+	immutable := spec.Immutable
+	newSP := valBase
+	if spec.HasBase {
+		baseVal := vm.bcValDerefValue(stack[valBase-1])
+		if baseRec, ok := baseVal.(*RecordVal); ok {
+			if !rec.CopyFieldsFrom(baseRec) {
+				immutable = false
+			}
+		}
+		for i := 0; i < n; i++ {
+			rec.PutFieldInit(spec.FieldIDs[i], spec.FieldNames[i], vm.bcValToValue(bcDerefCell(stack[valBase+i])))
+		}
+		if len(rec.Fields) > 8 {
+			rec.BuildFieldIndex()
+		}
+		newSP = valBase - 1
+	} else {
+		for i := 0; i < n; i++ {
+			rec.Fields = append(rec.Fields, RecordField{
+				ID:   spec.FieldIDs[i],
+				Name: spec.FieldNames[i],
+				Val:  vm.bcValToValue(bcDerefCell(stack[valBase+i])),
+			})
+		}
+		rec.fieldIdx = spec.FieldIdx
+	}
+	rec.Immutable = immutable
+	return bcVal{kind: bcBoxed, obj: rec}, newSP
+}
+
+func (vm *VM) bcLoadRecordField(v bcVal, fID token.StringID, fName string) (bcVal, error) {
+	target := vm.bcValDerefValue(v)
+	rec, ok := target.(*RecordVal)
+	if !ok {
+		return bcVal{}, fmt.Errorf("field access on non-record value %v", target)
+	}
+	if val, exists := rec.GetFieldByID(fID); exists {
+		return bcFromValue(val), nil
+	}
+	if val, exists := rec.GetField(token.NoString, fName); exists {
+		return bcFromValue(val), nil
+	}
+	return bcVal{}, fmt.Errorf("missing record field %q", fName)
+}
+
+func (vm *VM) bcStoreArrayElem(valBV, arrBV, idxBV bcVal) error {
+	arrVal := vm.bcValDerefValue(arrBV)
+	val := vm.bcValDerefValue(valBV)
+	arr, okA := arrVal.(*ArrayVal)
+	if idxBV.kind == bcBoxed {
+		idxBV = bcFromValue(Deref(idxBV.obj))
+	}
+	if !okA || idxBV.kind != bcInt {
+		return fmt.Errorf("array store requires array and int index")
+	}
+	if !arr.Set(int(idxBV.bits), val) {
+		return fmt.Errorf("array index %d out of bounds (len %d)", idxBV.bits, arr.Len())
+	}
+	return nil
+}
+
+func (vm *VM) bcStoreRecordField(recvBV, valBV bcVal, fID token.StringID, fName string) error {
+	val := vm.bcValDerefValue(valBV)
+	recv := vm.bcValDerefValue(recvBV)
+	rec, ok := recv.(*RecordVal)
+	if !ok {
+		return fmt.Errorf("field mutation on non-record value %v", recv)
+	}
+	if !rec.SetField(fID, fName, val) {
+		return fmt.Errorf("missing record field %q", fName)
+	}
+	return nil
 }
 
 func (vm *VM) handleBCErr(
@@ -255,6 +598,7 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 	stack := stackBuf[:0]
 	var framesBuf [8]bcFrame
 	frames := framesBuf[:0]
+	var argCopy [8]bcVal
 	var handlers []bcHandler
 	var forInts []bcForIntState
 	var forIters []bcForIterState
@@ -340,67 +684,11 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 
 		case OpSetMutLocal:
 			sp--
-			stack[bp+int(ins.A)] = bcVal{kind: bcBoxed, obj: &RefCell{Val: bcDerefValue(stack[sp])}}
+			stack[bp+int(ins.A)] = bcVal{kind: bcBoxed, obj: &RefCell{Val: vm.bcValDerefValue(stack[sp])}}
 
 		case OpSetRecLocal:
 			sp--
-			bv := stack[sp]
-			sym := token.StringID(ins.B)
-			if bv.kind == bcBoxed {
-				if clos, ok := bv.obj.(*ClosureVal); ok {
-					if clos.Proto != nil && clos == clos.Proto.Singleton {
-						cloned := *clos
-						clos = &cloned
-						bv.obj = clos
-					}
-					clos.SelfSym = sym
-					for i := range clos.Captures {
-						if clos.Captures[i].Sym == sym && clos.Captures[i].Val == nil {
-							clos.Captures[i].Val = clos
-						}
-					}
-					for _, prevSlot := range proto.RecSlots {
-						if prevSlot == ins.A {
-							continue
-						}
-						pv := stack[bp+int(prevSlot)]
-						if pv.kind != bcBoxed {
-							continue
-						}
-						prevClos, ok := pv.obj.(*ClosureVal)
-						if !ok || prevClos == clos || prevClos.SelfSym == token.NoString {
-							continue
-						}
-						filled := false
-						for i := range prevClos.Captures {
-							if prevClos.Captures[i].Sym == sym {
-								if prevClos.Captures[i].Val == nil {
-									prevClos.Captures[i].Val = clos
-								}
-								filled = true
-								break
-							}
-						}
-						if !filled && !prevClos.Closed {
-							prevClos.BindCapture(sym, clos)
-						}
-						if !clos.Closed {
-							clos.BindCapture(prevClos.SelfSym, prevClos)
-						} else {
-							for i := range clos.Captures {
-								if clos.Captures[i].Sym == prevClos.SelfSym && clos.Captures[i].Val == nil {
-									clos.Captures[i].Val = prevClos
-									break
-								}
-							}
-						}
-					}
-				}
-			}
-			if ins.Flags != 0 {
-				bv = bcVal{kind: bcBoxed, obj: &RefCell{Val: bcDerefValue(bv)}}
-			}
-			stack[bp+int(ins.A)] = bv
+			stack[bp+int(ins.A)] = vm.bcSetRecLocal(proto, stack, bp, ins, stack[sp])
 
 		case OpGetCapture:
 			stack[sp] = bcFromValue(DerefCell(captures[ins.A].Val))
@@ -447,40 +735,7 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 				sp++
 				continue
 			}
-			vm.Allocs++
-			var capVals []EnvBinding
-			if len(cp.Captures) > 0 {
-				capVals = make([]EnvBinding, len(cp.Captures))
-				for i, spec := range cp.Captures {
-					var cv Value
-					switch spec.Kind {
-					case CaptureLocal:
-						cv = bcToValue(stack[bp+int(spec.Index)])
-					case CaptureUpvalue:
-						cv = captures[spec.Index].Val
-					case CaptureGlobal:
-						if int(spec.Sym) < len(vm.globalSlots) {
-							cv = vm.globalSlots[spec.Sym]
-						}
-						if cv == nil {
-							cv = vm.Globals[spec.Sym]
-						}
-					case CaptureForward:
-						cv = nil
-					}
-					capVals[i] = EnvBinding{Sym: spec.Sym, Val: cv}
-				}
-			}
-			stack[sp] = bcVal{
-				kind: bcBoxed,
-				obj: &ClosureVal{
-					Param:    cp.ParamSym,
-					Body:     cp.BodyIR,
-					Captures: capVals,
-					Closed:   cp.Closed,
-					Proto:    cp,
-				},
-			}
+			stack[sp] = vm.bcAllocClosure(cp, stack, bp, captures)
 			sp++
 
 		case OpCall, OpTailCall:
@@ -489,14 +744,21 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 			fnBV := stack[fnIdx]
 			var fnVal Value
 			if fnBV.kind == bcBoxed {
-				fnVal = Deref(fnBV.obj)
+				if clos, ok := fnBV.obj.(*ClosureVal); ok {
+					fnVal = clos
+				} else {
+					fnVal = Deref(fnBV.obj)
+				}
 			} else {
-				fnVal = bcToValue(fnBV)
+				fnVal = vm.bcValToValue(fnBV)
 			}
 
 			// Single-argument fast path for bytecode closures (in-VM frame push / TCO).
 			if nArgs == 1 {
-				arg := bcDerefCell(stack[fnIdx+1])
+				arg := stack[fnIdx+1]
+				if arg.kind == bcBoxed {
+					arg = bcDerefBoxedCell(arg)
+				}
 				if clos, ok := fnVal.(*ClosureVal); ok && clos.Proto != nil && vm.CustomEval == nil {
 					target := clos.Proto
 					if ins.Op == OpTailCall {
@@ -513,7 +775,9 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 							code = target.Code
 							consts = target.Consts
 						}
-						clear(stack[bp : bp+nLoc])
+						if target.NeedsLocalClear {
+							clear(stack[bp : bp+nLoc])
+						}
 						if target.SelfSlot != bcNoSlot {
 							stack[bp+int(target.SelfSlot)] = bcVal{kind: bcBoxed, obj: clos}
 						}
@@ -541,8 +805,8 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 					if need := newBP + nLoc + int(target.MaxStack) + 8; need > len(stack) {
 						stack = growBCStack(stack, need)
 					}
-					for i := 0; i < nLoc; i++ {
-						stack[newBP+i] = bcVal{}
+					if target.NeedsLocalClear {
+						clear(stack[newBP : newBP+nLoc])
 					}
 					if target.SelfSlot != bcNoSlot {
 						stack[newBP+int(target.SelfSlot)] = bcVal{kind: bcBoxed, obj: clos}
@@ -565,9 +829,9 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 				var res Value
 				var err error
 				if b, ok := fnVal.(*BuiltinVal); ok && len(b.Args)+1 == b.Arity {
-					res, err = vm.callBuiltin1(b, bcToValue(arg))
+					res, err = vm.callBuiltin1(b, vm.bcValToValue(arg))
 				} else {
-					res, err = vm.Apply(fnVal, bcToValue(arg))
+					res, err = vm.Apply(fnVal, vm.bcValToValue(arg))
 				}
 				steps = vm.Steps
 				stepCheckAt = nextBCStepCheck(steps, maxSteps, hasCtx)
@@ -585,9 +849,12 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 			// Avoids intermediate closure allocations and Go recursion completely.
 			if clos, ok := fnVal.(*ClosureVal); ok && clos.Proto != nil && clos.Proto.FastArity == nArgs && clos.Proto.FastProto != nil && vm.CustomEval == nil {
 				target := clos.Proto.FastProto
-				var argCopy [4]bcVal
 				for i := 0; i < nArgs; i++ {
-					argCopy[i] = bcDerefCell(stack[fnIdx+1+i])
+					av := stack[fnIdx+1+i]
+					if av.kind == bcBoxed {
+						av = bcDerefBoxedCell(av)
+					}
+					argCopy[i] = av
 				}
 				if ins.Op == OpTailCall {
 					if len(frames) == 0 && commitGlobals {
@@ -603,7 +870,9 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 						code = target.Code
 						consts = target.Consts
 					}
-					clear(stack[bp : bp+nLoc])
+					if target.NeedsLocalClear {
+						clear(stack[bp : bp+nLoc])
+					}
 					if target.SelfSlot != bcNoSlot {
 						stack[bp+int(target.SelfSlot)] = bcVal{kind: bcBoxed, obj: clos}
 					}
@@ -633,8 +902,8 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 				if need := newBP + nLoc + int(target.MaxStack) + 8; need > len(stack) {
 					stack = growBCStack(stack, need)
 				}
-				for i := 0; i < nLoc; i++ {
-					stack[newBP+i] = bcVal{}
+				if target.NeedsLocalClear {
+					clear(stack[newBP : newBP+nLoc])
 				}
 				if target.SelfSlot != bcNoSlot {
 					stack[newBP+int(target.SelfSlot)] = bcVal{kind: bcBoxed, obj: clos}
@@ -667,7 +936,7 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 					argsSlice := vm.argStack[argBase:need:need]
 					copied := copy(argsSlice, b.Args)
 					for i := 0; i < nArgs; i++ {
-						argsSlice[copied+i] = bcToValue(bcDerefCell(stack[fnIdx+1+i]))
+						argsSlice[copied+i] = vm.bcValToValue(bcDerefCell(stack[fnIdx+1+i]))
 					}
 					prevDepth := vm.callDepth
 					vm.callDepth += len(frames)
@@ -689,7 +958,7 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 				nextArgs := make([]Value, total)
 				copied := copy(nextArgs, b.Args)
 				for i := 0; i < nArgs; i++ {
-					nextArgs[copied+i] = bcToValue(bcDerefCell(stack[fnIdx+1+i]))
+					nextArgs[copied+i] = vm.bcValToValue(bcDerefCell(stack[fnIdx+1+i]))
 				}
 				stack[fnIdx] = bcVal{kind: bcBoxed, obj: &BuiltinVal{
 					Name:  b.Name,
@@ -708,7 +977,7 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 			vm.callDepth += len(frames)
 			vm.Steps = steps
 			for i := 0; i < nArgs-1; i++ {
-				cur, callErr = vm.Apply(cur, bcToValue(bcDerefCell(stack[fnIdx+1+i])))
+				cur, callErr = vm.Apply(cur, vm.bcValToValue(bcDerefCell(stack[fnIdx+1+i])))
 				if callErr != nil {
 					break
 				}
@@ -733,8 +1002,8 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 					if need := bp + nLoc + int(target.MaxStack) + 8; need > len(stack) {
 						stack = growBCStack(stack, need)
 					}
-					for i := 0; i < nLoc; i++ {
-						stack[bp+i] = bcVal{}
+					if target.NeedsLocalClear {
+						clear(stack[bp : bp+nLoc])
 					}
 					if target.SelfSlot != bcNoSlot {
 						stack[bp+int(target.SelfSlot)] = bcVal{kind: bcBoxed, obj: clos}
@@ -766,8 +1035,8 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 				if need := newBP + nLoc + int(target.MaxStack) + 8; need > len(stack) {
 					stack = growBCStack(stack, need)
 				}
-				for i := 0; i < nLoc; i++ {
-					stack[newBP+i] = bcVal{}
+				if target.NeedsLocalClear {
+					clear(stack[newBP : newBP+nLoc])
 				}
 				if target.SelfSlot != bcNoSlot {
 					stack[newBP+int(target.SelfSlot)] = bcVal{kind: bcBoxed, obj: clos}
@@ -787,7 +1056,7 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 			prevDepth = vm.callDepth
 			vm.callDepth += len(frames)
 			vm.Steps = steps
-			res, err := vm.Apply(cur, bcToValue(lastArg))
+			res, err := vm.Apply(cur, vm.bcValToValue(lastArg))
 			steps = vm.Steps
 			stepCheckAt = nextBCStepCheck(steps, maxSteps, hasCtx)
 			vm.callDepth = prevDepth
@@ -807,7 +1076,7 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 				}
 				vm.Steps = steps
 				vm.inExecProto--
-				return bcDerefValue(retVal), nil
+				return vm.bcValDerefValue(retVal), nil
 			}
 			caller := frames[len(frames)-1]
 			frames = frames[:len(frames)-1]
@@ -836,63 +1105,14 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 					pc = ins.B
 				}
 			default:
-				if tag, ok := extractSwitchTagChecked(bcDerefValue(v), vm.Prog.Strings); !ok || tag != 1 {
+				if tag, ok := extractSwitchTagChecked(vm.bcValDerefValue(v), vm.Prog.Strings); !ok || tag != 1 {
 					pc = ins.B
 				}
 			}
 
 		case OpSwitch:
 			sp--
-			v := stack[sp]
-			var tag uint32
-			ok := true
-			switch v.kind {
-			case bcBool:
-				if v.bits != 0 {
-					tag = 1
-				}
-			case bcInt:
-				if v.bits < 0 || v.bits > math.MaxUint32 {
-					ok = false
-				} else {
-					tag = uint32(v.bits)
-				}
-			default:
-				tag, ok = extractSwitchTagChecked(bcDerefValue(v), vm.Prog.Strings)
-			}
-			tbl := &proto.Switches[ins.B]
-			target := tbl.Default
-			if ok {
-				if tbl.JumpTable != nil {
-					if tag >= tbl.MinTag {
-						if off := tag - tbl.MinTag; int(off) < len(tbl.JumpTable) {
-							target = tbl.JumpTable[off]
-						}
-					}
-				} else if tbl.Sorted {
-					lo, hi := 0, len(tbl.Cases)
-					for lo < hi {
-						mid := int(uint(lo+hi) >> 1)
-						mt := tbl.Cases[mid].Tag
-						if mt < tag {
-							lo = mid + 1
-						} else if mt > tag {
-							hi = mid
-						} else {
-							target = tbl.Cases[mid].Target
-							break
-						}
-					}
-				} else {
-					for i := range tbl.Cases {
-						if tbl.Cases[i].Tag == tag {
-							target = tbl.Cases[i].Target
-							break
-						}
-					}
-				}
-			}
-			pc = target
+			pc = vm.bcResolveSwitch(&proto.Switches[ins.B], stack[sp])
 
 		case OpForIntInit:
 			endV := stack[sp-1]
@@ -986,12 +1206,12 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 				stack[sp-1] = bcFromFloat(math.Float64frombits(uint64(a.bits)) + math.Float64frombits(uint64(b.bits)))
 				continue
 			}
-			res, err := EvalBinaryPrim(ir.PrimAdd, ins.Flags, bcDerefValue(a), bcDerefValue(b))
+			res, err := vm.bcEvalBinarySlow(ir.PrimAdd, ins.Flags, a, b)
 			if err != nil {
 				pendingErr = err
 				goto handleErrBlock
 			}
-			stack[sp-1] = bcFromValue(res)
+			stack[sp-1] = res
 
 		case OpSub:
 			b := stack[sp-1]
@@ -1005,12 +1225,12 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 				stack[sp-1] = bcFromFloat(math.Float64frombits(uint64(a.bits)) - math.Float64frombits(uint64(b.bits)))
 				continue
 			}
-			res, err := EvalBinaryPrim(ir.PrimSub, ins.Flags, bcDerefValue(a), bcDerefValue(b))
+			res, err := vm.bcEvalBinarySlow(ir.PrimSub, ins.Flags, a, b)
 			if err != nil {
 				pendingErr = err
 				goto handleErrBlock
 			}
-			stack[sp-1] = bcFromValue(res)
+			stack[sp-1] = res
 
 		case OpMul:
 			b := stack[sp-1]
@@ -1024,12 +1244,12 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 				stack[sp-1] = bcFromFloat(math.Float64frombits(uint64(a.bits)) * math.Float64frombits(uint64(b.bits)))
 				continue
 			}
-			res, err := EvalBinaryPrim(ir.PrimMul, ins.Flags, bcDerefValue(a), bcDerefValue(b))
+			res, err := vm.bcEvalBinarySlow(ir.PrimMul, ins.Flags, a, b)
 			if err != nil {
 				pendingErr = err
 				goto handleErrBlock
 			}
-			stack[sp-1] = bcFromValue(res)
+			stack[sp-1] = res
 
 		case OpDiv:
 			b := stack[sp-1]
@@ -1043,12 +1263,12 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 				stack[sp-1] = bcFromFloat(math.Float64frombits(uint64(a.bits)) / math.Float64frombits(uint64(b.bits)))
 				continue
 			}
-			res, err := EvalBinaryPrim(ir.PrimDiv, ins.Flags, bcDerefValue(a), bcDerefValue(b))
+			res, err := vm.bcEvalBinarySlow(ir.PrimDiv, ins.Flags, a, b)
 			if err != nil {
 				pendingErr = err
 				goto handleErrBlock
 			}
-			stack[sp-1] = bcFromValue(res)
+			stack[sp-1] = res
 
 		case OpMod:
 			b := stack[sp-1]
@@ -1058,12 +1278,12 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 				stack[sp-1] = bcVal{kind: bcInt, bits: a.bits % b.bits}
 				continue
 			}
-			res, err := EvalBinaryPrim(ir.PrimMod, ins.Flags, bcDerefValue(a), bcDerefValue(b))
+			res, err := vm.bcEvalBinarySlow(ir.PrimMod, ins.Flags, a, b)
 			if err != nil {
 				pendingErr = err
 				goto handleErrBlock
 			}
-			stack[sp-1] = bcFromValue(res)
+			stack[sp-1] = res
 
 		case OpNeg:
 			v := stack[sp-1]
@@ -1096,7 +1316,25 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 				stack[sp-1] = bcFromBool(a.bits == b.bits)
 				continue
 			}
-			stack[sp-1] = bcFromBool(ValuesEqual(bcDerefValue(a), bcDerefValue(b)))
+			if a.kind == bcADT && b.kind == bcADT {
+				if a.tag != b.tag {
+					stack[sp-1] = bcVal{kind: bcBool}
+					continue
+				}
+				if a.payload == bcNil && b.payload == bcNil {
+					stack[sp-1] = bcVal{kind: bcBool, bits: 1}
+					continue
+				}
+				if a.payload == bcInt && b.payload == bcInt {
+					stack[sp-1] = bcFromBool(a.bits == b.bits)
+					continue
+				}
+				if a.payload == bcBool && b.payload == bcBool {
+					stack[sp-1] = bcFromBool(a.bits == b.bits)
+					continue
+				}
+			}
+			stack[sp-1] = bcFromBool(ValuesEqual(vm.bcValDerefValue(a), vm.bcValDerefValue(b)))
 
 		case OpNeq:
 			b := stack[sp-1]
@@ -1110,7 +1348,25 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 				stack[sp-1] = bcFromBool(a.bits != b.bits)
 				continue
 			}
-			stack[sp-1] = bcFromBool(!ValuesEqual(bcDerefValue(a), bcDerefValue(b)))
+			if a.kind == bcADT && b.kind == bcADT {
+				if a.tag != b.tag {
+					stack[sp-1] = bcVal{kind: bcBool, bits: 1}
+					continue
+				}
+				if a.payload == bcNil && b.payload == bcNil {
+					stack[sp-1] = bcVal{kind: bcBool}
+					continue
+				}
+				if a.payload == bcInt && b.payload == bcInt {
+					stack[sp-1] = bcFromBool(a.bits != b.bits)
+					continue
+				}
+				if a.payload == bcBool && b.payload == bcBool {
+					stack[sp-1] = bcFromBool(a.bits != b.bits)
+					continue
+				}
+			}
+			stack[sp-1] = bcFromBool(!ValuesEqual(vm.bcValDerefValue(a), vm.bcValDerefValue(b)))
 
 		case OpLt:
 			b := stack[sp-1]
@@ -1124,7 +1380,7 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 				stack[sp-1] = bcFromBool(math.Float64frombits(uint64(a.bits)) < math.Float64frombits(uint64(b.bits)))
 				continue
 			}
-			stack[sp-1] = bcFromBool(ValuesLt(bcDerefValue(a), bcDerefValue(b)))
+			stack[sp-1] = bcFromBool(ValuesLt(vm.bcValDerefValue(a), vm.bcValDerefValue(b)))
 
 		case OpLe:
 			b := stack[sp-1]
@@ -1138,7 +1394,7 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 				stack[sp-1] = bcFromBool(math.Float64frombits(uint64(a.bits)) <= math.Float64frombits(uint64(b.bits)))
 				continue
 			}
-			stack[sp-1] = bcFromBool(ValuesLe(bcDerefValue(a), bcDerefValue(b)))
+			stack[sp-1] = bcFromBool(ValuesLe(vm.bcValDerefValue(a), vm.bcValDerefValue(b)))
 
 		case OpGt:
 			b := stack[sp-1]
@@ -1152,7 +1408,7 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 				stack[sp-1] = bcFromBool(math.Float64frombits(uint64(a.bits)) > math.Float64frombits(uint64(b.bits)))
 				continue
 			}
-			stack[sp-1] = bcFromBool(ValuesGt(bcDerefValue(a), bcDerefValue(b)))
+			stack[sp-1] = bcFromBool(ValuesGt(vm.bcValDerefValue(a), vm.bcValDerefValue(b)))
 
 		case OpGe:
 			b := stack[sp-1]
@@ -1166,7 +1422,7 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 				stack[sp-1] = bcFromBool(math.Float64frombits(uint64(a.bits)) >= math.Float64frombits(uint64(b.bits)))
 				continue
 			}
-			stack[sp-1] = bcFromBool(ValuesGe(bcDerefValue(a), bcDerefValue(b)))
+			stack[sp-1] = bcFromBool(ValuesGe(vm.bcValDerefValue(a), vm.bcValDerefValue(b)))
 
 		case OpAnd:
 			b := stack[sp-1]
@@ -1220,129 +1476,100 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 			b := stack[sp-1]
 			a := stack[sp-2]
 			sp--
-			tail, _ := bcDerefValue(b).(*ListVal)
+			tail, _ := vm.bcValDerefValue(b).(*ListVal)
 			if tail == nil {
 				tail = EmptyList
 			}
-			stack[sp-1] = bcVal{kind: bcBoxed, obj: &ListVal{Head: bcDerefValue(a), Tail: tail}}
+			stack[sp-1] = bcVal{kind: bcBoxed, obj: &ListVal{Head: vm.bcValDerefValue(a), Tail: tail}}
 
 		case OpAppend:
 			b := stack[sp-1]
 			a := stack[sp-2]
 			sp--
-			stack[sp-1] = bcVal{kind: bcBoxed, obj: appendLists(bcDerefValue(a), bcDerefValue(b))}
+			stack[sp-1] = bcVal{kind: bcBoxed, obj: appendLists(vm.bcValDerefValue(a), vm.bcValDerefValue(b))}
 
 		case OpRange:
 			b := stack[sp-1]
 			a := stack[sp-2]
 			sp--
-			res, err := EvalBinaryPrim(ir.PrimRange, ins.Flags, bcDerefValue(a), bcDerefValue(b))
+			res, err := vm.bcEvalBinarySlow(ir.PrimRange, ins.Flags, a, b)
 			if err != nil {
 				pendingErr = err
 				goto handleErrBlock
 			}
-			stack[sp-1] = bcVal{kind: bcBoxed, obj: res}
+			stack[sp-1] = res
 
 		case OpSprintf:
 			specs := proto.Formats[ins.B]
-			n := len(specs)
-			base := sp - n
-			var sb strings.Builder
-			sb.Grow(n * 8)
-			for i := 0; i < n; i++ {
-				appendFormattedBCVal(&sb, stack[base+i], specs[i])
-			}
-			sp = base
-			stack[sp] = bcVal{kind: bcBoxed, obj: StringVal{V: sb.String()}}
-			sp++
+			base := sp - len(specs)
+			stack[base] = vm.bcSprintf(specs, stack[base:sp])
+			sp = base + 1
 
 		case OpAllocTuple:
-			vm.Allocs++
-			n := int(ins.A)
-			base := sp - n
-			elems := make([]Value, n)
-			for i := 0; i < n; i++ {
-				elems[i] = bcToValue(bcDerefCell(stack[base+i]))
-			}
-			sp = base
-			stack[sp] = bcVal{kind: bcBoxed, obj: TupleVal{Elems: elems}}
-			sp++
+			base := sp - int(ins.A)
+			stack[base] = vm.bcAllocTuple(stack[base:sp])
+			sp = base + 1
 
 		case OpAllocArray:
-			vm.Allocs++
-			n := int(ins.A)
-			base := sp - n
-			elems := make([]Value, n)
-			for i := 0; i < n; i++ {
-				elems[i] = bcDerefValue(stack[base+i])
-			}
-			sp = base
-			stack[sp] = bcVal{kind: bcBoxed, obj: &ArrayVal{Elems: elems}}
-			sp++
+			base := sp - int(ins.A)
+			stack[base] = vm.bcAllocArray(stack[base:sp])
+			sp = base + 1
 
 		case OpAllocList:
-			vm.Allocs++
-			n := int(ins.A)
-			base := sp - n
-			res := EmptyList
-			for i := n - 1; i >= 0; i-- {
-				res = &ListVal{Head: bcDerefValue(stack[base+i]), Tail: res}
-			}
-			sp = base
-			stack[sp] = bcVal{kind: bcBoxed, obj: res}
-			sp++
+			base := sp - int(ins.A)
+			stack[base] = vm.bcAllocList(stack[base:sp])
+			sp = base + 1
 
 		case OpAllocRecord:
-			vm.Allocs++
 			spec := &proto.Records[ins.B]
-			n := len(spec.FieldIDs)
-			capHint := n
-			if spec.HasBase {
-				capHint += 4
-			}
-			rec := NewRecordVal(capHint, spec.Immutable)
-			immutable := spec.Immutable
-			valBase := sp - n
-			if spec.HasBase {
-				baseVal := bcDerefValue(stack[valBase-1])
-				if baseRec, ok := baseVal.(*RecordVal); ok {
-					if !rec.CopyFieldsFrom(baseRec) {
-						immutable = false
-					}
-				}
-				for i := 0; i < n; i++ {
-					rec.PutFieldInit(spec.FieldIDs[i], spec.FieldNames[i], bcToValue(bcDerefCell(stack[valBase+i])))
-				}
-				if len(rec.Fields) > 8 {
-					rec.BuildFieldIndex()
-				}
-				sp = valBase - 1
-			} else {
-				for i := 0; i < n; i++ {
-					rec.Fields = append(rec.Fields, RecordField{
-						ID:   spec.FieldIDs[i],
-						Name: spec.FieldNames[i],
-						Val:  bcToValue(bcDerefCell(stack[valBase+i])),
-					})
-				}
-				rec.fieldIdx = spec.FieldIdx
-				sp = valBase
-			}
-			rec.Immutable = immutable
-			stack[sp] = bcVal{kind: bcBoxed, obj: rec}
-			sp++
+			recVal, newSP := vm.bcAllocRecord(spec, stack, sp-len(spec.FieldIDs))
+			stack[newSP] = recVal
+			sp = newSP + 1
 
 		case OpAllocADT:
 			vm.Allocs++
+			tag := token.StringID(ins.B)
+			if vm.Prog != nil && vm.Prog.Strings != nil && tag != token.NoString {
+				if ins.Flags != 0 {
+					sp--
+					p := stack[sp]
+					if p.kind == bcBoxed {
+						p = bcDerefBoxedCell(p)
+					}
+					if p.kind == bcADT {
+						stack[sp] = bcVal{
+							kind:    bcADT,
+							payload: bcBoxed,
+							tag:     tag,
+							obj:     vm.bcADTToValue(p),
+						}
+					} else {
+						stack[sp] = bcVal{
+							kind:    bcADT,
+							payload: p.kind,
+							tag:     tag,
+							bits:    p.bits,
+							obj:     p.obj,
+						}
+					}
+				} else {
+					stack[sp] = bcVal{
+						kind: bcADT,
+						tag:  tag,
+					}
+				}
+				sp++
+				continue
+			}
 			var payload Value
 			if ins.Flags != 0 {
 				sp--
-				payload = bcToValue(bcDerefCell(stack[sp]))
+				payload = vm.bcValToValue(bcDerefCell(stack[sp]))
 			}
 			stack[sp] = bcVal{
 				kind: bcBoxed,
 				obj: ADTVal{
-					Tag:     token.StringID(ins.B),
+					Tag:     tag,
 					TagName: proto.Strings[ins.C],
 					Payload: payload,
 				},
@@ -1350,7 +1577,7 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 			sp++
 
 		case OpLoadTupleElem:
-			target := bcDerefValue(stack[sp-1])
+			target := vm.bcValDerefValue(stack[sp-1])
 			tup, ok := target.(TupleVal)
 			if !ok || int(ins.A) >= len(tup.Elems) {
 				err := fmt.Errorf("tuple element index %d out of bounds", ins.A)
@@ -1360,36 +1587,44 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 			stack[sp-1] = bcFromValue(tup.Elems[ins.A])
 
 		case OpLoadRecordField:
-			target := bcDerefValue(stack[sp-1])
-			rec, ok := target.(*RecordVal)
-			if !ok {
-				err := fmt.Errorf("field access on non-record value %v", target)
+			val, err := vm.bcLoadRecordField(stack[sp-1], token.StringID(ins.B), proto.Strings[ins.C])
+			if err != nil {
 				pendingErr = err
 				goto handleErrBlock
 			}
-			fID := token.StringID(ins.B)
-			if v, exists := rec.GetFieldByID(fID); exists {
-				stack[sp-1] = bcFromValue(v)
-				continue
-			}
-			fName := proto.Strings[ins.C]
-			if v, exists := rec.GetField(token.NoString, fName); exists {
-				stack[sp-1] = bcFromValue(v)
-				continue
-			}
-			err := fmt.Errorf("missing record field %q", fName)
-			pendingErr = err
-			goto handleErrBlock
+			stack[sp-1] = val
 
 		case OpLoadADTTag:
-			if adt, ok := bcDerefValue(stack[sp-1]).(ADTVal); ok {
+			v := stack[sp-1]
+			if v.kind == bcADT {
+				stack[sp-1] = bcVal{kind: bcInt, bits: int64(v.tag)}
+			} else if adt, ok := vm.bcValDerefValue(v).(ADTVal); ok {
 				stack[sp-1] = bcVal{kind: bcInt, bits: int64(adt.Tag)}
 			} else {
 				stack[sp-1] = bcVal{kind: bcInt, bits: 0}
 			}
 
 		case OpLoadADTPayload:
-			target := bcDerefValue(stack[sp-1])
+			v := stack[sp-1]
+			if v.kind == bcADT && (ins.B == 0 || v.tag == token.StringID(ins.B)) {
+				if v.payload != bcNil {
+					stack[sp-1] = bcVal{kind: v.payload, bits: v.bits, obj: v.obj}
+					if ins.Flags != 0 {
+						pc = ins.C
+					}
+					continue
+				}
+				if ins.Flags != 0 {
+					sp--
+					continue
+				}
+				stack[sp-1] = bcVal{kind: bcUnit}
+				if ins.Flags != 0 {
+					pc = ins.C
+				}
+				continue
+			}
+			target := vm.bcValDerefValue(v)
 			if adt, ok := target.(ADTVal); ok {
 				if ins.B != 0 && adt.Tag != token.StringID(ins.B) {
 					err := fmt.Errorf("match failure: expected constructor %s, got %s",
@@ -1442,11 +1677,23 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 			}
 
 		case OpStoreLocalDirect:
-			stack[bp+int(ins.A)] = bcDerefCell(stack[sp-1])
+			v := stack[sp-1]
+			if v.kind == bcBoxed {
+				v = bcDerefBoxedCell(v)
+			}
+			stack[bp+int(ins.A)] = v
 			stack[sp-1] = bcVal{kind: bcUnit}
 
+		case OpStoreLocalDirectPop:
+			sp--
+			v := stack[sp]
+			if v.kind == bcBoxed {
+				v = bcDerefBoxedCell(v)
+			}
+			stack[bp+int(ins.A)] = v
+
 		case OpStoreLocalVar:
-			val := bcDerefValue(stack[sp-1])
+			val := vm.bcValDerefValue(stack[sp-1])
 			slot := bp + int(ins.A)
 			if stack[slot].kind == bcBoxed {
 				if cell, ok := stack[slot].obj.(*RefCell); ok {
@@ -1459,14 +1706,14 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 			stack[sp-1] = bcVal{kind: bcUnit}
 
 		case OpStoreCaptureVar:
-			val := bcDerefValue(stack[sp-1])
+			val := vm.bcValDerefValue(stack[sp-1])
 			if cell, ok := captures[ins.A].Val.(*RefCell); ok {
 				cell.Set(val)
 			}
 			stack[sp-1] = bcVal{kind: bcUnit}
 
 		case OpStoreGlobalVar:
-			val := bcDerefValue(stack[sp-1])
+			val := vm.bcValDerefValue(stack[sp-1])
 			sym := token.StringID(ins.B)
 			var existing Value
 			if int(sym) < len(vm.globalSlots) {
@@ -1483,40 +1730,18 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 			stack[sp-1] = bcVal{kind: bcUnit}
 
 		case OpStoreArrayElem:
-			idxBV := stack[sp-1]
-			arrVal := bcDerefValue(stack[sp-2])
-			val := bcDerefValue(stack[sp-3])
+			err := vm.bcStoreArrayElem(stack[sp-3], stack[sp-2], stack[sp-1])
 			sp -= 2
-			arr, okA := arrVal.(*ArrayVal)
-			if idxBV.kind == bcBoxed {
-				idxBV = bcFromValue(Deref(idxBV.obj))
-			}
-			if !okA || idxBV.kind != bcInt {
-				err := fmt.Errorf("array store requires array and int index")
-				pendingErr = err
-				goto handleErrBlock
-			}
-			if !arr.Set(int(idxBV.bits), val) {
-				err := fmt.Errorf("array index %d out of bounds (len %d)", idxBV.bits, arr.Len())
+			if err != nil {
 				pendingErr = err
 				goto handleErrBlock
 			}
 			stack[sp-1] = bcVal{kind: bcUnit}
 
 		case OpStoreRecordField:
-			val := bcDerefValue(stack[sp-1])
-			recv := bcDerefValue(stack[sp-2])
+			err := vm.bcStoreRecordField(stack[sp-2], stack[sp-1], token.StringID(ins.B), proto.Strings[ins.C])
 			sp--
-			rec, ok := recv.(*RecordVal)
-			if !ok {
-				err := fmt.Errorf("field mutation on non-record value %v", recv)
-				pendingErr = err
-				goto handleErrBlock
-			}
-			fID := token.StringID(ins.B)
-			fName := proto.Strings[ins.C]
-			if !rec.SetField(fID, fName, val) {
-				err := fmt.Errorf("missing record field %q", fName)
+			if err != nil {
 				pendingErr = err
 				goto handleErrBlock
 			}
@@ -1607,8 +1832,155 @@ func (vm *VM) execProto(entry *BCProto, entryCaptures []EnvBinding, selfClos *Cl
 
 		case OpRaise:
 			sp--
-			pendingErr = NewRaisedException(bcToValue(stack[sp]))
+			pendingErr = NewRaisedException(vm.bcValToValue(stack[sp]))
 			goto handleErrBlock
+
+		case OpBinOpLocals, OpBinOpLocalConst:
+			a := stack[bp+int(ins.A)]
+			if a.kind == bcBoxed {
+				a = bcDerefBoxedCell(a)
+			}
+			var b bcVal
+			if ins.Op == OpBinOpLocalConst {
+				b = consts[ins.B]
+			} else {
+				b = stack[bp+int(ins.B)]
+				if b.kind == bcBoxed {
+					b = bcDerefBoxedCell(b)
+				}
+			}
+			binKind := ins.Flags & 3
+			if a.kind == bcInt && b.kind == bcInt {
+				var r int64
+				switch binKind {
+				case bcBinAdd:
+					r = a.bits + b.bits
+				case bcBinSub:
+					r = a.bits - b.bits
+				default:
+					r = a.bits * b.bits
+				}
+				stack[sp] = bcVal{kind: bcInt, bits: r}
+				sp++
+				continue
+			}
+			if a.kind == bcFloat && b.kind == bcFloat {
+				fa := math.Float64frombits(uint64(a.bits))
+				fb := math.Float64frombits(uint64(b.bits))
+				var r float64
+				switch binKind {
+				case bcBinAdd:
+					r = fa + fb
+				case bcBinSub:
+					r = fa - fb
+				default:
+					r = fa * fb
+				}
+				stack[sp] = bcFromFloat(r)
+				sp++
+				continue
+			}
+			subOp := ir.PrimAdd
+			if binKind == bcBinSub {
+				subOp = ir.PrimSub
+			} else if binKind == bcBinMul {
+				subOp = ir.PrimMul
+			}
+			res, err := vm.bcEvalBinarySlow(subOp, ins.Flags>>2, a, b)
+			if err != nil {
+				pendingErr = err
+				goto handleErrBlock
+			}
+			stack[sp] = res
+			sp++
+
+		case OpAddLocalsToLocal:
+			a := stack[bp+int(ins.B)]
+			if a.kind == bcBoxed {
+				a = bcDerefBoxedCell(a)
+			}
+			b := stack[bp+int(ins.C)]
+			if b.kind == bcBoxed {
+				b = bcDerefBoxedCell(b)
+			}
+			if a.kind == bcInt && b.kind == bcInt {
+				stack[bp+int(ins.A)] = bcVal{kind: bcInt, bits: a.bits + b.bits}
+				continue
+			}
+			if a.kind == bcFloat && b.kind == bcFloat {
+				stack[bp+int(ins.A)] = bcFromFloat(math.Float64frombits(uint64(a.bits)) + math.Float64frombits(uint64(b.bits)))
+				continue
+			}
+			res, err := vm.bcEvalBinarySlow(ir.PrimAdd, ins.Flags, a, b)
+			if err != nil {
+				pendingErr = err
+				goto handleErrBlock
+			}
+			stack[bp+int(ins.A)] = res
+
+		case OpCmpLocalConstJumpFalse, OpCmpLocalsJumpFalse:
+			a := stack[bp+int(ins.A)]
+			if a.kind == bcBoxed {
+				a = bcDerefBoxedCell(a)
+			}
+			var b bcVal
+			if ins.Op == OpCmpLocalConstJumpFalse {
+				b = consts[ins.B]
+			} else {
+				b = stack[bp+int(ins.B)]
+				if b.kind == bcBoxed {
+					b = bcDerefBoxedCell(b)
+				}
+			}
+			var cond bool
+			if a.kind == bcInt && b.kind == bcInt {
+				switch ins.Flags {
+				case bcCmpEq:
+					cond = a.bits == b.bits
+				case bcCmpNeq:
+					cond = a.bits != b.bits
+				case bcCmpLt:
+					cond = a.bits < b.bits
+				case bcCmpLe:
+					cond = a.bits <= b.bits
+				case bcCmpGt:
+					cond = a.bits > b.bits
+				case bcCmpGe:
+					cond = a.bits >= b.bits
+				}
+			} else {
+				cond = vm.bcEvalCmpSlow(ins.Flags, a, b)
+			}
+			if !cond {
+				pc = ins.C
+			}
+
+		case OpSwitchLocal:
+			v := stack[bp+int(ins.A)]
+			if v.kind == bcBoxed {
+				v = bcDerefBoxedCell(v)
+			}
+			pc = vm.bcResolveSwitch(&proto.Switches[ins.B], v)
+
+		case OpLoadADTPayloadToLocal:
+			v := stack[bp+int(ins.A)]
+			if v.kind == bcBoxed {
+				v = bcDerefBoxedCell(v)
+			}
+			if v.kind == bcADT && (ins.B == 0 || v.tag == token.StringID(ins.B)) {
+				if v.payload != bcNil {
+					stack[bp+int(ins.C)] = bcVal{kind: v.payload, bits: v.bits, obj: v.obj}
+				} else {
+					stack[bp+int(ins.C)] = bcVal{kind: bcUnit}
+				}
+				continue
+			}
+			res, err := vm.bcLoadADTPayloadSlow(v, token.StringID(ins.B))
+			if err != nil {
+				pendingErr = err
+				goto handleErrBlock
+			}
+			stack[bp+int(ins.C)] = res
 		}
 		continue
 

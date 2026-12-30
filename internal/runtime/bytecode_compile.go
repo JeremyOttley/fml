@@ -91,12 +91,37 @@ const (
 	OpPushDispose
 	OpPopDispose
 	OpRaise
+
+	// Superinstructions emitted by peepholeOptimize.
+	OpStoreLocalDirectPop
+	OpBinOpLocals
+	OpBinOpLocalConst
+	OpAddLocalsToLocal
+	OpCmpLocalConstJumpFalse
+	OpCmpLocalsJumpFalse
+	OpSwitchLocal
+	OpLoadADTPayloadToLocal
+)
+
+const (
+	bcBinAdd uint8 = iota
+	bcBinSub
+	bcBinMul
+)
+
+const (
+	bcCmpEq uint8 = iota
+	bcCmpNeq
+	bcCmpLt
+	bcCmpLe
+	bcCmpGt
+	bcCmpGe
 )
 
 const bcNoSlot uint16 = 0xFFFF
 
-// bcValKind tags unboxed scalar values on the VM operand/local stack to avoid
-// per-operation interface heap allocations.
+// bcValKind tags unboxed scalar and ADT values on the VM operand/local stack to
+// avoid per-operation interface heap allocations.
 type bcValKind uint8
 
 const (
@@ -106,13 +131,18 @@ const (
 	bcFloat
 	bcBool
 	bcUnit
+	bcADT
 )
 
-// bcVal is a stack-resident tagged runtime value (24 bytes, unboxed scalars).
+// bcVal is a stack-resident tagged runtime value (32 bytes, unboxed scalars & ADTs).
+// The payload/tag fields occupy the existing 7 bytes of alignment padding after kind.
 type bcVal struct {
-	kind bcValKind
-	bits int64
-	obj  Value
+	kind    bcValKind
+	payload bcValKind
+	_       uint16
+	tag     token.StringID
+	bits    int64
+	obj     Value
 }
 
 func bcFromInt(v int64) bcVal     { return bcVal{kind: bcInt, bits: v} }
@@ -145,6 +175,27 @@ func bcFromValue(v Value) bcVal {
 	}
 }
 
+func bcADTToValue(v bcVal, strs *token.StringTable) Value {
+	var payload Value
+	switch v.payload {
+	case bcInt:
+		payload = IntVal{V: v.bits}
+	case bcBool:
+		payload = BoolVal{V: v.bits != 0}
+	case bcFloat:
+		payload = FloatVal{V: math.Float64frombits(uint64(v.bits))}
+	case bcUnit:
+		payload = Unit
+	case bcBoxed:
+		payload = v.obj
+	}
+	tagName := ""
+	if strs != nil && v.tag != token.NoString {
+		tagName = strs.String(v.tag)
+	}
+	return ADTVal{Tag: v.tag, TagName: tagName, Payload: payload}
+}
+
 func bcToValue(v bcVal) Value {
 	switch v.kind {
 	case bcInt:
@@ -157,6 +208,35 @@ func bcToValue(v bcVal) Value {
 		return Unit
 	case bcBoxed:
 		return v.obj
+	case bcADT:
+		return bcADTToValue(v, nil)
+	default:
+		return nil
+	}
+}
+
+func (vm *VM) bcADTToValue(v bcVal) Value {
+	var strs *token.StringTable
+	if vm.Prog != nil {
+		strs = vm.Prog.Strings
+	}
+	return bcADTToValue(v, strs)
+}
+
+func (vm *VM) bcValToValue(v bcVal) Value {
+	switch v.kind {
+	case bcInt:
+		return IntVal{V: v.bits}
+	case bcBool:
+		return BoolVal{V: v.bits != 0}
+	case bcFloat:
+		return FloatVal{V: math.Float64frombits(uint64(v.bits))}
+	case bcUnit:
+		return Unit
+	case bcBoxed:
+		return v.obj
+	case bcADT:
+		return vm.bcADTToValue(v)
 	default:
 		return nil
 	}
@@ -188,6 +268,27 @@ func bcDerefValue(v bcVal) Value {
 		return Unit
 	case bcBoxed:
 		return Deref(v.obj)
+	case bcADT:
+		return bcADTToValue(v, nil)
+	default:
+		return Unit
+	}
+}
+
+func (vm *VM) bcValDerefValue(v bcVal) Value {
+	switch v.kind {
+	case bcInt:
+		return IntVal{V: v.bits}
+	case bcBool:
+		return BoolVal{V: v.bits != 0}
+	case bcFloat:
+		return FloatVal{V: math.Float64frombits(uint64(v.bits))}
+	case bcUnit:
+		return Unit
+	case bcBoxed:
+		return Deref(v.obj)
+	case bcADT:
+		return vm.bcADTToValue(v)
 	default:
 		return Unit
 	}
@@ -277,6 +378,9 @@ type BCProto struct {
 	// Singleton holds a pre-allocated immutable ClosureVal for closed zero-capture
 	// non-recursive lambdas (SelfSym == NoString), avoiding per-iteration OpClosure allocs.
 	Singleton *ClosureVal
+	// NeedsLocalClear indicates whether call entry must zero the local frame
+	// (e.g. boxed mutable locals, nested closures, dispose/finally handlers, or top-level slots).
+	NeedsLocalClear bool
 }
 
 // BCProgram holds all compiled bytecode prototypes for an ir.Program.
@@ -387,6 +491,7 @@ func compileBytecodeWithMeta(prog *ir.Program, mutatedFields map[token.StringID]
 	pc.compileNode(prog.Root, false)
 	pc.emit(BCInstr{Op: OpReturn})
 	entryProto.MaxLocals = pc.nextSlot
+	peepholeOptimize(entryProto, true)
 	entryProto.MaxStack = computeMaxStack(entryProto)
 	return bc
 }
@@ -945,15 +1050,16 @@ func (pc *protoCompiler) compileFn(fnID ir.InstrID, selfSym token.StringID) {
 	child.compileNode(bodyID, true)
 	child.emit(BCInstr{Op: OpReturn})
 	childProto.MaxLocals = child.nextSlot
+	peepholeOptimize(childProto, false)
 	childProto.MaxStack = computeMaxStack(childProto)
 
 	// Compile a flat multi-argument fast-path prototype for curried chains
-	// `fn p0 -> fn p1 -> ... -> body` (arity 2..4) so saturated calls avoid
+	// `fn p0 -> fn p1 -> ... -> body` (arity 2..8) so saturated calls avoid
 	// allocating intermediate closures and frames.
 	if closed {
 		params := []token.StringID{paramSym}
 		curBody := bodyID
-		for len(params) < 4 && curBody != ir.NoInstr && int(curBody) < len(prog.Instrs) {
+		for len(params) < 8 && curBody != ir.NoInstr && int(curBody) < len(prog.Instrs) {
 			nextIns := prog.Instrs[curBody]
 			if nextIns.Kind != ir.IRFn || nextIns.Flags&ir.IRFlagClosed == 0 {
 				break
@@ -992,6 +1098,7 @@ func (pc *protoCompiler) compileFn(fnID ir.InstrID, selfSym token.StringID) {
 			fastComp.compileNode(curBody, true)
 			fastComp.emit(BCInstr{Op: OpReturn})
 			fastProto.MaxLocals = fastComp.nextSlot
+			peepholeOptimize(fastProto, false)
 			fastProto.MaxStack = computeMaxStack(fastProto)
 			childProto.FastArity = len(params)
 			childProto.FastProto = fastProto
@@ -1036,7 +1143,7 @@ func (pc *protoCompiler) collectUnclosedCaptures(bodyID ir.InstrID, paramSym, se
 
 func (pc *protoCompiler) compileApp(ins ir.IRInstr, tailPos bool) {
 	prog := pc.root.prog
-	var argIDs [4]ir.InstrID
+	var argIDs [8]ir.InstrID
 	nArgs := 1
 	argIDs[0] = ir.InstrID(ins.Arg1)
 	headID := ir.InstrID(ins.Arg0)
@@ -1543,6 +1650,252 @@ func (pc *protoCompiler) compileStore(ins ir.IRInstr) {
 	}
 }
 
+func bcCmpOpKind(op BCOp) (uint8, bool) {
+	switch op {
+	case OpEq:
+		return bcCmpEq, true
+	case OpNeq:
+		return bcCmpNeq, true
+	case OpLt:
+		return bcCmpLt, true
+	case OpLe:
+		return bcCmpLe, true
+	case OpGt:
+		return bcCmpGt, true
+	case OpGe:
+		return bcCmpGe, true
+	default:
+		return 0, false
+	}
+}
+
+// peepholeOptimize fuses adjacent hot bytecode patterns into superinstructions
+// while preserving jump targets, remapping all branch PCs, and computing
+// p.NeedsLocalClear.
+func peepholeOptimize(p *BCProto, isTopLevel bool) {
+	code := p.Code
+	n := len(code)
+	if n == 0 {
+		p.NeedsLocalClear = isTopLevel
+		return
+	}
+
+	isTarget := make([]bool, n+1)
+	mark := func(pc uint32) {
+		if int(pc) <= n {
+			isTarget[pc] = true
+		}
+	}
+	for _, ins := range code {
+		switch ins.Op {
+		case OpJump, OpJumpIfFalse, OpForIntInit, OpForIntStep, OpForIterInit, OpForIterStep, OpPushTry, OpPushFinally:
+			mark(ins.B)
+		case OpTryLoadQual:
+			mark(ins.C)
+		case OpLoadADTPayload:
+			if ins.Flags != 0 {
+				mark(ins.C)
+			}
+		case OpSwitch:
+			tbl := &p.Switches[ins.B]
+			mark(tbl.Default)
+			for _, c := range tbl.Cases {
+				mark(c.Target)
+			}
+		}
+	}
+
+	canFuse := func(start, length int) bool {
+		if start+length > n {
+			return false
+		}
+		for j := start + 1; j < start+length; j++ {
+			if isTarget[j] {
+				return false
+			}
+		}
+		return true
+	}
+
+	pcMap := make([]uint32, n+1)
+	out := make([]BCInstr, 0, n)
+
+	for i := 0; i < n; {
+		newPC := uint32(len(out))
+		pcMap[i] = newPC
+		ins0 := code[i]
+
+		// 5-op fusion: OpGetLocal s1, OpGetLocal s2, OpAdd, OpStoreLocalDirect dst, OpPop
+		if ins0.Op == OpGetLocal && canFuse(i, 5) {
+			ins1, ins2, ins3, ins4 := code[i+1], code[i+2], code[i+3], code[i+4]
+			if ins1.Op == OpGetLocal && ins2.Op == OpAdd && ins3.Op == OpStoreLocalDirect && ins4.Op == OpPop {
+				out = append(out, BCInstr{
+					Op:    OpAddLocalsToLocal,
+					Flags: ins2.Flags,
+					A:     ins3.A,
+					B:     uint32(ins0.A),
+					C:     uint32(ins1.A),
+				})
+				for k := 1; k < 5; k++ {
+					pcMap[i+k] = newPC
+				}
+				i += 5
+				continue
+			}
+		}
+
+		// 4-op fusions: GetLocal + (Const|GetLocal) + Cmp + JumpIfFalse
+		if ins0.Op == OpGetLocal && canFuse(i, 4) {
+			ins1, ins2, ins3 := code[i+1], code[i+2], code[i+3]
+			if cmpKind, ok := bcCmpOpKind(ins2.Op); ok && ins3.Op == OpJumpIfFalse {
+				if ins1.Op == OpConst {
+					out = append(out, BCInstr{
+						Op:    OpCmpLocalConstJumpFalse,
+						Flags: cmpKind,
+						A:     ins0.A,
+						B:     ins1.B,
+						C:     ins3.B,
+					})
+					for k := 1; k < 4; k++ {
+						pcMap[i+k] = newPC
+					}
+					i += 4
+					continue
+				}
+				if ins1.Op == OpGetLocal {
+					out = append(out, BCInstr{
+						Op:    OpCmpLocalsJumpFalse,
+						Flags: cmpKind,
+						A:     ins0.A,
+						B:     uint32(ins1.A),
+						C:     ins3.B,
+					})
+					for k := 1; k < 4; k++ {
+						pcMap[i+k] = newPC
+					}
+					i += 4
+					continue
+				}
+			}
+		}
+
+		// 3-op fusions: GetLocal + (GetLocal|Const) + (Add|Sub|Mul), and GetLocal + LoadADTPayload + SetLocal
+		if ins0.Op == OpGetLocal && canFuse(i, 3) {
+			ins1, ins2 := code[i+1], code[i+2]
+			var binKind uint8
+			isBin := false
+			switch ins2.Op {
+			case OpAdd:
+				binKind, isBin = bcBinAdd, true
+			case OpSub:
+				binKind, isBin = bcBinSub, true
+			case OpMul:
+				binKind, isBin = bcBinMul, true
+			}
+			if isBin && ins2.Flags < 64 {
+				packedFlags := (ins2.Flags << 2) | binKind
+				if ins1.Op == OpGetLocal {
+					out = append(out, BCInstr{
+						Op:    OpBinOpLocals,
+						Flags: packedFlags,
+						A:     ins0.A,
+						B:     uint32(ins1.A),
+					})
+					pcMap[i+1] = newPC
+					pcMap[i+2] = newPC
+					i += 3
+					continue
+				}
+				if ins1.Op == OpConst {
+					out = append(out, BCInstr{
+						Op:    OpBinOpLocalConst,
+						Flags: packedFlags,
+						A:     ins0.A,
+						B:     ins1.B,
+					})
+					pcMap[i+1] = newPC
+					pcMap[i+2] = newPC
+					i += 3
+					continue
+				}
+			}
+			if ins1.Op == OpLoadADTPayload && ins1.Flags == 0 && ins2.Op == OpSetLocal {
+				out = append(out, BCInstr{
+					Op: OpLoadADTPayloadToLocal,
+					A:  ins0.A,
+					B:  ins1.B,
+					C:  uint32(ins2.A),
+				})
+				pcMap[i+1] = newPC
+				pcMap[i+2] = newPC
+				i += 3
+				continue
+			}
+		}
+
+		// 2-op fusions: StoreLocalDirect + Pop, and GetLocal + Switch
+		if canFuse(i, 2) {
+			ins1 := code[i+1]
+			if ins0.Op == OpStoreLocalDirect && ins1.Op == OpPop {
+				out = append(out, BCInstr{Op: OpStoreLocalDirectPop, A: ins0.A})
+				pcMap[i+1] = newPC
+				i += 2
+				continue
+			}
+			if ins0.Op == OpGetLocal && ins1.Op == OpSwitch {
+				out = append(out, BCInstr{Op: OpSwitchLocal, A: ins0.A, B: ins1.B})
+				pcMap[i+1] = newPC
+				i += 2
+				continue
+			}
+		}
+
+		// 1-op tail jump-to-return folding
+		if ins0.Op == OpJump && int(ins0.B) < n && code[ins0.B].Op == OpReturn {
+			out = append(out, BCInstr{Op: OpReturn})
+			i++
+			continue
+		}
+
+		out = append(out, ins0)
+		i++
+	}
+	pcMap[n] = uint32(len(out))
+
+	// Remap all jump targets in emitted instructions and switch tables.
+	needsClear := isTopLevel || len(p.TopLevelSlots) > 0 || len(p.RecSlots) > 0
+	for i := range out {
+		ins := &out[i]
+		switch ins.Op {
+		case OpJump, OpJumpIfFalse, OpForIntInit, OpForIntStep, OpForIterInit, OpForIterStep, OpPushTry, OpPushFinally:
+			ins.B = pcMap[ins.B]
+		case OpTryLoadQual, OpCmpLocalConstJumpFalse, OpCmpLocalsJumpFalse:
+			ins.C = pcMap[ins.C]
+		case OpLoadADTPayload:
+			if ins.Flags != 0 {
+				ins.C = pcMap[ins.C]
+			}
+		}
+		switch ins.Op {
+		case OpClosure, OpStoreLocalVar, OpPushDispose, OpPushFinally, OpSetMutLocal, OpSetRecLocal:
+			needsClear = true
+		}
+	}
+	for i := range p.Switches {
+		tbl := &p.Switches[i]
+		tbl.Default = pcMap[tbl.Default]
+		for j := range tbl.Cases {
+			tbl.Cases[j].Target = pcMap[tbl.Cases[j].Target]
+		}
+		for j := range tbl.JumpTable {
+			tbl.JumpTable[j] = pcMap[tbl.JumpTable[j]]
+		}
+	}
+
+	p.Code = out
+	p.NeedsLocalClear = needsClear
+}
+
 func computeMaxStack(p *BCProto) uint16 {
 	n := len(p.Code)
 	if n == 0 {
@@ -1575,9 +1928,10 @@ func computeMaxStack(p *BCProto) uint16 {
 		}
 		ins := p.Code[pc]
 		switch ins.Op {
-		case OpConst, OpPushUnit, OpDup, OpGetLocal, OpGetCapture, OpGetGlobal, OpClosure:
+		case OpConst, OpPushUnit, OpDup, OpGetLocal, OpGetCapture, OpGetGlobal, OpClosure,
+			OpBinOpLocals, OpBinOpLocalConst:
 			visit(pc+1, d+1)
-		case OpPop, OpSetLocal, OpSetMutLocal, OpSetRecLocal, OpRaise:
+		case OpPop, OpSetLocal, OpSetMutLocal, OpSetRecLocal, OpRaise, OpStoreLocalDirectPop:
 			visit(pc+1, d-1)
 		case OpTryLoadQual:
 			visit(int(ins.C), d+1)
@@ -1590,11 +1944,20 @@ func computeMaxStack(p *BCProto) uint16 {
 		case OpJumpIfFalse:
 			visit(int(ins.B), d-1)
 			visit(pc+1, d-1)
+		case OpCmpLocalConstJumpFalse, OpCmpLocalsJumpFalse:
+			visit(int(ins.C), d)
+			visit(pc+1, d)
 		case OpSwitch:
 			tbl := &p.Switches[ins.B]
 			visit(int(tbl.Default), d-1)
 			for _, c := range tbl.Cases {
 				visit(int(c.Target), d-1)
+			}
+		case OpSwitchLocal:
+			tbl := &p.Switches[ins.B]
+			visit(int(tbl.Default), d)
+			for _, c := range tbl.Cases {
+				visit(int(c.Target), d)
 			}
 		case OpForIntInit:
 			visit(int(ins.B), d-2)
@@ -1610,7 +1973,8 @@ func computeMaxStack(p *BCProto) uint16 {
 			visit(pc+1, d-1)
 		case OpNeg, OpNot, OpLoadTupleElem, OpLoadRecordField, OpLoadADTTag,
 			OpLoadListIsEmpty, OpLoadListHead, OpLoadListTail,
-			OpStoreLocalDirect, OpStoreLocalVar, OpStoreCaptureVar, OpStoreGlobalVar:
+			OpStoreLocalDirect, OpStoreLocalVar, OpStoreCaptureVar, OpStoreGlobalVar,
+			OpAddLocalsToLocal, OpLoadADTPayloadToLocal:
 			visit(pc+1, d)
 		case OpLoadADTPayload:
 			if ins.Flags != 0 {
