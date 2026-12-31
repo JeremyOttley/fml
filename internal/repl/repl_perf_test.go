@@ -229,3 +229,77 @@ func BenchmarkFormatSourceLarge(b *testing.B) {
 		}
 	}
 }
+
+func TestW6F03FormatterCommentsInfixAndAllocBudget(t *testing.T) {
+	// 1. Zero-comment fast path & infix/type/module/let idempotency.
+	noCommentSrc := `module Ops =
+    type Rec = { mutable count: int; label: string }
+    type Expr = Lit of int | Add of Expr * Expr
+    let eval x y =
+        let a = x + y - 1 * 2 / 1 % 3
+        let b = a == 0 || a <> 1 && a <= 5 && a >= -5
+        if b then [1; 2] @ (3 :: []) else []
+`
+	f1, err := FormatSource([]byte(noCommentSrc), 80)
+	if err != nil {
+		t.Fatalf("FormatSource(noCommentSrc) failed: %v", err)
+	}
+	f2, err := FormatSource([]byte(f1), 80)
+	if err != nil {
+		t.Fatalf("second FormatSource(noCommentSrc) failed: %v", err)
+	}
+	if f1 != f2 {
+		t.Fatalf("FormatSource not idempotent:\n--- first ---\n%s\n--- second ---\n%s", f1, f2)
+	}
+	for _, want := range []string{"==", "<>", "<=", ">=", " @", " ::", "mutable count: int", "Lit of int | Add of Expr * Expr"} {
+		if !strings.Contains(f1, want) {
+			t.Fatalf("formatted output missing %q:\n%s", want, f1)
+		}
+	}
+
+	// 2. Comment scanning with string literals containing `//` and `(*`, plus real leading/trailing/nested comments.
+	commentSrc := `// top comment
+let url = "https://example.com/(*not-a-comment*)" // trailing comment
+let interp = $"prefix // {1 + 2} (* keep *)"
+(* outer (* nested *) block *)
+let res = url
+`
+	cf1, err := FormatSource([]byte(commentSrc), 80)
+	if err != nil {
+		t.Fatalf("FormatSource(commentSrc) failed: %v", err)
+	}
+	cf2, err := FormatSource([]byte(cf1), 80)
+	if err != nil {
+		t.Fatalf("second FormatSource(commentSrc) failed: %v", err)
+	}
+	if cf1 != cf2 {
+		t.Fatalf("FormatSource(commentSrc) not idempotent:\n%s\n---\n%s", cf1, cf2)
+	}
+	for _, want := range []string{"// top comment", "// trailing comment", "(* outer (* nested *) block *)", "https://example.com/(*not-a-comment*)"} {
+		if !strings.Contains(cf1, want) {
+			t.Fatalf("formatted comment output missing %q:\n%s", want, cf1)
+		}
+	}
+
+	// 3. Allocation budget guard on large module formatting (was 356 allocs/op before W6-F03).
+	var sb strings.Builder
+	sb.WriteString("// Large formatting benchmark\nmodule Demo =\n")
+	sb.WriteString("    type Tree<'a> = | Leaf | Node of 'a * Tree<'a> * Tree<'a>\n")
+	for i := 0; i < 20; i++ {
+		fmt.Fprintf(&sb, "    let fn%02d x y =\n", i)
+		fmt.Fprintf(&sb, "        let a = (x + %d) * (y - 1)\n", i)
+		sb.WriteString("        if a > 10 then a + x else a - y\n")
+	}
+	largeSrc := []byte(sb.String())
+	if _, err := FormatSource(largeSrc, 80); err != nil {
+		t.Fatalf("warmup FormatSource failed: %v", err)
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		if _, err := FormatSource(largeSrc, 80); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs > 35 {
+		t.Fatalf("FormatSource(largeSrc) allocs/run = %.1f, want <= 35", allocs)
+	}
+}

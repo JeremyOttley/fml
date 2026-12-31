@@ -1187,14 +1187,30 @@ func looksLikeCharLiteral(src []byte, startPos int) bool {
 	return size > 0 && startPos+1+size < n && src[startPos+1+size] == '\''
 }
 
+var (
+	commentLinePrefix  = []byte("//")
+	commentBlockPrefix = []byte("(*")
+	commentSpecialByte = func() [256]bool {
+		var t [256]bool
+		for _, c := range []byte{'\n', ' ', '\t', '\r', '"', '@', '$', '\'', '/', '(', '{', '}', ':'} {
+			t[c] = true
+		}
+		return t
+	}()
+)
+
 // extractComments scans FML source bytes and returns all `//` line comments and
 // nested `(* ... *)` block comments with their byte offsets and line positions.
 func extractComments(src []byte) []sourceComment {
+	if !bytes.Contains(src, commentLinePrefix) && !bytes.Contains(src, commentBlockPrefix) {
+		return nil
+	}
 	var out []sourceComment
 	n := len(src)
 	line := 1
 	codeOnLine := false
-	interpStack := make([]int, 0, 8)
+	var interpBuf [8]int
+	interpStack := interpBuf[:0]
 	i := 0
 
 	scanInterpChunk := func() {
@@ -1237,6 +1253,14 @@ func extractComments(src []byte) []sourceComment {
 
 	for i < n {
 		b := src[i]
+		if !commentSpecialByte[b] {
+			codeOnLine = true
+			i++
+			for i < n && !commentSpecialByte[src[i]] {
+				i++
+			}
+			continue
+		}
 		if b == '\n' {
 			line++
 			codeOnLine = false
@@ -1526,7 +1550,7 @@ func childNeedsParensRight(arena *ast.Arena, childID ast.NodeID, parentPrec int,
 	return false
 }
 
-const docSlabSize = 256
+const docSlabSize = 1024
 
 type docSlab [docSlabSize]stdlib.Doc
 
@@ -1537,26 +1561,34 @@ var docSlabPool = sync.Pool{
 }
 
 type docArena struct {
-	slabs   []*docSlab
-	curSlab *docSlab
-	curIdx  int
-	pooled  bool
+	slabsBuf [4]*docSlab
+	slabs    []*docSlab
+	curSlab  *docSlab
+	curIdx   int
+	pooled   bool
 }
 
-func (a *docArena) alloc(d stdlib.Doc) *stdlib.Doc {
+func (a *docArena) growSlot() *stdlib.Doc {
+	var slab *docSlab
+	if a.pooled {
+		slab = docSlabPool.Get().(*docSlab)
+	} else {
+		slab = new(docSlab)
+	}
+	if a.slabs == nil {
+		a.slabs = a.slabsBuf[:0]
+	}
+	a.slabs = append(a.slabs, slab)
+	a.curSlab = slab
+	a.curIdx = 1
+	return &slab[0]
+}
+
+func (a *docArena) nextSlot() *stdlib.Doc {
 	if a.curSlab == nil || a.curIdx >= docSlabSize {
-		var slab *docSlab
-		if a.pooled {
-			slab = docSlabPool.Get().(*docSlab)
-		} else {
-			slab = new(docSlab)
-		}
-		a.slabs = append(a.slabs, slab)
-		a.curSlab = slab
-		a.curIdx = 0
+		return a.growSlot()
 	}
 	slot := &a.curSlab[a.curIdx]
-	*slot = d
 	a.curIdx++
 	return slot
 }
@@ -1656,8 +1688,23 @@ var (
 	docTxtSpLe        = &stdlib.Doc{Kind: stdlib.DocText, Text: " <="}
 	docTxtSpGe        = &stdlib.Doc{Kind: stdlib.DocText, Text: " >="}
 	docTxtSpNe        = &stdlib.Doc{Kind: stdlib.DocText, Text: " <>"}
+	docTxtSpEqEq      = &stdlib.Doc{Kind: stdlib.DocText, Text: " =="}
+	docTxtSpBangEq    = &stdlib.Doc{Kind: stdlib.DocText, Text: " !="}
+	docTxtSpPercent   = &stdlib.Doc{Kind: stdlib.DocText, Text: " %"}
+	docTxtSpAt        = &stdlib.Doc{Kind: stdlib.DocText, Text: " @"}
 	docTxtSpOfSp      = &stdlib.Doc{Kind: stdlib.DocText, Text: " of "}
 	docTxtEnd         = &stdlib.Doc{Kind: stdlib.DocText, Text: "end"}
+	docTxtLetSp       = &stdlib.Doc{Kind: stdlib.DocText, Text: "let "}
+	docTxtLetRecSp    = &stdlib.Doc{Kind: stdlib.DocText, Text: "let rec "}
+	docTxtLetMutSp    = &stdlib.Doc{Kind: stdlib.DocText, Text: "let mutable "}
+	docTxtLetUseSp    = &stdlib.Doc{Kind: stdlib.DocText, Text: "let use "}
+	docTxtAndSp       = &stdlib.Doc{Kind: stdlib.DocText, Text: "and "}
+	docTxtTypeSp      = &stdlib.Doc{Kind: stdlib.DocText, Text: "type "}
+	docTxtModuleSp    = &stdlib.Doc{Kind: stdlib.DocText, Text: "module "}
+	docTxtMutSp       = &stdlib.Doc{Kind: stdlib.DocText, Text: "mutable "}
+	docTxtEqLBraceSp  = &stdlib.Doc{Kind: stdlib.DocText, Text: " = { "}
+	docTxtEqLBrace    = &stdlib.Doc{Kind: stdlib.DocText, Text: " = {"}
+	docTxtAssignSp    = &stdlib.Doc{Kind: stdlib.DocText, Text: " <- "}
 )
 
 func singletonTextDoc(s string) *stdlib.Doc {
@@ -1758,12 +1805,81 @@ func singletonTextDoc(s string) *stdlib.Doc {
 		return docTxtSpGe
 	case " <>":
 		return docTxtSpNe
+	case " ==":
+		return docTxtSpEqEq
+	case " !=":
+		return docTxtSpBangEq
+	case " %":
+		return docTxtSpPercent
+	case " @":
+		return docTxtSpAt
 	case " of ":
 		return docTxtSpOfSp
 	case "end":
 		return docTxtEnd
+	case "let ":
+		return docTxtLetSp
+	case "let rec ":
+		return docTxtLetRecSp
+	case "let mutable ":
+		return docTxtLetMutSp
+	case "let use ":
+		return docTxtLetUseSp
+	case "and ":
+		return docTxtAndSp
+	case "type ":
+		return docTxtTypeSp
+	case "module ":
+		return docTxtModuleSp
+	case "mutable ":
+		return docTxtMutSp
+	case " = { ":
+		return docTxtEqLBraceSp
+	case " = {":
+		return docTxtEqLBrace
+	case " <- ":
+		return docTxtAssignSp
 	}
 	return nil
+}
+
+func (f *formatter) spacedInfixOpDoc(opKind token.TokenKind) *stdlib.Doc {
+	switch opKind {
+	case token.TokenPlus:
+		return docTxtSpPlus
+	case token.TokenMinus:
+		return docTxtSpMinus
+	case token.TokenStar:
+		return docTxtSpStar
+	case token.TokenSlash:
+		return docTxtSpSlash
+	case token.TokenPercent:
+		return docTxtSpPercent
+	case token.TokenAppend:
+		return docTxtSpAt
+	case token.TokenEq:
+		return docTxtSpEqEq
+	case token.TokenNeq:
+		return docTxtSpNe
+	case token.TokenLt:
+		return docTxtSpLt
+	case token.TokenGt:
+		return docTxtSpGt
+	case token.TokenLe:
+		return docTxtSpLe
+	case token.TokenGe:
+		return docTxtSpGe
+	case token.TokenAndAnd:
+		return docTxtSpAnd
+	case token.TokenOrOr:
+		return docTxtSpOr
+	case token.TokenCons:
+		return docTxtSpCons
+	case token.TokenPipeRight:
+		return docTxtSpPipeRight
+	default:
+		return f.text(" " + opKind.String())
+	}
 }
 
 type formatter struct {
@@ -1779,7 +1895,10 @@ func (f *formatter) text(s string) *stdlib.Doc {
 	if d := singletonTextDoc(s); d != nil {
 		return d
 	}
-	return f.docs.alloc(stdlib.Doc{Kind: stdlib.DocText, Text: s})
+	slot := f.docs.nextSlot()
+	slot.Kind = stdlib.DocText
+	slot.Text = s
+	return slot
 }
 
 func (f *formatter) cat(a, b *stdlib.Doc) *stdlib.Doc {
@@ -1789,7 +1908,11 @@ func (f *formatter) cat(a, b *stdlib.Doc) *stdlib.Doc {
 	if b == nil {
 		return a
 	}
-	return f.docs.alloc(stdlib.Doc{Kind: stdlib.DocCat, Left: a, Right: b})
+	slot := f.docs.nextSlot()
+	slot.Kind = stdlib.DocCat
+	slot.Left = a
+	slot.Right = b
+	return slot
 }
 
 func (f *formatter) seq(docs ...*stdlib.Doc) *stdlib.Doc {
@@ -1801,7 +1924,11 @@ func (f *formatter) seq(docs ...*stdlib.Doc) *stdlib.Doc {
 		if res == nil {
 			res = d
 		} else {
-			res = f.docs.alloc(stdlib.Doc{Kind: stdlib.DocCat, Left: res, Right: d})
+			slot := f.docs.nextSlot()
+			slot.Kind = stdlib.DocCat
+			slot.Left = res
+			slot.Right = d
+			res = slot
 		}
 	}
 	if res == nil {
@@ -1821,11 +1948,18 @@ func (f *formatter) leadBody(sep *stdlib.Doc, leads []*stdlib.Doc, body *stdlib.
 }
 
 func (f *formatter) group(d *stdlib.Doc) *stdlib.Doc {
-	return f.docs.alloc(stdlib.Doc{Kind: stdlib.DocGroup, Left: d})
+	slot := f.docs.nextSlot()
+	slot.Kind = stdlib.DocGroup
+	slot.Left = d
+	return slot
 }
 
 func (f *formatter) nest(indent int, d *stdlib.Doc) *stdlib.Doc {
-	return f.docs.alloc(stdlib.Doc{Kind: stdlib.DocNest, Indent: indent, Left: d})
+	slot := f.docs.nextSlot()
+	slot.Kind = stdlib.DocNest
+	slot.Indent = indent
+	slot.Left = d
+	return slot
 }
 
 func (f *formatter) isPlaceholderLambda(n ast.Node) bool {
@@ -2031,7 +2165,7 @@ func (f *formatter) takeTrailingDoc(line int, nextOffset int) *stdlib.Doc {
 }
 
 func (f *formatter) formatStmtList(children []uint32, allowZeroFirst bool, isRecTypes bool) *stdlib.Doc {
-	var parts []*stdlib.Doc
+	var res *stdlib.Doc
 	for i, chID := range children {
 		id := ast.NodeID(chID)
 		tk, hasTok := f.nodeStartToken(id, allowZeroFirst && i == 0)
@@ -2042,10 +2176,12 @@ func (f *formatter) formatStmtList(children []uint32, allowZeroFirst bool, isRec
 			}
 		}
 		if i > 0 {
-			parts = append(parts, dHardLine())
+			res = f.cat(res, dHardLine())
 		}
-		if hasTok {
-			parts = append(parts, f.takeLeadingDocs(int(tk.Start))...)
+		if hasTok && f.next < len(f.comments) && f.comments[f.next].offset < int(tk.Start) {
+			for _, ld := range f.takeLeadingDocs(int(tk.Start)) {
+				res = f.cat(res, ld)
+			}
 		}
 		var stmtDoc *stdlib.Doc
 		if isRecTypes && i > 0 {
@@ -2053,14 +2189,17 @@ func (f *formatter) formatStmtList(children []uint32, allowZeroFirst bool, isRec
 		} else {
 			stmtDoc = f.formatDoc(id, allowZeroFirst && i == 0)
 		}
-		parts = append(parts, stmtDoc)
-		if hasTok && !isMultilineNode(f.arena, id) {
+		res = f.cat(res, stmtDoc)
+		if hasTok && f.next < len(f.comments) && !isMultilineNode(f.arena, id) {
 			if trail := f.takeTrailingDoc(int(tk.Line), nextOff); trail != nil {
-				parts = append(parts, trail)
+				res = f.cat(res, trail)
 			}
 		}
 	}
-	return f.seq(parts...)
+	if res == nil {
+		return docNilSingleton
+	}
+	return res
 }
 
 func (f *formatter) formatStructBlock(bodyID ast.NodeID, prefixDoc *stdlib.Doc) *stdlib.Doc {
@@ -2130,26 +2269,22 @@ func (f *formatter) formatLet(id ast.NodeID, overrideKw string) *stdlib.Doc {
 		return letDoc
 	}
 	name := s.String(token.StringID(n.Data))
-	var params []string
+	headDoc := f.cat(f.text(kw), f.text(name))
 	rhsID := ast.NodeID(n.Left)
 	for rhsID != ast.NoNode {
 		rn := *f.arena.Get(rhsID)
 		if rn.Kind == ast.KindLambda && !f.isPlaceholderLambda(rn) {
 			pStr, nextRHS := f.formatLambdaParam(rn)
-			params = append(params, pStr)
+			headDoc = f.cat(headDoc, f.cat(docTxtSpace, f.text(pStr)))
 			rhsID = nextRHS
 		} else {
 			break
 		}
 	}
-	header := kw + name
-	if len(params) > 0 {
-		header += " " + strings.Join(params, " ")
-	}
-	header += " ="
+	headDoc = f.cat(headDoc, docTxtEq)
 	leadDocs := f.takeLeadingForNode(rhsID, false)
 	rhsDoc := f.formatDoc(rhsID, false)
-	letDoc := f.seq(f.text(header), f.nest(4, f.leadBody(dLine(), leadDocs, rhsDoc)))
+	letDoc := f.cat(headDoc, f.nest(4, f.leadBody(dLine(), leadDocs, rhsDoc)))
 	if !isMultilineNode(f.arena, rhsID) && len(leadDocs) == 0 {
 		letDoc = f.group(letDoc)
 	}
@@ -2214,19 +2349,22 @@ func (f *formatter) formatTypeDeclWithKeyword(id ast.NodeID, kw string) *stdlib.
 			inner = append(inner, f.takeBlockCommentsBefore(closeOff)...)
 			return f.seq(f.text(kw+name+" = {"), f.nest(4, f.seq(inner...)), dHardLine(), f.text("}"))
 		}
-		var parts []*stdlib.Doc
+		var parts *stdlib.Doc
 		for i, fID := range fields {
 			if i > 0 {
-				parts = append(parts, f.text("; "))
+				parts = f.cat(parts, docTxtSemiSp)
 			}
 			fn := f.arena.Get(ast.NodeID(fID))
 			fName := s.String(token.StringID(fn.Data))
+			var fieldHead *stdlib.Doc
 			if fn.Flags&ast.FlagMutable != 0 {
-				fName = "mutable " + fName
+				fieldHead = f.cat(docTxtMutSp, f.cat(f.text(fName), docTxtColonSp))
+			} else {
+				fieldHead = f.cat(f.text(fName), docTxtColonSp)
 			}
-			parts = append(parts, f.seq(f.text(fName+": "), f.formatDoc(ast.NodeID(fn.Left), false)))
+			parts = f.cat(parts, f.cat(fieldHead, f.formatDoc(ast.NodeID(fn.Left), false)))
 		}
-		return f.seq(f.text(kw+name+" = { "), f.seq(parts...), f.text(" }"))
+		return f.seq(f.text(kw), f.text(name), docTxtEqLBraceSp, parts, docTxtSpRBrace)
 
 	case ast.KindDUType:
 		name := s.String(token.StringID(n.Data))
@@ -2284,20 +2422,20 @@ func (f *formatter) formatTypeDeclWithKeyword(id ast.NodeID, kw string) *stdlib.
 			}
 			return f.seq(f.text(kw+name+" ="), f.nest(4, f.seq(caseDocs...)))
 		}
-		var parts []*stdlib.Doc
+		var parts *stdlib.Doc
 		for i, cID := range cases {
 			if i > 0 {
-				parts = append(parts, f.text(" | "))
+				parts = f.cat(parts, docTxtSpPipeSp)
 			}
 			cn := f.arena.Get(ast.NodeID(cID))
 			cName := s.String(token.StringID(cn.Data))
 			if cn.Left != 0 {
-				parts = append(parts, f.seq(f.text(cName+" of "), f.formatDoc(ast.NodeID(cn.Left), false)))
+				parts = f.cat(parts, f.seq(f.text(cName), docTxtSpOfSp, f.formatDoc(ast.NodeID(cn.Left), false)))
 			} else {
-				parts = append(parts, f.text(cName))
+				parts = f.cat(parts, f.text(cName))
 			}
 		}
-		return f.group(f.seq(f.text(kw+name+" = "), f.seq(parts...)))
+		return f.group(f.seq(f.text(kw), f.text(name), docTxtSpEqSp, parts))
 
 	case ast.KindTypeAlias:
 		name := s.String(token.StringID(n.Data))
@@ -2455,7 +2593,6 @@ func (f *formatter) formatDoc(id ast.NodeID, allowZero bool) *stdlib.Doc {
 
 	case ast.KindInfix:
 		opKind := token.TokenKind(n.Op)
-		opStr := opKind.String()
 		pPrec, pRight := exprPrec(f.arena, id)
 		lID := ast.NodeID(n.Left)
 		rID := ast.NodeID(n.Right)
@@ -2465,13 +2602,13 @@ func (f *formatter) formatDoc(id ast.NodeID, allowZero bool) *stdlib.Doc {
 		if opKind == token.TokenMinus && rID != ast.NoNode {
 			rn := f.arena.Get(rID)
 			if rn.Kind == ast.KindPrefix && token.TokenKind(rn.Op) == token.TokenMinus && !childNeedsParensRight(f.arena, rID, pPrec, pRight) {
-				rDoc = f.seq(f.text("("), rDoc, f.text(")"))
+				rDoc = f.seq(docTxtLParen, rDoc, docTxtRParen)
 			}
 		}
 		if opKind == token.TokenAssign {
-			return f.group(f.seq(lDoc, f.text(" "+opStr+" "), rDoc))
+			return f.group(f.seq(lDoc, docTxtAssignSp, rDoc))
 		}
-		return f.group(f.seq(lDoc, f.text(" "+opStr), f.nest(4, f.seq(dLine(), rDoc))))
+		return f.group(f.seq(lDoc, f.spacedInfixOpDoc(opKind), f.nest(4, f.cat(dLine(), rDoc))))
 
 	case ast.KindPrefix:
 		opKind := token.TokenKind(n.Op)
@@ -2657,37 +2794,37 @@ func (f *formatter) formatDoc(id ast.NodeID, allowZero bool) *stdlib.Doc {
 		return f.text("()")
 	case ast.KindPatTuple:
 		ch := f.arena.ExtraSlice(n.Left, n.Right)
-		var parts []*stdlib.Doc
+		var parts *stdlib.Doc
 		for i, c := range ch {
 			if i > 0 {
-				parts = append(parts, f.text(", "))
+				parts = f.cat(parts, docTxtCommaSp)
 			}
-			parts = append(parts, f.formatDoc(ast.NodeID(c), false))
+			parts = f.cat(parts, f.formatDoc(ast.NodeID(c), false))
 		}
 		if len(ch) == 1 {
-			parts = append(parts, f.text(","))
+			parts = f.cat(parts, f.text(","))
 		}
-		return f.seq(f.text("("), f.seq(parts...), f.text(")"))
+		return f.seq(docTxtLParen, parts, docTxtRParen)
 	case ast.KindPatList:
 		ch := f.arena.ExtraSlice(n.Left, n.Right)
-		var parts []*stdlib.Doc
+		var parts *stdlib.Doc
 		for i, c := range ch {
 			if i > 0 {
-				parts = append(parts, f.text("; "))
+				parts = f.cat(parts, docTxtSemiSp)
 			}
-			parts = append(parts, f.formatDoc(ast.NodeID(c), false))
+			parts = f.cat(parts, f.formatDoc(ast.NodeID(c), false))
 		}
-		return f.seq(f.text("["), f.seq(parts...), f.text("]"))
+		return f.seq(docTxtLBrack, parts, docTxtRBrack)
 	case ast.KindPatArray:
 		ch := f.arena.ExtraSlice(n.Left, n.Right)
-		var parts []*stdlib.Doc
+		var parts *stdlib.Doc
 		for i, c := range ch {
 			if i > 0 {
-				parts = append(parts, f.text("; "))
+				parts = f.cat(parts, docTxtSemiSp)
 			}
-			parts = append(parts, f.formatDoc(ast.NodeID(c), false))
+			parts = f.cat(parts, f.formatDoc(ast.NodeID(c), false))
 		}
-		return f.seq(f.text("[| "), f.seq(parts...), f.text(" |]"))
+		return f.seq(f.text("[| "), parts, f.text(" |]"))
 	case ast.KindPatCons:
 		lID := ast.NodeID(n.Left)
 		lNode := f.arena.Get(lID)
@@ -2985,24 +3122,27 @@ func (f *formatter) formatDoc(id ast.NodeID, allowZero bool) *stdlib.Doc {
 	case ast.KindDUCase:
 		cName := s.String(token.StringID(n.Data))
 		if n.Left != 0 {
-			return f.seq(f.text(cName+" of "), f.formatDoc(ast.NodeID(n.Left), false))
+			return f.seq(f.text(cName), docTxtSpOfSp, f.formatDoc(ast.NodeID(n.Left), false))
 		}
 		return f.text(cName)
 
 	case ast.KindTypeTuple:
 		ch := f.arena.ExtraSlice(n.Left, n.Right)
-		var parts []*stdlib.Doc
+		var parts *stdlib.Doc
 		for i, c := range ch {
 			if i > 0 {
-				parts = append(parts, f.text(" * "))
+				parts = f.cat(parts, docTxtSpStarSp)
 			}
 			cd := f.formatDoc(ast.NodeID(c), false)
 			if f.arena.Get(ast.NodeID(c)).Kind == ast.KindTypeArrow {
-				cd = f.seq(f.text("("), cd, f.text(")"))
+				cd = f.seq(docTxtLParen, cd, docTxtRParen)
 			}
-			parts = append(parts, cd)
+			parts = f.cat(parts, cd)
 		}
-		return f.seq(parts...)
+		if parts == nil {
+			return docNilSingleton
+		}
+		return parts
 
 	case ast.KindTypeArrow:
 		lDoc := f.formatDoc(ast.NodeID(n.Left), false)
@@ -3330,13 +3470,13 @@ func (f *formatter) formatDoc(id ast.NodeID, allowZero bool) *stdlib.Doc {
 
 	case ast.KindModule:
 		name := s.String(token.StringID(n.Data))
+		headerDoc := f.cat(docTxtModuleSp, f.text(name))
 		if n.Left == 0 {
 			if n.Right != 0 {
-				return f.seq(f.text("module "+name+" : "), f.formatDoc(ast.NodeID(n.Right), false))
+				return f.seq(headerDoc, docTxtSpColonSp, f.formatDoc(ast.NodeID(n.Right), false))
 			}
-			return f.text("module " + name)
+			return headerDoc
 		}
-		headerDoc := f.text("module " + name)
 		if n.Right != 0 {
 			headerDoc = f.seq(headerDoc, f.text(" : "), f.formatDoc(ast.NodeID(n.Right), false))
 		}
@@ -3429,7 +3569,16 @@ func FormatSource(src []byte, maxWidth int) (string, error) {
 		docs:     docArena{pooled: true},
 	}
 	defer f.docs.release()
-	lines := make([]string, 0, len(children)+len(comments))
+	var out strings.Builder
+	out.Grow(len(src) + len(src)/8 + 32)
+	wroteAny := false
+	writeLine := func(s string) {
+		if wroteAny {
+			out.WriteByte('\n')
+		}
+		out.WriteString(s)
+		wroteAny = true
+	}
 	for i, chID := range children {
 		id := ast.NodeID(chID)
 		tk, hasTok := f.nodeStartToken(id, i == 0)
@@ -3441,29 +3590,34 @@ func FormatSource(src []byte, maxWidth int) (string, error) {
 		}
 		if hasTok {
 			for f.next < len(f.comments) && f.comments[f.next].offset < int(tk.Start) {
-				lines = append(lines, f.comments[f.next].text)
+				writeLine(f.comments[f.next].text)
 				f.next++
 			}
 		}
 		doc := f.formatDoc(id, i == 0)
-		rendered := stdlib.Pretty(maxWidth, doc)
+		if wroteAny {
+			out.WriteByte('\n')
+		}
+		hasNewline := stdlib.PrettyTo(&out, maxWidth, doc)
+		wroteAny = true
 		f.docs.reset()
-		if hasTok && !strings.Contains(rendered, "\n") {
+		if hasTok && !hasNewline {
 			if f.next < len(f.comments) {
 				c := f.comments[f.next]
 				if c.isTrailing && c.line == int(tk.Line) && (nextOff < 0 || c.offset < nextOff) {
-					rendered += " " + c.text
+					out.WriteByte(' ')
+					out.WriteString(c.text)
 					f.next++
 				}
 			}
 		}
-		lines = append(lines, rendered)
 	}
 	for f.next < len(f.comments) {
-		lines = append(lines, f.comments[f.next].text)
+		writeLine(f.comments[f.next].text)
 		f.next++
 	}
-	return strings.Join(lines, "\n") + "\n", nil
+	out.WriteByte('\n')
+	return out.String(), nil
 }
 
 func dText(s string) *stdlib.Doc {

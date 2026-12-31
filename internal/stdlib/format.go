@@ -38,11 +38,33 @@ type layoutPair struct {
 	doc    *Doc
 }
 
+const prettySpaces64 = "                                                                "
+
+func writeIndentSpaces(out *strings.Builder, n int) {
+	for n >= len(prettySpaces64) {
+		out.WriteString(prettySpaces64)
+		n -= len(prettySpaces64)
+	}
+	if n > 0 {
+		out.WriteString(prettySpaces64[:n])
+	}
+}
+
 // Pretty renders doc within maxWidth columns using Wadler's linear-time layout algorithm.
 func Pretty(maxWidth int, doc *Doc) string {
 	var out strings.Builder
+	PrettyTo(&out, maxWidth, doc)
+	return out.String()
+}
+
+// PrettyTo appends the rendered layout of doc within maxWidth columns directly
+// into out and reports whether any newline was written.
+func PrettyTo(out *strings.Builder, maxWidth int, doc *Doc) bool {
 	col := 0
-	work := []layoutPair{{indent: 0, mode: false, doc: doc}}
+	hasNewline := false
+	var workBuf [64]layoutPair
+	work := append(workBuf[:0], layoutPair{indent: 0, mode: false, doc: doc})
+	var fitsBuf [32]layoutPair
 
 	for len(work) > 0 {
 		curr := work[len(work)-1]
@@ -55,23 +77,26 @@ func Pretty(maxWidth int, doc *Doc) string {
 		case DocNil:
 			continue
 		case DocText:
-			out.WriteString(curr.doc.Text)
-			col += utf8.RuneCountInString(curr.doc.Text)
+			txt := curr.doc.Text
+			out.WriteString(txt)
+			col += utf8.RuneCountInString(txt)
 		case DocLine:
 			if curr.mode {
 				out.WriteByte(' ')
 				col++
 			} else {
 				out.WriteByte('\n')
-				for i := 0; i < curr.indent; i++ {
-					out.WriteByte(' ')
+				hasNewline = true
+				if curr.indent > 0 {
+					writeIndentSpaces(out, curr.indent)
 				}
 				col = curr.indent
 			}
 		case DocHardLine:
 			out.WriteByte('\n')
-			for i := 0; i < curr.indent; i++ {
-				out.WriteByte(' ')
+			hasNewline = true
+			if curr.indent > 0 {
+				writeIndentSpaces(out, curr.indent)
 			}
 			col = curr.indent
 		case DocCat:
@@ -91,7 +116,7 @@ func Pretty(maxWidth int, doc *Doc) string {
 				mode:   true,
 				doc:    curr.doc.Left,
 			}
-			if curr.mode || fits(maxWidth-col, flatHead, work) {
+			if curr.mode || fits(maxWidth-col, flatHead, work, fitsBuf[:0]) {
 				work = append(work, flatHead)
 			} else {
 				work = append(work, layoutPair{
@@ -102,12 +127,10 @@ func Pretty(maxWidth int, doc *Doc) string {
 			}
 		}
 	}
-	return out.String()
+	return hasNewline
 }
 
-func fits(remaining int, head layoutPair, tail []layoutPair) bool {
-	var local [32]layoutPair
-	extra := local[:0]
+func fits(remaining int, head layoutPair, tail []layoutPair, extra []layoutPair) bool {
 	extra = append(extra, head)
 	tailIdx := len(tail)
 
