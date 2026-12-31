@@ -11,8 +11,10 @@ import (
 	"testing"
 	"time"
 
+	"fml/internal/codegen"
 	"fml/internal/repl"
 	"fml/internal/runtime"
+	"fml/internal/stdlib"
 )
 
 func TestEndToEndFMLProgram(t *testing.T) {
@@ -1530,5 +1532,75 @@ func BenchmarkM5F18RunDoc(b *testing.B) {
 		if err := runDoc("List", &buf); err != nil {
 			b.Fatal(err)
 		}
+	}
+}
+
+// BenchmarkW6F04PGOWorkload exercises a representative mix of the FML compiler
+// pipeline (lex/parse/typecheck/IR/optimize), bytecode VM execution
+// (`examples/bench_suite.fml` + `examples/physics_units.fml`), AOT Go codegen,
+// and source formatting for regenerating `cmd/fml/default.pgo`.
+func BenchmarkW6F04PGOWorkload(b *testing.B) {
+	benchPath := filepath.Join("..", "..", "examples", "bench_suite.fml")
+	physPath := filepath.Join("..", "..", "examples", "physics_units.fml")
+	benchSrc, err := os.ReadFile(benchPath)
+	if err != nil {
+		b.Fatalf("ReadFile(%s): %v", benchPath, err)
+	}
+	physSrc, err := os.ReadFile(physPath)
+	if err != nil {
+		b.Fatalf("ReadFile(%s): %v", physPath, err)
+	}
+	benchProg, err := codegen.CompileFile(benchPath)
+	if err != nil {
+		b.Fatalf("CompileFile(%s): %v", benchPath, err)
+	}
+	vmBench := runtime.NewVM(benchProg)
+	var sink bytes.Buffer
+	vmBench.Stdout = &sink
+	stdlib.RegisterAll(vmBench)
+	if _, err := vmBench.Run(); err != nil {
+		b.Fatalf("warmup bench_suite Run: %v", err)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		// 1. Bytecode VM hot execution (RK4, Kepler Newton, Frechet)
+		for k := 0; k < 10; k++ {
+			sink.Reset()
+			if _, err := vmBench.Run(); err != nil {
+				b.Fatal(err)
+			}
+		}
+		// 2. Full compiler pipeline (lex -> parse -> types -> IR -> opt -> bytecode -> VM)
+		sink.Reset()
+		if _, err := ExecuteSource(physSrc, &sink); err != nil {
+			b.Fatal(err)
+		}
+		// 3. AOT scalar analysis + native Go source emission
+		if _, err := codegen.EmitGoSourceWithOptions(benchProg, codegen.AOTOptions{
+			SkipDisassembly: true,
+			SkipFormat:      true,
+		}); err != nil {
+			b.Fatal(err)
+		}
+		// 4. Source formatting
+		if _, err := repl.FormatSource(benchSrc, 80); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func TestW6F04PGODefaultProfilePresentAndValid(t *testing.T) {
+	data, err := os.ReadFile("default.pgo")
+	if err != nil {
+		t.Fatalf("expected cmd/fml/default.pgo to exist: %v", err)
+	}
+	if len(data) < 1024 {
+		t.Fatalf("cmd/fml/default.pgo unexpectedly small (%d bytes)", len(data))
+	}
+	// Go CPU pprof profiles are gzip-compressed protobufs (magic 0x1f 0x8b).
+	if data[0] != 0x1f || data[1] != 0x8b {
+		t.Fatalf("cmd/fml/default.pgo does not start with gzip magic header: %x %x", data[0], data[1])
 	}
 }

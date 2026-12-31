@@ -566,6 +566,21 @@ go test -race -v ./...
 go test -bench=. -benchmem ./internal/token ./internal/lexer ./cmd/fml
 ```
 
+### Profile-Guided Optimization (PGO) & Local Builds
+
+`cmd/fml/default.pgo` ships a representative CPU profile covering bytecode VM execution (`examples/bench_suite.fml`), the full compiler pipeline (`examples/physics_units.fml`), AOT Go codegen, and source formatting. Go 1.21+ applies it automatically (`-pgo=auto`) when building `./cmd/fml`:
+
+```bash
+# Default build (automatically uses cmd/fml/default.pgo)
+go build -o fml ./cmd/fml
+
+# Optional static, x86-64-v3 (AVX2/BMI2/FMA) local build
+CGO_ENABLED=0 GOAMD64=v3 go build -pgo=auto -o fml ./cmd/fml
+
+# Refresh cmd/fml/default.pgo after compiler/VM changes
+go test -run=^$ -bench=BenchmarkW6F04PGOWorkload -benchtime=4s -pgo=off -cpuprofile=cmd/fml/default.pgo ./cmd/fml
+```
+
 ---
 
 ## Repository Structure
